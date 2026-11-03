@@ -12,9 +12,24 @@ std::wstring ModDir();            // folder of this DLL (BinariesVR\), with a tr
 
 // engine.cpp: finds the engine's global tables (the exe is ASLR-relocated, so nothing is at a fixed address)
 void EngineScanStart();
+uint32_t ObjCount();
+uintptr_t ObjAt(uint32_t index);
+uintptr_t ObjClass(uintptr_t obj);
+uintptr_t ObjOuter(uintptr_t obj);
+uintptr_t ObjArchetype(uintptr_t obj);
+bool ObjName(uintptr_t obj, char* out, int n);
+bool ObjPath(uintptr_t obj, char* out, int n);          // "Package.Outer.Name"
+uintptr_t FindObject(const char* pathOrName, uintptr_t cls = 0);
+bool IsA(uintptr_t obj, uintptr_t cls);
 
 // vr.cpp: OpenXR output (theater screen) from a hook on the D3D11 Present that dgVoodoo calls
 void VRStart();
 
 // registry.cpp: the game reads Fullscreen:0 (windowed); its writes of ScreenResolution are dropped
 void RegistryInstallHooks();
+
+// debug.cpp: tfocvr_cmd.txt script commands (virtual pad, watchpoints, object lookup) and crash logging
+void DebugStart();
+void FocusStart();
+bool DebugGetPad(XINPUT_GAMEPAD& out);   // true while a script drives the pad
+void LogMemory(const char* when);

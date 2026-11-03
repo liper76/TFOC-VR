@@ -57,6 +57,10 @@ static bool ReadNameAt(uintptr_t s, bool wide, char* out, int n)
 
 static bool NameStr(uint32_t idx, char* out, int n)
 {
+    if (g_names.addr) {   // the table moves to a new buffer as it grows; the old one is freed
+        TArr t;
+        if (ReadArr(g_names.addr, t)) g_names = t;
+    }
     if (!g_names.data || idx >= g_names.num) return false;
     uintptr_t e = U32(g_names.data + idx * 4);
     return e && ReadNameAt(e + g_nameOff, g_nameWide, out, n);
@@ -84,12 +88,17 @@ static bool FindNames()
 }
 
 // ---- GObjects ----
-// This build packs the UObject header: the low 18 bits of the dword at +0x18 hold the object's own index + 1
-// (checked for all ~70k objects at the main menu). Name, Class and Outer are packed too and not decoded yet,
-// so the dump lists objects by their C++ class (vtable RVA) for now.
-static const int kOffIndex = 0x18;
+// High Moon packed the UObject header (0x30 bytes in all); decoded at the main menu for all ~70k objects:
+//   +0x04 Name: FName = name index << 14 | number (number 0 = none, n = "_<n-1>")
+//   +0x14 (archetype index + 1) << 13 | (class id + 2); class = g_classTab[+0x14 & 0x1FFF], a static array in .data
+//   +0x18 own index + 1 in the low 18 bits
+//   +0x24 (outer index + 1) << 4; the low 4 bits are something else
+// A UClass keeps its own class id at +0x164.
+static const int kOffName = 0x04, kOffClass = 0x14, kOffIndex = 0x18, kOffOuter = 0x24;
 static const uint32_t kIndexMask = 0x3FFFF;
+static const uint32_t kClassTabRva = 0x15465C4;   // checked at startup: entry 3 must be the class "Class"
 static TArr g_objs;
+static uintptr_t g_classTab;
 
 static bool IsObj(uintptr_t o)
 {
@@ -120,12 +129,121 @@ static bool FindObjects()
     return false;
 }
 
+static void RefreshObjs()
+{
+    TArr t;
+    if (g_objs.addr && ReadArr(g_objs.addr, t)) g_objs = t;   // reallocated as it grows
+}
+
+uint32_t ObjCount() { RefreshObjs(); return g_objs.num; }
+
+uintptr_t ObjAt(uint32_t i)
+{
+    // GObjects moves to a new buffer as it grows (level loads): re-read its header now and then
+    static DWORD last;
+    DWORD now = GetTickCount();
+    if (now - last > 50) { last = now; RefreshObjs(); }
+    TArr t = g_objs;
+    return i < t.num ? U32(t.data + i * 4) : 0;
+}
+
+uintptr_t ObjClass(uintptr_t o)
+{
+    return o && g_classTab ? U32(g_classTab + (U32(o + kOffClass) & 0x1FFF) * 4) : 0;
+}
+
+uintptr_t ObjOuter(uintptr_t o)
+{
+    uint32_t v = o ? U32(o + kOffOuter) >> 4 : 0;
+    return v ? ObjAt(v - 1) : 0;
+}
+
+uintptr_t ObjArchetype(uintptr_t o)
+{
+    uint32_t v = o ? U32(o + kOffClass) >> 13 : 0;
+    return v ? ObjAt(v - 1) : 0;
+}
+
+bool ObjName(uintptr_t o, char* out, int n)
+{
+    uint32_t f = o ? U32(o + kOffName) : 0;
+    if (!NameStr(f >> 14, out, n)) return false;
+    if (f & 0x3FFF) {
+        size_t l = strlen(out);
+        sprintf_s(out + l, n - l, "_%u", (f & 0x3FFF) - 1);
+    }
+    return true;
+}
+
+bool ObjPath(uintptr_t o, char* out, int n)
+{
+    uintptr_t chain[16];
+    int k = 0;
+    for (uintptr_t x = o; x && k < 16; x = ObjOuter(x)) chain[k++] = x;
+    out[0] = 0;
+    for (int i = k - 1; i >= 0; i--) {
+        size_t l = strlen(out);
+        if (l && l + 2 < (size_t)n) { out[l++] = '.'; out[l] = 0; }
+        if (!ObjName(chain[i], out + l, n - (int)l)) return false;
+    }
+    return k > 0;
+}
+
+uintptr_t FindObject(const char* path, uintptr_t cls)
+{
+    RefreshObjs();
+    bool full = strchr(path, '.') != nullptr;
+    char s[512];
+    for (uint32_t i = 0; i < g_objs.num; i++) {
+        uintptr_t o = ObjAt(i);
+        if (!o || (cls && ObjClass(o) != cls)) continue;
+        if ((full ? ObjPath(o, s, sizeof s) : ObjName(o, s, sizeof s)) && !strcmp(s, path)) return o;
+    }
+    return 0;
+}
+
+// UStruct::SuperField is not decoded yet, so walk the archetypes of the class default objects instead:
+// Default__X has Default__<parent of X> as its archetype.
+bool IsA(uintptr_t o, uintptr_t cls)
+{
+    uintptr_t c = ObjClass(o);
+    for (int g = 0; c && g < 64; g++) {
+        if (c == cls) return true;
+        char n[256], d[300];
+        if (!ObjName(c, n, sizeof n)) return false;
+        sprintf_s(d, "Default__%s", n);
+        uintptr_t def = FindObject(d, c);
+        uintptr_t arch = def ? ObjArchetype(def) : 0;
+        c = arch ? ObjClass(arch) : 0;
+    }
+    return false;
+}
+
+static bool FindClassTable()
+{
+    g_classTab = g_imgLo + kClassTabRva;
+    uintptr_t c = U32(g_classTab + 3 * 4);
+    char n[64] = "";
+    uintptr_t cc = ObjClass(c);
+    bool named = ObjName(c, n, sizeof n);
+    if (!c || cc != c || !named || strcmp(n, "Class")) {
+        static int said;
+        if (said++ % 30 == 0)
+            Log("engine: the class table at exe+%X does not hold the class Class yet (entry %08X, its class %08X, name %s)",
+                kClassTabRva, (unsigned)c, (unsigned)cc, named ? n : "?");
+        g_classTab = 0;
+        return false;
+    }
+    Log("engine: class table at exe+%X", kClassTabRva);
+    return true;
+}
+
 static void Dump(const char* why)
 {
     std::wstring dir = ModDir();
     TArr t;
     if (ReadArr(g_names.addr, t)) g_names = t;   // both tables are reallocated as they grow
-    if (ReadArr(g_objs.addr, t)) g_objs = t;
+    RefreshObjs();
     FILE* f = _wfopen((dir + L"tfocvr_names.txt").c_str(), L"w");
     if (f) {
         char s[256];
@@ -133,36 +251,37 @@ static void Dump(const char* why)
             if (NameStr(i, s, sizeof s)) fprintf(f, "%u %s\n", i, s);
         fclose(f);
     }
-    std::map<uint32_t, int> vts;
+    std::map<uintptr_t, int> classes;
     uint32_t live = 0, badIndex = 0;
     f = _wfopen((dir + L"tfocvr_objects.txt").c_str(), L"w");
     if (f) {
-        fprintf(f, "# index address vtableRVA +04 +08 +0C +10 +14 +18 +1C +20 +24\n");
+        fprintf(f, "# index address vtableRVA class path\n");
         for (uint32_t i = 0; i < g_objs.num; i++) {
-            uintptr_t o = U32(g_objs.data + i * 4);
+            uintptr_t o = ObjAt(i);
             if (!o) continue;
-            uint32_t w[10];
-            if (!Rd(o, w, sizeof w)) continue;
             live++;
-            vts[w[0] - (uint32_t)g_imgLo]++;
-            if ((w[6] & kIndexMask) != ((i + 1) & kIndexMask)) badIndex++;
-            fprintf(f, "%u %08X %06X", i, (unsigned)o, (unsigned)(w[0] - g_imgLo));
-            for (int j = 1; j < 10; j++) fprintf(f, " %08X", w[j]);
-            fputc('\n', f);
+            if ((U32(o + kOffIndex) & kIndexMask) != ((i + 1) & kIndexMask)) badIndex++;
+            uintptr_t c = ObjClass(o);
+            classes[c]++;
+            char cn[128] = "?", path[512] = "?";
+            ObjName(c, cn, sizeof cn);
+            ObjPath(o, path, sizeof path);
+            fprintf(f, "%u %08X %06X %s %s\n", i, (unsigned)o, (unsigned)(U32(o) - g_imgLo), cn, path);
         }
         fclose(f);
     }
-    std::vector<std::pair<int, uint32_t>> top;
-    for (auto& v : vts) top.push_back({ v.second, v.first });
+    std::vector<std::pair<int, uintptr_t>> top;
+    for (auto& v : classes) top.push_back({ v.second, v.first });
     std::sort(top.rbegin(), top.rend());
     std::string s;
-    for (size_t i = 0; i < top.size() && i < 8; i++) {
-        char b[48];
-        sprintf_s(b, "%06X x%d, ", top[i].second, top[i].first);
+    for (size_t i = 0; i < top.size() && i < 6; i++) {
+        char b[160], n[128] = "?";
+        ObjName(top[i].second, n, sizeof n);
+        sprintf_s(b, "%s x%d, ", n, top[i].first);
         s += b;
     }
-    Log("engine: dump (%s): %u names, %u live objects of %u (%u with a wrong index), %u vtables; most common: %s",
-        why, g_names.num, live, g_objs.num, badIndex, (unsigned)vts.size(), s.c_str());
+    Log("engine: dump (%s): %u names, %u live objects of %u (%u with a wrong index), %u classes; most common: %s",
+        why, g_names.num, live, g_objs.num, badIndex, (unsigned)classes.size(), s.c_str());
 }
 
 static DWORD WINAPI ScanThread(LPVOID)
@@ -176,6 +295,7 @@ static DWORD WINAPI ScanThread(LPVOID)
         if (GetTickCount() - t0 > 180000) { Log("engine: GObjects not found in 180 s"); return 0; }
         Sleep(1000);
     }
+    while (!FindClassTable() && GetTickCount() - t0 < 240000) Sleep(2000);
     Dump("startup");
     bool dumped60 = false;
     std::wstring req = ModDir() + L"tfocvr_dump.txt";

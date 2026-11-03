@@ -1,0 +1,357 @@
+// Debug automation: commands written to tfocvr_cmd.txt (next to the DLL) drive a virtual gamepad and probe the engine.
+// Lines:
+//   press <A|B|X|Y|START|BACK|LB|RB|LS|RS|UP|DOWN|LEFT|RIGHT|LT|RT> <ms>
+//   stick <LX|LY|RX|RY> <-1..1> <ms>       pad <LX> <LY> <RX> <RY> <LT 0..1> <RT 0..1> <ms>
+//   wait <ms>                               release
+//   watch <hex> | watchrw <hex> | watchseq <hex> <n> | watchseqw <hex> <n> | unwatch   (hardware data breakpoint)
+//   dump <hex> <bytes>                      objs <ClassName> [max]     find <name or Pkg.Outer.Name>
+//   countexec <hex> | countlog
+// The exe is ASLR-relocated: hex addresses are absolute; "exe+<hex>" is accepted too.
+#include "common.h"
+#include <stdio.h>
+#include <string.h>
+#include <vector>
+#include <mutex>
+#include <intrin.h>
+#include <tlhelp32.h>
+#include "MinHook.h"
+
+static std::mutex g_dbgMutex;
+static XINPUT_GAMEPAD g_dbgPad;
+static bool g_dbgActive;
+static uintptr_t g_exeLo, g_exeHi;
+
+bool DebugGetPad(XINPUT_GAMEPAD& out)
+{
+    std::lock_guard<std::mutex> lock(g_dbgMutex);
+    out = g_dbgPad;
+    return g_dbgActive;
+}
+
+static void SetPad(const XINPUT_GAMEPAD& p, bool active)
+{
+    std::lock_guard<std::mutex> lock(g_dbgMutex);
+    g_dbgPad = p;
+    g_dbgActive = active;
+}
+
+static WORD ButtonBit(const char* n)
+{
+    struct { const char* n; WORD b; } map[] = {
+        { "A", XINPUT_GAMEPAD_A }, { "B", XINPUT_GAMEPAD_B }, { "X", XINPUT_GAMEPAD_X }, { "Y", XINPUT_GAMEPAD_Y },
+        { "START", XINPUT_GAMEPAD_START }, { "BACK", XINPUT_GAMEPAD_BACK }, { "LB", XINPUT_GAMEPAD_LEFT_SHOULDER },
+        { "RB", XINPUT_GAMEPAD_RIGHT_SHOULDER }, { "LS", XINPUT_GAMEPAD_LEFT_THUMB }, { "RS", XINPUT_GAMEPAD_RIGHT_THUMB },
+        { "UP", XINPUT_GAMEPAD_DPAD_UP }, { "DOWN", XINPUT_GAMEPAD_DPAD_DOWN }, { "LEFT", XINPUT_GAMEPAD_DPAD_LEFT },
+        { "RIGHT", XINPUT_GAMEPAD_DPAD_RIGHT },
+    };
+    for (auto& m : map) if (!_stricmp(m.n, n)) return m.b;
+    return 0;
+}
+
+static uintptr_t ParseAddr(const char* s)
+{
+    if (!_strnicmp(s, "exe+", 4)) return g_exeLo + strtoul(s + 4, nullptr, 16);
+    return strtoul(s, nullptr, 16);
+}
+
+static bool InExe(uintptr_t v) { return v >= g_exeLo && v < g_exeHi; }
+
+// Return addresses into the exe found on the stack, as exe-relative offsets. Read with ReadProcessMemory:
+// no faulting reads in this process (dgVoodoo's vectored handler would see them first).
+static int StackTrace(uintptr_t esp, int words, int maxHits, char* out, int n)
+{
+    uintptr_t buf[400];
+    if (words > 400) words = 400;
+    SIZE_T got = 0;
+    ReadProcessMemory(GetCurrentProcess(), (LPCVOID)esp, buf, words * 4, &got);
+    int len = 0, k = 0;
+    out[0] = 0;
+    for (int i = 0; i < (int)(got / 4) && k < maxHits && len < n - 12; i++)
+        if (InExe(buf[i])) { len += sprintf_s(out + len, n - len, " %X", (unsigned)(buf[i] - g_exeLo)); k++; }
+    return k;
+}
+
+// ---- Hardware data breakpoints: who writes (or reads) an address ----
+static uintptr_t g_watchAddr;
+static volatile long g_watchHits;
+static uintptr_t g_watchSeen[32];
+static volatile long g_watchSeq;
+
+static LONG CALLBACK WatchHandler(EXCEPTION_POINTERS* e)
+{
+    if (e->ExceptionRecord->ExceptionCode != EXCEPTION_SINGLE_STEP || !(e->ContextRecord->Dr6 & 0xF))
+        return EXCEPTION_CONTINUE_SEARCH;
+    CONTEXT* c = e->ContextRecord;
+    c->Dr6 = 0;
+    uintptr_t eip = c->Eip;
+    char stack[512];
+    if (g_watchSeq > 0) {
+        // Sequence mode: every access in order, with the caller chain, until the budget runs out.
+        g_watchSeq--;
+        StackTrace(c->Esp, 96, 6, stack, sizeof stack);
+        Log("seq: exe+%X thread %lu stack:%s", (unsigned)(eip - g_exeLo), GetCurrentThreadId(), stack);
+        return EXCEPTION_CONTINUE_EXECUTION;
+    }
+    long n = g_watchHits;
+    for (long i = 0; i < n && i < 32; i++) if (g_watchSeen[i] == eip) return EXCEPTION_CONTINUE_EXECUTION;
+    if (n < 32) {
+        g_watchSeen[n] = eip;
+        g_watchHits = n + 1;
+        StackTrace(c->Esp, 400, 40, stack, sizeof stack);
+        Log("watch: access by exe+%X (EIP %08X) ecx=%08X esi=%08X edi=%08X ebx=%08X stack:%s", (unsigned)(eip - g_exeLo),
+            (unsigned)eip, c->Ecx, c->Esi, c->Edi, c->Ebx, stack);
+    }
+    return EXCEPTION_CONTINUE_EXECUTION;
+}
+
+static void SetWatch(uintptr_t addr, bool readWrite = false)
+{
+    static PVOID veh;
+    if (!veh) veh = AddVectoredExceptionHandler(1, WatchHandler);
+    g_watchAddr = addr;
+    g_watchHits = 0;
+    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+    THREADENTRY32 te = { sizeof(te) };
+    int count = 0;
+    for (BOOL ok = Thread32First(snap, &te); ok; ok = Thread32Next(snap, &te)) {
+        if (te.th32OwnerProcessID != GetCurrentProcessId() || te.th32ThreadID == GetCurrentThreadId()) continue;
+        HANDLE t = OpenThread(THREAD_GET_CONTEXT | THREAD_SET_CONTEXT | THREAD_SUSPEND_RESUME, FALSE, te.th32ThreadID);
+        if (!t) continue;
+        SuspendThread(t);
+        CONTEXT c = {};
+        c.ContextFlags = CONTEXT_DEBUG_REGISTERS;
+        if (GetThreadContext(t, &c)) {
+            c.Dr0 = addr;
+            c.Dr7 = addr ? (1 | ((readWrite ? 3 : 1) << 16) | (3 << 18)) : 0;   // L0, write or read/write, 4 bytes
+            c.Dr6 = 0;
+            if (SetThreadContext(t, &c)) count++;
+        }
+        ResumeThread(t);
+        CloseHandle(t);
+    }
+    CloseHandle(snap);
+    Log("watch: %08X set on %d threads", (unsigned)addr, count);
+}
+
+// ---- countexec: how often a code address runs ----
+static void* g_countTramp;
+static volatile long g_countExec;
+__declspec(naked) static void CountStub()
+{
+    __asm {
+        lock inc dword ptr [g_countExec]
+        jmp dword ptr [g_countTramp]
+    }
+}
+
+static void Dump(uintptr_t base, int bytes)
+{
+    for (int o = 0; o < bytes; o += 16) {
+        uint32_t d[4];
+        SIZE_T got = 0;
+        if (!ReadProcessMemory(GetCurrentProcess(), (LPCVOID)(base + o), d, 16, &got) || got != 16) {
+            Log("dump %08X+%03X: unreadable", (unsigned)base, o);
+            return;
+        }
+        Log("dump %08X+%03X: %08X %08X %08X %08X | %g %g %g %g", (unsigned)base, o, d[0], d[1], d[2], d[3],
+            *(float*)&d[0], *(float*)&d[1], *(float*)&d[2], *(float*)&d[3]);
+    }
+}
+
+// All objects of a class (by class name), with their path.
+static void ListObjects(const char* cls, int max)
+{
+    uintptr_t c = FindObject(cls, FindObject("Class"));
+    if (!c) { Log("objs: no class %s", cls); return; }
+    int n = 0;
+    char path[512];
+    for (uint32_t i = 0, cnt = ObjCount(); i < cnt; i++) {
+        uintptr_t o = ObjAt(i);
+        if (!o || ObjClass(o) != c) continue;
+        if (n++ < max) {
+            ObjPath(o, path, sizeof path);
+            Log("objs: %s #%u %08X %s", cls, i, (unsigned)o, path);
+        }
+    }
+    Log("objs: %d of class %s", n, cls);
+}
+
+static void RunLine(const char* line)
+{
+    char cmd[32] = {}, a[256] = {};
+    float v = 0, ms = 0, s[6] = {};
+    XINPUT_GAMEPAD p = {};
+    Log("debug: %s", line);
+    if (sscanf_s(line, "press %31s %f", a, 32u, &ms) == 2) {
+        if (!_stricmp(a, "LT")) p.bLeftTrigger = 255;
+        else if (!_stricmp(a, "RT")) p.bRightTrigger = 255;
+        else p.wButtons = ButtonBit(a);
+        SetPad(p, true);
+        Sleep((DWORD)ms);
+        SetPad({}, true);
+        Sleep(100);
+    } else if (sscanf_s(line, "stick %31s %f %f", a, 32u, &v, &ms) == 3) {
+        SHORT sv = (SHORT)(v * 32767.0f);
+        if (!_stricmp(a, "LX")) p.sThumbLX = sv;
+        else if (!_stricmp(a, "LY")) p.sThumbLY = sv;
+        else if (!_stricmp(a, "RX")) p.sThumbRX = sv;
+        else if (!_stricmp(a, "RY")) p.sThumbRY = sv;
+        SetPad(p, true);
+        Sleep((DWORD)ms);
+        SetPad({}, true);
+    } else if (sscanf_s(line, "pad %f %f %f %f %f %f %f", &s[0], &s[1], &s[2], &s[3], &s[4], &s[5], &ms) == 7) {
+        p.sThumbLX = (SHORT)(s[0] * 32767.0f); p.sThumbLY = (SHORT)(s[1] * 32767.0f);
+        p.sThumbRX = (SHORT)(s[2] * 32767.0f); p.sThumbRY = (SHORT)(s[3] * 32767.0f);
+        p.bLeftTrigger = (BYTE)(s[4] * 255.0f); p.bRightTrigger = (BYTE)(s[5] * 255.0f);
+        SetPad(p, true);
+        Sleep((DWORD)ms);
+        SetPad({}, true);
+    } else if (sscanf_s(line, "watchseqw %31s %f", a, 32u, &v) == 2) {   // before "watchseq": same prefix
+        g_watchSeq = (long)v;
+        SetWatch(ParseAddr(a), false);
+    } else if (sscanf_s(line, "watchseq %31s %f", a, 32u, &v) == 2) {
+        g_watchSeq = (long)v;
+        SetWatch(ParseAddr(a), true);
+    } else if (sscanf_s(line, "watchrw %31s", a, 32u) == 1) {
+        g_watchSeq = 0;
+        SetWatch(ParseAddr(a), true);
+    } else if (sscanf_s(line, "watch %31s", a, 32u) == 1) {
+        g_watchSeq = 0;
+        SetWatch(ParseAddr(a));
+    } else if (!strncmp(line, "unwatch", 7)) {
+        SetWatch(0);
+    } else if (sscanf_s(line, "dump %31s %f", a, 32u, &v) == 2) {
+        Dump(ParseAddr(a), (int)v);
+    } else if (sscanf_s(line, "objs %255s %f", a, 256u, &v) >= 1) {
+        ListObjects(a, v > 0 ? (int)v : 20);
+    } else if (sscanf_s(line, "find %255s", a, 256u) == 1) {
+        uintptr_t o = FindObject(a);
+        char cn[128] = "?";
+        ObjName(ObjClass(o), cn, sizeof cn);
+        Log("find: %s = %08X (class %s)", a, (unsigned)o, cn);
+    } else if (sscanf_s(line, "countexec %31s", a, 32u) == 1) {
+        void* target = (void*)ParseAddr(a);
+        g_countExec = 0;
+        bool ok = MH_CreateHook(target, (void*)CountStub, &g_countTramp) == MH_OK && MH_EnableHook(target) == MH_OK;
+        Log("debug: countexec %p %s", target, ok ? "installed" : "FAILED");
+    } else if (!strncmp(line, "countlog", 8)) {
+        Log("debug: countexec hits %ld", g_countExec);
+    } else if (sscanf_s(line, "wait %f", &ms) == 1) {
+        Sleep((DWORD)ms);
+    } else if (sscanf_s(line, "%31s", cmd, 32u) == 1 && !_stricmp(cmd, "release")) {
+        SetPad({}, false);
+    }
+}
+
+static DWORD WINAPI DebugThread(LPVOID)
+{
+    std::wstring path = ModDir() + L"tfocvr_cmd.txt";
+    for (;;) {
+        Sleep(200);
+        FILE* f = _wfopen(path.c_str(), L"r");
+        if (!f) continue;
+        std::vector<std::string> lines;
+        char buf[512];
+        while (fgets(buf, sizeof(buf), f)) {
+            buf[strcspn(buf, "\r\n")] = 0;
+            if (buf[0] && buf[0] != '#') lines.push_back(buf);
+        }
+        fclose(f);
+        _wremove(path.c_str());
+        for (auto& l : lines) RunLine(l.c_str());
+        SetPad({}, false);
+        Log("debug: script done");
+    }
+}
+
+// ---- Why the game ended, when it ends by itself ----
+static const char* ModuleAt(const void* p, char* buf, size_t n)
+{
+    HMODULE m = nullptr;
+    char path[MAX_PATH] = "?";
+    if (GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, (LPCSTR)p, &m))
+        GetModuleFileNameA(m, path, MAX_PATH);
+    const char* base = strrchr(path, '\\');
+    sprintf_s(buf, n, "%s+%X", base ? base + 1 : path, (unsigned)((const char*)p - (const char*)m));
+    return buf;
+}
+
+void LogMemory(const char* when)
+{
+    MEMORYSTATUSEX ms = { sizeof(ms) };
+    GlobalMemoryStatusEx(&ms);
+    SIZE_T largest = 0;
+    MEMORY_BASIC_INFORMATION mbi;
+    for (const char* p = nullptr; VirtualQuery(p, &mbi, sizeof(mbi)) == sizeof(mbi);) {
+        if (mbi.State == MEM_FREE && mbi.RegionSize > largest) largest = mbi.RegionSize;
+        const char* next = (const char*)mbi.BaseAddress + mbi.RegionSize;
+        if (next <= p) break;
+        p = next;
+    }
+    Log("mem: %s: %u of %u MB of the address space in use, the largest free block %u MB", when,
+        (unsigned)((ms.ullTotalVirtual - ms.ullAvailVirtual) >> 20), (unsigned)(ms.ullTotalVirtual >> 20),
+        (unsigned)(largest >> 20));
+}
+
+static void LogException(const char* what, EXCEPTION_POINTERS* e)
+{
+    CONTEXT* c = e->ContextRecord;
+    char stack[512], at[MAX_PATH + 16];
+    StackTrace(c->Esp, 400, 24, stack, sizeof stack);
+    Log("%s: code %08X at %s (EIP %08X, addr %08X, thread %lu) eax=%08X ecx=%08X edx=%08X esi=%08X edi=%08X exe stack:%s",
+        what, (unsigned)e->ExceptionRecord->ExceptionCode, ModuleAt((void*)c->Eip, at, sizeof(at)), (unsigned)c->Eip,
+        (unsigned)(e->ExceptionRecord->NumberParameters > 1 ? e->ExceptionRecord->ExceptionInformation[1] : 0),
+        GetCurrentThreadId(), c->Eax, c->Ecx, c->Edx, c->Esi, c->Edi, stack);
+}
+
+static LONG WINAPI CrashLogger(EXCEPTION_POINTERS* e)
+{
+    LogException("CRASH", e);
+    return EXCEPTION_CONTINUE_SEARCH;
+}
+
+// The first few distinct exceptions, as they are raised (before any handler; the engine may swallow a crash and quit).
+static LONG CALLBACK ExceptionTrace(EXCEPTION_POINTERS* e)
+{
+    const EXCEPTION_RECORD* r = e->ExceptionRecord;
+    DWORD code = r->ExceptionCode;
+    if (code == DBG_PRINTEXCEPTION_C || code == 0x4001000A || code == 0x406D1388 || code == DBG_CONTROL_C ||
+        code == EXCEPTION_SINGLE_STEP || code == 0xE06D7363)   // debug output, thread names, watchpoints, C++ throws
+        return EXCEPTION_CONTINUE_SEARCH;
+    static uintptr_t seen[12];
+    static volatile long count;
+    uintptr_t key = (uintptr_t)r->ExceptionAddress;
+    for (long i = 0; i < count && i < 12; i++)
+        if (seen[i] == key) return EXCEPTION_CONTINUE_SEARCH;
+    long i = InterlockedIncrement(&count) - 1;
+    if (i >= 12) return EXCEPTION_CONTINUE_SEARCH;
+    seen[i] = key;
+    LogException("exception", e);
+    return EXCEPTION_CONTINUE_SEARCH;
+}
+
+typedef VOID(WINAPI* PFN_ExitProcess)(UINT);
+static PFN_ExitProcess g_origExitProcess;
+
+static VOID WINAPI ExitProcessHook(UINT code)
+{
+    char at[MAX_PATH + 16];
+    Log("exit: the game ends its process (code %u), called from %s", code, ModuleAt(_ReturnAddress(), at, sizeof(at)));
+    LogMemory("at the exit");
+    g_origExitProcess(code);
+}
+
+// From DllMain (MinHook must be initialised before).
+void DebugStart()
+{
+    auto base = (uint8_t*)GetModuleHandleW(nullptr);
+    auto nt = (IMAGE_NT_HEADERS*)(base + ((IMAGE_DOS_HEADER*)base)->e_lfanew);
+    g_exeLo = (uintptr_t)base;
+    g_exeHi = g_exeLo + nt->OptionalHeader.SizeOfImage;
+    AddVectoredExceptionHandler(0, ExceptionTrace);
+    SetUnhandledExceptionFilter(CrashLogger);
+    void* ep = (void*)GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "ExitProcess");
+    if (!(ep && MH_CreateHook(ep, (void*)ExitProcessHook, (void**)&g_origExitProcess) == MH_OK && MH_EnableHook(ep) == MH_OK))
+        Log("debug: exit hook failed");
+    CloseHandle(CreateThread(nullptr, 0, DebugThread, nullptr, 0, nullptr));
+}

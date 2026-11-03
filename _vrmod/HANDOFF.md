@@ -28,26 +28,55 @@ The TWFC sources (`_vrmod\src\` there) are the reference for the OpenXR renderer
 
 - **GNames** at exe+0x15B1D20: TArray<FNameEntry*>, ansi string at entry+8. ~10k names at start, ~79k at the menu.
 - **GObjects** at exe+0x15B1D5C: TArray<UObject*>, ~70k objects at the main menu.
-- The UObject header is packed (High Moon change), not the stock UE3 layout:
-  - +0x00 vtable; +0x10 almost always the same pointer into .rdata (0x12CC320 RVA);
-  - +0x18: low 18 bits = own index + 1 (verified for every object); the upper 14 bits look like a link to a nearby object;
-  - +0x14: constant per vtable (so it encodes the class); bits >> 14 give a valid object index + 1 for every object
-    (possibly Outer), but the class part is not decoded: neither 13 nor 14 low bits give a consistent class graph;
-  - +0x24 is often index * 16;
-  - the FName of an object has not been found yet (no field gives unique (outer, name) pairs).
-  - Object 2 is the only object whose 13-bit "class" points to itself; vtable RVA 0x1323070 has 4761 instances (likely UClass).
-- Next step: decode Name / Class / Outer, e.g. by disassembling a function that formats object names
-  (UObject::GetFullName / GetPathName), or by comparing with strings the game prints in its log.
+- The UObject header is packed (High Moon change), decoded and checked for all ~70k objects at the main menu:
+  - +0x00 vtable; +0x04 Name: FName = name index << 14 | number (number n > 0 = suffix "_<n-1>");
+  - +0x14 = (archetype index + 1) << 13 | class id; class = class table[+0x14 & 0x1FFF], table at exe+0x15465C4
+    (static array in .data; entry 3 must be the class "Class", checked at startup);
+  - +0x18: low 18 bits = own index + 1; +0x24 = (outer index + 1) << 4.
+  - A second vtable sits at +0x10: native member functions take this = object + 0x10 (offsets below are from the
+    GObjects pointer unless they say "this").
+- GNames and GObjects are reallocated as they grow (the old buffer is freed): `engine.cpp` re-reads both headers
+  (names on every lookup, objects every 50 ms). Reading a stale buffer gave garbage names.
+- API in `common.h`: ObjCount / ObjAt / ObjClass / ObjOuter / ObjArchetype / ObjName / ObjPath / FindObject / IsA.
+
+## Camera (found in gameplay, chapter I, 2026-11-03)
+
+- Live camera: `L01_TheExodus_BASE_m.TheWorld.PersistentLevel.TnCamera_<n>` (class TnCamera; the main menu has its own
+  TnCamera). No live TnPlayerController instance (the player controller is some other class - not found yet).
+- Camera object layout (from the GObjects pointer): actor Location +0xE4; CameraCache: TimeStamp +0x31C, POV +0x320
+  (Location 3 floats, Rotation pitch/yaw/roll ints at +0x32C, FOV +0x338); ViewTarget (FTViewTarget) at +0x33C with
+  its POV at +0x344 (FOV +0x35C). TWFC had CameraCache.POV at +0x300.
+- `exe+0x28CEA0` FillCameraCache(const FTPOV&): __thiscall (this = camera + 0x10), ret 4 - the only writer of
+  CameraCache.POV (watchpoint).
+- `exe+0x912ED0` ACamera::UpdateCamera(float DeltaTime) (this = camera + 0x10, ret 4): calls the virtual
+  UpdateViewTarget(FTViewTarget& OutVT, float DeltaTime) = vtable(+0x10)[0x26C / 4], ret 8, then FillCameraCache.
+  For TnCamera that entry is `exe+0x3BE780`. This is the equivalent of TWFC's UpdateViewTarget hook.
+
+## Debug commands (`_vrmod\src\debug.cpp`)
+
+Write lines into `BinariesVR	focvr_cmd.txt` (read every 200 ms, `#` = comment): `press <A|B|X|Y|...> <ms>`,
+`stick <L|R...> <x> <y> <ms>`, `pad ...`, `wait <ms>`, `release`, `watch|watchrw <addr|exe+rva>`, `watchseq[w]`,
+`unwatch`, `dump <addr> <bytes>`, `objs <Class> [max]`, `find <name|path>`, `countexec <exe+rva>`, `countlog`.
+Results go to `tfocvr.log` (watchpoints log exe-relative stacks). The debug pad is merged into XInput user 0.
+
+## Window focus (`focus.cpp`, from TWFC)
+
+UE3 ignores pad input while its window is not focused (off-screen tests, VR). The game window (class
+LaunchUnrealUWindowsClient) is subclassed to swallow deactivation, GetForegroundWindow / GetActiveWindow / GetFocus
+report it, and cross-thread SetWindowPos / ShowWindow / MoveWindow are made async (dgVoodoo deadlock fix).
+Verified: menu navigation and gameplay by the debug pad with the window at x=-4000.
+
+## Coalesced.ini
+
+Decrypt / encrypt with TWFC's `TOOLS\TFGames_Util_4.0.exe D|E <in> <out>`. Relevant: bSmoothFrameRate=TRUE,
+MaxSmoothedFrameRate=30 (yet the game runs at 60), OneFrameThreadLag, MotionBlur / DepthOfField on, Fov 75,
+TextureStreaming PoolSize. The file is shared with normal play: do not edit it in place; plan is to redirect the
+game's read of it to a mod copy.
 
 ## Dumps
 
 `BinariesVR\tfocvr_names.txt` and `tfocvr_objects.txt` are written at startup and after 60 s; creating
-`BinariesVR\tfocvr_dump.txt` asks for a new dump. The objects dump lists index, address, vtable RVA and the first header dwords.
-
-## Not done yet
-
-The GObjects scan has a 180 s limit; on one run the table showed up only after ~120 s (the game loads slowly
-while Steam starts), so raise the limit if a run logs "GObjects not found".
+`BinariesVR\tfocvr_dump.txt` asks for a new dump. The objects dump lists index, address, vtable RVA, class and full path.
 
 ## OpenXR output (`_vrmod\src\vr.cpp`): theater screen only
 

@@ -1,4 +1,4 @@
-// xinput1_3.dll proxy: forwards everything to the system XInput (VR input comes later).
+// xinput1_3.dll proxy: forwards to the system XInput and merges the debug script pad into user 0.
 #include "common.h"
 #include <mutex>
 
@@ -43,17 +43,39 @@ static void LoadReal()
     });
 }
 
+// Buttons are ORed, triggers and sticks take the larger deflection.
+static void MergePad(XINPUT_GAMEPAD& g, const XINPUT_GAMEPAD& v)
+{
+    g.wButtons |= v.wButtons;
+    if (v.bLeftTrigger > g.bLeftTrigger) g.bLeftTrigger = v.bLeftTrigger;
+    if (v.bRightTrigger > g.bRightTrigger) g.bRightTrigger = v.bRightTrigger;
+    auto ax = [](SHORT& a, SHORT b) { if (abs(b) > abs(a)) a = b; };
+    ax(g.sThumbLX, v.sThumbLX); ax(g.sThumbLY, v.sThumbLY); ax(g.sThumbRX, v.sThumbRX); ax(g.sThumbRY, v.sThumbRY);
+}
+
+static DWORD Merged(PFN_GetState fn, DWORD user, XINPUT_STATE* st)
+{
+    DWORD r = fn ? fn(user, st) : ERROR_DEVICE_NOT_CONNECTED;
+    if (user != 0 || !st) return r;
+    XINPUT_GAMEPAD dbg;
+    if (!DebugGetPad(dbg)) return r;
+    static DWORD packet;
+    if (r != ERROR_SUCCESS) { ZeroMemory(st, sizeof *st); r = ERROR_SUCCESS; }
+    MergePad(st->Gamepad, dbg);
+    st->dwPacketNumber += ++packet;   // the game may skip a state whose packet number did not change
+    return r;
+}
+
 extern "C" DWORD WINAPI Proxy_XInputGetState(DWORD user, XINPUT_STATE* st)
 {
     LoadReal();
-    return real.getState ? real.getState(user, st) : ERROR_DEVICE_NOT_CONNECTED;
+    return Merged(real.getState, user, st);
 }
 
 extern "C" DWORD WINAPI Proxy_XInputGetStateEx(DWORD user, XINPUT_STATE* st)
 {
     LoadReal();
-    PFN_GetState fn = real.getStateEx ? real.getStateEx : real.getState;
-    return fn ? fn(user, st) : ERROR_DEVICE_NOT_CONNECTED;
+    return Merged(real.getStateEx ? real.getStateEx : real.getState, user, st);
 }
 
 extern "C" DWORD WINAPI Proxy_XInputSetState(DWORD user, XINPUT_VIBRATION* v)
