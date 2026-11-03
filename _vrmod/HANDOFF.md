@@ -123,17 +123,25 @@ The TWFC sources (`_vrmod\src\` there) are the reference for the OpenXR renderer
   is active (`CameraFirstPersonPawn()`), cleared otherwise. Log: "body: own body solid (pawn transparency off)".
   Verified on MockXR (the body is opaque). Did NOT help: TnCamera.PawnFadeStartDistance (+4FC), HmCameraStrategy.
   PlayerFadeStartDistance (+1B0), PrimitiveComponent.SemiTransparentRenderingOpacity (+128, stays 1.0).
-- Player mesh: `TR_OptimusPrime_VEH_p.VH_Optimus_SKEL`, 88 bones, one skeleton for robot and vehicle. Pawn.Mesh
-  +3E8. SkeletalMeshComponent: SkeletalMesh +208, SpaceBases +268, LocalAtoms +274, RequiredBones +28C/+290.
-  FBoneAtom = 0x20 bytes (quat xyzw, pos xyz, scale +0x1C).
-- The bones are not in the SkeletalMesh object: RefSkeletonIndex +0x68, RefSkeletonBoneCount +0x6C; table at
-  `*(exe+0x1601A60) + idx*0x20 + 8` = TArray<FMeshBone> (getter exe+4A1D60). FMeshBone = 0x30 bytes, parent index
-  +0x28. The name FName is NOT at +0 (gives garbage) - still to find. Parents: bone 2 has children 3-18; chains
-  from 1: 19, 27, 32, 40, 46, 50, 54, 64, 68, 72; 82-87 under 0.
+- Forms: TnPawn._RobotForm +59C, _CurrentForm +5A0, _AltForm +5A4. Each form has its own SkeletalMeshComponent
+  (Outer = the form). Pawn.Mesh (+3E8) is the TRUCK form's (`TR_OptimusPrime_VEH_p.VH_Optimus_SKEL`, 88 bones
+  C_BodyRobo*/wheels). The robot form's is the shared robot skeleton `TR_Skeletons_p.RB_Iconic_SKEL` (208 bones, a
+  SkeletalMeshSkeleton, same bone names as TWFC: C_Spine04_Head_XB = 13, C_Spine00_Hips_XB, L/R_Arm0x_*, ...). The
+  visible robot is TnMeshPart child components (RB_OptimusPrime_CHARSKEL_Head / Chest / ArmUp/Lo L/R / Legs / Cap)
+  that take the parent's pose (their own SpaceBases are empty). The L02a checkpoint starts in TRUCK form (press LS
+  to transform); only the current form's mesh is composed - the other one keeps a static bind pose.
+- SkeletalMeshComponent: SkeletalMesh +208, SpaceBases +268, LocalAtoms +274, RequiredBones +28C/+290. FBoneAtom =
+  0x20 bytes (quat xyzw, pos xyz, scale +0x1C), component space after ComposeSpaceBases.
+- Bones: SkeletalMesh.RefSkeletonIndex +0x68, RefSkeletonBoneCount +0x6C; table `*(exe+0x1601A60) + idx*0x20 + 8`
+  = TArray<FMeshBone> (getter exe+4A1D60). FMeshBone = 0x30: quat +0, pos +0x10, FName +0x20, parent +0x28,
+  children +0x2C.
 - ComposeSpaceBases = exe+5C9080 (__thiscall comp, one float arg, ret 4; prologue `6A FF 68 imm32 64 A1 00 00 00 00
-  50 83 EC 28`), hooked; atom multiply exe+4BEE40, skeletal controls exe+783A30. Plan (as TWFC): after the original,
-  for the first-person pawn's mesh scale the head bone and its descendants to 0.01 (and the torso if ShowBody off).
-- Debug: `skel`, `bones <SkeletalMesh> <off> <stride>`, `reftable <idx> <count>`. Also worth a look:
+  50 83 EC 28`), hooked; atom multiply exe+4BEE40, skeletal controls exe+783A30. After the original, for the robot
+  form's component (found by the body thread every 100 ms): the head bone and all its children collapse onto it
+  (scale x0.01). Verified on MockXR: no head in the view; looking down shows arms, legs, shield. Torso / IK / slim
+  limbs (TWFC ik.cpp) not ported yet. In truck form the cab's hood is in the view (TWFC: third person in vehicles).
+- Debug: `skel`, `bones <SkeletalMesh> <off> <stride>`, `reftable <idx> <count>`, `refs <addr|pawn> [bytes hex]
+  [depth]` (objects an object points to), `composelog` (components composed in 2 s). Also worth a look:
   `CAM_Strategies_p.FirstPerson_STRATEGY` (HmCameraStrategy) exists in the game.
 
 ## Debug commands (`_vrmod\src\debug.cpp`)

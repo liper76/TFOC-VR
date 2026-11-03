@@ -65,6 +65,8 @@ uintptr_t CameraFirstPersonPawn();       // the pawn first person is drawn for (
 void BodyInstallHooks();                 // after MH_Initialize, once the engine scan is done
 void BodyStart();                        // keeps the own body solid in first person
 void BodyDebugSkel();
+void BodyDebugComposeLog();
+void BodyDebugRefs(uintptr_t obj, int bytes, int depth);   // obj 0: the first-person pawn
 void BodyDebugRefTable(int index, int count);
 void BodyDebugBones(uintptr_t skelMesh, int off, int stride);
 

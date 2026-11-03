@@ -290,6 +290,10 @@ static void RunLine(const char* line)
         ListMembers(a);
     } else if (sscanf_s(line, "grep %255s %f", a, 256u, &v) >= 1) {
         GrepObjects(a, v > 0 ? (int)v : 50);
+    } else if (!strncmp(line, "composelog", 10)) {
+        BodyDebugComposeLog();
+    } else if (sscanf_s(line, "refs %31s %x %f", a, 32u, &u, &v) >= 1) {   // refs <addr|pawn> [bytes hex] [depth]
+        BodyDebugRefs(strcmp(a, "pawn") ? ParseAddr(a) : 0, u ? (int)u : 0x1000, (int)v);
     } else if (sscanf_s(line, "find %255s", a, 256u) == 1) {
         uintptr_t o = FindObject(a);
         char cn[128] = "?";
