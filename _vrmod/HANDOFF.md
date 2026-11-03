@@ -52,6 +52,18 @@ The TWFC sources (`_vrmod\src\` there) are the reference for the OpenXR renderer
   UpdateViewTarget(FTViewTarget& OutVT, float DeltaTime) = vtable(+0x10)[0x26C / 4], ret 8, then FillCameraCache.
   For TnCamera that entry is `exe+0x3BE780`. This is the equivalent of TWFC's UpdateViewTarget hook.
 
+## Head tracking and stereo (`camera.cpp` + `vr.cpp`), stage 1
+
+- `camera.cpp` hooks FillCameraCache (code bytes checked first): for a camera whose path contains `.PersistentLevel.`
+  (not `UI_FrontEnd...`; the menu camera is transient, e.g. plain `TnCamera_458`) it asks `VRBeginGameFrame` for the
+  next eye and puts the eye pose on top of the game's view: the game's yaw stays, head rotation / position (x200 UU/m)
+  and the eye render FOV are applied ("head only", TWFC's classic mode). Third person camera for now.
+- Alternate-eye (AFR) stereo: each game frame is one eye; the located eye frames queue up (max 4) and each Present
+  takes the oldest one, so its image goes into that eye's swapchain; both eyes' latest images form a projection layer
+  (one symmetric frustum covering both eyes at the back buffer's aspect). No game-camera frame for 250 ms (menus,
+  loading) -> theater quad again.
+- Verified on MockXR in chapter I: two different eye images with parallax, 60 fps, menu stays on the theater screen.
+
 ## Debug commands (`_vrmod\src\debug.cpp`)
 
 Write lines into `BinariesVR	focvr_cmd.txt` (read every 200 ms, `#` = comment): `press <A|B|X|Y|...> <ms>`,
@@ -65,6 +77,19 @@ UE3 ignores pad input while its window is not focused (off-screen tests, VR). Th
 LaunchUnrealUWindowsClient) is subclassed to swallow deactivation, GetForegroundWindow / GetActiveWindow / GetFocus
 report it, and cross-thread SetWindowPos / ShowWindow / MoveWindow are made async (dgVoodoo deadlock fix).
 Verified: menu navigation and gameplay by the debug pad with the window at x=-4000.
+
+The desktop mouse is muted for the game (the player is in VR; whoever uses the desktop must not steer the menu):
+DirectInput8 mouse devices return no data, GetCursorPos reports the window's top-left corner, SetCursorPos /
+ClipCursor are dropped, WM_MOUSEMOVE and raw mouse input are swallowed. Without that, desktop mouse movement hovered
+menu items and overrode the pad's selection.
+
+Test runs: start with `TFOCVR_OFFSCREEN=1` too. The game window is then created off screen and kept there (every
+WM_WINDOWPOSCHANGING is rewritten, plus a 100 ms check) - the game itself resizes it to the full monitor after the
+intro, which `offscreen.ps1` alone does not survive. Activation messages are re-posted every 2 s, because a window
+that never was the real foreground window got none from Windows.
+
+The debug pad stays "connected" after the first script (idle when no command runs) and is plugged in 1.5 s before
+the first command: the game looks for a newly connected pad only now and then and missed short presses.
 
 ## Coalesced.ini
 
@@ -82,14 +107,14 @@ game's read of it to a mod copy.
 
 - Hooks IDXGISwapChain::Present / Present1 (dummy D3D11 swapchain + MinHook, from a worker thread); the session is
   created on the first Present with dgVoodoo's D3D11 device; the back buffer is blitted into an OpenXR swapchain and
-  shown as a 3 m wide quad 2.5 m ahead (LOCAL space). Mono, no head-tracked camera, no controller input yet.
+  shown as a 3 m wide quad 2.5 m ahead (LOCAL space) while no gameplay camera runs. No controller input yet.
 - While the session runs Present gets sync 0 and xrWaitFrame paces the frames; the game's own cap stays
   (MockXR run: 85-90 fps during the intro videos, 60 fps once the game's cap applied).
 - `registry.cpp`: the game's read of `HKCU\Software\Activision\Transformers Fall of Cybertron\ScreenResolution` is
   answered with `Fullscreen:0` (size kept) and its writes of that value are dropped, so the registry never changes.
   Fullscreen made the window impossible to move off screen.
 - Testing on MockXR: start the game with `XR_RUNTIME_JSON=C:\Games\Transformers - War for Cybertron\_vrmod\tools\mockxr\mockxr.json`
-  in its environment (only that process); MockXR writes `mockxr_<frame>_quad.bmp` every 450 frames or when
+  and `TFOCVR_OFFSCREEN=1` in its environment (only that process); MockXR writes `mockxr_<frame>_quad.bmp` (or `_eye0/1.bmp` in stereo) every 450 frames or when
   `mockxr_dump.txt` is created next to it. Tested only on MockXR so far, never on a real headset.
 
 ## Pitfall: no __try memory probing

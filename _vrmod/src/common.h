@@ -22,8 +22,27 @@ bool ObjPath(uintptr_t obj, char* out, int n);          // "Package.Outer.Name"
 uintptr_t FindObject(const char* pathOrName, uintptr_t cls = 0);
 bool IsA(uintptr_t obj, uintptr_t cls);
 
-// vr.cpp: OpenXR output (theater screen) from a hook on the D3D11 Present that dgVoodoo calls
+#pragma pack(push, 4)
+struct TPOV {
+    float x, y, z;              // Location (Unreal units, +X forward, +Y right, +Z up)
+    int pitch, yaw, roll;       // Rotation (65536 = 360 degrees)
+    float fov;                  // horizontal FOV in degrees
+};
+#pragma pack(pop)
+
+// vr.cpp: OpenXR output from a hook on the D3D11 Present that dgVoodoo calls: theater screen, or stereo
 void VRStart();
+struct VREyeView {
+    int eye;                     // 0 = left, 1 = right
+    float px, py, pz;            // eye position in LOCAL space (OpenXR, metres)
+    float qx, qy, qz, qw;        // eye orientation (OpenXR)
+    float renderFovDeg;          // horizontal FOV the game must render with
+};
+bool VRBeginGameFrame(VREyeView& out);   // game thread: locates the eye this game frame is drawn for (alternating)
+
+// camera.cpp: the head pose applied to the game's final view
+void CameraStart();
+long CameraUpdates();
 
 // registry.cpp: the game reads Fullscreen:0 (windowed); its writes of ScreenResolution are dropped
 void RegistryInstallHooks();

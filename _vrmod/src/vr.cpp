@@ -1,7 +1,7 @@
-// VR output (OpenXR, D3D11): theater screen.
+// VR output (OpenXR, D3D11): theater screen (menus) and alternate-eye stereo (camera.cpp).
 // The game renders D3D9 -> dgVoodoo2 -> D3D11; we hook the final IDXGISwapChain::Present, copy the back buffer
 // into an OpenXR swapchain and show it as a flat screen in front of the player (a quad layer).
-// Ported from the War for Cybertron mod (TWFC-VR, _vrmod\src\vr.cpp); stereo and input are not ported yet.
+// Ported from the War for Cybertron mod (TWFC-VR, _vrmod\src\vr.cpp); controller input is not ported yet.
 //
 // Frame pacing: while the session runs, Present is called with sync interval 0 and xrWaitFrame paces the game.
 // The game's own frame cap stays on - removing it breaks vehicles in this game.
@@ -15,6 +15,9 @@
 #include <openxr/openxr_platform.h>
 #include <vector>
 #include <atomic>
+#include <deque>
+#include <mutex>
+#include <algorithm>
 #include <math.h>
 #include "MinHook.h"
 
@@ -374,16 +377,126 @@ static void PollEvents()
     }
 }
 
-static void PresentTheater(ID3D11Texture2D* bb)
+// ---------------------------------------------------------------------------------------------
+// Stereo, alternate-eye (AFR): the game thread locates the next eye when the camera is updated (camera.cpp) and
+// queues it; the render thread's presents come later in the same order, so each present takes the oldest queued
+// eye frame and its image goes into that eye's swapchain. Both eyes' latest images form the projection layer.
+struct EyeFrame {
+    int eye;
+    XrPosef pose;
+    XrFovf fov;
+};
+static std::mutex g_stereoMutex;
+static std::deque<EyeFrame> g_pending;
+static Chain g_eyes[2];
+static XrCompositionLayerProjectionView g_eyeViews[2];
+static bool g_eyeHave[2];
+static int g_nextEye;
+static std::atomic<XrTime> g_lastDisplayTime{ 0 };
+static std::atomic<float> g_aspect{ 16.0f / 9.0f };
+static volatile DWORD g_lastStereoTick;
+
+static bool StereoActive() { return GetTickCount() - g_lastStereoTick < 250; }
+
+bool VRBeginGameFrame(VREyeView& out)
+{
+    if (!xr.running || !g_lastDisplayTime.load()) return false;
+    XrViewLocateInfo li = { XR_TYPE_VIEW_LOCATE_INFO };
+    li.viewConfigurationType = XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO;
+    li.displayTime = g_lastDisplayTime.load();
+    li.space = xr.localSpace;
+    XrViewState vs = { XR_TYPE_VIEW_STATE };
+    XrView views[2] = { { XR_TYPE_VIEW }, { XR_TYPE_VIEW } };
+    uint32_t n = 0;
+    if (XR_FAILED(xrLocateViews(xr.session, &li, &vs, 2, &n, views)) || n != 2 ||
+        !(vs.viewStateFlags & XR_VIEW_STATE_ORIENTATION_VALID_BIT))
+        return false;
+    // one symmetric frustum covering both eyes' FOV at the back buffer's aspect ratio
+    float aspect = g_aspect.load(), tanH = 0.0f, tanV = 0.0f;
+    for (auto& v : views) {
+        tanH = std::max(tanH, std::max(fabsf(tanf(v.fov.angleLeft)), fabsf(tanf(v.fov.angleRight))));
+        tanV = std::max(tanV, std::max(fabsf(tanf(v.fov.angleDown)), fabsf(tanf(v.fov.angleUp))));
+    }
+    float half = std::min(atanf(std::max(tanH, tanV * aspect)), 1.39f);
+    tanH = tanf(half);
+    EyeFrame f;
+    f.eye = g_nextEye;
+    g_nextEye ^= 1;
+    f.pose = views[f.eye].pose;
+    f.fov.angleLeft = -half;
+    f.fov.angleRight = half;
+    f.fov.angleUp = atanf(tanH / aspect);
+    f.fov.angleDown = -f.fov.angleUp;
+    {
+        std::lock_guard<std::mutex> lock(g_stereoMutex);
+        g_pending.push_back(f);
+        while (g_pending.size() > 4) g_pending.pop_front();   // presents fell behind (loading etc.)
+    }
+    g_lastStereoTick = GetTickCount();
+    out.eye = f.eye;
+    out.px = f.pose.position.x; out.py = f.pose.position.y; out.pz = f.pose.position.z;
+    out.qx = f.pose.orientation.x; out.qy = f.pose.orientation.y; out.qz = f.pose.orientation.z; out.qw = f.pose.orientation.w;
+    out.renderFovDeg = half * 2.0f * 57.2957795f;
+    return true;
+}
+
+// The image of this present belongs to the oldest queued eye frame (if the 3D view is on).
+static void TakeEyeImage(ID3D11Texture2D* bb)
+{
+    EyeFrame f;
+    {
+        std::lock_guard<std::mutex> lock(g_stereoMutex);
+        if (g_pending.empty()) return;
+        f = g_pending.front();
+        g_pending.pop_front();
+    }
+    Chain& c = g_eyes[f.eye];
+    if (!CopyToChain(c, bb)) return;
+    XrCompositionLayerProjectionView& v = g_eyeViews[f.eye];
+    v = { XR_TYPE_COMPOSITION_LAYER_PROJECTION_VIEW };
+    v.pose = f.pose;
+    v.fov = f.fov;
+    v.subImage.swapchain = c.sc;
+    v.subImage.imageRect = { { 0, 0 }, { (int32_t)c.width, (int32_t)c.height } };
+    g_eyeHave[f.eye] = true;
+}
+
+static void PresentFrame(ID3D11Texture2D* bb)
 {
     XrFrameWaitInfo wi = { XR_TYPE_FRAME_WAIT_INFO };
     XrFrameState fs = { XR_TYPE_FRAME_STATE };
     if (XR_FAILED(xrWaitFrame(xr.session, &wi, &fs))) return;
+    g_lastDisplayTime = fs.predictedDisplayTime;
     XrFrameBeginInfo bi = { XR_TYPE_FRAME_BEGIN_INFO };
     xrBeginFrame(xr.session, &bi);
 
+    bool stereo = StereoActive();
+    if (!stereo) {
+        std::lock_guard<std::mutex> lock(g_stereoMutex);
+        g_pending.clear();
+        g_eyeHave[0] = g_eyeHave[1] = false;
+    } else if (fs.shouldRender) {
+        TakeEyeImage(bb);
+    }
+    if (stereo && g_eyeHave[0] && g_eyeHave[1]) {
+        XrCompositionLayerProjection proj = { XR_TYPE_COMPOSITION_LAYER_PROJECTION };
+        proj.space = xr.localSpace;
+        proj.viewCount = 2;
+        proj.views = g_eyeViews;
+        const XrCompositionLayerBaseHeader* layers[1] = { (const XrCompositionLayerBaseHeader*)&proj };
+        XrFrameEndInfo ei = { XR_TYPE_FRAME_END_INFO };
+        ei.displayTime = fs.predictedDisplayTime;
+        ei.environmentBlendMode = XR_ENVIRONMENT_BLEND_MODE_OPAQUE;
+        ei.layerCount = fs.shouldRender ? 1 : 0;
+        ei.layers = fs.shouldRender ? layers : nullptr;
+        XrResult r = xrEndFrame(xr.session, &ei);
+        static DWORD logged;
+        if (XR_FAILED(r) && GetTickCount() - logged > 2000) { logged = GetTickCount(); Log("vr: xrEndFrame (stereo) failed %d", (int)r); }
+        return;
+    }
+
     XrCompositionLayerQuad quad = { XR_TYPE_COMPOSITION_LAYER_QUAD };
-    bool ok = fs.shouldRender && CopyToChain(g_theater, bb);
+    bool ok = fs.shouldRender && !stereo && CopyToChain(g_theater, bb);
     if (ok) {
         float w = kScreenWidth;
         float h = w * (float)g_theater.height / (float)g_theater.width;
@@ -426,7 +539,10 @@ static void VRFrame(IDXGISwapChain* sc)
     if (!xr.running) return;
     ID3D11Texture2D* bb = nullptr;
     if (FAILED(sc->GetBuffer(0, __uuidof(ID3D11Texture2D), (void**)&bb))) return;
-    PresentTheater(bb);
+    D3D11_TEXTURE2D_DESC bd;
+    bb->GetDesc(&bd);
+    if (bd.Height) g_aspect = (float)bd.Width / (float)bd.Height;
+    PresentFrame(bb);
     bb->Release();
 }
 

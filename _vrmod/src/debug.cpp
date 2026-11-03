@@ -258,8 +258,11 @@ static DWORD WINAPI DebugThread(LPVOID)
         }
         fclose(f);
         _wremove(path.c_str());
+        // The game checks for a newly connected pad only now and then: the virtual pad is plugged in a moment before
+        // the first command and stays connected (idle) afterwards, so short presses are not missed.
+        if (!g_dbgActive) { SetPad({}, true); Sleep(1500); }
         for (auto& l : lines) RunLine(l.c_str());
-        SetPad({}, false);
+        SetPad({}, true);
         Log("debug: script done");
     }
 }
