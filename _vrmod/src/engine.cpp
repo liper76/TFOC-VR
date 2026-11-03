@@ -14,8 +14,10 @@ static uintptr_t g_dataLo, g_dataHi;        // its .data section (with the zero-
 
 static bool Rd(uintptr_t a, void* out, size_t n)
 {
-    __try { memcpy(out, (const void*)a, n); return true; }
-    __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
+    // ReadProcessMemory instead of __try: an access violation would first go to dgVoodoo's vectored
+    // exception handler, which hung the render thread once the D3D device existed (scans probe bad pointers)
+    SIZE_T got = 0;
+    return ReadProcessMemory(GetCurrentProcess(), (LPCVOID)a, out, n, &got) && got == n;
 }
 static uint32_t U32(uintptr_t a, bool* ok = nullptr)
 {

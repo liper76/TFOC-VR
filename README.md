@@ -7,7 +7,7 @@ A work-in-progress VR mod for **Transformers: Fall of Cybertron** (Steam, 2012),
 
 ## Status
 
-Early research. Nothing is playable in VR yet.
+Early research. The game can be shown on a flat virtual screen in a headset (OpenXR, tested only on a mock runtime); no stereo 3D, head tracking or VR controls yet.
 
 What exists now:
 - `BinariesVR\`: a separate copy of the game executable with dgVoodoo (D3D9 → D3D11), so the original `Binaries\` stays untouched;

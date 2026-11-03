@@ -1,0 +1,69 @@
+// Windowed mode for the VR copy of the game: it reads
+// HKCU\Software\Activision\Transformers Fall of Cybertron\ScreenResolution = "Width:W Height:H Fullscreen:F".
+// We answer that query with Fullscreen:0 (the user's size kept) and drop the game's writes of the value, so the
+// registry itself never changes and the user's normal (flat) game keeps its own setting.
+// Windowed matters for VR: a fullscreen swapchain cannot be moved off screen and loses its output on focus changes.
+#include "common.h"
+#include "MinHook.h"
+#include <stdio.h>
+#include <wchar.h>
+
+typedef LSTATUS(WINAPI* PFN_QueryW)(HKEY, LPCWSTR, LPDWORD, LPDWORD, LPBYTE, LPDWORD);
+typedef LSTATUS(WINAPI* PFN_QueryA)(HKEY, LPCSTR, LPDWORD, LPDWORD, LPBYTE, LPDWORD);
+typedef LSTATUS(WINAPI* PFN_SetW)(HKEY, LPCWSTR, DWORD, DWORD, const BYTE*, DWORD);
+typedef LSTATUS(WINAPI* PFN_SetA)(HKEY, LPCSTR, DWORD, DWORD, const BYTE*, DWORD);
+static PFN_QueryW g_origQueryW;
+static PFN_QueryA g_origQueryA;
+static PFN_SetW g_origSetW;
+static PFN_SetA g_origSetA;
+
+static LSTATUS WINAPI HookQueryW(HKEY k, LPCWSTR name, LPDWORD res, LPDWORD type, LPBYTE data, LPDWORD cb)
+{
+    LSTATUS r = g_origQueryW(k, name, res, type, data, cb);
+    if (r == ERROR_SUCCESS && data && cb && name && !_wcsicmp(name, L"ScreenResolution")) {
+        wchar_t* s = (wchar_t*)data;
+        size_t n = *cb / sizeof(wchar_t);
+        for (size_t i = 0; i + 12 <= n; i++)
+            if (!wcsncmp(s + i, L"Fullscreen:1", 12)) s[i + 11] = L'0';
+        static bool logged;
+        if (!logged) { Log("registry: ScreenResolution -> windowed (%.*ls)", (int)n, s); logged = true; }
+    }
+    return r;
+}
+
+static LSTATUS WINAPI HookQueryA(HKEY k, LPCSTR name, LPDWORD res, LPDWORD type, LPBYTE data, LPDWORD cb)
+{
+    LSTATUS r = g_origQueryA(k, name, res, type, data, cb);
+    if (r == ERROR_SUCCESS && data && cb && name && !_stricmp(name, "ScreenResolution")) {
+        char* s = (char*)data;
+        size_t n = *cb;
+        for (size_t i = 0; i + 12 <= n; i++)
+            if (!strncmp(s + i, "Fullscreen:1", 12)) s[i + 11] = '0';
+        static bool logged;
+        if (!logged) { Log("registry: ScreenResolution (A) -> windowed (%.*s)", (int)n, s); logged = true; }
+    }
+    return r;
+}
+
+static LSTATUS WINAPI HookSetW(HKEY k, LPCWSTR name, DWORD r, DWORD type, const BYTE* data, DWORD cb)
+{
+    if (name && !_wcsicmp(name, L"ScreenResolution")) return ERROR_SUCCESS;
+    return g_origSetW(k, name, r, type, data, cb);
+}
+
+static LSTATUS WINAPI HookSetA(HKEY k, LPCSTR name, DWORD r, DWORD type, const BYTE* data, DWORD cb)
+{
+    if (name && !_stricmp(name, "ScreenResolution")) return ERROR_SUCCESS;
+    return g_origSetA(k, name, r, type, data, cb);
+}
+
+// Called from DllMain: the game reads the value during startup, before a worker thread would run.
+void RegistryInstallHooks()
+{
+    MH_Initialize();
+    MH_CreateHookApi(L"advapi32", "RegQueryValueExW", (void*)HookQueryW, (void**)&g_origQueryW);
+    MH_CreateHookApi(L"advapi32", "RegQueryValueExA", (void*)HookQueryA, (void**)&g_origQueryA);
+    MH_CreateHookApi(L"advapi32", "RegSetValueExW", (void*)HookSetW, (void**)&g_origSetW);
+    MH_CreateHookApi(L"advapi32", "RegSetValueExA", (void*)HookSetA, (void**)&g_origSetA);
+    MH_EnableHook(MH_ALL_HOOKS);
+}

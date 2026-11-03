@@ -48,6 +48,7 @@ static void LogModule()
 static DWORD WINAPI InitThread(LPVOID)
 {
     EngineScanStart();
+    VRStart();
     return 0;
 }
 
@@ -61,6 +62,7 @@ BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, LPVOID)
         if (!g_log) g_log = _wfsopen((ModDir() + L"tfocvr_2.log").c_str(), L"w", _SH_DENYWR);
         Log("TFOC VR mod loaded (build %s %s)", __DATE__, __TIME__);
         LogModule();
+        RegistryInstallHooks();
         CloseHandle(CreateThread(nullptr, 0, InitThread, nullptr, 0, nullptr));
     }
     return TRUE;

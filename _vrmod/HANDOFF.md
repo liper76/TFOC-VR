@@ -49,4 +49,22 @@ The TWFC sources (`_vrmod\src\` there) are the reference for the OpenXR renderer
 The GObjects scan has a 180 s limit; on one run the table showed up only after ~120 s (the game loads slowly
 while Steam starts), so raise the limit if a run logs "GObjects not found".
 
-OpenXR / MockXR is not in this build: the DLL is only a pass-through XInput proxy plus the engine scan.
+## OpenXR output (`_vrmod\src\vr.cpp`): theater screen only
+
+- Hooks IDXGISwapChain::Present / Present1 (dummy D3D11 swapchain + MinHook, from a worker thread); the session is
+  created on the first Present with dgVoodoo's D3D11 device; the back buffer is blitted into an OpenXR swapchain and
+  shown as a 3 m wide quad 2.5 m ahead (LOCAL space). Mono, no head-tracked camera, no controller input yet.
+- While the session runs Present gets sync 0 and xrWaitFrame paces the frames; the game's own cap stays
+  (MockXR run: 85-90 fps during the intro videos, 60 fps once the game's cap applied).
+- `registry.cpp`: the game's read of `HKCU\Software\Activision\Transformers Fall of Cybertron\ScreenResolution` is
+  answered with `Fullscreen:0` (size kept) and its writes of that value are dropped, so the registry never changes.
+  Fullscreen made the window impossible to move off screen.
+- Testing on MockXR: start the game with `XR_RUNTIME_JSON=C:\Games\Transformers - War for Cybertron\_vrmod\tools\mockxr\mockxr.json`
+  in its environment (only that process); MockXR writes `mockxr_<frame>_quad.bmp` every 450 frames or when
+  `mockxr_dump.txt` is created next to it. Tested only on MockXR so far, never on a real headset.
+
+## Pitfall: no __try memory probing
+
+dgVoodoo installs a vectored exception handler; an access violation in any thread (the engine scan probing bad
+pointers with __try) went to it first once the D3D device existed and hung the game (render thread spinning in
+USER32 via the Steam overlay). `engine.cpp` reads through ReadProcessMemory on its own process instead.
