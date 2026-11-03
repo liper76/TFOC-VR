@@ -121,6 +121,9 @@ static bool FindObjects()
 static void Dump(const char* why)
 {
     std::wstring dir = ModDir();
+    TArr t;
+    if (ReadArr(g_names.addr, t)) g_names = t;   // both tables are reallocated as they grow
+    if (ReadArr(g_objs.addr, t)) g_objs = t;
     FILE* f = _wfopen((dir + L"tfocvr_names.txt").c_str(), L"w");
     if (f) {
         char s[256];
@@ -128,8 +131,6 @@ static void Dump(const char* why)
             if (NameStr(i, s, sizeof s)) fprintf(f, "%u %s\n", i, s);
         fclose(f);
     }
-    TArr t;
-    if (ReadArr(g_objs.addr, t)) g_objs = t;   // the table grows while levels load
     std::map<uint32_t, int> vts;
     uint32_t live = 0, badIndex = 0;
     f = _wfopen((dir + L"tfocvr_objects.txt").c_str(), L"w");

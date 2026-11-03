@@ -46,4 +46,7 @@ The TWFC sources (`_vrmod\src\` there) are the reference for the OpenXR renderer
 
 ## Not done yet
 
+The GObjects scan has a 180 s limit; on one run the table showed up only after ~120 s (the game loads slowly
+while Steam starts), so raise the limit if a run logs "GObjects not found".
+
 OpenXR / MockXR is not in this build: the DLL is only a pass-through XInput proxy plus the engine scan.
