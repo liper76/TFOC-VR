@@ -1,4 +1,6 @@
-// xinput1_3.dll proxy: forwards to the system XInput and merges the debug script pad into user 0.
+// xinput1_3.dll proxy: forwards to the system XInput and merges the VR controllers (vr.cpp) and the debug script pad
+// into user 0, which is reported connected from the very start: the game picks pad or keyboard prompts early and
+// looks for a newly connected pad only now and then.
 #include "common.h"
 #include <mutex>
 
@@ -57,11 +59,11 @@ static DWORD Merged(PFN_GetState fn, DWORD user, XINPUT_STATE* st)
 {
     DWORD r = fn ? fn(user, st) : ERROR_DEVICE_NOT_CONNECTED;
     if (user != 0 || !st) return r;
-    XINPUT_GAMEPAD dbg;
-    if (!DebugGetPad(dbg)) return r;
     static DWORD packet;
     if (r != ERROR_SUCCESS) { ZeroMemory(st, sizeof *st); r = ERROR_SUCCESS; }
-    MergePad(st->Gamepad, dbg);
+    XINPUT_GAMEPAD v;
+    if (VRGetPad(v)) MergePad(st->Gamepad, v);
+    if (DebugGetPad(v)) MergePad(st->Gamepad, v);
     st->dwPacketNumber += ++packet;   // the game may skip a state whose packet number did not change
     return r;
 }
@@ -81,13 +83,26 @@ extern "C" DWORD WINAPI Proxy_XInputGetStateEx(DWORD user, XINPUT_STATE* st)
 extern "C" DWORD WINAPI Proxy_XInputSetState(DWORD user, XINPUT_VIBRATION* v)
 {
     LoadReal();
-    return real.setState ? real.setState(user, v) : ERROR_DEVICE_NOT_CONNECTED;
+    DWORD r = real.setState ? real.setState(user, v) : ERROR_DEVICE_NOT_CONNECTED;
+    if (user != 0) return r;
+    if (v) VRSetRumble(v->wLeftMotorSpeed / 65535.0f, v->wRightMotorSpeed / 65535.0f);
+    return ERROR_SUCCESS;
 }
 
 extern "C" DWORD WINAPI Proxy_XInputGetCapabilities(DWORD user, DWORD flags, XINPUT_CAPABILITIES* caps)
 {
     LoadReal();
-    return real.getCaps ? real.getCaps(user, flags, caps) : ERROR_DEVICE_NOT_CONNECTED;
+    DWORD r = real.getCaps ? real.getCaps(user, flags, caps) : ERROR_DEVICE_NOT_CONNECTED;
+    if (r != ERROR_SUCCESS && user == 0 && caps) {
+        *caps = {};
+        caps->Type = XINPUT_DEVTYPE_GAMEPAD;
+        caps->SubType = XINPUT_DEVSUBTYPE_GAMEPAD;
+        caps->Gamepad.wButtons = 0xF3FF;
+        caps->Gamepad.bLeftTrigger = caps->Gamepad.bRightTrigger = 0xFF;
+        caps->Gamepad.sThumbLX = caps->Gamepad.sThumbLY = caps->Gamepad.sThumbRX = caps->Gamepad.sThumbRY = (SHORT)0xFFC0;
+        return ERROR_SUCCESS;
+    }
+    return r;
 }
 
 extern "C" void WINAPI Proxy_XInputEnable(BOOL e) { LoadReal(); if (real.enable) real.enable(e); }

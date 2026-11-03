@@ -64,11 +64,40 @@ The TWFC sources (`_vrmod\src\` there) are the reference for the OpenXR renderer
   loading) -> theater quad again.
 - Verified on MockXR in chapter I: two different eye images with parallax, 60 fps, menu stays on the theater screen.
 
+## VR controllers (`vr.cpp` -> `xinput_proxy.cpp`), stage 2
+
+- OpenXR action set (TWFC-VR's: sticks, triggers, grips, A/B/X/Y, stick clicks, menu, hand poses, haptics) turned into
+  an Xbox pad and merged into XInput user 0, which is reported connected from the start. Layout (comment above
+  `kStickDeadzone` in `vr.cpp`): LS walk, RS X turn, RS flick up/down = game Y (next weapon), RT fire, LT fine aim /
+  boost, A jump, X use/reload, B tap = RB (main ability), B held = weapon wheel (not ported), RS click = LB, VR Y = game
+  B (in TFOC that is ChangeHandedness / interact / skip cutscene - reconsider), LS click = transform, menu short = Start,
+  held 0.6 s = Back. Menus: plain pad, grips = bumpers. Pad rumble -> controller haptics.
+- **Keyboard/mouse profile option.** The profile setting "Active controls" (TnProfileSettings PSI 78, 0 = keyboard)
+  makes gameplay ignore the pad completely (menus still work: Scaleform reads the pad itself). TnPlayerInput builds
+  `Bindings` (Engine.Input +6C, KeyBind {FName Name, FString Command, bits Control/Shift/Alt}, 0x14 bytes) from
+  `KbdBindings` (+204) unless `PrefersGamepad` (+1C4 mask 4) is set, and rebuilds only when the option or the control
+  mode changes. `camera.cpp` therefore sets PrefersGamepad / bUsingGamepad / _IsControllerConnected each camera frame
+  and, when PrefersGamepad was clear, calls the game's own routines (`this` = TnPlayerInput + 0x10, prologue bytes
+  checked): exe+5CCD40 `SetPrimaryControlMode(mode)` ((de)activates the pad or keyboard schemes in
+  ActiveControlSchemes +1B4, {ModeType byte, SchemeID int, Active bit}) and exe+7D9A20 `RebuildBindings()` (defaults,
+  minus keyboard keys (+1F4 list), plus PadBindings (+210), then each active scheme's edits; exe+68D510 does the
+  Kbd/Pad pick). Logged as "pad bindings built". The profile is never written - normal play keeps the option.
+  Found via `TnDebugManager.ApplyControlScheme` (native thunk at exe+80CD10 -> exe+4A3F0 -> exe+241E10).
+- Verified on MockXR in L02a (Optimus): drive in vehicle form, turn, transform, fire (ammo 50 -> 46); B tap visibly
+  changed the pose (ability effect not confirmed). Not tested on a real headset.
+- Testing: `pose.sh "<mockxr_pose lines>" <ms>` writes MockXR controller input (button_a/b/x/y, left/right_stick x y,
+  left/right_stick_click, left/right_trigger v, left/right_grip v, menu) for a moment, then `head 0 0 0 0 0` again.
+
 ## Debug commands (`_vrmod\src\debug.cpp`)
 
 Write lines into `BinariesVR	focvr_cmd.txt` (read every 200 ms, `#` = comment): `press <A|B|X|Y|...> <ms>`,
 `stick <L|R...> <x> <y> <ms>`, `pad ...`, `wait <ms>`, `release`, `watch|watchrw <addr|exe+rva>`, `watchseq[w]`,
-`unwatch`, `dump <addr> <bytes>`, `objs <Class> [max]`, `find <name|path>`, `countexec <exe+rva>`, `countlog`.
+`unwatch`, `dump <addr> <bytes>`, `objs <Class> [max]`, `find <name|path>`, `countexec <exe+rva>`, `countlog`,
+`poke <addr> <hex>` / `setbits <addr> <hex>`, `members <Pkg.Class[.Struct]>` (properties with offsets, size, bool
+masks; functions), `grep <text> [max]` (objects whose path contains a text). Make the first line `wait 1`: the first
+line of a new batch is sometimes lost. FName values (dword: name index = value >> 14) decode with `tfocvr_names.txt`.
+Property objects: +0x30 packs ArrayDim (bits 0-9), ElementSize (10-19), Offset (20-31); bool mask +0x40. UFunction
++0x68 = native function pointer.
 Results go to `tfocvr.log` (watchpoints log exe-relative stacks). The debug pad is merged into XInput user 0.
 
 ## Window focus (`focus.cpp`, from TWFC)

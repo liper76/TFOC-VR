@@ -219,6 +219,19 @@ bool IsA(uintptr_t o, uintptr_t cls)
     return false;
 }
 
+// UProperty in this build: +0x30 packs ArrayDim (bits 0-9), ElementSize (bits 10-19) and Offset (bits 20-31),
+// e.g. TnPlayerInput: two bytes at 0x1C0/0x1C1, then the bools' dword at 0x1C4, an FString (size 12) at 0x1CC;
+// a UBoolProperty's BitMask is at +0x40.
+int PropOffset(const char* path, uint32_t* boolMask)
+{
+    uintptr_t p = FindObject(path);
+    if (!p) return -1;
+    if (boolMask) *boolMask = U32(p + 0x40);
+    return (int)(U32(p + 0x30) >> 20);
+}
+
+uint32_t ReadU32(uintptr_t a, bool* ok) { return U32(a, ok); }
+
 static bool FindClassTable()
 {
     g_classTab = g_imgLo + kClassTabRva;

@@ -21,6 +21,8 @@ bool ObjName(uintptr_t obj, char* out, int n);
 bool ObjPath(uintptr_t obj, char* out, int n);          // "Package.Outer.Name"
 uintptr_t FindObject(const char* pathOrName, uintptr_t cls = 0);
 bool IsA(uintptr_t obj, uintptr_t cls);
+int PropOffset(const char* path, uint32_t* boolMask = nullptr);   // "Engine.Camera.PCOwner" -> byte offset, -1 if absent
+uint32_t ReadU32(uintptr_t addr, bool* ok = nullptr);             // safe read (false / 0 for a bad pointer)
 
 #pragma pack(push, 4)
 struct TPOV {
@@ -39,10 +41,13 @@ struct VREyeView {
     float renderFovDeg;          // horizontal FOV the game must render with
 };
 bool VRBeginGameFrame(VREyeView& out);   // game thread: locates the eye this game frame is drawn for (alternating)
+bool VRGetPad(XINPUT_GAMEPAD& out);      // the VR controllers as an Xbox pad; false while their input is not running
+void VRSetRumble(float left, float right);   // the game's pad rumble (0..1) -> controller haptics
 
 // camera.cpp: the head pose applied to the game's final view
 void CameraStart();
 long CameraUpdates();
+bool CameraInGameplay();                 // a level's camera was updated just now (not the menus' theater screen)
 
 // registry.cpp: the game reads Fullscreen:0 (windowed); its writes of ScreenResolution are dropped
 void RegistryInstallHooks();

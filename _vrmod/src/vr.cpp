@@ -1,7 +1,7 @@
 // VR output (OpenXR, D3D11): theater screen (menus) and alternate-eye stereo (camera.cpp).
 // The game renders D3D9 -> dgVoodoo2 -> D3D11; we hook the final IDXGISwapChain::Present, copy the back buffer
 // into an OpenXR swapchain and show it as a flat screen in front of the player (a quad layer).
-// Ported from the War for Cybertron mod (TWFC-VR, _vrmod\src\vr.cpp); controller input is not ported yet.
+// Ported from the War for Cybertron mod (TWFC-VR, _vrmod\src\vr.cpp), with its VR controller input (an Xbox pad).
 //
 // Frame pacing: while the session runs, Present is called with sync interval 0 and xrWaitFrame paces the game.
 // The game's own frame cap stays on - removing it breaks vehicles in this game.
@@ -107,7 +107,18 @@ struct Blitter {
 
 // ---------------------------------------------------------------------------------------------
 // OpenXR session
+enum { kA, kB, kX, kY, kLClick, kRClick, kMenu, kBtnCount };   // controller buttons (actions)
+
 struct XR {
+    // controller input
+    XrActionSet actionSet = XR_NULL_HANDLE;
+    XrAction stick[2] = {}, trigger[2] = {}, grip[2] = {}, btn[kBtnCount] = {};
+    XrAction aimPose[2] = {}, gripPose[2] = {};
+    XrAction haptic = XR_NULL_HANDLE;    // per hand (subaction paths)
+    XrSpace aimSpace[2] = {}, gripSpace[2] = {};
+    XrSpace viewSpace = XR_NULL_HANDLE;  // the head
+    XrPath hand[2] = {};
+
     XrInstance instance = XR_NULL_HANDLE;
     XrSystemId system = XR_NULL_SYSTEM_ID;
     XrSession session = XR_NULL_HANDLE;
@@ -143,6 +154,106 @@ static XrResult CreateXrInstance()
     Log("vr: runtime %s %u.%u.%u", ip.runtimeName, XR_VERSION_MAJOR(ip.runtimeVersion), XR_VERSION_MINOR(ip.runtimeVersion),
         XR_VERSION_PATCH(ip.runtimeVersion));
     return r;
+}
+
+// ---------------------------------------------------------------------------------------------
+// Controller actions (as in TWFC-VR): sticks, triggers, grips, buttons, hand poses, haptics.
+static XrPath Path(const char* s)
+{
+    XrPath p = XR_NULL_PATH;
+    xrStringToPath(xr.instance, s, &p);
+    return p;
+}
+
+static bool CreateAction(XrActionType type, const char* name, XrAction* out, bool perHand)
+{
+    XrActionCreateInfo ci = { XR_TYPE_ACTION_CREATE_INFO };
+    ci.actionType = type;
+    strcpy_s(ci.actionName, name);
+    strcpy_s(ci.localizedActionName, name);
+    if (perHand) { ci.countSubactionPaths = 2; ci.subactionPaths = xr.hand; }
+    XR_CHECK(xrCreateAction(xr.actionSet, &ci, out));
+    return true;
+}
+
+static void SuggestBindings(const char* profile, const std::vector<std::pair<XrAction, const char*>>& b)
+{
+    std::vector<XrActionSuggestedBinding> sb;
+    for (auto& e : b) if (e.first) sb.push_back({ e.first, Path(e.second) });
+    XrInteractionProfileSuggestedBinding s = { XR_TYPE_INTERACTION_PROFILE_SUGGESTED_BINDING };
+    s.interactionProfile = Path(profile);
+    s.suggestedBindings = sb.data();
+    s.countSuggestedBindings = (uint32_t)sb.size();
+    XrResult r = xrSuggestInteractionProfileBindings(xr.instance, &s);
+    Log("vr: bindings for %s: %d", profile, (int)r);
+}
+
+static bool InitInput()
+{
+    XrActionSetCreateInfo ai = { XR_TYPE_ACTION_SET_CREATE_INFO };
+    strcpy_s(ai.actionSetName, "gameplay");
+    strcpy_s(ai.localizedActionSetName, "Gameplay");
+    XR_CHECK(xrCreateActionSet(xr.instance, &ai, &xr.actionSet));
+    xr.hand[0] = Path("/user/hand/left");
+    xr.hand[1] = Path("/user/hand/right");
+    const char* names[2] = { "left", "right" };
+    for (int h = 0; h < 2; h++) {
+        char n[64];
+        sprintf_s(n, "%s_stick", names[h]);     if (!CreateAction(XR_ACTION_TYPE_VECTOR2F_INPUT, n, &xr.stick[h], false)) return false;
+        sprintf_s(n, "%s_trigger", names[h]);   if (!CreateAction(XR_ACTION_TYPE_FLOAT_INPUT, n, &xr.trigger[h], false)) return false;
+        sprintf_s(n, "%s_grip", names[h]);      if (!CreateAction(XR_ACTION_TYPE_FLOAT_INPUT, n, &xr.grip[h], false)) return false;
+        sprintf_s(n, "%s_aim_pose", names[h]);  if (!CreateAction(XR_ACTION_TYPE_POSE_INPUT, n, &xr.aimPose[h], false)) return false;
+        sprintf_s(n, "%s_grip_pose", names[h]); if (!CreateAction(XR_ACTION_TYPE_POSE_INPUT, n, &xr.gripPose[h], false)) return false;
+    }
+    const char* bn[kBtnCount] = { "button_a", "button_b", "button_x", "button_y", "left_stick_click", "right_stick_click", "menu" };
+    for (int i = 0; i < kBtnCount; i++)
+        if (!CreateAction(XR_ACTION_TYPE_BOOLEAN_INPUT, bn[i], &xr.btn[i], false)) return false;
+    if (!CreateAction(XR_ACTION_TYPE_VIBRATION_OUTPUT, "haptic", &xr.haptic, true)) xr.haptic = XR_NULL_HANDLE;
+
+    SuggestBindings("/interaction_profiles/oculus/touch_controller", {
+        { xr.stick[0], "/user/hand/left/input/thumbstick" }, { xr.stick[1], "/user/hand/right/input/thumbstick" },
+        { xr.trigger[0], "/user/hand/left/input/trigger/value" }, { xr.trigger[1], "/user/hand/right/input/trigger/value" },
+        { xr.grip[0], "/user/hand/left/input/squeeze/value" }, { xr.grip[1], "/user/hand/right/input/squeeze/value" },
+        { xr.btn[kA], "/user/hand/right/input/a/click" }, { xr.btn[kB], "/user/hand/right/input/b/click" },
+        { xr.btn[kX], "/user/hand/left/input/x/click" }, { xr.btn[kY], "/user/hand/left/input/y/click" },
+        { xr.btn[kLClick], "/user/hand/left/input/thumbstick/click" }, { xr.btn[kRClick], "/user/hand/right/input/thumbstick/click" },
+        { xr.btn[kMenu], "/user/hand/left/input/menu/click" },
+        { xr.aimPose[0], "/user/hand/left/input/aim/pose" }, { xr.aimPose[1], "/user/hand/right/input/aim/pose" },
+        { xr.gripPose[0], "/user/hand/left/input/grip/pose" }, { xr.gripPose[1], "/user/hand/right/input/grip/pose" },
+        { xr.haptic, "/user/hand/left/output/haptic" }, { xr.haptic, "/user/hand/right/output/haptic" },
+    });
+    SuggestBindings("/interaction_profiles/valve/index_controller", {
+        { xr.stick[0], "/user/hand/left/input/thumbstick" }, { xr.stick[1], "/user/hand/right/input/thumbstick" },
+        { xr.trigger[0], "/user/hand/left/input/trigger/value" }, { xr.trigger[1], "/user/hand/right/input/trigger/value" },
+        { xr.grip[0], "/user/hand/left/input/squeeze/value" }, { xr.grip[1], "/user/hand/right/input/squeeze/value" },
+        { xr.btn[kA], "/user/hand/right/input/a/click" }, { xr.btn[kB], "/user/hand/right/input/b/click" },
+        { xr.btn[kX], "/user/hand/left/input/a/click" }, { xr.btn[kY], "/user/hand/left/input/b/click" },
+        { xr.btn[kLClick], "/user/hand/left/input/thumbstick/click" }, { xr.btn[kRClick], "/user/hand/right/input/thumbstick/click" },
+        { xr.btn[kMenu], "/user/hand/left/input/trackpad/force" },
+        { xr.aimPose[0], "/user/hand/left/input/aim/pose" }, { xr.aimPose[1], "/user/hand/right/input/aim/pose" },
+        { xr.gripPose[0], "/user/hand/left/input/grip/pose" }, { xr.gripPose[1], "/user/hand/right/input/grip/pose" },
+        { xr.haptic, "/user/hand/left/output/haptic" }, { xr.haptic, "/user/hand/right/output/haptic" },
+    });
+
+    XrSessionActionSetsAttachInfo at = { XR_TYPE_SESSION_ACTION_SETS_ATTACH_INFO };
+    at.countActionSets = 1;
+    at.actionSets = &xr.actionSet;
+    XR_CHECK(xrAttachSessionActionSets(xr.session, &at));
+
+    for (int h = 0; h < 2; h++) {
+        XrActionSpaceCreateInfo sci = { XR_TYPE_ACTION_SPACE_CREATE_INFO };
+        sci.poseInActionSpace.orientation.w = 1.0f;
+        sci.action = xr.aimPose[h];
+        if (XR_FAILED(xrCreateActionSpace(xr.session, &sci, &xr.aimSpace[h]))) xr.aimSpace[h] = XR_NULL_HANDLE;
+        sci.action = xr.gripPose[h];
+        if (XR_FAILED(xrCreateActionSpace(xr.session, &sci, &xr.gripSpace[h]))) xr.gripSpace[h] = XR_NULL_HANDLE;
+    }
+    XrReferenceSpaceCreateInfo vci = { XR_TYPE_REFERENCE_SPACE_CREATE_INFO };
+    vci.referenceSpaceType = XR_REFERENCE_SPACE_TYPE_VIEW;
+    vci.poseInReferenceSpace.orientation.w = 1.0f;
+    if (XR_FAILED(xrCreateReferenceSpace(xr.session, &vci, &xr.viewSpace))) xr.viewSpace = XR_NULL_HANDLE;
+    Log("vr: controller input ready (hand pose spaces %s)", xr.aimSpace[1] ? "ok" : "unavailable");
+    return true;
 }
 
 // Called on the first Present with the game's D3D11 device (never from DllMain or at startup).
@@ -203,6 +314,7 @@ static bool InitXR(ID3D11Device* dev)
     dev->AddRef();
     if (!xr.blit.Init(dev)) return false;
     Log("vr: session created");
+    if (!InitInput()) Log("vr: no controller input");
     return true;
 }
 
@@ -378,6 +490,184 @@ static void PollEvents()
 }
 
 // ---------------------------------------------------------------------------------------------
+// VR controllers -> an Xbox pad (xinput_proxy.cpp merges it into player 1). The physical layout is TWFC-VR's, on the
+// commands this game binds to the pad (Coalesced.ini [TransGame.TnPlayerInput] PadBindings):
+// - gameplay: the left stick walks; the right stick turns sideways, flicked up / down = the game's Y (next weapon) once
+//   per flick - its vertical axis is not the game's (the head looks up and down); right trigger = fire (RT), left
+//   trigger = fine aim / boost (LT); A = jump; X = use / reload / pick up; B tapped = main ability (RB), B held = the
+//   weapon wheel (not ported yet); the right stick click = second ability (LB); Y = the game's B (interact, skip a
+//   cutscene, descend); the left stick click = transform (LS). The game's melee (RS) comes from a punch gesture
+//   (later) - the right stick click is the second ability. The grips stay free for the hands (pickups, two-handed hold).
+// - menus: the plain pad, with the grips as the bumpers (tabs).
+// - the menu button: a short press = Start (pause); held 0.6 s = Back (gameplay: Focus, the objective).
+static const float kStickDeadzone = 0.15f;
+
+static std::mutex g_padMutex;
+static XINPUT_GAMEPAD g_pad;
+static DWORD g_padTick;                  // last controller update (a stale state is never held down)
+static std::atomic<float> g_rumble[2];   // the game's rumble, left / right motor (0..1)
+
+static struct PadLogic {
+    DWORD menuDownAt = 0;
+    bool menuWas = false;
+    int startPulse = 0;
+    DWORD bAt = 0;           // B held since (gameplay)
+    bool bHeld = false;      // ... long enough: not a tap
+    int bPulse = 0;          // a tap of B: the main ability (RB) for a few updates
+    int stickDir = 0;        // the right stick held up (1) or down (-1)
+    int weaponPulse = 0;     // a flick of it: the game's next weapon (Y) for a few updates
+    WORD logged = 0;         // buttons last logged
+} g_in;
+
+bool VRGetPad(XINPUT_GAMEPAD& out)
+{
+    std::lock_guard<std::mutex> lock(g_padMutex);
+    if (!g_padTick || GetTickCount() - g_padTick > 200) return false;
+    out = g_pad;
+    return true;
+}
+
+void VRSetRumble(float left, float right)
+{
+    g_rumble[0] = left;
+    g_rumble[1] = right;
+}
+
+static float GetFloat(XrAction a)
+{
+    XrActionStateGetInfo gi = { XR_TYPE_ACTION_STATE_GET_INFO };
+    gi.action = a;
+    XrActionStateFloat s = { XR_TYPE_ACTION_STATE_FLOAT };
+    xrGetActionStateFloat(xr.session, &gi, &s);
+    return s.isActive ? s.currentState : 0.0f;
+}
+
+static bool GetBool(XrAction a)
+{
+    XrActionStateGetInfo gi = { XR_TYPE_ACTION_STATE_GET_INFO };
+    gi.action = a;
+    XrActionStateBoolean s = { XR_TYPE_ACTION_STATE_BOOLEAN };
+    xrGetActionStateBoolean(xr.session, &gi, &s);
+    return s.isActive && s.currentState;
+}
+
+static XrVector2f GetStick(XrAction a)
+{
+    XrActionStateGetInfo gi = { XR_TYPE_ACTION_STATE_GET_INFO };
+    gi.action = a;
+    XrActionStateVector2f s = { XR_TYPE_ACTION_STATE_VECTOR2F };
+    xrGetActionStateVector2f(xr.session, &gi, &s);
+    return s.isActive ? s.currentState : XrVector2f{ 0, 0 };
+}
+
+static SHORT AxisToShort(float v)
+{
+    float a = fabsf(v);
+    if (a < kStickDeadzone) return 0;
+    a = std::min((a - kStickDeadzone) / (1.0f - kStickDeadzone), 1.0f);
+    return (SHORT)((v < 0 ? -a : a) * 32767.0f);
+}
+
+static void VRHaptic(int hand, float amplitude, float seconds)
+{
+    if (!xr.running || !xr.haptic) return;
+    XrHapticVibration v = { XR_TYPE_HAPTIC_VIBRATION };
+    v.amplitude = amplitude;
+    v.duration = (XrDuration)(seconds * 1e9);
+    v.frequency = XR_FREQUENCY_UNSPECIFIED;
+    XrHapticActionInfo hi = { XR_TYPE_HAPTIC_ACTION_INFO };
+    hi.action = xr.haptic;
+    hi.subactionPath = xr.hand[hand];
+    xrApplyHapticFeedback(xr.session, &hi, (const XrHapticBaseHeader*)&v);
+}
+
+// The right stick held up (1) or down (-1), clearly more than sideways; once held it stays so until it comes back.
+static int StickVertical(XrVector2f s, int was)
+{
+    float ax = fabsf(s.x), ay = fabsf(s.y);
+    if (was && s.y * was > 0.4f && ay > ax) return was;
+    if (ay > 0.7f && ay > ax * 1.5f) return s.y > 0 ? 1 : -1;
+    return 0;
+}
+
+// Render thread, once per presented frame.
+static void UpdateInput()
+{
+    if (!xr.running || !xr.actionSet) return;
+    XrActiveActionSet as = { xr.actionSet, XR_NULL_PATH };
+    XrActionsSyncInfo si = { XR_TYPE_ACTIONS_SYNC_INFO };
+    si.countActiveActionSets = 1;
+    si.activeActionSets = &as;
+    if (XR_FAILED(xrSyncActions(xr.session, &si))) return;
+
+    DWORD now = GetTickCount();
+    bool gameplay = CameraInGameplay();
+    XINPUT_GAMEPAD p = {};
+    XrVector2f ls = GetStick(xr.stick[0]), rs = GetStick(xr.stick[1]);
+    p.sThumbLX = AxisToShort(ls.x); p.sThumbLY = AxisToShort(ls.y);
+    p.sThumbRX = AxisToShort(rs.x); p.sThumbRY = AxisToShort(rs.y);
+    p.bLeftTrigger = (BYTE)(std::min(GetFloat(xr.trigger[0]), 1.0f) * 255.0f);
+    p.bRightTrigger = (BYTE)(std::min(GetFloat(xr.trigger[1]), 1.0f) * 255.0f);
+    if (GetBool(xr.btn[kA])) p.wButtons |= XINPUT_GAMEPAD_A;
+    if (GetBool(xr.btn[kX])) p.wButtons |= XINPUT_GAMEPAD_X;
+    bool b = GetBool(xr.btn[kB]), y = GetBool(xr.btn[kY]);
+    bool lClick = GetBool(xr.btn[kLClick]), rClick = GetBool(xr.btn[kRClick]);
+    if (!gameplay) {
+        if (b) p.wButtons |= XINPUT_GAMEPAD_B;
+        if (y) p.wButtons |= XINPUT_GAMEPAD_Y;
+        if (GetFloat(xr.grip[0]) > 0.6f) p.wButtons |= XINPUT_GAMEPAD_LEFT_SHOULDER;
+        if (GetFloat(xr.grip[1]) > 0.6f) p.wButtons |= XINPUT_GAMEPAD_RIGHT_SHOULDER;
+        if (lClick) p.wButtons |= XINPUT_GAMEPAD_LEFT_THUMB;
+        if (rClick) p.wButtons |= XINPUT_GAMEPAD_RIGHT_THUMB;
+        g_in.bAt = 0; g_in.bHeld = false; g_in.bPulse = 0;
+        g_in.stickDir = 0; g_in.weaponPulse = 0;
+    } else {
+        // B: a tap is the main ability, sent when it is let go; held it is the weapon wheel's (not ported yet)
+        if (b) {
+            if (!g_in.bAt) g_in.bAt = now;
+            if (!g_in.bHeld && now - g_in.bAt > 350) { g_in.bHeld = true; Log("vr: B held (the weapon wheel is not ported yet)"); }
+        } else if (g_in.bAt) {
+            if (!g_in.bHeld) g_in.bPulse = 8;
+            g_in.bAt = 0;
+            g_in.bHeld = false;
+        }
+        int dir = StickVertical(rs, g_in.stickDir);
+        if (dir != g_in.stickDir) {
+            g_in.stickDir = dir;
+            if (dir) g_in.weaponPulse = 8;
+        }
+        if (g_in.stickDir) p.sThumbRX = 0;   // (held up or down: no turning meanwhile)
+        p.sThumbRY = 0;
+        if (g_in.bPulse > 0) { p.wButtons |= XINPUT_GAMEPAD_RIGHT_SHOULDER; g_in.bPulse--; }
+        if (g_in.weaponPulse > 0) { p.wButtons |= XINPUT_GAMEPAD_Y; g_in.weaponPulse--; }
+        if (y) p.wButtons |= XINPUT_GAMEPAD_B;
+        if (rClick) p.wButtons |= XINPUT_GAMEPAD_LEFT_SHOULDER;
+        if (lClick) p.wButtons |= XINPUT_GAMEPAD_LEFT_THUMB;
+    }
+
+    bool menu = GetBool(xr.btn[kMenu]);
+    if (menu && !g_in.menuWas) g_in.menuDownAt = now;
+    if (menu && now - g_in.menuDownAt > 600) p.wButtons |= XINPUT_GAMEPAD_BACK;
+    if (!menu && g_in.menuWas && now - g_in.menuDownAt <= 600) g_in.startPulse = 8;
+    g_in.menuWas = menu;
+    if (g_in.startPulse > 0) { p.wButtons |= XINPUT_GAMEPAD_START; g_in.startPulse--; }
+
+    // the game's rumble on the controllers (re-applied each frame while it lasts)
+    for (int h = 0; h < 2; h++) {
+        float a = g_rumble[h];
+        if (a > 0.02f) VRHaptic(h, std::min(a, 1.0f), 0.05f);
+    }
+
+    if (p.wButtons != g_in.logged) {
+        Log("vr: pad buttons %04X (%s)", p.wButtons, gameplay ? "gameplay" : "menu");
+        g_in.logged = p.wButtons;
+    }
+    std::lock_guard<std::mutex> lock(g_padMutex);
+    g_pad = p;
+    g_padTick = now;
+}
+
+// ---------------------------------------------------------------------------------------------
 // Stereo, alternate-eye (AFR): the game thread locates the next eye when the camera is updated (camera.cpp) and
 // queues it; the render thread's presents come later in the same order, so each present takes the oldest queued
 // eye frame and its image goes into that eye's swapchain. Both eyes' latest images form the projection layer.
@@ -537,6 +827,7 @@ static void VRFrame(IDXGISwapChain* sc)
     }
     PollEvents();
     if (!xr.running) return;
+    UpdateInput();
     ID3D11Texture2D* bb = nullptr;
     if (FAILED(sc->GetBuffer(0, __uuidof(ID3D11Texture2D), (void**)&bb))) return;
     D3D11_TEXTURE2D_DESC bd;

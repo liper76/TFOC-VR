@@ -5,11 +5,13 @@
 //   wait <ms>                               release
 //   watch <hex> | watchrw <hex> | watchseq <hex> <n> | watchseqw <hex> <n> | unwatch   (hardware data breakpoint)
 //   dump <hex> <bytes>                      objs <ClassName> [max]     find <name or Pkg.Outer.Name>
-//   countexec <hex> | countlog
+//   countexec <hex> | countlog              members <Pkg.Class>   grep <text in object paths> [max]
+//   poke <hex> <hex dword>                  setbits <hex> <hex mask>      (a write: for experiments)
 // The exe is ASLR-relocated: hex addresses are absolute; "exe+<hex>" is accepted too.
 #include "common.h"
 #include <stdio.h>
 #include <string.h>
+#include <ctype.h>
 #include <vector>
 #include <mutex>
 #include <intrin.h>
@@ -176,10 +178,62 @@ static void ListObjects(const char* cls, int max)
     Log("objs: %d of class %s", n, cls);
 }
 
+// The fields and functions declared in a class or struct (objects whose outer it is): a property's offset, element
+// size and, for a bool, its bit mask (UProperty +0x30 packs ArrayDim/ElementSize/Offset, the BitMask is at +0x40).
+static void ListMembers(const char* owner)
+{
+    uintptr_t c = FindObject(owner);
+    if (!c) { Log("members: no %s", owner); return; }
+    char name[256], cn[128];
+    int n = 0;
+    for (uint32_t i = 0, cnt = ObjCount(); i < cnt; i++) {
+        uintptr_t o = ObjAt(i);
+        if (!o || ObjOuter(o) != c) continue;
+        ObjName(o, name, sizeof name);
+        ObjName(ObjClass(o), cn, sizeof cn);
+        n++;
+        if (strstr(cn, "Property")) {
+            uint32_t packed = ReadU32(o + 0x30);
+            if (!strcmp(cn, "BoolProperty"))
+                Log("members: +%03X %-14s %s mask %X", packed >> 20, cn, name, ReadU32(o + 0x40));
+            else
+                Log("members: +%03X %-14s %s (size %X, dim %u)", packed >> 20, cn, name, (packed >> 10) & 0x3FF,
+                    packed & 0x3FF);
+        } else {
+            Log("members: %08X %-14s %s", (unsigned)o, cn, name);
+        }
+    }
+    Log("members: %d in %s", n, owner);
+}
+
+// Objects whose path contains a text (case-insensitive), with their class.
+static void GrepObjects(const char* text, int max)
+{
+    char path[512], cn[128], low[512], key[256];
+    int k = 0;
+    for (; text[k] && k < 255; k++) key[k] = (char)tolower((unsigned char)text[k]);
+    key[k] = 0;
+    int n = 0;
+    for (uint32_t i = 0, cnt = ObjCount(); i < cnt; i++) {
+        uintptr_t o = ObjAt(i);
+        if (!o || !ObjPath(o, path, sizeof path)) continue;
+        int j = 0;
+        for (; path[j]; j++) low[j] = (char)tolower((unsigned char)path[j]);
+        low[j] = 0;
+        if (!strstr(low, key)) continue;
+        if (n++ < max) {
+            ObjName(ObjClass(o), cn, sizeof cn);
+            Log("grep: %08X %-14s %s", (unsigned)o, cn, path);
+        }
+    }
+    Log("grep: %d objects match %s", n, text);
+}
+
 static void RunLine(const char* line)
 {
     char cmd[32] = {}, a[256] = {};
     float v = 0, ms = 0, s[6] = {};
+    unsigned u = 0;
     XINPUT_GAMEPAD p = {};
     Log("debug: %s", line);
     if (sscanf_s(line, "press %31s %f", a, 32u, &ms) == 2) {
@@ -220,10 +274,22 @@ static void RunLine(const char* line)
         SetWatch(ParseAddr(a));
     } else if (!strncmp(line, "unwatch", 7)) {
         SetWatch(0);
+    } else if (sscanf_s(line, "poke %31s %x", a, 32u, &u) == 2 || sscanf_s(line, "setbits %31s %x", a, 32u, &u) == 2) {
+        uintptr_t at = ParseAddr(a);
+        bool ok;
+        uint32_t was = ReadU32(at, &ok);
+        uint32_t now = line[0] == 'p' ? u : was | u;
+        SIZE_T put = 0;
+        ok = ok && WriteProcessMemory(GetCurrentProcess(), (LPVOID)at, &now, 4, &put) && put == 4;
+        Log("debug: %08X: %08X -> %08X %s", (unsigned)at, was, now, ok ? "" : "FAILED");
     } else if (sscanf_s(line, "dump %31s %f", a, 32u, &v) == 2) {
         Dump(ParseAddr(a), (int)v);
     } else if (sscanf_s(line, "objs %255s %f", a, 256u, &v) >= 1) {
         ListObjects(a, v > 0 ? (int)v : 20);
+    } else if (sscanf_s(line, "members %255s", a, 256u) == 1) {
+        ListMembers(a);
+    } else if (sscanf_s(line, "grep %255s %f", a, 256u, &v) >= 1) {
+        GrepObjects(a, v > 0 ? (int)v : 50);
     } else if (sscanf_s(line, "find %255s", a, 256u) == 1) {
         uintptr_t o = FindObject(a);
         char cn[128] = "?";
