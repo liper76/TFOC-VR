@@ -302,6 +302,18 @@ static void RunLine(const char* line)
         Log("debug: countexec %p %s", target, ok ? "installed" : "FAILED");
     } else if (!strncmp(line, "countlog", 8)) {
         Log("debug: countexec hits %ld", g_countExec);
+    } else if (sscanf_s(line, "vpsub %x", &u) == 1) {   // GetCameraViewPoint from this return rva -> the aim
+        void CameraDebugViewPointSub(uint32_t rva);
+        CameraDebugViewPointSub(u);
+    } else if (!strncmp(line, "headstack ", 10)) {   // headstack <slot> <ret> [<rva> ...]: that stack -> the head
+        void CameraDebugHeadStack(int i, const uint32_t sig[4]);
+        int slot = 0;
+        uint32_t sig[4] = {};
+        if (sscanf_s(line + 10, "%d %x %x %x %x", &slot, &sig[0], &sig[1], &sig[2], &sig[3]) >= 1)
+            CameraDebugHeadStack(slot, sig);
+    } else if (sscanf_s(line, "eyes %f %f", &v, &ms) == 2) {   // first-person eye height / forward (Unreal units)
+        CameraSetEyes(v, ms);
+        ms = 0;
     } else if (sscanf_s(line, "wait %f", &ms) == 1) {
         Sleep((DWORD)ms);
     } else if (sscanf_s(line, "%31s", cmd, 32u) == 1 && !_stricmp(cmd, "release")) {

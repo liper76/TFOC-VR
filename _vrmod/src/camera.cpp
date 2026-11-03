@@ -1,6 +1,16 @@
-// VR camera (first stage): the headset's eye pose on top of the game's own camera ("head only", like TWFC's classic
-// mode): the game camera keeps its position and yaw, the head turns and moves the view from there.
+// VR camera. The player's own pawn in view: first person (like TWFC's main mode) - the eyes sit on the pawn (eye height
+// up, a little forward along the VR body's yaw), the body is turned by the right stick (our own yaw, not the game's),
+// the head pose (x WorldScale) on top; the weapon aims with the right controller. Any other view (cutscenes, scripted
+// cameras): "head only" - the game camera keeps its position and yaw, the head turns and moves the view from there.
 // Stereo is alternate-eye (AFR): every game frame is drawn for one eye; vr.cpp pairs the frames up.
+//
+// The aim. Per frame the engine (game thread) runs UpdateCamera -> FillCameraCache (here: the head view, drawn), then
+//   exe+0x7E1530 SetLocationRotationFromPOV(const FTPOV&)  __thiscall, this = PlayerController + 0x10, ret 4: unless
+//                exe+0x7560B0 says otherwise, PC.Location/Rotation = the POV's - called through a delegate right after
+//                UpdateCamera with the camera cache. Hooked: it gets the aim POV (hand position, controller rotation),
+//                so the pawn turns to and the weapons shoot along the controller.
+//   exe+0x64F400 GetCameraViewPoint(FVector*, FRotator*)  __thiscall, this = camera + 0x10, ret 8: reads the cache.
+//                Its callers are logged (render vs gameplay traces) - see LogViewPointCallers.
 //
 // Hook: exe+0x28CEA0 FillCameraCache(const FTPOV& NewPOV), __thiscall with this = camera + 0x10, ret 4 - called at
 // the end of ACamera::UpdateCamera with the final view, which the engine then renders from (CameraCache.POV).
@@ -8,9 +18,17 @@
 #include "vrmath.h"
 #include "MinHook.h"
 #include <string.h>
+#include <intrin.h>
 
 static const uint32_t kFillCameraCacheRva = 0x28CEA0;
 static const float kWorldScale = 200.0f;   // Unreal units per metre (TWFC: WorldScale=200)
+static const uint32_t kSetFromPOVRva = 0x7E1530, kGetViewPointRva = 0x64F400, kPlayerViewPointRva = 0x3B04E0;
+static float g_eyeUp = 190.0f, g_eyeForward = 30.0f;   // first-person eye base on the pawn (TWFC defaults)
+static const float kSmoothTurnDegPerSec = 225.0f;
+static struct {
+    volatile bool ready;
+    int pawn, viewTarget, location;   // Controller.Pawn, Camera.ViewTarget (FTViewTarget: Target first), Actor.Location
+} g_fp;
 
 typedef void(__fastcall* PFN_FillCameraCache)(void* self, void* edx, TPOV* pov);
 static PFN_FillCameraCache g_origFill;
@@ -84,6 +102,16 @@ static DWORD WINAPI ResolvePadFields(LPVOID)
         if (!p.tnPlayerInput || p.pcOwner < 0 || p.playerInput < 0 || p.usingPad < 0 || p.prefersPad < 0 ||
             p.connected < 0)
             continue;
+        g_fp.pawn = PropOffset("Engine.Controller.Pawn");
+        g_fp.viewTarget = PropOffset("Engine.Camera.ViewTarget");
+        g_fp.location = PropOffset("Engine.Actor.Location");
+        if (g_fp.pawn >= 0 && g_fp.viewTarget >= 0 && g_fp.location >= 0) {
+            g_fp.ready = true;
+            Log("camera: first person - Controller.Pawn +%X, Camera.ViewTarget +%X, Actor.Location +%X", g_fp.pawn,
+                g_fp.viewTarget, g_fp.location);
+        } else {
+            Log("camera: first-person fields not found (%d %d %d) - head only", g_fp.pawn, g_fp.viewTarget, g_fp.location);
+        }
         Log("camera: gamepad prompts - PCOwner +%X, PlayerInput +%X, bUsingGamepad +%X/%X, PrefersGamepad +%X/%X, "
             "_IsControllerConnected +%X/%X", p.pcOwner, p.playerInput, p.usingPad, p.usingMask, p.prefersPad,
             p.prefersMask, p.connected, p.connectedMask);
@@ -125,6 +153,109 @@ static void PreferGamepad(uintptr_t cam)
     }
 }
 
+// ---- first person ----
+static float g_turnInput;             // right stick x, from the XInput proxy
+static float g_bodyYaw;               // our own body yaw (rotator units)
+static bool g_bodyInit;
+static float g_turnDt;                // time since the body was last turned (it turns on left-eye frames)
+static LARGE_INTEGER g_lastFrame;
+static volatile DWORD g_fpTick;       // last first-person view
+static TPOV g_aimPov;                 // the aim for this frame (game thread)
+static TPOV g_headPov;                // the view drawn this frame
+static volatile bool g_aimValid;
+static uintptr_t g_aimPC;
+static volatile float g_moveYawDelta;
+
+void CameraSetTurnInput(float x) { g_turnInput = x; }
+bool CameraOwnsTurning() { return GetTickCount() - g_fpTick < 250; }
+float CameraMoveYawDelta() { return CameraOwnsTurning() ? g_moveYawDelta : 0.0f; }
+void CameraSetEyes(float up, float forward)
+{
+    g_eyeUp = up;
+    g_eyeForward = forward;
+    Log("camera: first-person eyes %.0f up, %.0f forward", up, forward);
+}
+
+static bool ReadVec(uintptr_t a, float v[3])
+{
+    bool ok = true;
+    for (int i = 0; i < 3 && ok; i++) { uint32_t u = ReadU32(a + i * 4, &ok); memcpy(&v[i], &u, 4); }
+    return ok;
+}
+
+// The player's own pawn is the view target: draw from its eyes, aim with the right controller. false = not the
+// player's view (the caller applies the head only).
+static bool FirstPerson(uintptr_t cam, TPOV* pov, const VREyeView& eye)
+{
+    g_aimValid = false;
+    if (!g_fp.ready || !g_pad.ready) return false;
+    uintptr_t pc = ReadU32(cam + g_pad.pcOwner);
+    uintptr_t pawn = pc ? ReadU32(pc + g_fp.pawn) : 0;
+    if (!pawn || ReadU32(cam + g_fp.viewTarget) != pawn) {
+        if (g_bodyInit) Log("camera: first person off (pawn %08X, view target %08X)", (unsigned)pawn, ReadU32(cam + g_fp.viewTarget));
+        g_bodyInit = false;
+        return false;
+    }
+    float loc[3];
+    if (!ReadVec(pawn + g_fp.location, loc)) return false;
+
+    LARGE_INTEGER now, f;
+    QueryPerformanceCounter(&now);
+    QueryPerformanceFrequency(&f);
+    float dt = g_lastFrame.QuadPart ? (float)((now.QuadPart - g_lastFrame.QuadPart) / (double)f.QuadPart) : 0.0f;
+    g_lastFrame = now;
+    if (dt > 0.1f) dt = 0.1f;
+    g_turnDt += dt;
+    // the body turns once per eye pair (on the left eye), so both eyes of a pair share it
+    if (!g_bodyInit) {
+        g_bodyYaw = (float)pov->yaw;
+        g_bodyInit = true;
+        g_turnDt = 0.0f;
+        Log("camera: first person on, body yaw %.1f deg", g_bodyYaw * 360.0f / 65536.0f);
+    }
+    if (eye.eye == 0) {
+        g_bodyYaw = fmodf(g_bodyYaw + g_turnInput * kSmoothTurnDegPerSec * 65536.0f / 360.0f * g_turnDt + 65536.0f, 65536.0f);
+        g_turnDt = 0.0f;
+    }
+    float yr = g_bodyYaw * kUURotToRad;
+    Vec3 base = { loc[0] + cosf(yr) * g_eyeForward, loc[1] + sinf(yr) * g_eyeForward, loc[2] + g_eyeUp };
+
+    Mat3 body = RotatorToMat(0, (int)g_bodyYaw & 0xFFFF, 0);
+    MatToRotator(Mul(body, XrRotToUE(QuatToMat(eye.qx, eye.qy, eye.qz, eye.qw))), pov->pitch, pov->yaw, pov->roll);
+    Vec3 off = XrToUE({ eye.px, eye.py, eye.pz });
+    Vec3 w = Mul(body, Vec3{ off.x * kWorldScale, off.y * kWorldScale, off.z * kWorldScale });
+    pov->x = base.x + w.x; pov->y = base.y + w.y; pov->z = base.z + w.z;
+    pov->fov = eye.renderFovDeg;
+    g_headPov = *pov;
+    g_fpTick = GetTickCount();
+
+    // the aim: the right controller's ray, starting at the hand
+    const VRHandPose& a = eye.aim[1];
+    if (a.valid) {
+        TPOV aim = *pov;
+        int roll;
+        MatToRotator(Mul(body, XrRotToUE(QuatToMat(a.qx, a.qy, a.qz, a.qw))), aim.pitch, aim.yaw, roll);
+        aim.roll = 0;
+        Vec3 h = XrToUE({ a.px, a.py, a.pz });
+        Vec3 hw = Mul(body, Vec3{ h.x * kWorldScale, h.y * kWorldScale, h.z * kWorldScale });
+        aim.x = base.x + hw.x; aim.y = base.y + hw.y; aim.z = base.z + hw.z;
+        g_aimPov = aim;
+        g_aimPC = pc;
+        g_aimValid = true;
+        // the game moves the pawn relative to the aim: the stick is turned by (head - aim) yaw
+        g_moveYawDelta = (short)(uint16_t)((pov->yaw - aim.yaw) & 0xFFFF) * kUURotToRad;
+    } else {
+        g_moveYawDelta = (short)(uint16_t)((pov->yaw - (int)g_bodyYaw) & 0xFFFF) * kUURotToRad;
+    }
+    static bool logged;
+    if (!logged) {
+        logged = true;
+        Log("camera: first person (pawn %08X at %.0f %.0f %.0f, eyes %.0f up %.0f forward, aim %s)", (unsigned)pawn,
+            loc[0], loc[1], loc[2], g_eyeUp, g_eyeForward, a.valid ? "right controller" : "none");
+    }
+    return true;
+}
+
 static void __fastcall HookFillCameraCache(void* self, void* edx, TPOV* pov)
 {
     g_updates++;
@@ -133,9 +264,124 @@ static void __fastcall HookFillCameraCache(void* self, void* edx, TPOV* pov)
     if (pov && !IsMenuCamera(cam)) {
         g_gameplayTick = GetTickCount();
         VREyeView eye;
-        if (VRBeginGameFrame(eye)) ApplyHead(pov, eye);
+        if (VRBeginGameFrame(eye) && !FirstPerson(cam, pov, eye)) ApplyHead(pov, eye);
+    } else {
+        g_aimValid = false;
     }
     g_origFill(self, edx, pov);
+}
+
+// PC.Location/Rotation from the camera's POV: the aim instead of the head view.
+typedef void(__fastcall* PFN_SetFromPOV)(void* self, void* edx, const TPOV* pov);
+static PFN_SetFromPOV g_origSetFromPOV;
+static void __fastcall HookSetFromPOV(void* self, void* edx, const TPOV* pov)
+{
+    if (g_aimValid && pov && (uintptr_t)self - 0x10 == g_aimPC) pov = &g_aimPov;
+    g_origSetFromPOV(self, edx, pov);
+}
+
+// GetCameraViewPoint: who asks (render or gameplay traces), logged by call stack signature.
+typedef void(__fastcall* PFN_GetViewPoint)(void* self, void* edx, float* loc, int* rot);
+static PFN_GetViewPoint g_origGetViewPoint;
+static uintptr_t g_exeLo, g_exeHi;
+struct Caller { uint32_t sig[4]; long n; DWORD tid; };
+struct CallerTable { const char* name; Caller c[24]; volatile long n; };
+static CallerTable g_cvpCallers = { "GetCameraViewPoint" }, g_pvpCallers = { "GetPlayerViewPoint" };
+static SRWLOCK g_callerLock = SRWLOCK_INIT;
+
+static bool LooksLikeReturn(uint32_t v)
+{
+    if (v < g_exeLo + 0x1000 || v >= g_exeHi) return false;
+    __try {
+        const uint8_t* p = (const uint8_t*)v;
+        return p[-5] == 0xE8 || (p[-2] == 0xFF && (p[-1] & 0x38) == 0x10) || (p[-3] == 0xFF && (p[-2] & 0x38) == 0x10) ||
+               (p[-6] == 0xFF && (p[-5] & 0x38) == 0x10);
+    } __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
+}
+
+static void ScanStack(const uint32_t* sp, uint32_t sig[4])
+{
+    sig[0] = sp[0] - (uint32_t)g_exeLo;
+    int k = 1;
+    __try {
+        for (int i = 3; i < 160 && k < 4; i++)
+            if (LooksLikeReturn(sp[i])) sig[k++] = sp[i] - (uint32_t)g_exeLo;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {}
+}
+
+static void NoteCaller(CallerTable& t, const uint32_t* sp)
+{
+    uint32_t sig[4] = {};
+    ScanStack(sp, sig);
+    AcquireSRWLockExclusive(&g_callerLock);
+    long n = t.n;
+    int i = 0;
+    for (; i < n; i++) if (!memcmp(t.c[i].sig, sig, sizeof sig)) break;
+    if (i < n) t.c[i].n++;
+    else if (n < 24) { memcpy(t.c[n].sig, sig, sizeof sig); t.c[n].n = 1; t.c[n].tid = GetCurrentThreadId(); t.n = n + 1; }
+    ReleaseSRWLockExclusive(&g_callerLock);
+}
+
+static volatile uint32_t g_vpSub;   // debug: this caller (return address rva) gets the aim
+void CameraDebugViewPointSub(uint32_t rva) { g_vpSub = rva; Log("camera: GetCameraViewPoint from +%X gets the aim", rva); }
+
+static void __fastcall HookGetViewPoint(void* self, void* edx, float* loc, int* rot)
+{
+    g_origGetViewPoint(self, edx, loc, rot);
+    if (g_vpSub && g_aimValid && (uint32_t)(uintptr_t)_ReturnAddress() - (uint32_t)g_exeLo == g_vpSub && loc && rot) {
+        loc[0] = g_aimPov.x; loc[1] = g_aimPov.y; loc[2] = g_aimPov.z;
+        rot[0] = g_aimPov.pitch; rot[1] = g_aimPov.yaw; rot[2] = 0;
+    }
+    if (CameraOwnsTurning()) NoteCaller(g_cvpCallers, (const uint32_t*)_AddressOfReturnAddress());
+}
+
+// PlayerController GetPlayerViewPoint (vtable +0x2C4): __thiscall, this = PC + 0x10, (FVector*, FRotator*), ret 8 -
+// returns PC.Location/Rotation (= the aim, see HookSetFromPOV) while the PC has a camera, else asks the base class.
+// The render asks it too, from script, once per frame: the stacks in g_headStacks (return rvas, 0 = any) get the
+// head view instead. Weapons ask it from script as well (other stacks), so only the full stack is matched.
+typedef void(__fastcall* PFN_PlayerViewPoint)(void* self, void* edx, float* loc, int* rot);
+static PFN_PlayerViewPoint g_origPlayerViewPoint;
+static uint32_t g_headStacks[4][4] = { { 0x59CE3E, 0x697168, 0x1DC2FC, 0x3C5A32 } };
+void CameraDebugHeadStack(int i, const uint32_t sig[4])
+{
+    if (i < 0 || i >= 4) return;
+    memcpy(g_headStacks[i], sig, sizeof g_headStacks[i]);
+    Log("camera: GetPlayerViewPoint from +%X <- +%X <- +%X <- +%X gets the head view (slot %d)", sig[0], sig[1], sig[2], sig[3], i);
+}
+
+static void __fastcall HookPlayerViewPoint(void* self, void* edx, float* loc, int* rot)
+{
+    g_origPlayerViewPoint(self, edx, loc, rot);
+    if (!CameraOwnsTurning()) return;
+    NoteCaller(g_pvpCallers, (const uint32_t*)_AddressOfReturnAddress());
+    if (!g_aimValid || (uintptr_t)self - 0x10 != g_aimPC || !loc || !rot) return;
+    uint32_t sig[4] = {};
+    ScanStack((const uint32_t*)_AddressOfReturnAddress(), sig);
+    for (const uint32_t* h : g_headStacks)
+        if (h[0] && h[0] == sig[0] && (!h[1] || h[1] == sig[1]) && (!h[2] || h[2] == sig[2]) && (!h[3] || h[3] == sig[3])) {
+            loc[0] = g_headPov.x; loc[1] = g_headPov.y; loc[2] = g_headPov.z;
+            rot[0] = g_headPov.pitch; rot[1] = g_headPov.yaw; rot[2] = g_headPov.roll;
+            return;
+        }
+}
+
+static DWORD WINAPI LogViewPointCallers(LPVOID)
+{
+    for (int round = 0; round < 3; ) {
+        Sleep(10000);
+        if (!g_cvpCallers.n && !g_pvpCallers.n) continue;
+        round++;
+        AcquireSRWLockShared(&g_callerLock);
+        for (CallerTable* t : { &g_cvpCallers, &g_pvpCallers }) {
+            Log("camera: %s callers (%ld):", t->name, t->n);
+            for (long i = 0; i < t->n; i++) {
+                const Caller& c = t->c[i];
+                Log("  ret +%X  <- +%X <- +%X <- +%X  x%ld  thread %lu", c.sig[0], c.sig[1], c.sig[2], c.sig[3], c.n, c.tid);
+            }
+        }
+        ReleaseSRWLockShared(&g_callerLock);
+    }
+    return 0;
 }
 
 long CameraUpdates() { return g_updates; }
@@ -152,6 +398,33 @@ void CameraStart()
         return;
     }
     Log("camera: FillCameraCache hooked");
+    {
+        uint8_t* exe = (uint8_t*)GetModuleHandleW(nullptr);
+        auto nt = (IMAGE_NT_HEADERS*)(exe + ((IMAGE_DOS_HEADER*)exe)->e_lfanew);
+        g_exeLo = (uintptr_t)exe;
+        g_exeHi = g_exeLo + nt->OptionalHeader.SizeOfImage;
+        // SetLocationRotationFromPOV: push esi; mov esi, ecx; call ...; test eax, eax; jne +0x39; mov eax, [esp+8]
+        static const uint8_t setPov[] = { 0x56, 0x8B, 0xF1, 0xE8 }, setPov2[] = { 0x85, 0xC0, 0x75, 0x39, 0x8B, 0x44, 0x24, 0x08 };
+        void* sp = exe + kSetFromPOVRva;
+        if (!memcmp(sp, setPov, sizeof setPov) && !memcmp(exe + kSetFromPOVRva + 8, setPov2, sizeof setPov2) &&
+            MH_CreateHook(sp, (void*)HookSetFromPOV, (void**)&g_origSetFromPOV) == MH_OK && MH_EnableHook(sp) == MH_OK)
+            Log("camera: SetLocationRotationFromPOV hooked (controller aim)");
+        else
+            Log("camera: SetLocationRotationFromPOV not found - no controller aim");
+        // GetPlayerViewPoint: push esi; push edi; mov esi, ecx; mov edi, [esi+0x1C0]; add edi, 0x10
+        static const uint8_t pvp[] = { 0x56, 0x57, 0x8B, 0xF1, 0x8B, 0xBE, 0xC0, 0x01, 0x00, 0x00, 0x83, 0xC7, 0x10 };
+        void* pv = exe + kPlayerViewPointRva;
+        if (!memcmp(pv, pvp, sizeof pvp) && MH_CreateHook(pv, (void*)HookPlayerViewPoint, (void**)&g_origPlayerViewPoint) == MH_OK &&
+            MH_EnableHook(pv) == MH_OK)
+            Log("camera: GetPlayerViewPoint hooked");
+        else
+            Log("camera: GetPlayerViewPoint not found");
+        void* gv = exe + kGetViewPointRva;
+        if (MH_CreateHook(gv, (void*)HookGetViewPoint, (void**)&g_origGetViewPoint) == MH_OK && MH_EnableHook(gv) == MH_OK) {
+            Log("camera: GetCameraViewPoint hooked (callers logged)");
+            CloseHandle(CreateThread(nullptr, 0, LogViewPointCallers, nullptr, 0, nullptr));
+        }
+    }
     // the binding routines must be those of this build (their first bytes; the push imm of the second is relocated)
     uint8_t* exe = (uint8_t*)GetModuleHandleW(nullptr);
     static const uint8_t setMode[] = { 0x51, 0x53, 0x8A, 0x5C, 0x24, 0x0C, 0x89, 0x4C, 0x24, 0x04, 0x80, 0xFB };

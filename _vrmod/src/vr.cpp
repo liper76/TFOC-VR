@@ -727,6 +727,24 @@ bool VRBeginGameFrame(VREyeView& out)
     out.px = f.pose.position.x; out.py = f.pose.position.y; out.pz = f.pose.position.z;
     out.qx = f.pose.orientation.x; out.qy = f.pose.orientation.y; out.qz = f.pose.orientation.z; out.qw = f.pose.orientation.w;
     out.renderFovDeg = half * 2.0f * 57.2957795f;
+    // the controllers at the same time (the actions were synced by the latest UpdateInput)
+    for (int h = 0; h < 2; h++) {
+        XrSpace sp[2] = { xr.aimSpace[h], xr.gripSpace[h] };
+        VRHandPose* dst[2] = { &out.aim[h], &out.grip[h] };
+        for (int k = 0; k < 2; k++) {
+            *dst[k] = {};
+            if (!sp[k]) continue;
+            XrSpaceLocation loc = { XR_TYPE_SPACE_LOCATION };
+            if (XR_FAILED(xrLocateSpace(sp[k], xr.localSpace, li.displayTime, &loc))) continue;
+            const XrSpaceLocationFlags need = XR_SPACE_LOCATION_POSITION_VALID_BIT | XR_SPACE_LOCATION_ORIENTATION_VALID_BIT;
+            if ((loc.locationFlags & need) != need) continue;
+            VRHandPose& d = *dst[k];
+            d.valid = true;
+            d.px = loc.pose.position.x; d.py = loc.pose.position.y; d.pz = loc.pose.position.z;
+            d.qx = loc.pose.orientation.x; d.qy = loc.pose.orientation.y; d.qz = loc.pose.orientation.z;
+            d.qw = loc.pose.orientation.w;
+        }
+    }
     return true;
 }
 

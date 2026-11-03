@@ -3,6 +3,7 @@
 // looks for a newly connected pad only now and then.
 #include "common.h"
 #include <mutex>
+#include <math.h>
 
 typedef DWORD(WINAPI* PFN_GetState)(DWORD, XINPUT_STATE*);
 typedef DWORD(WINAPI* PFN_SetState)(DWORD, XINPUT_VIBRATION*);
@@ -55,6 +56,21 @@ static void MergePad(XINPUT_GAMEPAD& g, const XINPUT_GAMEPAD& v)
     ax(g.sThumbLX, v.sThumbLX); ax(g.sThumbLY, v.sThumbLY); ax(g.sThumbRX, v.sThumbRX); ax(g.sThumbRY, v.sThumbRY);
 }
 
+// First person: the right stick turns the VR body (camera.cpp), the game must not also turn or pitch with it; the
+// left stick is turned by the head-vs-aim yaw so "forward" is where the head looks (the game moves relative to the aim).
+static void RouteTurning(XINPUT_GAMEPAD& g)
+{
+    CameraSetTurnInput(g.sThumbRX / 32767.0f);
+    if (CameraOwnsTurning()) g.sThumbRX = g.sThumbRY = 0;
+    float d = CameraMoveYawDelta();
+    if (d != 0.0f && (g.sThumbLX || g.sThumbLY)) {
+        float x = g.sThumbLX, y = g.sThumbLY, c = cosf(d), s = sinf(d);
+        auto clampS = [](float v) { return (SHORT)(v > 32767.0f ? 32767 : v < -32768.0f ? -32768 : v); };
+        g.sThumbLX = clampS(x * c + y * s);
+        g.sThumbLY = clampS(y * c - x * s);
+    }
+}
+
 static DWORD Merged(PFN_GetState fn, DWORD user, XINPUT_STATE* st)
 {
     DWORD r = fn ? fn(user, st) : ERROR_DEVICE_NOT_CONNECTED;
@@ -64,6 +80,7 @@ static DWORD Merged(PFN_GetState fn, DWORD user, XINPUT_STATE* st)
     XINPUT_GAMEPAD v;
     if (VRGetPad(v)) MergePad(st->Gamepad, v);
     if (DebugGetPad(v)) MergePad(st->Gamepad, v);
+    RouteTurning(st->Gamepad);
     st->dwPacketNumber += ++packet;   // the game may skip a state whose packet number did not change
     return r;
 }

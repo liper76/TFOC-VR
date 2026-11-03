@@ -88,6 +88,34 @@ The TWFC sources (`_vrmod\src\` there) are the reference for the OpenXR renderer
 - Testing: `pose.sh "<mockxr_pose lines>" <ms>` writes MockXR controller input (button_a/b/x/y, left/right_stick x y,
   left/right_stick_click, left/right_trigger v, left/right_grip v, menu) for a moment, then `head 0 0 0 0 0` again.
 
+## First person and controller aim (`camera.cpp`), stage 3
+
+- Design (TWFC-VR's): eye = pawn location + 190 up + 30 forward along our own body yaw; the view = body yaw x head
+  pose (positions x WorldScale 200). The right stick turns the body yaw (smooth 225 deg/s); the game no longer sees
+  RX/RY in first person. The left stick is rotated by (head yaw - aim yaw) so walking follows the head (MoveByHead).
+  The aim = the right controller's aim pose (body yaw x pose, roll 0), origin at the hand. `eyes <up> <fwd>` changes
+  the eye offsets. First person is on when Camera.ViewTarget == Controller.Pawn (fields by PropOffset, logged).
+- Where the view goes:
+  - FillCameraCache (exe+28CEA0): the head POV goes into the camera cache (cam+0x320) - but that is not what draws.
+  - SetLocationRotationFromPOV (exe+7E1530, this = PC+0x10, (const TPOV*), ret 4; delegate after UpdateCamera):
+    copies the POV into PC.Location/Rotation (+E4/+F0). Hooked: the PC gets the **aim** -> pawn and weapons turn
+    with the controller.
+  - GetPlayerViewPoint (exe+3B04E0, PC vtable +2C4, this = PC+0x10, (FVector*, FRotator*), ret 8) returns
+    PC.Location/Rotation, i.e. the aim. **The render asks it from script once per frame**, stack
+    `+59CE3E <- +697168 <- +1DC2FC <- +3C5A32` (exe-relative return addresses, heuristic stack scan); that stack
+    gets the head POV (`g_headStacks`, `headstack <slot> <ret> [<rva>...]` adds more). Weapons call it from script
+    too (other stacks), so only the full stack is matched. Without this the image followed the aim.
+  - Other callers (logged as "GetPlayerViewPoint callers" / "GetCameraViewPoint callers"): +376A6A (PC function
+    exe+376A30 writes the result back into the PC, then vtable +550), +659843 (a rotation difference only),
+    GetCameraViewPoint (exe+64F400, this = cam+0x10) from +1B10E5, +45189C, +1CA81, +2B4FC5. `vpsub <rva>` gives
+    one GetCameraViewPoint caller the aim (debug).
+- Verified on MockXR (L02a): the head turns the view, the aim (60 deg) turns the pawn without moving the view, the
+  left stick walks where the head looks. Not on a headset. To do: hide the pawn's own head/body (a red glow at the
+  bottom of the view), check that shots go along the aim, vehicles in first person (TWFC: third person in vehicles).
+- Test run: `tools\run_test.ps1 -NoContinue`, ~75 s, then `wait 1 / press UP 200 / wait 800 / press A 300` into
+  `tfocvr_cmd.txt` (Continue on the title menu; the plain Continue press of the script is unreliable). Never pick the
+  "delete checkpoint" item. Saves are backed up to `_vrmod\backup\saves_*` by the script - compare after the run.
+
 ## Debug commands (`_vrmod\src\debug.cpp`)
 
 Write lines into `BinariesVR	focvr_cmd.txt` (read every 200 ms, `#` = comment): `press <A|B|X|Y|...> <ms>`,
