@@ -23,6 +23,7 @@ uintptr_t FindObject(const char* pathOrName, uintptr_t cls = 0);
 bool IsA(uintptr_t obj, uintptr_t cls);
 int PropOffset(const char* path, uint32_t* boolMask = nullptr);   // "Engine.Camera.PCOwner" -> byte offset, -1 if absent
 uint32_t ReadU32(uintptr_t addr, bool* ok = nullptr);             // safe read (false / 0 for a bad pointer)
+bool FNameStr(uint32_t fname, char* out, int n);                   // an FName value (index << 14 | number) as text
 
 #pragma pack(push, 4)
 struct TPOV {
@@ -56,8 +57,16 @@ long CameraUpdates();
 bool CameraInGameplay();                 // a level's camera was updated just now (not the menus' theater screen)
 void CameraSetTurnInput(float x);        // the right stick's x (-1..1): turns the VR body in first person
 bool CameraOwnsTurning();                // first person: the game must not turn with the right stick
-float CameraMoveYawDelta();
-void CameraSetEyes(float up, float forward);   // debug: first-person eye base above / ahead of the pawn              // radians to turn the left stick by (walk where the head looks)
+float CameraMoveYawDelta();              // radians to turn the left stick by (walk where the head looks)
+void CameraSetEyes(float up, float forward);   // debug: first-person eye base above / ahead of the pawn
+uintptr_t CameraFirstPersonPawn();       // the pawn first person is drawn for (0: none just now)
+
+// body.cpp
+void BodyInstallHooks();                 // after MH_Initialize, once the engine scan is done
+void BodyStart();                        // keeps the own body solid in first person
+void BodyDebugSkel();
+void BodyDebugRefTable(int index, int count);
+void BodyDebugBones(uintptr_t skelMesh, int off, int stride);
 
 // registry.cpp: the game reads Fullscreen:0 (windowed); its writes of ScreenResolution are dropped
 void RegistryInstallHooks();

@@ -233,7 +233,7 @@ static void RunLine(const char* line)
 {
     char cmd[32] = {}, a[256] = {};
     float v = 0, ms = 0, s[6] = {};
-    unsigned u = 0;
+    unsigned u = 0, w = 0;
     XINPUT_GAMEPAD p = {};
     Log("debug: %s", line);
     if (sscanf_s(line, "press %31s %f", a, 32u, &ms) == 2) {
@@ -311,6 +311,12 @@ static void RunLine(const char* line)
         uint32_t sig[4] = {};
         if (sscanf_s(line + 10, "%d %x %x %x %x", &slot, &sig[0], &sig[1], &sig[2], &sig[3]) >= 1)
             CameraDebugHeadStack(slot, sig);
+    } else if (sscanf_s(line, "bones %x %x %f", &u, &w, &v) == 3) {   // bones <SkeletalMesh> <array offset> <stride>
+        BodyDebugBones(u, (int)w, (int)v);
+    } else if (sscanf_s(line, "reftable %f %x", &v, &u) == 2) {   // reftable <index> <bone count hex>
+        BodyDebugRefTable((int)v, (int)u);
+    } else if (!strncmp(line, "skel", 4)) {
+        BodyDebugSkel();
     } else if (sscanf_s(line, "eyes %f %f", &v, &ms) == 2) {   // first-person eye height / forward (Unreal units)
         CameraSetEyes(v, ms);
         ms = 0;

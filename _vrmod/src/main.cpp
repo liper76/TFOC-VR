@@ -50,6 +50,7 @@ static DWORD WINAPI InitThread(LPVOID)
     EngineScanStart();
     VRStart();
     CameraStart();
+    BodyStart();
     return 0;
 }
 

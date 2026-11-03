@@ -183,6 +183,9 @@ static bool ReadVec(uintptr_t a, float v[3])
     return ok;
 }
 
+static volatile uintptr_t g_fpPawn;
+uintptr_t CameraFirstPersonPawn() { return GetTickCount() - g_fpTick < 250 ? g_fpPawn : 0; }
+
 // The player's own pawn is the view target: draw from its eyes, aim with the right controller. false = not the
 // player's view (the caller applies the head only).
 static bool FirstPerson(uintptr_t cam, TPOV* pov, const VREyeView& eye)
@@ -228,6 +231,7 @@ static bool FirstPerson(uintptr_t cam, TPOV* pov, const VREyeView& eye)
     pov->fov = eye.renderFovDeg;
     g_headPov = *pov;
     g_fpTick = GetTickCount();
+    g_fpPawn = pawn;
 
     // the aim: the right controller's ray, starting at the hand
     const VRHandPose& a = eye.aim[1];

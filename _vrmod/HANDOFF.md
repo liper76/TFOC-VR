@@ -116,6 +116,26 @@ The TWFC sources (`_vrmod\src\` there) are the reference for the OpenXR renderer
   `tfocvr_cmd.txt` (Continue on the title menu; the plain Continue press of the script is unreliable). Never pick the
   "delete checkpoint" item. Saves are backed up to `_vrmod\backup\saves_*` by the script - compare after the run.
 
+## Own body in first person (`body.cpp`), stage 3b
+
+- Transparency: the game fades the pawn when the camera is close. Fix = `TransGame.TnDebugManager.
+  DisablePawnTransparency` (+0xD4, mask 8) on the live (non-Default) TnDebugManager instance, set while first person
+  is active (`CameraFirstPersonPawn()`), cleared otherwise. Log: "body: own body solid (pawn transparency off)".
+  Verified on MockXR (the body is opaque). Did NOT help: TnCamera.PawnFadeStartDistance (+4FC), HmCameraStrategy.
+  PlayerFadeStartDistance (+1B0), PrimitiveComponent.SemiTransparentRenderingOpacity (+128, stays 1.0).
+- Player mesh: `TR_OptimusPrime_VEH_p.VH_Optimus_SKEL`, 88 bones, one skeleton for robot and vehicle. Pawn.Mesh
+  +3E8. SkeletalMeshComponent: SkeletalMesh +208, SpaceBases +268, LocalAtoms +274, RequiredBones +28C/+290.
+  FBoneAtom = 0x20 bytes (quat xyzw, pos xyz, scale +0x1C).
+- The bones are not in the SkeletalMesh object: RefSkeletonIndex +0x68, RefSkeletonBoneCount +0x6C; table at
+  `*(exe+0x1601A60) + idx*0x20 + 8` = TArray<FMeshBone> (getter exe+4A1D60). FMeshBone = 0x30 bytes, parent index
+  +0x28. The name FName is NOT at +0 (gives garbage) - still to find. Parents: bone 2 has children 3-18; chains
+  from 1: 19, 27, 32, 40, 46, 50, 54, 64, 68, 72; 82-87 under 0.
+- ComposeSpaceBases = exe+5C9080 (__thiscall comp, one float arg, ret 4; prologue `6A FF 68 imm32 64 A1 00 00 00 00
+  50 83 EC 28`), hooked; atom multiply exe+4BEE40, skeletal controls exe+783A30. Plan (as TWFC): after the original,
+  for the first-person pawn's mesh scale the head bone and its descendants to 0.01 (and the torso if ShowBody off).
+- Debug: `skel`, `bones <SkeletalMesh> <off> <stride>`, `reftable <idx> <count>`. Also worth a look:
+  `CAM_Strategies_p.FirstPerson_STRATEGY` (HmCameraStrategy) exists in the game.
+
 ## Debug commands (`_vrmod\src\debug.cpp`)
 
 Write lines into `BinariesVR	focvr_cmd.txt` (read every 200 ms, `#` = comment): `press <A|B|X|Y|...> <ms>`,
@@ -150,7 +170,7 @@ the first command: the game looks for a newly connected pad only now and then an
 
 ## Coalesced.ini
 
-Decrypt / encrypt with TWFC's `TOOLS\TFGames_Util_4.0.exe D|E <in> <out>`. Relevant: bSmoothFrameRate=TRUE,
+Decrypt / encrypt with TWFC's `TOOLS\TFGames_Util_4.0.exe D|E <in> <out>` (decoded copy: `C:	mp_vr\coaloc_coalesced.txt`). Relevant: bSmoothFrameRate=TRUE,
 MaxSmoothedFrameRate=30 (yet the game runs at 60), OneFrameThreadLag, MotionBlur / DepthOfField on, Fov 75,
 TextureStreaming PoolSize. The file is shared with normal play: do not edit it in place; plan is to redirect the
 game's read of it to a mod copy.

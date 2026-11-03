@@ -232,6 +232,16 @@ int PropOffset(const char* path, uint32_t* boolMask)
 
 uint32_t ReadU32(uintptr_t a, bool* ok) { return U32(a, ok); }
 
+bool FNameStr(uint32_t f, char* out, int n)
+{
+    if (!NameStr(f >> 14, out, n)) return false;
+    if (f & 0x3FFF) {
+        size_t l = strlen(out);
+        sprintf_s(out + l, n - l, "_%u", (f & 0x3FFF) - 1);
+    }
+    return true;
+}
+
 static bool FindClassTable()
 {
     g_classTab = g_imgLo + kClassTabRva;
