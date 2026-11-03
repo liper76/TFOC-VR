@@ -103,7 +103,7 @@ game's read of it to a mod copy.
 `BinariesVR\tfocvr_names.txt` and `tfocvr_objects.txt` are written at startup and after 60 s; creating
 `BinariesVR\tfocvr_dump.txt` asks for a new dump. The objects dump lists index, address, vtable RVA, class and full path.
 
-## OpenXR output (`_vrmod\src\vr.cpp`): theater screen only
+## OpenXR output (`_vrmod\src\vr.cpp`): theater screen (menus)
 
 - Hooks IDXGISwapChain::Present / Present1 (dummy D3D11 swapchain + MinHook, from a worker thread); the session is
   created on the first Present with dgVoodoo's D3D11 device; the back buffer is blitted into an OpenXR swapchain and
