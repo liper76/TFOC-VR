@@ -302,11 +302,13 @@ static bool FirstPerson(uintptr_t cam, TPOV* pov, const VREyeView& eye)
     return true;
 }
 
+static void UpdateNearClip();
 static long g_fillsInDraw[3];          // debug: camera updates outside a pair's drawing / in the left / in the right one
 static int g_drawingEye = -1;
 static void __fastcall HookFillCameraCache(void* self, void* edx, TPOV* pov)
 {
     g_updates++;
+    UpdateNearClip();   // (follows the settings)
     g_fillsInDraw[g_drawingEye + 1]++;
     {
         static int stacks;
@@ -433,16 +435,19 @@ void CameraDebugHeadStack(int i, const uint32_t sig[4])
     Log("camera: GetPlayerViewPoint from +%X <- +%X <- +%X <- +%X gets the head view (slot %d)", sig[0], sig[1], sig[2], sig[3], i);
 }
 
-static bool IsHeadStack(const void* retAddr)
+static bool IsHeadStack(const void* retAddr, int maxSig = 8)
 {
     // the first return must match; the later ones must appear in order, with other return-like values between them
-    // allowed (stale stack slots that look like return addresses, e.g. +C447BC in the single-thread render)
+    // allowed (stale stack slots that look like return addresses, e.g. +C447BC in the single-thread render).
+    // In the pair draw the left eye's call comes through more script frames (some 20 returns before +1DC2FC), so there
+    // the window is wider; outside it stays narrow (weapon traces must keep the aim).
     const uint32_t* sp = (const uint32_t*)retAddr;
-    uint32_t sig[8] = {};
+    uint32_t sig[32] = {};
+    if (maxSig > 32) maxSig = 32;
     int n = 1;
     sig[0] = sp[0] - (uint32_t)g_exeLo;
     __try {
-        for (int i = 3; i < 200 && n < 8; i++)
+        for (int i = 3; i < 400 && n < maxSig; i++)
             if (LooksLikeReturn(sp[i])) sig[n++] = sp[i] - (uint32_t)g_exeLo;
     } __except (EXCEPTION_EXECUTE_HANDLER) {}
     for (const uint32_t* h : g_headStacks) {
@@ -460,7 +465,7 @@ static void __fastcall HookPlayerViewPoint(void* self, void* edx, float* loc, in
 {
     g_origPlayerViewPoint(self, edx, loc, rot);
     if (g_drawPovOn) NoteCaller(g_pvpDraw, (const uint32_t*)_AddressOfReturnAddress());
-    if (g_drawPovOn && loc && rot && IsHeadStack(_AddressOfReturnAddress())) {
+    if (g_drawPovOn && loc && rot && IsHeadStack(_AddressOfReturnAddress(), 32)) {
         // a stereo pair's drawing: this eye's view (first or third person)
         static int logged;
         if (logged < 6) {
@@ -605,6 +610,43 @@ static DWORD WINAPI LogViewPointCallers(LPVOID)
 
 long CameraUpdates() { return g_updates; }
 
+// Near clipping plane. The game builds its perspective projections inline: m22 = 0.999, m32 = near * -0.999
+// (far 100000), near 100 for the scene views - half a metre at VR scale, so hands and the body near the eyes were
+// cut. Each such multiply's constant operand is pointed at our own value instead: -0.999 * NearClip / 100 (the
+// game's constant itself is shared with other code). Projections with a near plane other than 100 get theirs
+// scaled the same way.
+static float g_m32Scale = -0.999f;
+static void UpdateNearClip()
+{
+    float n = g_cfg.nearClip > 0.0f ? g_cfg.nearClip : 100.0f;
+    g_m32Scale = -0.999f * n / 100.0f;
+}
+
+static void InstallNearClip(uint8_t* exe)
+{
+    // mulss xmmN, [-0.999] in each projection builder (rva of the instruction)
+    static const uint32_t sites[] = { 0x6EB7, 0x2A363, 0x2A7A3, 0x11DBCB, 0x1B40E1, 0x33DDCD, 0x59D5B9, 0x59D756, 0x5E952A,
+                                      0x614A18, 0x7CEC36 };
+    const uint32_t constRva = 0x12DF02C;
+    if (*(const float*)(exe + constRva) != -0.999f) { Log("camera: near clip: constant not found"); return; }
+    UpdateNearClip();
+    int patched = 0;
+    for (uint32_t rva : sites) {
+        uint8_t* ins = exe + rva;
+        if (ins[0] != 0xF3 || ins[1] != 0x0F || ins[2] != 0x59 || (ins[3] & 0xC7) != 0x05 ||
+            *(uint32_t*)(ins + 4) != (uint32_t)(uintptr_t)(exe + constRva)) {
+            Log("camera: near clip: unexpected code at exe+%X", rva);
+            continue;
+        }
+        DWORD old;
+        VirtualProtect(ins + 4, 4, PAGE_EXECUTE_READWRITE, &old);
+        *(float**)(ins + 4) = &g_m32Scale;
+        VirtualProtect(ins + 4, 4, old, &old);
+        patched++;
+    }
+    Log("camera: near clip plane %.1f (%d of %d projection builders)", g_cfg.nearClip, patched, (int)(sizeof sites / sizeof sites[0]));
+}
+
 void CameraStart()
 {
     void* target = (uint8_t*)GetModuleHandleW(nullptr) + kFillCameraCacheRva;
@@ -622,6 +664,7 @@ void CameraStart()
         auto nt = (IMAGE_NT_HEADERS*)(exe + ((IMAGE_DOS_HEADER*)exe)->e_lfanew);
         g_exeLo = (uintptr_t)exe;
         g_exeHi = g_exeLo + nt->OptionalHeader.SizeOfImage;
+        InstallNearClip(exe);
         // SetLocationRotationFromPOV: push esi; mov esi, ecx; call ...; test eax, eax; jne +0x39; mov eax, [esp+8]
         static const uint8_t setPov[] = { 0x56, 0x8B, 0xF1, 0xE8 }, setPov2[] = { 0x85, 0xC0, 0x75, 0x39, 0x8B, 0x44, 0x24, 0x08 };
         void* sp = exe + kSetFromPOVRva;

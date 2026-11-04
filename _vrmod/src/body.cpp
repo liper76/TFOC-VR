@@ -103,6 +103,11 @@ void BodyDebugRefs(uintptr_t o, int bytes, int depth)
     Refs(o, bytes, depth, 0, seen, n);
 }
 
+// debug "hidebones lo hi": those bones shrink too (to find what a piece of the mesh hangs on); "showbody n"
+static int g_dbgHideLo = -1, g_dbgHideHi = -1;
+void BodyDebugHide(int lo, int hi) { g_dbgHideLo = lo; g_dbgHideHi = hi; Log("body: debug hide bones %d..%d", lo, hi); }
+void BodyDebugShowBody(int v) { g_cfg.showBody = v; Log("body: ShowBody %d", v); }
+
 void BodyDebugBones(uintptr_t skel, int off, int stride)
 {
     uint32_t data = ReadU32(skel + off), num = ReadU32(skel + off + 4);
@@ -254,6 +259,8 @@ struct Skeleton {
     int parent[kMaxBones];
     char name[kMaxBones][48];
     int hideRoot[kMaxBones];   // the hidden part's top bone (collapsed onto it), -1: shown
+    uint8_t group[kMaxBones];   // 1 = torso (hidden unless ShowBody=2), 2 = waist (hidden with ShowBody=0)
+    int legRoot[kMaxBones];     // the thigh a leg bone hangs on (hidden with ShowBody=0), -1: none
 } g_sk;
 
 uint8_t* g_exe;
@@ -284,7 +291,21 @@ bool ResolveSkeleton(uintptr_t mesh)
         int p = g_sk.parent[i];
         g_sk.hideRoot[i] = i == head ? i : p >= 0 ? g_sk.hideRoot[p] : -1;
     }
-    Log("body: head bone %d %s", head, head >= 0 ? g_sk.name[head] : "-");
+    // (the shoulders - clavicles, pads - stay: without them the arms grew out of nothing)
+    static const char* torso[] = { "C_Spine02", "C_Spine03", "Lumbar02Robo" };
+    static const char* waist[] = { "C_Spine01", "HipsRobo", "Lumbar01Robo" };
+    int ng[3] = {};
+    for (int i = 0; i < n; i++) {
+        g_sk.group[i] = 0;
+        for (auto t : torso) if (strstr(g_sk.name[i], t)) g_sk.group[i] = 1;
+        for (auto t : waist) if (strstr(g_sk.name[i], t)) g_sk.group[i] = 2;
+        int p = g_sk.parent[i];
+        g_sk.legRoot[i] = strstr(g_sk.name[i], "Leg01_Thigh") ? i : p >= 0 ? g_sk.legRoot[p] : -1;
+        ng[g_sk.group[i]]++;
+        if (g_sk.legRoot[i] == i) ng[0] += 1000;
+    }
+    Log("body: head bone %d %s; %d torso bones, %d waist bones, %d legs", head, head >= 0 ? g_sk.name[head] : "-", ng[1], ng[2],
+        ng[0] / 1000);
     char nm[128] = "?";
     ObjPath(mesh, nm, sizeof nm);
     Log("body: skeleton %s, %d bones", nm, n);
@@ -581,9 +602,16 @@ void __fastcall HookCompose(void* comp, void* edx, float arg)
     int n = (int)ReadU32((uintptr_t)comp + g_off.spaceBases + 4);
     if (!a || n != g_sk.n) return;
     // FBoneAtom (8 floats): quat xyzw, pos xyz, scale. Hidden parts shrink onto their top bone.
+    int show = g_cfg.showBody;
+    for (int i = g_dbgHideLo; i >= 0 && i <= g_dbgHideHi && i < n; i++) a[i * 8 + 7] *= 0.01f;
     for (int i = 0; i < n; i++) {
         int r = g_sk.hideRoot[i];
-        if (r < 0) continue;
+        if (r < 0 && show == 0) r = g_sk.legRoot[i];
+        if (r < 0) {
+            // the torso (and the waist): those bones alone shrink, what hangs on them (arms, legs) stays
+            if ((g_sk.group[i] == 1 && show < 2) || (g_sk.group[i] == 2 && show == 0)) a[i * 8 + 7] *= 0.01f;
+            continue;
+        }
         float* b = a + i * 8;
         const float* t = a + r * 8;
         if (i != r) for (int k = 4; k < 7; k++) b[k] = t[k] + (b[k] - t[k]) * 0.01f;

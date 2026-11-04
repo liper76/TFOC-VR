@@ -229,6 +229,32 @@ static void GrepObjects(const char* text, int max)
     Log("grep: %d objects match %s", n, text);
 }
 
+// debug "projscan": perspective matrices in the game's memory ([a 0 0 0][0 b 0 0][0 0 c 1][0 0 d 0]); d = -near
+static void ProjScan()
+{
+    int found = 0;
+    MEMORY_BASIC_INFORMATION mbi;
+    for (uintptr_t p = 0x10000; p < 0x7FFF0000 && found < 40; p += mbi.RegionSize) {
+        if (!VirtualQuery((void*)p, &mbi, sizeof mbi)) break;
+        if (mbi.State != MEM_COMMIT || (mbi.Protect & (PAGE_GUARD | PAGE_NOACCESS)) ||
+            !(mbi.Protect & (PAGE_READWRITE | PAGE_EXECUTE_READWRITE | PAGE_WRITECOPY))) continue;
+        const float* f = (const float*)mbi.BaseAddress;
+        size_t n = mbi.RegionSize / 4;
+        __try {
+            for (size_t i = 0; i + 16 <= n && found < 40; i++) {
+                if (f[i + 11] != 1.0f || f[i + 15] != 0.0f || f[i + 1] != 0.0f || f[i + 4] != 0.0f || f[i + 12] != 0.0f ||
+                    f[i + 13] != 0.0f || f[i + 3] != 0.0f || f[i + 7] != 0.0f) continue;
+                float a = f[i], b = f[i + 5], d = f[i + 14];
+                if (!(a > 0.3f && a < 5.0f && b > 0.3f && b < 5.0f && d < -0.01f && d > -1000.0f)) continue;
+                found++;
+                Log("projscan: %08X a %.3f b %.3f m20 %.3f m21 %.3f c %.5f d %.3f", (unsigned)(uintptr_t)(f + i), a, b, f[i + 8],
+                    f[i + 9], f[i + 10], d);
+            }
+        } __except (EXCEPTION_EXECUTE_HANDLER) {}
+    }
+    Log("projscan: %d found", found);
+}
+
 static void RunLine(const char* line)
 {
     char cmd[32] = {}, a[256] = {};
@@ -290,6 +316,8 @@ static void RunLine(const char* line)
         ListMembers(a);
     } else if (sscanf_s(line, "grep %255s %f", a, 256u, &v) >= 1) {
         GrepObjects(a, v > 0 ? (int)v : 50);
+    } else if (!strncmp(line, "projscan", 8)) {
+        ProjScan();
     } else if (!strncmp(line, "composelog", 10)) {
         BodyDebugComposeLog();
     } else if (sscanf_s(line, "refs %31s %x %f", a, 32u, &u, &v) >= 1) {   // refs <addr|pawn> [bytes hex] [depth]
@@ -300,9 +328,12 @@ static void RunLine(const char* line)
         ObjName(ObjClass(o), cn, sizeof cn);
         Log("find: %s = %08X (class %s)", a, (unsigned)o, cn);
     } else if (sscanf_s(line, "countexec %31s", a, 32u) == 1) {
+        static void* prev;
         void* target = (void*)ParseAddr(a);
+        if (prev) { MH_DisableHook(prev); MH_RemoveHook(prev); prev = nullptr; }
         g_countExec = 0;
         bool ok = MH_CreateHook(target, (void*)CountStub, &g_countTramp) == MH_OK && MH_EnableHook(target) == MH_OK;
+        if (ok) prev = target;
         Log("debug: countexec %p %s", target, ok ? "installed" : "FAILED");
     } else if (!strncmp(line, "countlog", 8)) {
         Log("debug: countexec hits %ld", g_countExec);
@@ -323,6 +354,11 @@ static void RunLine(const char* line)
         BodyDebugSkel();
     } else if (sscanf_s(line, "pairsame %f", &v) == 1) {
         CameraDebugPairSame((int)v);
+    } else if (sscanf_s(line, "hidebones %f %f", &v, &ms) == 2) {
+        BodyDebugHide((int)v, (int)ms);
+        ms = 0;
+    } else if (sscanf_s(line, "showbody %f", &v) == 1) {
+        BodyDebugShowBody((int)v);
     } else if (sscanf_s(line, "eyes %f %f", &v, &ms) == 2) {   // first-person eye height / forward (Unreal units)
         CameraSetEyes(v, ms);
         ms = 0;
