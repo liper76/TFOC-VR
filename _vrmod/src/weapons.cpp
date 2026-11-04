@@ -173,6 +173,8 @@ void UpdateSwitch(uintptr_t pawn, DWORD now)
 
 }  // namespace
 
+static bool g_formsKnown;   // TnPawn._CurrentForm / _RobotForm read
+
 // Game thread, once per eye pair while first person runs.
 void WeaponsUpdate(uintptr_t pawn)
 {
@@ -186,6 +188,7 @@ void WeaponsUpdate(uintptr_t pawn)
         Log("weapons: TnPawn._CurrentForm +%X, _RobotForm +%X", curForm, robotForm);
     }
     bool robot = curForm > 0 && robotForm > 0 && ReadU32(pawn + robotForm) && ReadU32(pawn + curForm) == ReadU32(pawn + robotForm);
+    g_formsKnown = curForm > 0 && robotForm > 0 && ReadU32(pawn + robotForm);
     if (robot != g_robot) Log("weapons: %s form", robot ? "robot" : "vehicle");
     g_robot = robot;
     UpdateList(pawn);
@@ -202,5 +205,7 @@ void WeaponsSelect(int index) { g_wantIndex = index; }
 
 // robot form in first person (first person runs: the list is fresh)
 bool WeaponsRobotForm() { return g_robot && GetTickCount() - g_seenAt < 500; }
+// vehicle form in first person (the forms were told apart)
+bool WeaponsVehicleForm() { return g_formsKnown && !g_robot && GetTickCount() - g_seenAt < 500; }
 
 bool WeaponsWantPress() { return InterlockedExchange(&g_pressNext, 0) != 0; }

@@ -210,6 +210,7 @@ uintptr_t CameraFirstPersonPawn();       // the pawn first person is drawn for (
 bool CameraHandPose(int hand, float rel[3], float axes[3][3]);   // grip: world offset from the pawn, axes[0..2] = fwd/right/up
 void CameraDumpBindings();               // debug "binds": the active gamepad bindings to the log
 void VRFingerCurls(int hand, float out[4]); // index, middle, ring, thumb bend (0..1) from the controller
+float CameraVehicleSteer();              // vehicle form: right stick x (-1..1) that turns it towards the aim
 float CameraHeadDrop();                  // first person: how far (Unreal units) the head is below its start height
 bool CameraAimRotation(int& pitch, int& yaw);   // the controller aim (first person)
 
@@ -250,6 +251,7 @@ DWORD VRMeleeAt();                      // vr.cpp: GetTickCount of the last mele
 void WeaponsGetList(WeaponList& out);  // any thread (empty when first person is not running)
 void WeaponsSelect(int index);         // switch to a weapon of the list (the game's "next weapon" until it is in hand)
 bool WeaponsWantPress();               // VR input: a "next weapon" press is wanted now (taken once)
+bool WeaponsVehicleForm();               // weapons.cpp: vehicle form in first person
 bool WeaponsRobotForm();               // first person in robot form (TnPawn._CurrentForm)
 void VRDebugWheel(int hand, int hot);  // vr.cpp, debug "wheel <hand> <slot>" (hand -1 = choose and close)
 void VRDebugSettings(int open);       // vr.cpp, debug "settings <1|0>": open / close the VR settings menu

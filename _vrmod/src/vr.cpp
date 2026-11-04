@@ -1701,6 +1701,8 @@ static const SettingItem kSettings[] = {
     { L"VR", L"WeaponScale", L"\x0420\x0430\x0437\x043C\x0435\x0440 \x043E\x0440\x0443\x0436\x0438\x044F", L"Weapon size", 0.65f, 0.05f, 0.3f, 1.5f },
     { L"VR", L"FingerPoses", L"\x041F\x0430\x043B\x044C\x0446\x044B\x0020\x043F\x043E\x0020\x043A\x043E\x043D\x0442\x0440\x043E\x043B\x043B\x0435\x0440\x0443", L"Fingers follow the controller", 1, 1, 0, 1 },
     { L"VR", L"CrouchLegs", L"\x041F\x0440\x0438\x0441\x0435\x0434\x0430\x043D\x0438\x0435\x0020\x0441\x0433\x0438\x0431\x0430\x0435\x0442\x0020\x043D\x043E\x0433\x0438", L"Crouching bends the legs", 1, 1, 0, 1 },
+    { L"VR", L"VehicleCamera", L"\x041C\x0430\x0448\x0438\x043D\x0430: \x0432\x0438\x0434 \x043E\x0442 3-\x0433\x043E \x043B\x0438\x0446\x0430 (\x0441\x0437\x0430\x0434\x0438)", L"Vehicle: third-person view (behind)", 1, 1, 0, 1 },
+    { L"VR", L"VehicleHeadAim", L"\x041C\x0430\x0448\x0438\x043D\x0430: \x043F\x0440\x0438\x0446\x0435\x043B \x0432\x0437\x0433\x043B\x044F\x0434\x043E\x043C", L"Vehicle: aim with your gaze", 0, 1, 0, 1 },
     { L"VR", L"Reticle", L"\x041A\x043E\x043B\x044C\x0446\x043E \x043F\x0440\x0438\x0446\x0435\x043B\x0430", L"Aim ring", 1, 1, 0, 1 },
     { L"VR", L"ReticleSize", L"\x0420\x0430\x0437\x043C\x0435\x0440 \x043F\x0440\x0438\x0446\x0435\x043B\x0430 \x0438\x0433\x0440\x044B", L"Game crosshair size", 0.3f, 0.05f, 0.1f, 3 },
     { L"VR", L"NearClip", L"\x0411\x043B\x0438\x0436\x043D\x044F\x044F \x0433\x0440\x0430\x043D\x0438\x0446\x0430 \x0432\x0438\x0434\x0438\x043C\x043E\x0441\x0442\x0438", L"Near clipping distance", 30, 5, 1, 100 },

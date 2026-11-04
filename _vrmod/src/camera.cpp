@@ -199,10 +199,19 @@ static bool g_pairDraw;             // FViewport::Draw is hooked: both eyes per 
 static volatile bool g_aimValid;
 static uintptr_t g_aimPC;
 static volatile float g_moveYawDelta;
+static Vec3 CAdd(Vec3 a, Vec3 b) { return { a.x + b.x, a.y + b.y, a.z + b.z }; }
+static Vec3 CSub(Vec3 a, Vec3 b) { return { a.x - b.x, a.y - b.y, a.z - b.z }; }
+static Vec3 CScl(Vec3 a, float k) { return { a.x * k, a.y * k, a.z * k }; }
+static float g_baseFwd, g_baseUp;      // the eye base on the pawn, gliding when it changes (transforming)
+static bool g_baseInit, g_chaseValid;
+static Vec3 g_base, g_basePawn;        // the eye base (world) of this pair, and the pawn location it was made at
+static volatile float g_vehicleSteer;  // vehicle form: right stick x that turns the vehicle towards the aim
+static volatile DWORD g_vehicleTick;
 
 void CameraSetTurnInput(float x) { g_turnInput = x; }
 bool CameraOwnsTurning() { return GetTickCount() - g_fpTick < 250; }
 float CameraMoveYawDelta() { return CameraOwnsTurning() ? g_moveYawDelta : 0.0f; }
+float CameraVehicleSteer() { return GetTickCount() - g_vehicleTick < 250 ? g_vehicleSteer : 0.0f; }
 void CameraSetEyes(float up, float forward)
 {
     g_eyeUp = up;
@@ -273,7 +282,37 @@ static bool FirstPerson(uintptr_t cam, TPOV* pov, const VREyeView& eye)
         g_turnDt = 0.0f;
     }
     float yr = g_bodyYaw * kUURotToRad;
-    Vec3 base = { loc[0] + cosf(yr) * g_eyeForward, loc[1] + sinf(yr) * g_eyeForward, loc[2] + g_eyeUp };
+    // The eye base: the robot's eyes; in vehicle form the driver's seat (VehicleEyeHeight/Forward) or the chase camera
+    // (VehicleCamera=1: ChaseDistance behind, ChaseHeight up, along the body's yaw - it never turns with the vehicle,
+    // the vehicle steers towards the aim). Transforming glides the eyes there (about half a second); the chase camera
+    // catches up with the vehicle smoothly. Made on the left eye; the right eye of the pair follows any pawn motion.
+    bool vehicle = WeaponsVehicleForm();
+    bool chase = vehicle && g_cfg.vehicleCamera == 1;
+    Vec3 base;
+    if (eye.eye == 0 || !g_baseInit) {
+        float height = chase ? g_cfg.chaseHeight : vehicle ? g_cfg.vehicleEyeHeight : g_eyeUp;
+        float forward = chase ? -g_cfg.chaseDistance : vehicle ? g_cfg.vehicleEyeForward : g_eyeForward;
+        float pdt = g_pairDraw ? dt : dt * 2.0f;
+        if (!g_baseInit) { g_baseFwd = forward; g_baseUp = height; }
+        float kb = 1.0f - expf(-pdt / 0.12f);
+        g_baseFwd += (forward - g_baseFwd) * kb;
+        g_baseUp += (height - g_baseUp) * kb;
+        if (fabsf(forward - g_baseFwd) < 0.5f) g_baseFwd = forward;
+        if (fabsf(height - g_baseUp) < 0.5f) g_baseUp = height;
+        Vec3 want = { loc[0] + cosf(yr) * g_baseFwd, loc[1] + sinf(yr) * g_baseFwd, loc[2] + g_baseUp };
+        if (chase && g_chaseValid && g_baseInit) {
+            float k = 1.0f - expf(-pdt / 0.15f);
+            g_base = CAdd(g_base, CScl(CSub(want, g_base), k));
+        } else {
+            g_base = want;
+        }
+        g_chaseValid = chase;
+        g_baseInit = true;
+    } else {
+        g_base = CAdd(g_base, CSub(Vec3{ loc[0], loc[1], loc[2] }, g_basePawn));
+    }
+    g_basePawn = { loc[0], loc[1], loc[2] };
+    base = g_base;
 
     Mat3 body = RotatorToMat(0, (int)g_bodyYaw & 0xFFFF, 0);
     MatToRotator(Mul(body, XrRotToUE(QuatToMat(eye.qx, eye.qy, eye.qz, eye.qw))), pov->pitch, pov->yaw, pov->roll);
@@ -303,7 +342,44 @@ static bool FirstPerson(uintptr_t cam, TPOV* pov, const VREyeView& eye)
 
     // the aim: the right controller's ray, starting at the hand
     const VRHandPose& a = eye.aim[1];
-    if (a.valid) {
+    if (vehicle) {
+        // vehicle form: the vehicle drives towards its aim - the right controller's, or the gaze's (VehicleHeadAim=1).
+        // The aim ray starts at the hand (or the eyes) in the view; with the chase camera that is behind the vehicle,
+        // so the shots start at the vehicle's top and go to the point 50 m along the ray.
+        bool gaze = g_cfg.vehicleHeadAim != 0 || !a.valid;
+        Vec3 rayO, dir;
+        if (gaze) {
+            rayO = { pov->x, pov->y, pov->z };
+            dir = RotatorToMat(pov->pitch, pov->yaw, 0).col(0);
+        } else {
+            Vec3 h = XrToUE({ a.px, a.py, a.pz });
+            Vec3 hw = Mul(body, Vec3{ h.x * kWorldScale, h.y * kWorldScale, h.z * kWorldScale });
+            rayO = CAdd(base, hw);
+            dir = Mul(body, XrRotToUE(QuatToMat(a.qx, a.qy, a.qz, a.qw))).col(0);
+        }
+        Vec3 o = chase ? Vec3{ loc[0], loc[1], loc[2] + g_cfg.vehicleEyeHeight } : rayO;
+        Vec3 t = CSub(CAdd(rayO, CScl(dir, 5000.0f)), o);
+        TPOV aim = *pov;
+        aim.pitch = (int)(atan2f(t.z, sqrtf(t.x * t.x + t.y * t.y)) / kUURotToRad) & 0xFFFF;   // (the game limits it)
+        aim.yaw = (int)(atan2f(t.y, t.x) / kUURotToRad) & 0xFFFF;
+        aim.roll = 0;
+        aim.x = o.x; aim.y = o.y; aim.z = o.z;
+        g_aimPov = aim;
+        g_aimPC = pc;
+        g_aimValid = true;
+        g_moveYawDelta = 0.0f;
+        // a boosting vehicle ignores the aim and steers with the right stick only (xinput_proxy.cpp): steer towards
+        // the aim, full stick at 25 degrees off
+        static int rotOff = -2;
+        if (rotOff == -2) { rotOff = PropOffset("Engine.Actor.Rotation"); Log("camera: Actor.Rotation +%X", rotOff); }
+        bool ok = rotOff > 0;
+        int vyaw = ok ? (int)ReadU32(pawn + rotOff + 4, &ok) : 0;
+        if (ok) {
+            int err = (short)(uint16_t)((aim.yaw - vyaw) & 0xFFFF);
+            g_vehicleSteer = fminf(fmaxf(err * kUURotToRad / (25.0f * 0.0174533f), -1.0f), 1.0f);
+            g_vehicleTick = GetTickCount();
+        }
+    } else if (a.valid) {
         TPOV aim = *pov;
         int roll;
         MatToRotator(Mul(body, XrRotToUE(QuatToMat(a.qx, a.qy, a.qz, a.qw))), aim.pitch, aim.yaw, roll);

@@ -61,7 +61,11 @@ static void MergePad(XINPUT_GAMEPAD& g, const XINPUT_GAMEPAD& v)
 static void RouteTurning(XINPUT_GAMEPAD& g)
 {
     CameraSetTurnInput(g.sThumbRX / 32767.0f);
-    if (CameraOwnsTurning()) g.sThumbRX = g.sThumbRY = 0;
+    if (CameraOwnsTurning()) {
+        g.sThumbRX = g.sThumbRY = 0;
+        // a boosting vehicle (left trigger) steers with the right stick only, not towards the aim: steer towards it
+        if (g.bLeftTrigger > 30 && WeaponsVehicleForm()) g.sThumbRX = (SHORT)(CameraVehicleSteer() * 32767.0f);
+    }
     float d = CameraMoveYawDelta();
     if (d != 0.0f && (g.sThumbLX || g.sThumbLY)) {
         float x = g.sThumbLX, y = g.sThumbLY, c = cosf(d), s = sinf(d);
