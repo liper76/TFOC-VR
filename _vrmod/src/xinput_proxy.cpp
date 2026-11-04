@@ -57,7 +57,8 @@ static void MergePad(XINPUT_GAMEPAD& g, const XINPUT_GAMEPAD& v)
 }
 
 // First person: the right stick turns the VR body (camera.cpp), the game must not also turn or pitch with it; the
-// left stick is turned by the head-vs-aim yaw so "forward" is where the head looks (the game moves relative to the aim).
+// left stick is turned by CameraMoveYawDelta (MoveByHead=0: "forward" is where the right controller aims; the game
+// itself moves relative to the view).
 static void RouteTurning(XINPUT_GAMEPAD& g)
 {
     CameraSetTurnInput(g.sThumbRX / 32767.0f);

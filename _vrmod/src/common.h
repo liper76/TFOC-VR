@@ -203,7 +203,7 @@ bool UIMenuCapturesInput();              // ui.cpp: a Scaleform menu over gamepl
 void UIScanStep();                       // ui.cpp: game thread, each camera update
 void CameraSetTurnInput(float x);        // the right stick's x (-1..1): turns the VR body in first person
 bool CameraOwnsTurning();                // first person: the game must not turn with the right stick
-float CameraMoveYawDelta();              // radians to turn the left stick by (walk where the head looks)
+float CameraMoveYawDelta();              // radians to turn the left stick by (MoveByHead=0: walk where the controller aims)
 void CameraDebugPairSame(int on);        // debug: both drawings of a stereo pair get the left eye's view
 void CameraSetEyes(float up, float forward);   // debug: first-person eye base above / ahead of the pawn
 uintptr_t CameraFirstPersonPawn();       // the pawn first person is drawn for (0: none just now)

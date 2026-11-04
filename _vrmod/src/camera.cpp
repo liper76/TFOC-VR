@@ -199,6 +199,7 @@ static bool g_pairDraw;             // FViewport::Draw is hooked: both eyes per 
 static volatile bool g_aimValid;
 static uintptr_t g_aimPC;
 static volatile float g_moveYawDelta;
+volatile DWORD g_posLogUntil;          // debug `poslog <s>`: log the pawn, body, head and aim yaw
 static Vec3 CAdd(Vec3 a, Vec3 b) { return { a.x + b.x, a.y + b.y, a.z + b.z }; }
 static Vec3 CSub(Vec3 a, Vec3 b) { return { a.x - b.x, a.y - b.y, a.z - b.z }; }
 static Vec3 CScl(Vec3 a, float k) { return { a.x * k, a.y * k, a.z * k }; }
@@ -390,10 +391,20 @@ static bool FirstPerson(uintptr_t cam, TPOV* pov, const VREyeView& eye)
         g_aimPov = aim;
         g_aimPC = pc;
         g_aimValid = true;
-        // the game moves the pawn relative to the aim: the stick is turned by (head - aim) yaw
-        g_moveYawDelta = (short)(uint16_t)((pov->yaw - aim.yaw) & 0xFFFF) * kUURotToRad;
+        // the game moves the pawn relative to the view (the head; MockXR: head -49, aim -49 -> walked at -49; head 31,
+        // aim -9 -> at 31): MoveByHead=1 needs nothing, MoveByHead=0 turns the stick by (aim - head) yaw
+        g_moveYawDelta = g_cfg.moveByHead ? 0.0f : (short)(uint16_t)((aim.yaw - pov->yaw) & 0xFFFF) * kUURotToRad;
     } else {
-        g_moveYawDelta = (short)(uint16_t)((pov->yaw - (int)g_bodyYaw) & 0xFFFF) * kUURotToRad;
+        g_moveYawDelta = 0.0f;
+    }
+    if (eye.eye == 0 && g_posLogUntil && GetTickCount() < g_posLogUntil) {
+        static DWORD at;
+        if (GetTickCount() - at > 300) {
+            at = GetTickCount();
+            Log("poslog: pawn %.0f %.0f %.0f body %.0f head %.0f aim %.0f stick turn %.0f (deg)", loc[0], loc[1], loc[2],
+                g_bodyYaw * kUURotToRad * 57.2958f, (short)(uint16_t)pov->yaw * kUURotToRad * 57.2958f,
+                (short)(uint16_t)g_aimPov.yaw * kUURotToRad * 57.2958f, g_moveYawDelta * 57.2958f);
+        }
     }
     static bool logged;
     if (!logged) {
