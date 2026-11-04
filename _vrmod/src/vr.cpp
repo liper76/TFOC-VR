@@ -675,6 +675,7 @@ static struct PadLogic {
     bool gripWas = false;    // the left grip squeezed
     bool equipHeld = false;  // ... at the body: the equipment is in the hand
     int equipPulse = 0;      // thrown: the game's offensive equipment (d-pad left) for a few updates
+    int defPulse = 0;        // the left grip at the head: the game's defensive equipment (d-pad right) for a few updates
     bool grip1Was = false;   // the right grip squeezed
     bool use[2] = {};        // a grip squeeze that is the game's use button (X) while held
     WORD logged = 0;         // buttons last logged
@@ -758,6 +759,7 @@ static void WheelTrack();
 static void WheelStepWeapon(int dir);
 static bool MeleePunch();
 static bool LeftGripAtBody();
+static bool LeftGripAtHead();
 static bool LeftThrow();
 
 // Render thread, once per presented frame.
@@ -791,7 +793,7 @@ static void UpdateInput()
         if (rClick) p.wButtons |= XINPUT_GAMEPAD_RIGHT_THUMB;
         g_in.bAt = 0; g_in.bHeld = false; g_in.bPulse = 0;
         g_in.stickDir = 0; g_in.weaponPulse = 0; g_in.meleePulse = 0;
-        g_in.equipHeld = false; g_in.equipPulse = 0;
+        g_in.equipHeld = false; g_in.equipPulse = 0; g_in.defPulse = 0;
         g_in.gripWas = GetFloat(xr.grip[0]) > 0.6f;
         g_in.grip1Was = GetFloat(xr.grip[1]) > 0.6f;
         g_in.use[0] = g_in.use[1] = false;
@@ -829,12 +831,22 @@ static void UpdateInput()
             VRHaptic(0, 0.4f, 0.04f);
             Log("vr: equipment taken (left hand)");
         }
+        // the defensive equipment (d-pad right): a new squeeze of the left grip at the head / shoulder
+        bool defense = false;
+        if (g_cfg.throwGesture && gripDown && !g_in.gripWas && !g_in.equipHeld && !WheelIsOpen() && WeaponsRobotForm() &&
+            LeftGripAtHead()) {
+            defense = true;
+            g_in.defPulse = 10;
+            VRHaptic(0, 0.6f, 0.06f);
+            Log("vr: defensive equipment (left hand at the head)");
+        }
+        if (g_in.defPulse > 0) { p.wButtons |= XINPUT_GAMEPAD_DPAD_RIGHT; g_in.defPulse--; }
         // the use button (X) on the grips: a new squeeze of the left grip away from the body (at the body it is the
         // equipment) or of the right grip, held - takes a weapon lying there, pulls a lever, presses a button
         float grip1 = GetFloat(xr.grip[1]);
         bool grip1Down = g_in.grip1Was ? grip1 > 0.4f : grip1 > 0.6f;
         bool useOk = g_cfg.gripUse && !WheelIsOpen() && WeaponsRobotForm();
-        if (useOk && gripDown && !g_in.gripWas && !g_in.equipHeld) { g_in.use[0] = true; VRHaptic(0, 0.2f, 0.02f); }
+        if (useOk && gripDown && !g_in.gripWas && !g_in.equipHeld && !defense) { g_in.use[0] = true; VRHaptic(0, 0.2f, 0.02f); }
         if (useOk && grip1Down && !g_in.grip1Was) { g_in.use[1] = true; VRHaptic(1, 0.2f, 0.02f); }
         if (!gripDown || !useOk) g_in.use[0] = false;
         if (!grip1Down || !useOk) g_in.use[1] = false;
@@ -1177,6 +1189,19 @@ static bool LeftGripAtBody()
     float dx = hand.position.x - head.position.x, dz = hand.position.z - head.position.z;
     float below = head.position.y - hand.position.y;
     return below > 0.2f && below < 0.9f && dx * dx + dz * dz < 0.4f * 0.4f;
+}
+
+// The left hand at the head or shoulder: from 0.3 m above to 0.2 m below the eyes, within 0.35 m of them sideways
+// (only with the body zones on, GrenadeGrab=1).
+static bool LeftGripAtHead()
+{
+    if (!g_cfg.grenadeGrab) return false;
+    XrPosef hand, head;
+    float speed, along;
+    if (!LeftHandMotion(hand, head, speed, along)) return false;
+    float dx = hand.position.x - head.position.x, dz = hand.position.z - head.position.z;
+    float below = head.position.y - hand.position.y;
+    return below > -0.3f && below <= 0.2f && dx * dx + dz * dz < 0.35f * 0.35f;
 }
 
 // The left hand thrown forward (ThrowSpeed, m/s, mostly where the head looks).

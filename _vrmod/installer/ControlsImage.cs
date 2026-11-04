@@ -60,7 +60,7 @@ static class ControlsImage
                 new L(T("Menu", "Меню"), T("pause; hold 0.6 s: back", "пауза; удерживать 0.6 с: назад"), M(208, 148)),
                 new L("X", T("use / reload / pick up", "использовать / перезарядка / подобрать"), M(233, 147)),
                 new L(T("Left trigger", "Левый курок"), T("fine aim; vehicle: boost", "точное прицеливание; в машине — ускорение"), M(240, 200)),
-                new L(T("Left grip", "Левый грип"), T("at the body: equipment, throw; elsewhere: use (X)", "у тела: снаряжение, бросок; в стороне: использовать (X)"), M(212, 240)),
+                new L(T("Left grip", "Левый грип"), T("at the body: equipment, throw; at the head: defensive; elsewhere: use (X)", "у тела: снаряжение, бросок; у головы: защитное; в стороне: использовать (X)"), M(212, 240)),
             };
             var right = new[] {
                 new L("B", T("tap: main ability; hold: weapon wheel", "коротко: главная абилка; держать: колесо оружия"), M(361, 131), true),
