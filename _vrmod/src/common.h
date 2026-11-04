@@ -101,6 +101,7 @@ struct Config {
     float legThickness = 0.65f;     // first person: legs drawn thinner (1 = original)
     float handScale = 0.65f;         // first person: size of the robot's hands
     float weaponScale = 0.65f;       // first person: size of the held weapon
+    int   crouchLegs = 1;            // first person: crouching for real lowers the body and bends its legs
     float muzzleFlashScale = 0.35f; // first person: size of the weapon's muzzle flash effects
     int   english = 1;              // the mod's own text: 1 English, 0 Russian ([General] Language=auto|en|ru)
     int   bodyFollowHead = 1;       // first person: the body stays under the head when you walk around the room
@@ -208,6 +209,7 @@ void CameraSetEyes(float up, float forward);   // debug: first-person eye base a
 uintptr_t CameraFirstPersonPawn();       // the pawn first person is drawn for (0: none just now)
 bool CameraHandPose(int hand, float rel[3], float axes[3][3]);   // grip: world offset from the pawn, axes[0..2] = fwd/right/up
 void CameraDumpBindings();               // debug "binds": the active gamepad bindings to the log
+float CameraHeadDrop();                  // first person: how far (Unreal units) the head is below its start height
 bool CameraAimRotation(int& pitch, int& yaw);   // the controller aim (first person)
 
 // body.cpp

@@ -724,6 +724,85 @@ void SizeLimbs(float* a, int n)
         for (int i = 0; i < n; i++) if (g_sk.legRoot[i] >= 0 && g_sk.hideRoot[i] < 0) ShrinkInPlace(a, i, leg);
 }
 
+// ---- crouching for real (TWFC-VR's ik.cpp): the head lower than at the start takes the body down with it; the
+// feet stay where the animation put them and the knees bend forward (the toes say where forward is) ----
+struct Leg { int thigh, knee, ankle, toes; };
+Leg g_leg[2];
+uintptr_t g_legMesh;
+
+// Two-bone solve of a leg: the thigh stays, the ankle goes to `A2want` (its orientation kept: the foot stays flat).
+void BendLeg(float* a, int n, const Leg& L, Vec3 A2want, Vec3 fwd)
+{
+    Vec3 T = V3(a + L.thigh * 8 + 4), K = V3(a + L.knee * 8 + 4), A = V3(a + L.ankle * 8 + 4);
+    float l1 = Len(Sub(K, T)), l2 = Len(Sub(A, K));
+    if (l1 < 1e-3f || l2 < 1e-3f) return;
+    Mat3 footRot = BoneRot(a + L.ankle * 8);
+    Vec3 dir = Nrm(Sub(A2want, T));
+    float dist = fminf(fmaxf(Len(Sub(A2want, T)), fabsf(l1 - l2) + 0.5f), (l1 + l2) * 0.999f);
+    Vec3 perp = Sub(fwd, Scl(dir, Dot(fwd, dir)));
+    if (Len(perp) < 1e-3f) return;
+    perp = Nrm(perp);
+    float cosA = fminf(fmaxf((l1 * l1 + dist * dist - l2 * l2) / (2.0f * l1 * dist), -1.0f), 1.0f);
+    Vec3 K2 = Add(T, Scl(Add(Scl(dir, cosA), Scl(perp, sqrtf(1.0f - cosA * cosA))), l1));
+    Vec3 A2 = Add(T, Scl(dir, dist));
+    MoveSubtree(a, n, L.thigh, Mul(RotFromTo(Sub(K, T), Sub(K2, T)), BoneRot(a + L.thigh * 8)), T);
+    Vec3 A1 = V3(a + L.ankle * 8 + 4);
+    MoveSubtree(a, n, L.knee, Mul(RotFromTo(Sub(A1, K2), Sub(A2, K2)), BoneRot(a + L.knee * 8)), K2);
+    MoveSubtree(a, n, L.ankle, footRot, A2);
+}
+
+void Crouch(uintptr_t comp, float* a, int n)
+{
+    if (!g_cfg.crouchLegs || g_cfg.showBody <= 0) return;
+    float drop = CameraHeadDrop() - 0.05f * g_cfg.worldScale;   // (5 cm of slack: standing still never bends)
+    if (drop <= 0.0f) return;
+    if (g_legMesh != g_sk.mesh) {
+        g_legMesh = g_sk.mesh;
+        const char* sideName[2] = { "L", "R" };
+        for (int s = 0; s < 2; s++) {
+            char b[64];
+            Leg& L = g_leg[s];
+            sprintf_s(b, "%s_Leg01_Thigh_XB", sideName[s]);  L.thigh = FindBone(b);
+            sprintf_s(b, "%s_Leg02_Knee_XB", sideName[s]);   L.knee = FindBone(b);
+            sprintf_s(b, "%s_Leg03_Ankle_XB", sideName[s]);  L.ankle = FindBone(b);
+            sprintf_s(b, "%s_Leg04_Toes_XL2", sideName[s]);  L.toes = FindBone(b);
+            Log("body: %s leg: thigh %d knee %d ankle %d toes %d", sideName[s], L.thigh, L.knee, L.ankle, L.toes);
+        }
+    }
+    for (const Leg& L : g_leg)
+        if (L.thigh < 0 || L.knee < 0 || L.ankle < 0 || L.toes < 0 || g_sk.parent[L.knee] != L.thigh || g_sk.parent[L.ankle] != L.knee)
+            return;
+    static int l2wOff = -2;
+    if (l2wOff == -2) l2wOff = PropOffset("Engine.PrimitiveComponent.LocalToWorld");
+    if (l2wOff <= 0) return;
+    float l2w[12];
+    for (int i = 0; i < 12; i++) { uint32_t u = ReadU32(comp + l2wOff + i * 4); memcpy(&l2w[i], &u, 4); }
+    Vec3 rx = V3(l2w), ry = V3(l2w + 4), rz = V3(l2w + 8);
+    float scale = Len(rx);
+    if (scale < 1e-4f) return;
+    Mat3 rot = FromCols(Nrm(rx), Nrm(ry), Nrm(rz));
+    Vec3 up = Mul(Tr(rot), Vec3{ 0, 0, 1 });
+    const Leg& L0 = g_leg[0];
+    float leg = Len(Sub(V3(a + L0.knee * 8 + 4), V3(a + L0.thigh * 8 + 4))) + Len(Sub(V3(a + L0.ankle * 8 + 4), V3(a + L0.knee * 8 + 4)));
+    float crouch = fminf(drop / scale, leg * 0.6f);
+    Vec3 ankle[2], fwd[2];
+    for (int s = 0; s < 2; s++) {
+        ankle[s] = V3(a + g_leg[s].ankle * 8 + 4);
+        Vec3 f = Sub(V3(a + g_leg[s].toes * 8 + 4), ankle[s]);
+        fwd[s] = Nrm(Sub(f, Scl(up, Dot(f, up))));
+    }
+    for (int i = 0; i < n; i++) {   // the whole body down (the camera went down with the head already)
+        float* b = a + i * 8;
+        b[4] -= up.x * crouch; b[5] -= up.y * crouch; b[6] -= up.z * crouch;
+    }
+    for (int s = 0; s < 2; s++) BendLeg(a, n, g_leg[s], ankle[s], fwd[s]);
+    static DWORD loggedAt;
+    if (GetTickCount() - loggedAt > 3000) {
+        loggedAt = GetTickCount();
+        Log("body: crouch %.1f (head %.0f below the start, leg %.1f)", crouch, CameraHeadDrop(), leg);
+    }
+}
+
 typedef void(__fastcall* PFN_Compose)(void* comp, void* edx, float arg);
 PFN_Compose g_origCompose;
 
@@ -763,6 +842,7 @@ void __fastcall HookCompose(void* comp, void* edx, float arg)
         if (i != r) for (int k = 4; k < 7; k++) b[k] = t[k] + (b[k] - t[k]) * 0.01f;
         b[7] *= 0.01f;
     }
+    Crouch((uintptr_t)comp, a, n);
     ArmsIK((uintptr_t)comp, a, n);
     SizeLimbs(a, n);
 }

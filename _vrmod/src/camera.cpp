@@ -183,6 +183,7 @@ static float g_bodyYaw;               // our own body yaw (rotator units)
 static bool g_bodyInit;
 static float g_turnDt;                // time since the body was last turned (it turns on left-eye frames)
 static LARGE_INTEGER g_lastFrame;
+static float g_headDrop;              // the head below its start height (Unreal units), first person
 static volatile DWORD g_fpTick;       // last first-person view
 static TPOV g_aimPov;                 // the aim for this frame (game thread)
 static TPOV g_headPov;                // the view drawn this frame
@@ -234,6 +235,7 @@ bool CameraAimRotation(int& pitch, int& yaw)
     pitch = g_aimPov.pitch; yaw = g_aimPov.yaw;
     return true;
 }
+float CameraHeadDrop() { return GetTickCount() - g_fpTick < 250 ? g_headDrop : 0.0f; }
 uintptr_t CameraFirstPersonPawn() { return GetTickCount() - g_fpTick < 250 ? g_fpPawn : 0; }
 
 // The player's own pawn is the view target: draw from its eyes, aim with the right controller. false = not the
@@ -280,6 +282,7 @@ static bool FirstPerson(uintptr_t cam, TPOV* pov, const VREyeView& eye)
     pov->x = base.x + w.x; pov->y = base.y + w.y; pov->z = base.z + w.z;
     pov->fov = eye.renderFovDeg;
     g_headPov = *pov;
+    if (eye.eye == 0) g_headDrop = -off.z * kWorldScale;   // (LOCAL space: 0 = the head at the start)
     g_fpTick = GetTickCount();
     g_fpPawn = pawn;
 
