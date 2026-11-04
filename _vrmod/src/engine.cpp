@@ -185,6 +185,24 @@ uintptr_t ObjClass(uintptr_t o)
     return o && g_classTab ? U32(g_classTab + (U32(o + kOffClass) & 0x1FFF) * 4) : 0;
 }
 
+// A run of GObjects at once (one read for the pointers): each object and its class id (0xFFFF for none). For scans
+// that must stay cheap: a class id is one read per object, its class (ClassById) is cached by the caller.
+uint32_t ObjRun(uint32_t first, uint32_t count, uintptr_t* objs, uint16_t* classIds)
+{
+    TArr t = g_objs;
+    if (first >= t.num) return 0;
+    count = std::min(count, t.num - first);
+    if (!Rd(t.data + first * 4, objs, count * 4)) return 0;
+    for (uint32_t i = 0; i < count; i++) {
+        bool ok = false;
+        uint32_t v = objs[i] ? U32(objs[i] + kOffClass, &ok) : 0;
+        classIds[i] = ok && g_classTab ? (uint16_t)(v & 0x1FFF) : 0xFFFF;
+    }
+    return count;
+}
+
+uintptr_t ClassById(uint16_t id) { return id < 0x2000 && g_classTab ? U32(g_classTab + id * 4) : 0; }
+
 uintptr_t ObjOuter(uintptr_t o)
 {
     uint32_t v = o ? U32(o + kOffOuter) >> 4 : 0;

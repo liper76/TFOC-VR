@@ -151,6 +151,8 @@ uintptr_t ObjAt(uint32_t index);
 uintptr_t ObjClass(uintptr_t obj);
 uintptr_t ObjOuter(uintptr_t obj);
 uintptr_t ObjArchetype(uintptr_t obj);
+uint32_t ObjRun(uint32_t first, uint32_t count, uintptr_t* objs, uint16_t* classIds);   // a run of GObjects + class ids
+uintptr_t ClassById(uint16_t id);
 bool ObjName(uintptr_t obj, char* out, int n);
 bool ObjPath(uintptr_t obj, char* out, int n);          // "Package.Outer.Name"
 uintptr_t FindObject(const char* pathOrName, uintptr_t cls = 0);

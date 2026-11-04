@@ -2,8 +2,9 @@
 // ChoiceUIMovieHandle) and the like are Scaleform movies (GFxMoviePlayer) open with bCaptureInput. While one is open
 // the VR controllers must work as the plain pad (B = back, Y, the bumpers), not the gameplay layout (vr.cpp).
 //
-// The movie players are found by a scan of GObjects on the game thread (a slice per camera update, a new round every
-// 1.5 s; engine.cpp's object helpers are not for other threads); their flags are read on every call (any thread).
+// The movie players are found by a scan of GObjects on the game thread (a slice of at most ~1 ms per camera update, a
+// new round 0.5 s after the last; engine.cpp's object helpers are not for other threads); their flags are read on every
+// call (any thread). (Whole slices of 20000 objects cost ~70 ms each: a 240 ms freeze every 1.5 s.)
 #include "common.h"
 #include <unordered_map>
 #include <mutex>
@@ -74,35 +75,61 @@ void UIScanStep()
         g_flags = f;
     }
     if (g_flags <= 0) return;
+    // class id -> is a movie player, checked once per round against the class table (ids are reused after loads)
+    static uintptr_t idClass[0x2000];
+    static int8_t idMovie[0x2000];
+    static uint16_t idRound[0x2000];
+    static uint16_t round;
     if (!cursor) {
-        if (GetTickCount() - g_scanAt < 1500) return;
+        if (GetTickCount() - g_scanAt < 500) return;
         if (!MovieBase()) return;
         g_scanAt = GetTickCount();
         found.clear();
         built = false;
+        if (!++round) { memset(idRound, 0, sizeof idRound); round = 1; }
     }
     uintptr_t base = MovieBase();
     char name[256];
-    uint32_t n = ObjCount(), end = std::min(n, cursor + 20000);
-    for (; cursor < end; cursor++) {
-        uintptr_t o = ObjAt(cursor);
-        if (!o) continue;
-        uintptr_t c = ObjClass(o);
-        if (!c) continue;
-        auto it = g_isMovieClass.find(c);
-        bool movie;
-        if (it != g_isMovieClass.end()) movie = it->second;
-        else {
-            if (!built) { BuildParents(); built = true; }   // a class not seen yet (a level was loaded)
-            movie = DerivesFrom(c, base);
-            g_isMovieClass[c] = movie;
+    uint32_t n = ObjCount();
+    LARGE_INTEGER freq, start, now;
+    QueryPerformanceFrequency(&freq);
+    QueryPerformanceCounter(&start);
+    const LONGLONG budget = freq.QuadPart / 1000;   // 1 ms
+    static uintptr_t objs[512];
+    static uint16_t ids[512];
+    while (cursor < n) {
+        uint32_t got = ObjRun(cursor, 512, objs, ids);
+        if (!got) { cursor = n; break; }
+        for (uint32_t k = 0; k < got; k++) {
+            uint16_t id = ids[k];
+            if (id >= 0x2000) continue;
+            if (idRound[id] != round) {
+                idRound[id] = round;
+                uintptr_t c = ClassById(id);
+                if (c != idClass[id] || !idMovie[id]) {
+                    idClass[id] = c;
+                    if (!c) idMovie[id] = -1;
+                    else {
+                        auto it = g_isMovieClass.find(c);
+                        if (it == g_isMovieClass.end()) {
+                            if (!built && !g_parent.count(c)) { BuildParents(); built = true; }   // a class not seen yet
+                            it = g_isMovieClass.emplace(c, DerivesFrom(c, base)).first;
+                        }
+                        idMovie[id] = it->second ? 1 : -1;
+                    }
+                }
+            }
+            if (idMovie[id] <= 0) continue;
+            uintptr_t o = objs[k];
+            if (ObjName(o, name, sizeof name) && !strncmp(name, "Default__", 9)) continue;
+            // a class default's own movie (the checkpoint fade-in: Default__CheckpointManager.FadeInMovie0) is no menu
+            uintptr_t outer = ObjOuter(o);
+            if (outer && ObjName(outer, name, sizeof name) && !strncmp(name, "Default__", 9)) continue;
+            found.push_back(o);
         }
-        if (!movie) continue;
-        if (ObjName(o, name, sizeof name) && !strncmp(name, "Default__", 9)) continue;
-        // a class default's own movie (the checkpoint fade-in: Default__CheckpointManager.FadeInMovie0) is no menu
-        uintptr_t outer = ObjOuter(o);
-        if (outer && ObjName(outer, name, sizeof name) && !strncmp(name, "Default__", 9)) continue;
-        found.push_back(o);
+        cursor += got;
+        QueryPerformanceCounter(&now);
+        if (now.QuadPart - start.QuadPart > budget) break;
     }
     if (cursor < n) return;
     cursor = 0;

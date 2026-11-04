@@ -2154,8 +2154,82 @@ static bool BuildSettings(XrCompositionLayerQuad& q)
     return true;
 }
 
+// debug: a watchdog that logs the game thread's stack when a frame takes far too long (finds what freezes it)
+static volatile LONGLONG g_wdLast;
+static volatile DWORD g_wdThread;
+static void WdModule(uintptr_t a, char* out, int n)
+{
+    HMODULE m = nullptr;
+    wchar_t path[MAX_PATH];
+    if (GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, (LPCWSTR)a, &m)
+        && GetModuleFileNameW(m, path, MAX_PATH)) {
+        const wchar_t* f = wcsrchr(path, 92);
+        sprintf_s(out, n, "%ls+%X", f ? f + 1 : path, (unsigned)(a - (uintptr_t)m));
+    } else out[0] = 0;
+}
+static DWORD WINAPI WatchdogThread(LPVOID)
+{
+    LARGE_INTEGER f;
+    QueryPerformanceFrequency(&f);
+    LONGLONG sampledFor = 0;
+    int samples = 0, logs = 0;
+    for (;;) {
+        Sleep(15);
+        LONGLONG last = g_wdLast;
+        DWORD tid = g_wdThread;
+        if (!last || !tid || logs > 60) continue;
+        LARGE_INTEGER now;
+        QueryPerformanceCounter(&now);
+        double ms = (now.QuadPart - last) * 1000.0 / f.QuadPart;
+        if (last != sampledFor) samples = 0;
+        if (ms < 70 || ms > 3000 || samples >= 3 || (samples && ms < 70 + samples * 50)) continue;
+        sampledFor = last;
+        samples++;
+        HANDLE th = OpenThread(THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT, FALSE, tid);
+        if (!th) continue;
+        CONTEXT c = {};
+        c.ContextFlags = CONTEXT_CONTROL;
+        static uint32_t stack[4096];
+        SIZE_T got = 0;
+        if (SuspendThread(th) != (DWORD)-1) {
+            if (GetThreadContext(th, &c))
+                ReadProcessMemory(GetCurrentProcess(), (LPCVOID)(uintptr_t)c.Esp, stack, sizeof stack, &got);
+            ResumeThread(th);
+        }
+        CloseHandle(th);
+        char buf[1400], mod[160];
+        WdModule(c.Eip, mod, sizeof mod);
+        int len = sprintf_s(buf, "watchdog: frame stalled %.0f ms, game thread at %s:", ms, mod[0] ? mod : "?");
+        int k = 0;
+        for (size_t i = 0; i < got / 4 && k < 22 && len < 1250; i++) {
+            uint32_t v = stack[i];
+            if (v < 0x400000) continue;
+            WdModule(v, mod, sizeof mod);
+            if (!mod[0]) continue;
+            const uint8_t* code = (const uint8_t*)v;
+            MEMORY_BASIC_INFORMATION mi;
+            if (!VirtualQuery(code - 6, &mi, sizeof mi) || !(mi.Protect & 0xF0)) continue;   // executable only
+            if (!(code[-5] == 0xE8 || (code[-6] == 0xFF && (code[-5] & 0x38) == 0x10) || (code[-2] == 0xFF && (code[-1] & 0x38) == 0x10)
+                  || (code[-3] == 0xFF && (code[-2] & 0x38) == 0x10))) continue;   // after a call
+            len += sprintf_s(buf + len, sizeof buf - len, " %s", mod);
+            k++;
+        }
+        Log("%s", buf);
+        logs++;
+    }
+}
+
 static void PresentFrame(ID3D11Texture2D* bb)
 {
+    {
+        LARGE_INTEGER t;
+        QueryPerformanceCounter(&t);
+        g_wdLast = t.QuadPart;
+        if (!g_wdThread) {
+            g_wdThread = GetCurrentThreadId();
+            CreateThread(nullptr, 0, WatchdogThread, nullptr, 0, nullptr);
+        }
+    }
     int drawEye = g_drawEye;
     if (drawEye >= 0) {
         StorePairEye(bb, drawEye);
@@ -2165,6 +2239,23 @@ static void PresentFrame(ID3D11Texture2D* bb)
     XrFrameState fs = { XR_TYPE_FRAME_STATE };
     if (XR_FAILED(xrWaitFrame(xr.session, &wi, &fs))) return;
     g_lastDisplayTime = fs.predictedDisplayTime;
+    {   // hitch log: a frame far longer than the usual ones
+        static LARGE_INTEGER last, freq;
+        static double avg = 11.0;
+        static int hitches;
+        static DWORD hitchLogAt;
+        LARGE_INTEGER t;
+        QueryPerformanceCounter(&t);
+        if (!freq.QuadPart) QueryPerformanceFrequency(&freq);
+        if (last.QuadPart) {
+            double ms = (t.QuadPart - last.QuadPart) * 1000.0 / freq.QuadPart;
+            if (ms > avg * 2.5 && ms > avg + 12 && ms < 3000) {
+                hitches++;
+                if (hitches < 200 || GetTickCount() - hitchLogAt > 5000) { hitchLogAt = GetTickCount(); Log("frame: hitch %.0f ms (usual %.1f ms)", ms, avg); }
+            } else if (ms < 200) avg += (ms - avg) * 0.02;
+        }
+        last = t;
+    }
     static bool fovSaved;
     if (!fovSaved && fs.shouldRender) fovSaved = SaveHeadsetFov(fs.predictedDisplayTime);
     XrFrameBeginInfo bi = { XR_TYPE_FRAME_BEGIN_INFO };

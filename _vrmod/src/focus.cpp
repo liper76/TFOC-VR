@@ -139,7 +139,8 @@ static DWORD WINAPI FocusThread(LPVOID)
         }
         // A window that never became the real foreground window (VR, test runs) got no WM_ACTIVATE from Windows, and the
         // one posted above can come before the engine's viewport listens; without it UE3 ignores the pad. Repeat it.
-        if (tick % 20 == 0 && g_origGetForeground() != g_gameWnd) {
+        // (only in the first 20 s: each WM_ACTIVATE makes UE3 reset its input and viewport - a hitch every 2 s)
+        if (tick % 20 == 0 && tick <= 200 && g_origGetForeground() != g_gameWnd) {
             PostMessageW(g_gameWnd, WM_ACTIVATEAPP, TRUE, 0);
             PostMessageW(g_gameWnd, WM_ACTIVATE, WA_ACTIVE, 0);
             PostMessageW(g_gameWnd, WM_SETFOCUS, 0, 0);
