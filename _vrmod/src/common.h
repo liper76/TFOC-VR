@@ -198,6 +198,8 @@ IDirect3DDevice9* D3D9Device();            // d3d9modes.cpp: the game's D3D9 dev
 void CameraStart();
 long CameraUpdates();
 bool CameraInGameplay();                 // a level's camera was updated just now (not the menus' theater screen)
+bool UIMenuCapturesInput();              // ui.cpp: a Scaleform menu over gameplay takes the pad (the store...)
+void UIScanStep();                       // ui.cpp: game thread, each camera update
 void CameraSetTurnInput(float x);        // the right stick's x (-1..1): turns the VR body in first person
 bool CameraOwnsTurning();                // first person: the game must not turn with the right stick
 float CameraMoveYawDelta();              // radians to turn the left stick by (walk where the head looks)
