@@ -115,7 +115,8 @@ struct Blitter {
 
 // ---------------------------------------------------------------------------------------------
 // OpenXR session
-enum { kA, kB, kX, kY, kLClick, kRClick, kMenu, kBtnCount };   // controller buttons (actions)
+enum { kA, kB, kX, kY, kLClick, kRClick, kMenu, kBtnCount };
+static volatile DWORD g_sprintAt;   // the left stick click (run / dash) last held   // controller buttons (actions)
 
 struct XR {
     // controller input
@@ -1339,6 +1340,7 @@ static void UpdateInput()
         if (y) p.wButtons |= XINPUT_GAMEPAD_B;
         if (rClick) p.wButtons |= XINPUT_GAMEPAD_LEFT_SHOULDER;
         if (lClick) p.wButtons |= XINPUT_GAMEPAD_LEFT_THUMB;
+        if (lClick) g_sprintAt = now;   // (the run / dash goes where the head looks: camera.cpp)
     }
 
     bool menu = menuBtn;
@@ -1738,6 +1740,8 @@ bool VRRightEmpty() { return g_rightEmpty && WeaponsRobotForm(); }
 
 // inputblock.cpp: the headset session is running (mouse/keyboard blocked meanwhile)
 bool VRIsRunning() { return xr.running; }
+// the run / dash button (left stick click) held, or let go less than 0.8 s ago: the body goes where the head looks
+bool VRSprinting() { DWORD t = g_sprintAt; return t && GetTickCount() - t < 800; }
 
 // pull.cpp: a hand that holds nothing and may pull a pickup (robot form, not the equipment, no wheel open)
 bool VRHandFree(int hand)

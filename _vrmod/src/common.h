@@ -262,6 +262,8 @@ bool GrenadeWantPress();               // ... the game's equipment button, once
 bool VRTwoHanded();                    // vr.cpp: the left hand holds the right hand's gun too
 bool VRRightEmpty();                   // vr.cpp: the wheel's "empty hand" (the gun put away), robot form
 int WeaponsInHandName(char* out, int n);   // weapons.cpp: the class in hand ("" none); a number that changes with it
+bool VRSprinting();
+bool CameraSceneStick(float& x, float& y);   // camera.cpp: a scripted view that looks around - the right stick for the head                    // vr.cpp: run / dash held or just let go (the aim yields to the head)
 bool VRIsRunning();                    // vr.cpp: the OpenXR session is running
 void InputBlockInstall();              // inputblock.cpp: no DirectInput mouse/keyboard while it is
 DWORD VRMeleeAt();                      // vr.cpp: GetTickCount of the last melee punch (0: none yet)

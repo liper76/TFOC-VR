@@ -66,6 +66,8 @@ static void RouteTurning(XINPUT_GAMEPAD& g)
         g.sThumbRX = g.sThumbRY = 0;
         // a boosting vehicle (left trigger) steers with the right stick only, not towards the aim: steer towards it
         if (g.bLeftTrigger > 30 && WeaponsVehicleForm()) g.sThumbRX = (SHORT)(CameraVehicleSteer() * 32767.0f);
+        float sx, sy;
+        if (CameraSceneStick(sx, sy)) { g.sThumbRX = (SHORT)(sx * 32767.0f); g.sThumbRY = (SHORT)(sy * 32767.0f); }
     }
     float d = CameraMoveYawDelta();
     if (d != 0.0f && (g.sThumbLX || g.sThumbLY)) {

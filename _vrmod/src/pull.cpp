@@ -610,6 +610,21 @@ bool WorldLineClear(uintptr_t source, const float a[3], const float b[3], bool p
     return ((LineCheckFn)(g_exe + kRvaLineCheck))((void*)world, nullptr, nullptr, (void*)source, nullptr, &to, &from,
                                                    pawns ? 0x2287u : 0x2286u, &extent, nullptr, nullptr) != 0;
 }
+// the first thing on the line from a to b (the world and pawns, not source): its point and actor. false = nothing.
+// (FCheckResult: Next, Actor, Location, Normal, Time...)
+bool WorldLineHit(uintptr_t source, const float a[3], const float b[3], float hit[3], uintptr_t* actor)
+{
+    uintptr_t world = World();
+    if (!world) return false;
+    alignas(16) uint8_t res[512] = {};
+    Vec3f from = { a[0], a[1], a[2] }, to = { b[0], b[1], b[2] }, extent = { 0, 0, 0 };
+    if (((LineCheckFn)(g_exe + kRvaLineCheck))((void*)world, nullptr, res, (void*)source, nullptr, &to, &from, 0x2287u,
+                                                &extent, nullptr, nullptr) != 0)
+        return false;
+    memcpy(hit, res + 8, 12);
+    if (actor) memcpy(actor, res + 4, 4);
+    return true;
+}
 bool HandWorldPose(uintptr_t pawn, int h, float pos[3], float fwd[3])
 {
     float rel[3];

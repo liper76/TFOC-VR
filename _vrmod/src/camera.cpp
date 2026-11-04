@@ -212,6 +212,8 @@ static volatile DWORD g_playerPawnTick;
 static Vec3 g_headCal = { 0, 0, 0 };    // the eyes relative to the head bone, in the pawn's yaw frame (calibrated in play)
 static bool g_headCalValid;
 static bool g_scene;                   // a scripted view, seen from the robot's head
+static bool g_sceneAlign;              // just entered: line the head's forward up with the game's camera
+static int g_sceneYawOff;              // the scene's body yaw - the pawn's (a lying robot's yaw means nothing)
 static int g_sceneFrames;
 volatile DWORD g_fakeSceneUntil;       // debug `fakescene <s>`: treat the player's own view as a scripted one
 volatile DWORD g_posLogUntil;          // debug `poslog <s>`: log the pawn, body, head and aim yaw
@@ -225,6 +227,16 @@ static volatile float g_vehicleSteer;  // vehicle form: right stick x that turns
 static volatile DWORD g_vehicleTick;
 
 void CameraSetTurnInput(float x) { g_turnInput = x; }
+// A scripted view that looks around with the right stick ("look at the light"): the stick is driven so that the game's
+// camera turns to where the head looks (the view itself is the head's). A camera that does not follow is left alone.
+static volatile float g_sceneStick[2];
+static volatile DWORD g_sceneStickTick;
+bool CameraSceneStick(float& x, float& y)
+{
+    if (GetTickCount() - g_sceneStickTick > 250) return false;
+    x = g_sceneStick[0]; y = g_sceneStick[1];
+    return true;
+}
 bool CameraOwnsTurning() { return GetTickCount() - g_fpTick < 250; }
 float CameraMoveYawDelta() { return CameraOwnsTurning() ? g_moveYawDelta : 0.0f; }
 uintptr_t CameraPlayerController() { return g_aimPC; }
@@ -280,6 +292,183 @@ static void PullMarkToVR()
     VRSetPullMark(true, local, r * s);
 }
 
+// The game's camera is turned at the point the head looks at (kSceneLookDist ahead): it is metres away from the head,
+// so the same angle would miss a near target (the drone of the opening). Per axis: an axis pushed 1.5 s without
+// turning (the scene does not look around, or it is at its limit) is let go for 5 s.
+static const float kSceneLookDist = 5000.0f;   // (nothing hit along the gaze)
+bool WorldLineHit(uintptr_t source, const float a[3], const float b[3], float hit[3], uintptr_t* actor);   // pull.cpp
+static uintptr_t g_sceneLookPawn;
+static struct { bool on; bool dead[2]; int last[2]; float pushed[2], moved[2]; DWORD at[2]; } g_sceneLook;
+
+// A scene's look-around camera (TnLookAroundCameraActor: the opening's "look at the light"): its view is its Rotation
+// + InputRotation, the stick moves InputRotation within the Look*Constraint degrees. The head's aim is written there.
+enum { kLacLoc = 0xE4, kLacRot = 0xF0, kLacUp = 0x2D4, kLacDown = 0x2D8, kLacLeft = 0x2DC, kLacRight = 0x2E0, kLacInput = 0x2EC };
+static uintptr_t LookAroundCamera(uintptr_t cam)
+{
+    static uintptr_t cls, last;
+    if (!cls) cls = FindObject("TnLookAroundCameraActor", FindObject("Class"));
+    uintptr_t o = cam ? ReadU32(cam + 0x33C) : 0;   // (Camera.ViewTarget.Target)
+    if (o && ObjClass(o) != cls) o = 0;
+    if (o != last) {
+        last = o;
+        char p[256] = "-";
+        if (o) ObjPath(o, p, sizeof p);
+        Log("camera: the scene looks around with %s", p);
+        if (o)
+            Log("camera: (its limits: left %.0f right %.0f up %.0f down %.0f deg)", *(float*)(o + kLacLeft),
+                *(float*)(o + kLacRight), *(float*)(o + kLacUp), *(float*)(o + kLacDown));
+    }
+    return o;
+}
+
+// The scene's "look at it" targets (Trigger_LOS: its SeqEvent_LOS fires with the game's camera within a few degrees).
+// They sit near the game's camera, far from the head: a gaze that passes near one (seen from the head) aims the
+// game's camera right at it. The nearest to the gaze within kLosSnapDeg; false = none.
+static const float kLosSnapDeg = 15.0f;
+static bool LosTarget(const TPOV& game, const TPOV& head, const Vec3& d, float out[3])
+{
+    static uintptr_t cls;
+    static uintptr_t list[16];
+    static int n;
+    static DWORD scanAt;
+    DWORD now = GetTickCount();
+    if (!cls) cls = FindObject("Trigger_LOS", FindObject("Class"));
+    if (!cls) return false;
+    if (now - scanAt > 3000) {   // (levels stream in and out)
+        scanAt = now;
+        n = 0;
+        for (uint32_t i = 0, c = ObjCount(); i < c && n < 16; i++) {
+            uintptr_t o = ObjAt(i);
+            if (o && ObjClass(o) == cls) list[n++] = o;
+        }
+    }
+    float best = kLosSnapDeg, nearA = 999.0f, nearLen = 0;
+    uintptr_t nearO = 0;
+    float nl3[3] = {};
+    bool got = false;
+    for (int i = 0; i < n; i++) {
+        bool ok = false;
+        ReadU32(list[i] + kLacLoc, &ok);
+        if (!ok || ObjClass(list[i]) != cls) continue;
+        float* l = (float*)(list[i] + kLacLoc);
+        float gx = l[0] - game.x, gy = l[1] - game.y, gz = l[2] - game.z;
+        if (l[0] == 0 && l[1] == 0 && l[2] == 0) continue;   // (the class default)
+        if (gx * gx + gy * gy + gz * gz > 3000.0f * 3000.0f) continue;
+        float hx = l[0] - head.x, hy = l[1] - head.y, hz = l[2] - head.z, len = sqrtf(hx * hx + hy * hy + hz * hz);
+        if (len < 1.0f) continue;
+        float c = (hx * d.x + hy * d.y + hz * d.z) / len;
+        float a = acosf(c < -1.0f ? -1.0f : c > 1.0f ? 1.0f : c) * 57.2958f;
+        if (a < nearA) { nearA = a; nearO = list[i]; nearLen = len; nl3[0] = hx; nl3[1] = hy; nl3[2] = hz; }
+        if (a < best) { best = a; got = true; out[0] = l[0]; out[1] = l[1]; out[2] = l[2]; }
+    }
+    static DWORD logAt;
+    if (nearO && now - logAt > 1000) {
+        logAt = now;
+        Log("camera: look target %08X %.0f deg off the gaze, %.0f from the head (towards it %.0f / %.0f, gaze %.0f / %.0f yaw / pitch; head %.0f %.0f %.0f, game camera %.0f %.0f %.0f)",
+            (unsigned)nearO, nearA, nearLen, atan2f(nl3[1], nl3[0]) * 57.2958f, atan2f(nl3[2], sqrtf(nl3[0] * nl3[0] + nl3[1] * nl3[1])) * 57.2958f,
+            atan2f(d.y, d.x) * 57.2958f, asinf(d.z) * 57.2958f, head.x, head.y, head.z, game.x, game.y, game.z);
+    }
+    return got;
+}
+
+static void SceneLook(uintptr_t cam, const TPOV& game, const TPOV& head)
+{
+    DWORD now = GetTickCount();
+    Vec3 d = RotatorToMat(head.pitch, head.yaw, 0).col(0);
+    // the point looked at: the first thing along the gaze (a trace 10 times a second), else far ahead
+    static float lookDist = kSceneLookDist;
+    static DWORD traceAt;
+    static uintptr_t lastHit;
+    if (now - traceAt > 100) {
+        traceAt = now;
+        float a[3] = { head.x + d.x * 30.0f, head.y + d.y * 30.0f, head.z + d.z * 30.0f };
+        float b[3] = { head.x + d.x * kSceneLookDist, head.y + d.y * kSceneLookDist, head.z + d.z * kSceneLookDist }, h[3];
+        uintptr_t who = 0;
+        if (WorldLineHit(g_sceneLookPawn, a, b, h, &who)) {
+            float dx = h[0] - head.x, dy = h[1] - head.y, dz = h[2] - head.z;
+            lookDist = fmaxf(sqrtf(dx * dx + dy * dy + dz * dz), 50.0f);
+        } else {
+            lookDist = kSceneLookDist;
+        }
+        if (who != lastHit) {
+            lastHit = who;
+            char n[96] = "-";
+            if (who) ObjName(ObjClass(who), n, sizeof n);
+            Log("camera: scene look at %s %08X, %.0f away", n, (unsigned)who, lookDist);
+        }
+    }
+    Vec3 t = { head.x + d.x * lookDist - game.x, head.y + d.y * lookDist - game.y, head.z + d.z * lookDist - game.z };
+    float los[3];
+    static bool onLos;
+    bool snap = LosTarget(game, head, d, los);
+    if (snap) t = { los[0] - game.x, los[1] - game.y, los[2] - game.z };
+    if (snap != onLos) { onLos = snap; Log("camera: scene look %s", snap ? "on the target - the game's camera aimed at it" : "off the target"); }
+    int wantYaw = (int)(atan2f(t.y, t.x) / kUURotToRad) & 0xFFFF;
+    int wantPitch = (int)(atan2f(t.z, sqrtf(t.x * t.x + t.y * t.y)) / kUURotToRad) & 0xFFFF;
+    int cur[2] = { game.yaw, game.pitch }, want[2] = { wantYaw, wantPitch };
+    auto deg = [](int r) { return (short)(uint16_t)(r & 0xFFFF) * kUURotToRad * 57.2958f; };
+    if (uintptr_t lac = LookAroundCamera(cam)) {
+        int32_t* rot = (int32_t*)(lac + kLacRot);
+        int32_t* in = (int32_t*)(lac + kLacInput);
+        auto clampTo = [](float v, float lo, float hi) { return v < lo ? lo : v > hi ? hi : v; };
+        float p = clampTo(deg(wantPitch - rot[0]), -*(float*)(lac + kLacDown), *(float*)(lac + kLacUp));
+        float y = clampTo(deg(wantYaw - rot[1]), -*(float*)(lac + kLacLeft), *(float*)(lac + kLacRight));
+        in[0] = (int32_t)(p / 57.2958f / kUURotToRad);
+        in[1] = (int32_t)(y / 57.2958f / kUURotToRad);
+        static DWORD logAt2;
+        if (now - logAt2 > 1000) {
+            logAt2 = now;
+            Log("camera: scene look - game camera %.0f / %.0f, wanted %.0f / %.0f, set %.0f / %.0f of the look-around (yaw / pitch, deg)",
+                deg(cur[0]), deg(cur[1]), deg(want[0]), deg(want[1]), y, p);
+        }
+        g_sceneStick[0] = 0; g_sceneStick[1] = 0;   // (the stick would fight the head)
+        g_sceneStickTick = now;
+        return;
+    }
+    if (!g_sceneLook.on) {
+        g_sceneLook = {};
+        g_sceneLook.on = true;
+        for (int k = 0; k < 2; k++) { g_sceneLook.last[k] = cur[k]; g_sceneLook.at[k] = now; }
+    }
+    float st[2];
+    for (int k = 0; k < 2; k++) {
+        float e = deg(want[k] - cur[k]), a = fabsf(e);
+        // (the game ignores about a quarter of the stick: start past it, full at 15 degrees off)
+        float v = a < 0.7f ? 0.0f : fminf(0.26f + (a - 0.7f) / 15.0f, 1.0f);
+        st[k] = e < 0 ? -v : v;
+        g_sceneLook.moved[k] += fabsf(deg(cur[k] - g_sceneLook.last[k]));
+        g_sceneLook.last[k] = cur[k];
+        if (fabsf(st[k]) > 0.3f) g_sceneLook.pushed[k] += 1;
+        if (g_sceneLook.dead[k]) {
+            if (now - g_sceneLook.at[k] < 5000) { st[k] = 0; continue; }
+            g_sceneLook.dead[k] = false;
+            g_sceneLook.pushed[k] = 0; g_sceneLook.moved[k] = 0; g_sceneLook.at[k] = now;
+        } else if (now - g_sceneLook.at[k] > 1500) {
+            if (g_sceneLook.pushed[k] > 20 && g_sceneLook.moved[k] < 1.5f) { g_sceneLook.dead[k] = true; st[k] = 0; }
+            g_sceneLook.pushed[k] = 0; g_sceneLook.moved[k] = 0; g_sceneLook.at[k] = now;
+        }
+    }
+    static DWORD logAt;
+    if (now - logAt > 1000) {
+        logAt = now;
+        Log("camera: scene look - game camera %.0f / %.0f, wanted %.0f / %.0f, head %.0f / %.0f (yaw / pitch, deg), stick %.2f %.2f",
+            deg(cur[0]), deg(cur[1]), deg(want[0]), deg(want[1]), deg(head.yaw), deg(head.pitch), st[0], st[1]);
+    }
+    g_sceneStick[0] = st[0]; g_sceneStick[1] = st[1];
+    g_sceneStickTick = now;
+}
+
+// The head bone of a scripted view: a frame without it (it drops out now and then) keeps the last for half a second.
+static bool SceneHeadWorld(float h[3])
+{
+    static float last[3];
+    static DWORD at;
+    if (BodyHeadWorld(h)) { memcpy(last, h, sizeof last); at = GetTickCount(); return true; }
+    if (!at || GetTickCount() - at > 500) return false;
+    memcpy(h, last, sizeof last);
+    return true;
+}
+
 // The player's own pawn is the view target: draw from its eyes, aim with the right controller. false = not the
 // player's view (the caller applies the head only).
 static bool FirstPerson(uintptr_t cam, TPOV* pov, const VREyeView& eye)
@@ -304,10 +493,14 @@ static bool FirstPerson(uintptr_t cam, TPOV* pov, const VREyeView& eye)
         float head[3];
         bool nearCam = fake || dx * dx + dy * dy + dz * dz < 2500.0f * 2500.0f;
         bool shown = hidOff > 0 && hidMask && !(ReadU32(pawn + hidOff) & hidMask);
-        bool ok = g_cfg.cutsceneFirstPerson && nearCam && shown && g_headCalValid && BodyHeadWorld(head) && !WeaponsVehicleForm();
+        bool ok = g_cfg.cutsceneFirstPerson && nearCam && shown && SceneHeadWorld(head) && !WeaponsVehicleForm();
         if (eye.eye == 0) g_sceneFrames = ok ? g_sceneFrames + 1 : 0;
         bool was = g_scene;
         g_scene = ok && (g_scene || g_sceneFrames >= 3);
+        // (lined up on entering; back within 3 s it keeps the line - no jump of the view)
+        static DWORD leftAt;
+        if (g_scene && !was && (!leftAt || GetTickCount() - leftAt > 3000)) g_sceneAlign = true;
+        if (!g_scene && was) leftAt = GetTickCount();
         if (g_scene != was)
             Log("camera: scripted view %s (the game's camera %.0f from the pawn, %s)", g_scene ? "seen from the robot's head" : "left to the game's camera",
                 sqrtf(dx * dx + dy * dy + dz * dz), shown ? "shown" : "hidden");
@@ -342,7 +535,14 @@ static bool FirstPerson(uintptr_t cam, TPOV* pov, const VREyeView& eye)
     bool pawnYawOk = rotOff > 0;
     int pawnYaw = pawnYawOk ? (int)(ReadU32(pawn + rotOff + 4, &pawnYawOk) & 0xFFFF) : 0;
     if (scene && pawnYawOk) {
-        g_bodyYaw = (float)pawnYaw;
+        if (g_sceneAlign && eye.eye == 0) {
+            int hp, hy, hr;
+            MatToRotator(XrRotToUE(QuatToMat(eye.qx, eye.qy, eye.qz, eye.qw)), hp, hy, hr);
+            g_sceneYawOff = (pov->yaw - hy - pawnYaw) & 0xFFFF;
+            g_sceneAlign = false;
+            Log("camera: scripted view lined up with the game's camera (pawn yaw + %.0f deg)", (short)(uint16_t)g_sceneYawOff * kUURotToRad * 57.2958f);
+        }
+        g_bodyYaw = (float)((pawnYaw + g_sceneYawOff) & 0xFFFF);
         g_turnDt = 0.0f;
     } else if (eye.eye == 0) {
         // SnapTurnDegrees > 0: a flick of the right stick past 0.7 turns by that much at once (again after it is back
@@ -371,7 +571,7 @@ static bool FirstPerson(uintptr_t cam, TPOV* pov, const VREyeView& eye)
     bool chase = vehicle && g_cfg.vehicleCamera == 1;
     Vec3 base;
     float headW[3];
-    if (scene && BodyHeadWorld(headW)) {
+    if (scene && SceneHeadWorld(headW)) {
         // from the head bone (+ the eyes' offset from it, calibrated in play); the next ordinary frame starts afresh
         Mat3 py = RotatorToMat(0, pawnYaw, 0);
         g_base = CAdd(Vec3{ headW[0], headW[1], headW[2] }, Mul(py, g_headCal));
@@ -403,7 +603,10 @@ static bool FirstPerson(uintptr_t cam, TPOV* pov, const VREyeView& eye)
     base = g_base;
 
     Mat3 body = RotatorToMat(0, (int)g_bodyYaw & 0xFFFF, 0);
+    TPOV gamePov = *pov;   // (the game's own camera)
     MatToRotator(Mul(body, XrRotToUE(QuatToMat(eye.qx, eye.qy, eye.qz, eye.qw))), pov->pitch, pov->yaw, pov->roll);
+    if (scene && eye.eye == 0) { g_sceneLookPawn = pawn; TPOV h = *pov; h.x = base.x; h.y = base.y; h.z = base.z; SceneLook(cam, gamePov, h); }
+    else if (!scene) g_sceneLook.on = false;
     Vec3 off = XrToUE({ eye.px, eye.py, eye.pz });
     Vec3 w = Mul(body, Vec3{ off.x * kWorldScale, off.y * kWorldScale, off.z * kWorldScale });
     pov->x = base.x + w.x; pov->y = base.y + w.y; pov->z = base.z + w.z;
@@ -486,6 +689,12 @@ static bool FirstPerson(uintptr_t cam, TPOV* pov, const VREyeView& eye)
         Vec3 h = XrToUE({ a.px, a.py, a.pz });
         Vec3 hw = Mul(body, Vec3{ h.x * kWorldScale, h.y * kWorldScale, h.z * kWorldScale });
         aim.x = base.x + hw.x; aim.y = base.y + hw.y; aim.z = base.z + hw.z;
+        // running / dashing: the game turns the robot to the controller's rotation and runs that way - it goes where
+        // the head looks instead
+        bool sprint = VRSprinting();
+        static bool sprintWas;
+        if (sprint != sprintWas) { sprintWas = sprint; Log("camera: run / dash %s", sprint ? "- along the head" : "over"); }
+        if (sprint) aim.yaw = pov->yaw;
         g_aimPov = aim;
         g_aimPC = pc;
         g_aimValid = true;

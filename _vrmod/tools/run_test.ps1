@@ -1,7 +1,7 @@
 # Test run on MockXR: backs up the saves, starts BinariesVR\TFOC.exe off screen, presses A at the title / Continue
 # so the last checkpoint loads (about 75 s to gameplay). Prints the game's PID.
 # run_test.ps1 [-NoContinue] [-ContinueAt 70]
-param([switch]$NoContinue, [int]$ContinueAt = 70)
+param([switch]$NoContinue, [int]$ContinueAt = 70, [switch]$OnScreen)
 $root = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
 $bin = Join-Path $root 'BinariesVR'
 if (Get-Process TFOC -ErrorAction SilentlyContinue) { "TFOC is already running - not starting"; exit 1 }
@@ -15,7 +15,7 @@ $psi = New-Object System.Diagnostics.ProcessStartInfo (Join-Path $bin 'TFOC.exe'
 $psi.WorkingDirectory = $bin
 $psi.UseShellExecute = $false
 $psi.EnvironmentVariables['XR_RUNTIME_JSON'] = 'C:\Games\Transformers - War for Cybertron\_vrmod\tools\mockxr\mockxr.json'
-$psi.EnvironmentVariables['TFOCVR_OFFSCREEN'] = '1'
+if (-not $OnScreen) { $psi.EnvironmentVariables['TFOCVR_OFFSCREEN'] = '1' }
 $p = [System.Diagnostics.Process]::Start($psi)
 "pid $($p.Id), saves backed up to $bak"
 if ($NoContinue) { exit 0 }
