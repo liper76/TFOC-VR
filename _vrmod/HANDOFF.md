@@ -216,3 +216,17 @@ USER32 via the Steam overlay). `engine.cpp` reads through ReadProcessMemory on i
   `TnDroppedPickupWeapon` (enemies' weapons) and `TnAmmoCratePickup(Factory)` exist as classes, with no instances
   there. A port needs `UWorld::FarMoveActor` (or ProcessEvent + `Actor.SetLocation`) found in this exe and a
   checkpoint with enemies or ammo crates to test it.
+
+## The bug list after the other agent (2026-11-04, MockXR-tested in chapter II)
+- Tests: chapter II (L02a_DefendTheArk). Title -> A -> Campaign (A) -> RIGHT (II) -> A -> the "erases the last
+  checkpoint" warning (A, saves backed up first and restored after). In the level: walk forward-left (left stick
+  -0.25 1, ~8 s) up to the HeavyPistol; a cutscene, then grip (right_grip) takes it, another short scene, free play.
+- The gun on the controller (`body.cpp` ArmsIK): the hold (weapon bone in the hand's frame) is taken only while the
+  bone is in the palm (< 40 units from the wrist; during the pickup it was 130 away). The aim map: TFOC's weapon bones
+  are ~45 degrees off the barrel, so whole-axis snapping can pick the wrong axis; the first fine aim (LT) takes the
+  exact map and writes it to `BinariesVR\tfocvr_guns.txt` per weapon class (later sessions start with it). A hip map
+  from a poor pose is re-taken when a better pose comes. Seen: the gun drawn in the right hand, barrel forward, before
+  and after LT. During LT the gun turns up ~20 degrees (the game's own fine-aim pose? not fixed).
+- Sizes: every *_XB segment's pieces (the *_XT armour) shrink about the segment's middle - not seen in the headset yet.
+- Melee: the right hand swings too when it holds no gun (the wheel's empty hand, or a left-handed gun) - not tested.
+- Pulling: TFOC's pickups are not PickupFactory/DroppedPickup classes ("pull 1" found 0 in L02a) - to find.

@@ -1248,15 +1248,15 @@ static bool LocateSpace(XrSpace s, XrTime t, XrPosef& out)
     return true;
 }
 
-// The left hand now: its position and the head's (local space), its speed (m/s) and how much of its motion goes
-// where the head looks (-1..1).
-static bool LeftHandMotion(XrPosef& hand, XrPosef& head, float& speed, float& along)
+// Hand h now (0 left, 1 right): its position and the head's (local space), its speed (m/s) and how much of its
+// motion goes where the head looks (-1..1).
+static bool HandMotion(int h, XrPosef& hand, XrPosef& head, float& speed, float& along)
 {
     XrTime t = g_lastDisplayTime.load();
-    if (!t || !xr.gripSpace[0] || !LocateSpace(xr.viewSpace, t, head)) return false;
+    if (!t || !xr.gripSpace[h] || !LocateSpace(xr.viewSpace, t, head)) return false;
     XrSpaceVelocity vel = { XR_TYPE_SPACE_VELOCITY };
     XrSpaceLocation loc = { XR_TYPE_SPACE_LOCATION, &vel };
-    if (XR_FAILED(xrLocateSpace(xr.gripSpace[0], xr.localSpace, t, &loc)) ||
+    if (XR_FAILED(xrLocateSpace(xr.gripSpace[h], xr.localSpace, t, &loc)) ||
         !(loc.locationFlags & XR_SPACE_LOCATION_POSITION_VALID_BIT))
         return false;
     hand = loc.pose;
@@ -1270,15 +1270,25 @@ static bool LeftHandMotion(XrPosef& hand, XrPosef& head, float& speed, float& al
     return true;
 }
 
-// The left hand moving fast (MeleeSpeed, m/s) mostly towards where the head looks: a punch.
+static bool LeftHandMotion(XrPosef& hand, XrPosef& head, float& speed, float& along)
+{
+    return HandMotion(0, hand, head, speed, along);
+}
+
+// A free hand (the left one; the right one too with no gun in it, the wheel's empty hand) swung fast (MeleeSpeed,
+// m/s), not backwards (a punch or a swing at what is in front): melee.
 static bool MeleePunch()
 {
     XrPosef hand, head;
     float speed, along;
-    if (!LeftHandMotion(hand, head, speed, along) || speed <= g_cfg.meleeSpeed || along <= 0.5f) return false;
-    VRHaptic(0, 1.0f, 0.08f);
-    Log("vr: melee punch (left hand, %.1f m/s)", speed);
-    return true;
+    for (int h = 0; h < 2; h++) {
+        if (h == 1 && !VRRightEmpty() && !(WeaponsRobotForm() && BodyRightHandFree())) break;
+        if (!HandMotion(h, hand, head, speed, along) || speed <= g_cfg.meleeSpeed || along <= 0.3f) continue;
+        VRHaptic(h, 1.0f, 0.08f);
+        Log("vr: melee swing (%s hand, %.1f m/s)", h ? "right" : "left", speed);
+        return true;
+    }
+    return false;
 }
 
 // The left hand at the body - chest to belt: 0.2 - 0.9 m below the eyes, within 0.4 m of them sideways (GrenadeGrab=0:
@@ -1358,7 +1368,7 @@ bool VRRightEmpty() { return g_rightEmpty && WeaponsRobotForm(); }
 bool VRHandFree(int hand)
 {
     if (!WeaponsRobotForm() || g_wheel.open) return false;
-    return hand == 0 ? !g_in.equipHeld : VRRightEmpty();
+    return hand == 0 ? !g_in.equipHeld : VRRightEmpty() || BodyRightHandFree();
 }
 
 void VRBuzz(int hand, float amplitude, float seconds) { VRHaptic(hand, amplitude, seconds); }

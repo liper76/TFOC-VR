@@ -481,6 +481,8 @@ static void SafeNames(uint32_t obj, uint32_t fname, char* nm, int nn, char* b, i
 struct Shrunk { uintptr_t comp; uint32_t scale; };
 Shrunk g_shrunk[16];
 int g_shrunkN;
+uintptr_t g_gunActor[8];   // the gun's mesh actors (diagnostics)
+int g_gunActorN;
 
 void RestoreGun()
 {
@@ -505,11 +507,17 @@ void SizeGun(uintptr_t weapon, float k)
         Log("body: HmWeapon._WeaponMeshes +%X, Actor.Components +%X, PrimitiveComponent.Scale +%X", meshesOff, compsOff, scaleOff);
     }
     if (meshesOff <= 0 || compsOff <= 0 || scaleOff <= 0) return;
-    if (hidden != weapon) {   // collect the gun's mesh components once
+    static DWORD collectedAt;
+    if (hidden != weapon || (!g_shrunkN && GetTickCount() - collectedAt > 1000)) {   // collect the gun's mesh components
+        // (again while there are none: a gun first seen at the level's start has no meshes yet)
+        RestoreGun();
         hidden = weapon;
+        collectedAt = GetTickCount();
         uint32_t arr = ReadU32(weapon + meshesOff), num = ReadU32(weapon + meshesOff + 4);
+        g_gunActorN = 0;
         for (uint32_t m = 0; m < num && m < 8; m++) {
             uintptr_t actor = ReadU32(arr + m * 4);
+            if (actor) g_gunActor[g_gunActorN++] = actor;
             uint32_t carr = actor ? ReadU32(actor + compsOff) : 0, cnum = actor ? ReadU32(actor + compsOff + 4) : 0;
             for (uint32_t c = 0; c < cnum && c < 32 && g_shrunkN < 16; c++) {
                 uintptr_t comp = ReadU32(carr + c * 4);
@@ -520,7 +528,7 @@ void SizeGun(uintptr_t weapon, float k)
                 g_shrunk[g_shrunkN++] = { comp, ReadU32(comp + scaleOff) };
             }
         }
-        Log("body: the gun's %d meshes resized", g_shrunkN);
+        if (g_shrunkN) Log("body: the gun's %d meshes resized (%d mesh actors)", g_shrunkN, g_gunActorN);
     }
     for (int i = 0; i < g_shrunkN; i++) {
         float f;
@@ -605,6 +613,47 @@ void PoseFingers(float* a, int n, int s, const float curl[4])
     }
 }
 
+// The fine-aim gun maps, per weapon class (BinariesVR\tfocvr_guns.txt): known from the first LT on, in every session.
+void GunKey(uint32_t weapon, char* key, size_t n)
+{
+    char wn[256] = "", d[8];
+    SafeNames(weapon, 0, wn, sizeof wn, d, sizeof d);
+    const char* b = strrchr(wn, '.');
+    strncpy_s(key, n, b ? b + 1 : wn, _TRUNCATE);
+    char* u = strrchr(key, '_');                     // TnWeaponHeavyPistol_16307 -> TnWeaponHeavyPistol
+    if (u && u[1] >= '0' && u[1] <= '9') *u = 0;
+}
+
+bool LoadGunMap(const char* key, Mat3& m)
+{
+    FILE* f = nullptr;
+    if (_wfopen_s(&f, (ModDir() + L"tfocvr_guns.txt").c_str(), L"r") || !f) return false;
+    char line[512], k[200];
+    bool found = false;
+    Mat3 r = {};
+    while (fgets(line, sizeof line, f)) {
+        if (sscanf_s(line, "%199s %f %f %f %f %f %f %f %f %f", k, (unsigned)sizeof k, &r.m[0][0], &r.m[0][1], &r.m[0][2],
+                     &r.m[1][0], &r.m[1][1], &r.m[1][2], &r.m[2][0], &r.m[2][1], &r.m[2][2]) == 10 && !strcmp(k, key)) {
+            m = r; found = true;
+        }
+    }
+    fclose(f);
+    return found;
+}
+
+void SaveGunMap(const char* key, const Mat3& m)
+{
+    FILE* f = nullptr;
+    if (_wfopen_s(&f, (ModDir() + L"tfocvr_guns.txt").c_str(), L"a") || !f) return;   // the last line of a key wins
+    fprintf(f, "%s %.4f %.4f %.4f %.4f %.4f %.4f %.4f %.4f %.4f\n", key, m.m[0][0], m.m[0][1], m.m[0][2], m.m[1][0],
+            m.m[1][1], m.m[1][2], m.m[2][0], m.m[2][1], m.m[2][2]);
+    fclose(f);
+}
+
+// the right hand holds a gun (as the arms last saw it): no gun given yet - a free hand (melee, pulling)
+volatile bool g_rightGun = true;
+volatile DWORD g_rightGunAt;
+
 void ArmsIK(uintptr_t comp, float* a, int n)
 {
     static int locOff = -2, l2wOff = -2;
@@ -642,6 +691,8 @@ void ArmsIK(uintptr_t comp, float* a, int n)
     int gunSide = weapon && handedOff > 0 && (ReadU32(aam + handedOff) & 0xFF) == 1 ? 0 : 1;
     bool putAway = weapon && gunSide == 1 && VRRightEmpty();   // the wheel's empty hand: no gun, a free hand
     SizeGun(weapon, putAway ? 0.001f : g_cfg.weaponScale);
+    g_rightGun = weapon && gunSide == 1;
+    g_rightGunAt = GetTickCount();
     if (putAway) weapon = 0;
     static uint32_t loggedWeapon = ~0u;
     if (weapon != loggedWeapon) {
@@ -652,8 +703,8 @@ void ArmsIK(uintptr_t comp, float* a, int n)
     }
 
     // The gun (per weapon and hand), as TWFC-VR holds it: the gun takes the controller's aim, the hand holds it.
-    //  - its axes: the weapon bone's axes in the aim's frame, snapped to whole axes - from the game's pose when the
-    //    gun is first seen, again the first time the game fine-aims it (LT: then the game points it exactly);
+    //  - its axes: the weapon bone's axes in the aim's frame - from the game's hip pose when the gun is first seen (snapped
+    //    to whole axes), exactly the first time the game fine-aims it (LT; kept per weapon class in tfocvr_guns.txt);
     //  - the hand on it: the weapon bone in the hand's frame, kept from the game's pose while not fine-aiming (the
     //    fine-aim pose, TnWeaponMesh.FineAimPose, turns the gun in the hand: the gun moved when LT was pressed).
     static int fineOff = -2;
@@ -665,39 +716,69 @@ void ArmsIK(uintptr_t comp, float* a, int n)
     static uint32_t mapWeapon;
     static int mapSide;
     static bool mapFromAim, holdOk, holdFromAim;
+    static float mapWorst;   // how well the map's pose was along the aim (1: exactly)
+    static char gunKey[200];
     static Mat3 holdRot;   // the weapon bone in the hand's frame
     static Vec3 holdPos;
     const Arm& G = g_arm[gunSide];
     if (weapon && (mapWeapon != weapon || mapSide != gunSide)) {
         mapWeapon = weapon; mapSide = gunSide;
         g_weaponMapOk = holdOk = false;
+        mapWorst = 0;
+        GunKey(weapon, gunKey, sizeof gunKey);
+        if (LoadGunMap(gunKey, g_weaponMap)) {
+            g_weaponMapOk = mapFromAim = true;
+            mapWorst = 1.0f;
+            Log("body: the gun's aim map (%s) from tfocvr_guns.txt", gunKey);
+        }
     }
     if (weapon && G.weapon >= 0 && G.hand >= 0) {
         const float* hb = a + G.hand * 8;
         const float* wb = a + G.weapon * 8;
         int pitch, yaw;
-        if ((!g_weaponMapOk || (fine && !mapFromAim)) && CameraAimRotation(pitch, yaw)) {
+        // (a map taken from a poor pose - the 3 s ran out - is taken again from a better one)
+        if ((!g_weaponMapOk || (fine && !mapFromAim) || mapWorst < 0.8f) && CameraAimRotation(pitch, yaw)) {
             Mat3 aim = Mul(Tr(cf.rot), RotatorToMat(pitch, yaw, 0));   // in component space
             Mat3 m = Mul(Tr(aim), BoneRot(wb));
             Mat3 snap = {};
             bool used[3] = {};
+            float worst = 1.0f;
             for (int c = 0; c < 3; c++) {
                 int best = 0; float bv = -1;
                 for (int r = 0; r < 3; r++) if (!used[r] && fabsf(m.m[r][c]) > bv) { bv = fabsf(m.m[r][c]); best = r; }
                 used[best] = true;
+                worst = fminf(worst, bv);
                 snap.m[best][c] = m.m[best][c] < 0 ? -1.0f : 1.0f;
             }
-            g_weaponMap = snap;
+            static DWORD waitFrom;
+            static uint32_t waitFor;
+            if (waitFor != weapon) { waitFor = weapon; waitFrom = GetTickCount(); }
+            // the gun not along the aim (a scene, a reload, a turn): wait for a better pose (3 s at most)
+            if (!fine && worst < 0.8f && (GetTickCount() - waitFrom < 3000 || (g_weaponMapOk && worst <= mapWorst + 0.05f))) {
+                static DWORD told;
+                if (GetTickCount() - told > 5000) { told = GetTickCount(); Log("body: the gun not along the aim yet (%.2f)", worst); }
+                goto noMap;
+            }
+            // fine aim: the game points the gun along the aim exactly - taken as is (TFOC's weapon bones are not
+            // along the barrel: their axes are ~45 degrees off it, so whole axes picked a wrong one); the hip pose
+            // only approximately - snapped to whole axes
+            g_weaponMap = fine ? m : snap;
             g_weaponMapOk = true;
             mapFromAim = fine;
+            mapWorst = fine ? 1.0f : worst;
+            if (fine) SaveGunMap(gunKey, m);
             Log("body: weapon bone in the aim's frame (%s) %.2f %.2f %.2f | %.2f %.2f %.2f | %.2f %.2f %.2f",
                 fine ? "fine aim" : "first seen", m.m[0][0], m.m[0][1], m.m[0][2], m.m[1][0], m.m[1][1], m.m[1][2],
                 m.m[2][0], m.m[2][1], m.m[2][2]);
         }
-        if (!holdOk || (holdFromAim && !fine)) {
-            Mat3 hr = BoneRot(hb);
+    noMap:
+        Mat3 hr = BoneRot(hb);
+        Vec3 hp = Mul(Tr(hr), Sub(V3(wb + 4), V3(hb + 4)));
+        // the gun in the palm only: not while the game moves it apart from the hand (a pickup, a reload, a scene)
+        bool inHand = Len(hp) < 40.0f;
+        if (inHand && (!holdOk || (holdFromAim && !fine))) {
             holdRot = Mul(Tr(hr), BoneRot(wb));
-            holdPos = Mul(Tr(hr), Sub(V3(wb + 4), V3(hb + 4)));
+            holdPos = hp;
             holdOk = true;
             holdFromAim = fine;
             Log("body: the gun in the hand (%s): %.1f %.1f %.1f from the wrist", fine ? "fine aim" : "hip", holdPos.x,
@@ -711,7 +792,11 @@ void ArmsIK(uintptr_t comp, float* a, int n)
         const Arm& A = g_arm[s];
         if (A.shoulder < 0 || A.elbow < 0 || A.hand < 0) continue;
         float rel[3], ax[3][3];
-        if (!CameraHandPose(s, rel, ax)) continue;
+        if (!CameraHandPose(s, rel, ax)) {
+            static DWORD told;
+            if (GetTickCount() - told > 5000) { told = GetTickCount(); Log("body: no controller pose for hand %d", s); }
+            continue;
+        }
         Mat3 ctrl = Mul(Tr(cf.rot), FromCols(V3(ax[0]), V3(ax[1]), V3(ax[2])));   // controller axes, component space
         Vec3 grip = ToComp(cf, { loc[0] + rel[0], loc[1] + rel[1], loc[2] + rel[2] });
         float* hb = a + A.hand * 8;
@@ -720,6 +805,13 @@ void ArmsIK(uintptr_t comp, float* a, int n)
         Vec3 handPos;
         Mat3 gunRot;
         bool gunHand = weapon && s == gunSide && A.weapon >= 0 && g_weaponMapOk && holdOk;
+        if (weapon && s == gunSide && !gunHand) {
+            static DWORD told;
+            if (GetTickCount() - told > 5000) {
+                told = GetTickCount();
+                Log("body: the gun not on the controller: weapon bone %d, map %d, hold %d", A.weapon, g_weaponMapOk, holdOk);
+            }
+        }
         if (gunHand) {
             // the gun hand: the weapon bone (the grip in the palm) on the controller's grip, along its aim; the hand
             // holds it as the game's hip pose does
@@ -740,7 +832,9 @@ void ArmsIK(uintptr_t comp, float* a, int n)
         SolveArm(a, n, s, handWant, handPos, ctrl.col(0), up, Scl(right, s ? 1.0f : -1.0f));
         // the gun exactly on the controller (whatever the game's aim pose did to the weapon bone, wherever the arm
         // reached), the hand as solved
-        if (gunHand) MoveSubtree(a, n, A.weapon, gunRot, grip);
+        if (gunHand) {
+            MoveSubtree(a, n, A.weapon, gunRot, grip);
+        }
         else if (g_cfg.fingerPoses) {   // (the gun hand keeps the game's fingers round the grip)
             float curl[4];
             VRFingerCurls(s, curl);
@@ -752,10 +846,13 @@ void ArmsIK(uintptr_t comp, float* a, int n)
 }
 
 // ---- sizes (TWFC-VR's look): slimmer arms and legs, smaller hands ----
-// A bone atom has one scale (no thinner-across as in TWFC), so each arm and leg bone shrinks about the middle of its
-// segment (to its main child): thinner, the joints in place. The hands shrink whole about the wrist (the gun on
-// the weapon bone keeps its place and its own size, WeaponScale, on its meshes).
+// A bone atom has one scale (no thinner-across as in TWFC), so each limb segment (a main _XB bone with all its armour
+// pieces, the _XT bones hanging on it) shrinks as one piece about the middle of the segment (to its main child):
+// the pieces stay on the segment, the joints in place. (Each piece about its own origin left them floating where
+// they were over the thinner arm.) The hands shrink whole about the wrist (the gun on the weapon bone keeps its place
+// and its own size, WeaponScale, on its meshes).
 int g_mainChild[kMaxBones];     // the child with the most bones under it (the limb goes on there), -1: none
+int g_segRoot[kMaxBones];       // the segment a bone belongs to: its nearest _XB bone (itself included), -1: none
 uintptr_t g_mainChildFor;
 
 void FindMainChildren()
@@ -770,6 +867,10 @@ void FindMainChildren()
         under[p] += under[i] + 1;
         if (g_mainChild[p] < 0 || under[i] > under[g_mainChild[p]]) g_mainChild[p] = i;
     }
+    for (int i = 0; i < g_sk.n; i++) {
+        int p = g_sk.parent[i];
+        g_segRoot[i] = strstr(g_sk.name[i], "_XB") ? i : p >= 0 && p < i ? g_segRoot[p] : -1;
+    }
 }
 
 void ShrinkBone(float* a, int i, float k, Vec3 pivot)
@@ -781,11 +882,13 @@ void ShrinkBone(float* a, int i, float k, Vec3 pivot)
     b[7] *= k;
 }
 
-void ShrinkInPlace(float* a, int i, float k)
+// the middle of segment r (to its main child), from the pose before anything shrank
+static Vec3 g_segMid[kMaxBones];
+static Vec3 SegMid(const float* a, int r)
 {
-    int c = g_mainChild[i];
-    Vec3 p = V3(a + i * 8 + 4);
-    ShrinkBone(a, i, k, c >= 0 ? Scl(Add(p, V3(a + c * 8 + 4)), 0.5f) : p);
+    int c = g_mainChild[r];
+    Vec3 p = V3(a + r * 8 + 4);
+    return c >= 0 ? Scl(Add(p, V3(a + c * 8 + 4)), 0.5f) : p;
 }
 
 void SizeLimbs(float* a, int n)
@@ -794,19 +897,22 @@ void SizeLimbs(float* a, int n)
     FindMainChildren();
     float arm = fminf(fmaxf(g_cfg.armSize, 0.1f), 2.0f), upper = fminf(fmaxf(g_cfg.limbThickness, 0.1f), 2.0f);
     float hand = fminf(fmaxf(g_cfg.handScale, 0.1f), 2.0f), leg = fminf(fmaxf(g_cfg.legThickness, 0.1f), 2.0f);
+    for (int i = 0; i < n; i++) if (g_segRoot[i] == i) g_segMid[i] = SegMid(a, i);
     for (int s = 0; s < 2; s++) {
         const Arm& A = g_arm[s];
         if (A.shoulder < 0 || A.elbow < 0 || A.hand < 0) continue;
         Vec3 wrist = V3(a + A.hand * 8 + 4);
         for (int i = A.shoulder; i < n; i++) {
             if (!IsUnder(i, A.shoulder) || (A.weapon >= 0 && IsUnder(i, A.weapon))) continue;
+            int r = g_segRoot[i];
             if (IsUnder(i, A.hand)) { if (fabsf(hand - 1) > 1e-3f) ShrinkBone(a, i, hand, wrist); }
-            else if (IsUnder(i, A.elbow)) { if (fabsf(arm - 1) > 1e-3f) ShrinkInPlace(a, i, arm); }
-            else if (fabsf(arm * upper - 1) > 1e-3f) ShrinkInPlace(a, i, arm * upper);
+            else if (IsUnder(i, A.elbow)) { if (fabsf(arm - 1) > 1e-3f && r >= 0) ShrinkBone(a, i, arm, g_segMid[r]); }
+            else if (fabsf(arm * upper - 1) > 1e-3f && r >= 0) ShrinkBone(a, i, arm * upper, g_segMid[r]);
         }
     }
     if (g_cfg.showBody > 0 && fabsf(leg - 1) > 1e-3f)
-        for (int i = 0; i < n; i++) if (g_sk.legRoot[i] >= 0 && g_sk.hideRoot[i] < 0) ShrinkInPlace(a, i, leg);
+        for (int i = 0; i < n; i++)
+            if (g_sk.legRoot[i] >= 0 && g_sk.hideRoot[i] < 0 && g_segRoot[i] >= 0) ShrinkBone(a, i, leg, g_segMid[g_segRoot[i]]);
 }
 
 // ---- crouching for real (TWFC-VR's ik.cpp): the head lower than at the start takes the body down with it; the
@@ -1046,3 +1152,5 @@ bool BodyHeadWorld(float out[3])
     for (int k = 0; k < 3; k++) out[k] = g_headWorld[k];
     return true;
 }
+
+bool BodyRightHandFree() { return !g_rightGun && GetTickCount() - g_rightGunAt < 1000; }
