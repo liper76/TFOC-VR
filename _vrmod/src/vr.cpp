@@ -859,6 +859,7 @@ static volatile int g_drawEye = -1;     // the eye the viewport drawing under wa
 void VRSetDrawEye(int eye) { g_drawEye = eye; }
 int VRDrawEye() { return g_drawEye; }
 
+static VRHandPose g_reticleAim;   // (g_stereoMutex)
 static bool LocateEyes(const int* eyes, int count, VREyeView* outs)
 {
     if (!xr.running || !g_lastDisplayTime.load()) return false;
@@ -898,6 +899,11 @@ static bool LocateEyes(const int* eyes, int count, VREyeView* outs)
             d.qx = loc.pose.orientation.x; d.qy = loc.pose.orientation.y; d.qz = loc.pose.orientation.z;
             d.qw = loc.pose.orientation.w;
         }
+    }
+    // the right aim of the newest located frame: the VR reticle (the game shoots along this same ray)
+    if (aim[1].valid) {
+        std::lock_guard<std::mutex> lock(g_stereoMutex);
+        g_reticleAim = aim[1];
     }
     for (int i = 0; i < count; i++) {
         EyeFrame f;
@@ -1353,6 +1359,76 @@ static bool BuildWheel(XrCompositionLayerQuad& q)
     return true;
 }
 
+// ---------------------------------------------------------------------------------------------
+// Aim reticle (TWFC-VR's): a small ring drawn by the compositor along the right controller's aim ray, which is
+// where the game shoots in first person. The game's own crosshair stays at the centre of the view (it is hidden
+// from the HUD panel only in TWFC-VR so far).
+static Chain g_reticle;
+
+static bool CreateReticle()
+{
+    const UINT S = 64;
+    if (!CreateChain(g_reticle, S, S)) return false;
+    std::vector<uint32_t> px(S * S);
+    for (UINT y = 0; y < S; y++)
+        for (UINT x = 0; x < S; x++) {
+            float dx = x + 0.5f - S / 2.0f, dy = y + 0.5f - S / 2.0f, r = sqrtf(dx * dx + dy * dy);
+            // white ring (r 18..24) with a dark outline, plus a centre dot; premultiplied alpha
+            float white = (r > 18.5f && r < 23.5f) || r < 3.0f ? 1.0f : 0.0f;
+            float dark = !white && ((r > 16.5f && r < 25.5f) || r < 4.5f) ? 0.8f : 0.0f;
+            uint32_t a = (uint32_t)(255 * (white ? 1.0f : dark));
+            uint32_t c = (uint32_t)(255 * white);
+            px[y * S + x] = c | (c << 8) | (c << 16) | (a << 24);
+        }
+    ID3D11DeviceContext* imm = nullptr;
+    xr.device->GetImmediateContext(&imm);
+    for (auto& img : g_reticle.images) imm->UpdateSubresource(img.texture, 0, nullptr, px.data(), S * 4, 0);
+    imm->Release();
+    // cycle every image once so the runtime has released content to show
+    for (size_t i = 0; i < g_reticle.images.size(); i++) {
+        uint32_t idx;
+        XrSwapchainImageAcquireInfo ai = { XR_TYPE_SWAPCHAIN_IMAGE_ACQUIRE_INFO };
+        XrSwapchainImageWaitInfo wi = { XR_TYPE_SWAPCHAIN_IMAGE_WAIT_INFO };
+        wi.timeout = XR_INFINITE_DURATION;
+        XrSwapchainImageReleaseInfo ri = { XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO };
+        if (XR_SUCCEEDED(xrAcquireSwapchainImage(g_reticle.sc, &ai, &idx))) {
+            xrWaitSwapchainImage(g_reticle.sc, &wi);
+            xrReleaseSwapchainImage(g_reticle.sc, &ri);
+        }
+    }
+    Log("vr: aim reticle ready");
+    return true;
+}
+
+static bool BuildReticle(XrCompositionLayerQuad& q)
+{
+    if (!g_cfg.reticle || g_cfg.aimMode != 1 || g_wheel.open || !CameraOwnsTurning()) return false;   // first person only
+    int pitch, yaw;
+    if (!CameraAimRotation(pitch, yaw)) return false;   // (the game aims with the controller just now)
+    VRHandPose a;
+    {
+        std::lock_guard<std::mutex> lock(g_stereoMutex);
+        a = g_reticleAim;
+    }
+    if (!a.valid) return false;
+    if (!g_reticle.sc && !CreateReticle()) { g_cfg.reticle = 0; return false; }
+    XrQuaternionf o = { a.qx, a.qy, a.qz, a.qw };
+    // forward = -Z of the aim pose
+    float fx = -2 * (o.x * o.z + o.y * o.w), fy = -2 * (o.y * o.z - o.x * o.w), fz = -(1 - 2 * (o.x * o.x + o.y * o.y));
+    float d = std::min(std::max(g_cfg.reticleDistance, 0.4f), 60.0f);
+    q = { XR_TYPE_COMPOSITION_LAYER_QUAD };
+    q.layerFlags = XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT;
+    q.space = xr.localSpace;
+    q.eyeVisibility = XR_EYE_VISIBILITY_BOTH;
+    q.subImage.swapchain = g_reticle.sc;
+    q.subImage.imageRect = { { 0, 0 }, { (int32_t)g_reticle.width, (int32_t)g_reticle.height } };
+    q.pose.orientation = o;   // quad front (+Z) faces back along the ray, towards the player
+    q.pose.position = { a.px + fx * d, a.py + fy * d, a.pz + fz * d };
+    float size = d * 0.05f * g_cfg.reticleSize;   // ~3 degrees x ReticleSize
+    q.size = { size, size };
+    return true;
+}
+
 static void PresentFrame(ID3D11Texture2D* bb)
 {
     int drawEye = g_drawEye;
@@ -1382,7 +1458,7 @@ static void PresentFrame(ID3D11Texture2D* bb)
         proj.space = xr.localSpace;
         proj.viewCount = 2;
         proj.views = g_eyeViews;
-        const XrCompositionLayerBaseHeader* layers[3] = { (const XrCompositionLayerBaseHeader*)&proj };
+        const XrCompositionLayerBaseHeader* layers[4] = { (const XrCompositionLayerBaseHeader*)&proj };
         uint32_t count = 1;
         XrCompositionLayerQuad hud;
         XrPosef head = g_eyeViews[0].pose;   // (between the eyes, the left eye's turn)
@@ -1391,6 +1467,8 @@ static void PresentFrame(ID3D11Texture2D* bb)
         head.position.z = (head.position.z + g_eyeViews[1].pose.position.z) * 0.5f;
         if (BuildHud(head, hud)) layers[count++] = (const XrCompositionLayerBaseHeader*)&hud;
         XrCompositionLayerQuad wheel;
+        XrCompositionLayerQuad reticle;
+        if (BuildReticle(reticle)) layers[count++] = (const XrCompositionLayerBaseHeader*)&reticle;
         if (BuildWheel(wheel)) layers[count++] = (const XrCompositionLayerBaseHeader*)&wheel;
         XrFrameEndInfo ei = { XR_TYPE_FRAME_END_INFO };
         ei.displayTime = fs.predictedDisplayTime;

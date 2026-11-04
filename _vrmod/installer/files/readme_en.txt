@@ -14,7 +14,8 @@ HOW TO START
 1. Start your OpenXR runtime (SteamVR, Virtual Desktop, Oculus/Meta Link...) and connect the headset.
 2. Run "Launch VR.bat" from the game folder (or the desktop shortcut "Transformers FOC VR").
 3. Menus, the pause screen and movies are shown on a big virtual screen.
-   Gameplay switches to full 3D with head tracking, first person, aim with the right controller.
+   Gameplay switches to full 3D with head tracking, first person, aim with the right controller
+   (a ring along the controller's ray shows where the shots go).
 
 The normal non-VR game still starts from Binaries\TFOC.exe. The mod lives in BinariesVR and changes
 nothing in Binaries. The game's frame cap is kept on purpose: an uncapped frame rate breaks the vehicles.
@@ -37,7 +38,7 @@ SETTINGS
   BinariesVR\tfocvr.ini (made at the first start; comments inside explain every value).
 
 NOT DONE YET (compared with the War for Cybertron VR mod)
-  melee and grenade gestures, grabbing with the grips, the in-headset VR settings menu, the VR crosshair.
+  melee and grenade gestures, grabbing with the grips, the in-headset VR settings menu.
 
 PROBLEMS
   Send BinariesVR\tfocvr.log.
