@@ -887,6 +887,196 @@ static float QAngleDeg(const XrQuaternionf& a, const XrQuaternionf& b)
 }
 
 // A gun in the right hand that the left one may hold too (robot form, no wheel, not put away).
+// ---------------------------------------------------------------------------------------------
+// How the gun sits in the right hand (TWFC-VR's GunGrip / Foregrip): a turn and a shift in the controller's aim axes
+// applied to the right hand's aim and grip poses - the gun (and the game's hand on it) goes there. Per weapon class:
+// ini section [Weapon.<class>] (GunGrip, Foregrip), else the global [VR] GunGrip / Foregrip. Foregrip: where the left
+// hand holds the gun's front (relative to the right grip, aim axes) - the two-handed hold is taken there and the barrel
+// lines up with it.
+// Adjusting in the headset: hold the menu button and press B - the gun stays where it is; put the right hand where it
+// should hold the gun (and the left hand on its front with its grip squeezed, for the front grip too) and pull the
+// trigger: saved for this weapon. Menu + B again cancels.
+static std::mutex g_wgMutex;
+static struct WeaponGrip {
+    int version = -1;
+    char cls[128] = "";
+    bool grip = false, fore = false;
+    float gunGrip[7] = { 0, 0, 0, 1, 0, 0, 0 }, foregrip[3] = {};
+} g_wg;
+static struct GripCalib {
+    bool active = false;
+    VRHandPose aim = {}, grip = {};   // the adjusted right-hand poses when it started: the gun stays there
+    bool triggerWas = false;
+} g_calib;
+
+static int ReadIniFloats(const wchar_t* sec, const wchar_t* key, float* out, int n)
+{
+    wchar_t buf[256];
+    GetPrivateProfileStringW(sec, key, L"", buf, 256, (ModDir() + L"tfocvr.ini").c_str());
+    int k = 0;
+    wchar_t* ctx = nullptr;
+    for (wchar_t* t = wcstok_s(buf, L", ", &ctx); t && k < n; t = wcstok_s(nullptr, L", ", &ctx)) out[k++] = (float)_wtof(t);
+    return k;
+}
+
+static std::wstring WeaponSection(const char* cls)
+{
+    std::wstring s = L"Weapon.";
+    for (const char* c = cls; *c; c++) s += (wchar_t)*c;
+    return s;
+}
+
+// the weapon in hand changed (or its section was saved): its own grip read again
+static void GripRefresh()
+{
+    char cls[128] = "";
+    int v = WeaponsInHandName(cls, sizeof cls);
+    std::lock_guard<std::mutex> lock(g_wgMutex);
+    if (v == g_wg.version) return;
+    g_wg.version = v;
+    strcpy_s(g_wg.cls, cls);
+    g_wg.grip = g_wg.fore = false;
+    if (!cls[0]) return;
+    std::wstring sec = WeaponSection(cls);
+    float g[7], f[3];
+    if (ReadIniFloats(sec.c_str(), L"GunGrip", g, 7) == 7 && g[0] * g[0] + g[1] * g[1] + g[2] * g[2] + g[3] * g[3] > 0.5f) {
+        memcpy(g_wg.gunGrip, g, sizeof g);
+        g_wg.grip = true;
+    }
+    if (ReadIniFloats(sec.c_str(), L"Foregrip", f, 3) == 3 && f[0] * f[0] + f[1] * f[1] + f[2] * f[2] > 0.0025f) {
+        memcpy(g_wg.foregrip, f, sizeof f);
+        g_wg.fore = true;
+    }
+    Log("vr: grip for %s: %s, front grip %s", cls, g_wg.grip ? "its own" : "the global one", g_wg.fore ? "its own" :
+        g_cfg.foregripSet ? "the global one" : "TwoHandReach");
+}
+
+static void GripFor(float g[7])
+{
+    std::lock_guard<std::mutex> lock(g_wgMutex);
+    memcpy(g, g_wg.grip ? g_wg.gunGrip : g_cfg.gunGrip, 7 * sizeof(float));
+}
+
+// the front grip (relative to the right grip, aim axes); false: none set (TwoHandReach along the barrel)
+static bool ForegripFor(float f[3])
+{
+    std::lock_guard<std::mutex> lock(g_wgMutex);
+    const float* s = g_wg.fore ? g_wg.foregrip : g_cfg.foregripSet ? g_cfg.foregrip : nullptr;
+    if (s) memcpy(f, s, 3 * sizeof(float));
+    return s != nullptr;
+}
+
+// a gun in the right hand (robot form)
+static bool GunInRightHand() { return WeaponsRobotForm() && !VRRightEmpty() && !BodyRightHandFree(); }
+
+// the grip applied to the right hand's raw aim / grip poses: the gun (the aim, and the grip the game's hand holds it
+// by) turned about the grip and shifted, as one
+static void GripAdjust(VRHandPose& aim, VRHandPose& grip)
+{
+    if (!aim.valid) return;
+    float g[7];
+    GripFor(g);
+    XrQuaternionf q = { aim.qx, aim.qy, aim.qz, aim.qw };
+    XrQuaternionf r = QMul(q, { g[0], g[1], g[2], g[3] });
+    XrQuaternionf turn = QMul(r, QConj(q));   // (the turn in LOCAL space)
+    XrVector3f d = QRot(q, { g[4], g[5], g[6] });
+    XrVector3f pivot = grip.valid ? XrVector3f{ grip.px, grip.py, grip.pz } : XrVector3f{ aim.px, aim.py, aim.pz };
+    XrVector3f a = QRot(turn, { aim.px - pivot.x, aim.py - pivot.y, aim.pz - pivot.z });
+    aim.px = pivot.x + a.x + d.x; aim.py = pivot.y + a.y + d.y; aim.pz = pivot.z + a.z + d.z;
+    aim.qx = r.x; aim.qy = r.y; aim.qz = r.z; aim.qw = r.w;
+    if (grip.valid) {
+        XrQuaternionf gq = QMul(turn, { grip.qx, grip.qy, grip.qz, grip.qw });
+        grip.px += d.x; grip.py += d.y; grip.pz += d.z;
+        grip.qx = gq.x; grip.qy = gq.y; grip.qz = gq.z; grip.qw = gq.w;
+    }
+}
+
+// LocateEyes: the right hand's poses as the gun is held (or frozen while adjusting)
+static void GripApply(VRHandPose& aim, VRHandPose& grip)
+{
+    static int said = -1;
+    int state = g_calib.active ? 2 : GunInRightHand() ? 1 : 0;
+    if (state != said) {
+        said = state;
+        float g[7];
+        GripFor(g);
+        Log("vr: gun grip %s (turn %.3f %.3f %.3f %.3f, shift %.3f %.3f %.3f m)", state == 2 ? "being adjusted" : state ? "on" : "off (no gun)",
+            g[0], g[1], g[2], g[3], g[4], g[5], g[6]);
+    }
+    if (g_calib.active) {
+        if (aim.valid) aim = g_calib.aim;
+        if (grip.valid) grip = g_calib.grip;
+        return;
+    }
+    if (GunInRightHand()) GripAdjust(aim, grip);
+}
+
+static bool LocateHandPose(XrSpace s, XrTime t, VRHandPose& out)
+{
+    XrPosef p;
+    out = {};
+    if (!s || !LocateSpace(s, t, p)) return false;
+    out = { true, p.position.x, p.position.y, p.position.z, p.orientation.x, p.orientation.y, p.orientation.z, p.orientation.w };
+    return true;
+}
+
+static void GripCalibToggle()
+{
+    XrTime t = g_lastDisplayTime.load();
+    if (g_calib.active) { g_calib.active = false; Log("vr: grip adjustment cancelled"); return; }
+    VRHandPose aim, grip;
+    if (!t || !GunInRightHand() || !LocateHandPose(xr.aimSpace[1], t, aim) || !LocateHandPose(xr.gripSpace[1], t, grip)) return;
+    GripAdjust(aim, grip);
+    g_calib.aim = aim;
+    g_calib.grip = grip;
+    g_calib.triggerWas = true;   // a trigger already held does not confirm
+    g_calib.active = true;
+    VRHaptic(0, 0.5f, 0.1f);
+    VRHaptic(1, 0.5f, 0.1f);
+    Log("vr: grip adjustment - move the hand to the gun's grip and pull the trigger");
+}
+
+static void WriteIniFloats(const wchar_t* sec, const wchar_t* key, const float* v, int n)
+{
+    wchar_t buf[256] = L"";
+    for (int i = 0; i < n; i++) swprintf_s(buf + wcslen(buf), 256 - wcslen(buf), i ? L",%.4f" : L"%.4f", v[i]);
+    WritePrivateProfileStringW(sec, key, buf, (ModDir() + L"tfocvr.ini").c_str());
+}
+
+static void GripCalibConfirm(bool leftOnGun)
+{
+    XrTime t = g_lastDisplayTime.load();
+    VRHandPose aim, grip, left;
+    if (!t || !LocateHandPose(xr.aimSpace[1], t, aim) || !LocateHandPose(xr.gripSpace[1], t, grip)) return;
+    // the new GunGrip: the raw hand now, adjusted, gives the frozen gun pose
+    XrQuaternionf inv = QConj({ aim.qx, aim.qy, aim.qz, aim.qw });
+    XrQuaternionf cq = { g_calib.aim.qx, g_calib.aim.qy, g_calib.aim.qz, g_calib.aim.qw };
+    XrVector3f dt = QRot(inv, { g_calib.grip.px - grip.px, g_calib.grip.py - grip.py, g_calib.grip.pz - grip.pz });
+    XrQuaternionf r = QMul(inv, cq);
+    float g[7] = { r.x, r.y, r.z, r.w, dt.x, dt.y, dt.z };
+    char cls[128];
+    { std::lock_guard<std::mutex> lock(g_wgMutex); strcpy_s(cls, g_wg.cls); }
+    std::wstring sec = cls[0] ? WeaponSection(cls) : L"VR";
+    WriteIniFloats(sec.c_str(), L"GunGrip", g, 7);
+    if (leftOnGun && LocateHandPose(xr.gripSpace[0], t, left)) {
+        // the left hand's place on the gun, relative to the right hand's grip in the gun's aim axes
+        XrVector3f f = QRot(QConj(cq), { left.px - g_calib.grip.px, left.py - g_calib.grip.py, left.pz - g_calib.grip.pz });
+        float fv[3] = { f.x, f.y, f.z };
+        WriteIniFloats(sec.c_str(), L"Foregrip", fv, 3);
+    }
+    { std::lock_guard<std::mutex> lock(g_wgMutex); g_wg.version = -1; }   // read again
+    g_calib.active = false;
+    VRHaptic(1, 0.8f, 0.15f);
+    Log("vr: grip saved in [%ls]%s", sec.c_str(), leftOnGun ? " with the front grip" : "");
+}
+
+// debug: "calib" = Menu + B, "calibok <left>" = the trigger (left: the left grip squeezed)
+void VRDebugCalib(int confirm, int left)
+{
+    if (confirm) { if (g_calib.active) GripCalibConfirm(left != 0); }
+    else GripCalibToggle();
+}
+
 static bool TwoHandGun()
 {
     return g_cfg.twoHanded && WeaponsRobotForm() && !WheelIsOpen() && !VRRightEmpty() && !BodyRightHandFree();
@@ -896,11 +1086,16 @@ static bool TwoHandGun()
 static bool LeftAtForegrip()
 {
     XrTime t = g_lastDisplayTime.load();
-    XrPosef aim, left;
-    if (!t || !LocateSpace(xr.aimSpace[1], t, aim) || !LocateSpace(xr.gripSpace[0], t, left)) return false;
-    XrVector3f f = QRot(aim.orientation, { 0, 0, -g_cfg.twoHandReach });
-    float dx = left.position.x - aim.position.x - f.x, dy = left.position.y - aim.position.y - f.y,
-          dz = left.position.z - aim.position.z - f.z;
+    VRHandPose aim, grip, left;
+    if (!t || !LocateHandPose(xr.aimSpace[1], t, aim) || !LocateHandPose(xr.gripSpace[0], t, left)) return false;
+    LocateHandPose(xr.gripSpace[1], t, grip);
+    GripAdjust(aim, grip);
+    XrQuaternionf q = { aim.qx, aim.qy, aim.qz, aim.qw };
+    float fg[3];
+    XrVector3f f, from = { aim.px, aim.py, aim.pz };
+    if (grip.valid && ForegripFor(fg)) { f = QRot(q, { fg[0], fg[1], fg[2] }); from = { grip.px, grip.py, grip.pz }; }
+    else f = QRot(q, { 0, 0, -g_cfg.twoHandReach });
+    float dx = left.px - from.x - f.x, dy = left.py - from.y - f.y, dz = left.pz - from.z - f.z;
     return dx * dx + dy * dy + dz * dz < g_cfg.twoHandRadius * g_cfg.twoHandRadius;
 }
 
@@ -938,7 +1133,9 @@ static void GunPoseApply(VRHandPose& aim, VRHandPose& grip, const VRHandPose& le
         rear = g_gp.rear;
     } else g_gp.damped = false;
     if (two) {   // the barrel (the aim's forward) along the line from the gun hand to the front hand
+        float fg[3];
         XrVector3f fwd = QRot(q0, { 0, 0, -1 });
+        if (ForegripFor(fg) && fg[0] * fg[0] + fg[1] * fg[1] + fg[2] * fg[2] > 0.0025f) fwd = QRot(q0, { fg[0], fg[1], fg[2] });
         XrVector3f to = { left.px - rear.x, left.py - rear.y, left.pz - rear.z };
         q = QMul(QFromTo(fwd, to), q0);
     }
@@ -1044,6 +1241,20 @@ static void UpdateInput()
         g_in.use[0] = g_in.use[1] = false;
         if (WheelIsOpen()) WheelCloseRight(false);
     } else {
+        // Menu + B: the gun's grip adjustment (on / cancel); while it is on, the trigger saves it (not a shot)
+        if (menuBtn && b && !g_in.menuCombo) {
+            GripCalibToggle();
+            g_in.menuCombo = true;
+            g_in.bAt = now; g_in.bHeld = true;   // (this B is no ability, no wheel)
+        }
+        if (g_calib.active) {
+            if (!GunInRightHand()) { g_calib.active = false; Log("vr: grip adjustment ended (no gun in hand)"); }
+            bool trig = GetFloat(xr.trigger[1]) > 0.8f;
+            if (trig && !g_calib.triggerWas) GripCalibConfirm(GetFloat(xr.grip[0]) > 0.6f);
+            g_calib.triggerWas = trig;
+            p.bRightTrigger = 0;
+            if (!g_calib.active) g_in.afterMenu = true;   // (the confirming pull is no shot)
+        }
         // B: a tap is the main ability, sent when it is let go; held 0.35 s it opens the right hand's weapon wheel,
         // let go to take the slot under the hand
         if (b) {
@@ -1235,6 +1446,8 @@ static bool LocateEyes(const int* eyes, int count, VREyeView* outs)
             d.qw = loc.pose.orientation.w;
         }
     }
+    GripRefresh();
+    GripApply(aim[1], grip[1]);                                // (how the gun sits in the hand; frozen while adjusting)
     GunPoseApply(aim[1], grip[1], grip[0], li.displayTime);   // (two-handed, smoothed)
     // the right aim of the newest located frame: the VR reticle (the game shoots along this same ray)
     if (aim[1].valid) {

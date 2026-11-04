@@ -175,6 +175,9 @@ void UpdateSwitch(uintptr_t pawn, DWORD now)
 
 static bool g_formsKnown;   // TnPawn._CurrentForm / _RobotForm read
 static volatile bool g_scoped;   // the gun in hand is one of ScopeWeapons
+static std::mutex g_handMutex;
+static char g_handName[128];     // the class of the weapon in hand ("" none)
+static int g_handVersion;        // changes with it
 
 // Game thread, once per eye pair while first person runs.
 void WeaponsUpdate(uintptr_t pawn)
@@ -214,6 +217,11 @@ void WeaponsUpdate(uintptr_t pawn)
             }
         }
         g_scoped = scoped;
+        {
+            std::lock_guard<std::mutex> lock(g_handMutex);
+            strcpy_s(g_handName, cls);
+            g_handVersion++;
+        }
         Log("weapons: in hand %s%s", cls[0] ? cls : "nothing", scoped ? " - scope lens" : "");
     }
 }
@@ -230,6 +238,14 @@ void WeaponsSelect(int index) { g_wantIndex = index; }
 bool WeaponsRobotForm() { return g_robot && GetTickCount() - g_seenAt < 500; }
 // vehicle form in first person (the forms were told apart)
 bool WeaponsVehicleForm() { return g_formsKnown && !g_robot && GetTickCount() - g_seenAt < 500; }
+
+// vr.cpp: the class of the weapon in hand (its grip section); returns a number that changes with it
+int WeaponsInHandName(char* out, int n)
+{
+    std::lock_guard<std::mutex> lock(g_handMutex);
+    strcpy_s(out, n, g_handName);
+    return g_handVersion;
+}
 
 bool WeaponsScoped() { return g_scoped && GetTickCount() - g_seenAt < 500; }
 

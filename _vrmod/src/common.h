@@ -270,6 +270,7 @@ bool GrenadeHeld();
 bool GrenadeWantPress();               // ... the game's equipment button, once
 bool VRTwoHanded();                    // vr.cpp: the left hand holds the right hand's gun too
 bool VRRightEmpty();                   // vr.cpp: the wheel's "empty hand" (the gun put away), robot form
+int WeaponsInHandName(char* out, int n);   // weapons.cpp: the class in hand ("" none); a number that changes with it
 bool VRIsRunning();                    // vr.cpp: the OpenXR session is running
 void InputBlockInstall();              // inputblock.cpp: no DirectInput mouse/keyboard while it is
 DWORD VRMeleeAt();                      // vr.cpp: GetTickCount of the last melee punch (0: none yet)
@@ -289,6 +290,7 @@ bool PullMarkWorld(float centre[3], float& radius);   // the pickup a squeeze wo
 void PullDebug(int what);
 void MeleeUpdate(uintptr_t pawn);      // melee.cpp, game thread, each camera update: which fist touches a robot
 bool MeleeTouching(int hand);          // VR input: that fist touched one just now (MeleeContact=1)
-void MeleeDebug();                     // debug "melee": log the robots
+void MeleeDebug();
+void VRDebugCalib(int confirm, int left);   // vr.cpp, debug: the grip adjustment (Menu + B / the trigger)                     // debug "melee": log the robots
 bool StoreInUse();                     // pull.cpp: the player is at a Teletraan-1 store (its menu)              // debug "pull <n>"
 void VRSetPullMark(bool on, const float local[3], float radiusM);   // vr.cpp: the dot on that pickup (LOCAL space)       // vr.cpp, debug "settings <1|0>": open / close the VR settings menu
