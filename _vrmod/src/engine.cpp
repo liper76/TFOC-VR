@@ -268,7 +268,9 @@ static void Dump(const char* why)
     TArr t;
     if (ReadArr(g_names.addr, t)) g_names = t;   // both tables are reallocated as they grow
     RefreshObjs();
-    FILE* f = _wfopen((dir + L"tfocvr_names.txt").c_str(), L"w");
+    // the files (9 MB) only when asked: [Debug] Dumps=1, a test run, or BinariesVR	focvr_dump.txt
+    bool files = g_cfg.debugDumps || getenv("TFOCVR_OFFSCREEN") || !strcmp(why, "request");
+    FILE* f = files ? _wfopen((dir + L"tfocvr_names.txt").c_str(), L"w") : nullptr;
     if (f) {
         char s[256];
         for (uint32_t i = 0; i < g_names.num; i++)
@@ -277,7 +279,7 @@ static void Dump(const char* why)
     }
     std::map<uintptr_t, int> classes;
     uint32_t live = 0, badIndex = 0;
-    f = _wfopen((dir + L"tfocvr_objects.txt").c_str(), L"w");
+    f = files ? _wfopen((dir + L"tfocvr_objects.txt").c_str(), L"w") : nullptr;
     if (f) {
         fprintf(f, "# index address vtableRVA class path\n");
         for (uint32_t i = 0; i < g_objs.num; i++) {

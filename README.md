@@ -7,11 +7,16 @@ A work-in-progress VR mod for **Transformers: Fall of Cybertron** (Steam, 2012),
 
 ## Status
 
-Early research. The game can be shown on a flat virtual screen in a headset (OpenXR, tested only on a mock runtime); no stereo 3D, head tracking or VR controls yet.
+Early version, tested only on a mock OpenXR runtime (MockXR), not yet in a real headset.
 
-What exists now:
-- `BinariesVR\`: a separate copy of the game executable with dgVoodoo (D3D9 → D3D11), so the original `Binaries\` stays untouched;
-- `_vrmod\src\`: a minimal `xinput1_3.dll` proxy that writes `BinariesVR\tfocvr.log`, finds the engine's name and object tables and dumps them.
+Working: stereo 3D with head tracking, first person with the body and hands placed by IK, aiming with the right
+controller, VR controllers mapped to the gamepad, the game's HUD on a panel in front of you, menus and movies on a
+virtual screen, the right hand's weapon wheel (hold B), settings in `BinariesVR\tfocvr.ini`, and an installer.
+
+Not yet ported from TWFC-VR: melee and grenade gestures, grabbing with the grips, the in-headset VR settings menu,
+the VR crosshair.
+
+![Controls](_vrmod/docs/controls_en.png)
 
 ## Layout
 
@@ -19,6 +24,7 @@ What exists now:
 |---|---|
 | `_vrmod\src\` | mod sources (C++, built with MSVC x86) |
 | `_vrmod\build.bat` | builds the DLL and copies it to `BinariesVR\` |
+| `_vrmod\installer\` | the setup (`build_installer.bat` → `_vrmod\dist\TFOC-VR-Setup.exe`), launchers and guides |
 | `_vrmod\tools\` | research scripts (read-only process memory scans) and the off-screen window helper |
 | `_vrmod\HANDOFF.md` | findings and notes for whoever continues |
 | `BinariesVR\dgVoodoo.conf` | the dgVoodoo settings the mod relies on |

@@ -12,6 +12,7 @@ struct Config {
     float fpsLimit = 0.0f;          // 0 = leave game default
     float vrFpsLimit = 0.0f;        // cap while the headset session runs (the headset paces the game)
     float texturePoolMB = 0.0f;     // texture streaming budget written into the engine (game: 250 at most); 0 = leave it
+    int   debugDumps = 0;           // write the name / object tables (tfocvr_names.txt, tfocvr_objects.txt) at start and after 60 s
     int   vrEnabled = 1;
     int   vrMode = 1;               // 0 = theater (virtual screen) always, 1 = stereo 3D in gameplay
     float worldScale = 200.0f;       // Unreal units per real metre for head movement

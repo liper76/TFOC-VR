@@ -29,6 +29,7 @@
 *.log
 *.bmp
 *.png
+!/_vrmod/docs/*.png
 __pycache__/
 *.pyc
 

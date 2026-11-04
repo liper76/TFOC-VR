@@ -647,9 +647,9 @@ static void PollEvents()
 // VR controllers -> an Xbox pad (xinput_proxy.cpp merges it into player 1). The physical layout is TWFC-VR's, on the
 // commands this game binds to the pad (Coalesced.ini [TransGame.TnPlayerInput] PadBindings):
 // - gameplay: the left stick walks; the right stick turns sideways, flicked up / down = the game's Y (next weapon) once
-//   per flick - its vertical axis is not the game's (the head looks up and down); right trigger = fire (RT), left
+//   per flick (previous / next on the wheel's list, weapons.cpp) - its vertical axis is not the game's (the head looks up and down); right trigger = fire (RT), left
 //   trigger = fine aim / boost (LT); A = jump; X = use / reload / pick up; B tapped = main ability (RB), B held = the
-//   weapon wheel (not ported yet); the right stick click = second ability (LB); Y = the game's B (interact, skip a
+//   right hand's weapon wheel; the right stick click = second ability (LB); Y = the game's B (interact, skip a
 //   cutscene, descend); the left stick click = transform (LS). The game's melee (RS) comes from a punch gesture
 //   (later) - the right stick click is the second ability. The grips stay free for the hands (pickups, two-handed hold).
 // - menus: the plain pad, with the grips as the bumpers (tabs).
