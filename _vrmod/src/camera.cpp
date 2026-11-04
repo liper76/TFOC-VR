@@ -199,6 +199,13 @@ static bool g_pairDraw;             // FViewport::Draw is hooked: both eyes per 
 static volatile bool g_aimValid;
 static uintptr_t g_aimPC;
 static volatile float g_moveYawDelta;
+static volatile uintptr_t g_playerPawn;  // the controller's pawn, any view
+static volatile DWORD g_playerPawnTick;
+static Vec3 g_headCal = { 0, 0, 0 };    // the eyes relative to the head bone, in the pawn's yaw frame (calibrated in play)
+static bool g_headCalValid;
+static bool g_scene;                   // a scripted view, seen from the robot's head
+static int g_sceneFrames;
+volatile DWORD g_fakeSceneUntil;       // debug `fakescene <s>`: treat the player's own view as a scripted one
 volatile DWORD g_posLogUntil;          // debug `poslog <s>`: log the pawn, body, head and aim yaw
 static Vec3 CAdd(Vec3 a, Vec3 b) { return { a.x + b.x, a.y + b.y, a.z + b.z }; }
 static Vec3 CSub(Vec3 a, Vec3 b) { return { a.x - b.x, a.y - b.y, a.z - b.z }; }
@@ -212,6 +219,7 @@ static volatile DWORD g_vehicleTick;
 void CameraSetTurnInput(float x) { g_turnInput = x; }
 bool CameraOwnsTurning() { return GetTickCount() - g_fpTick < 250; }
 float CameraMoveYawDelta() { return CameraOwnsTurning() ? g_moveYawDelta : 0.0f; }
+uintptr_t CameraPlayerPawn() { return GetTickCount() - g_playerPawnTick < 500 ? g_playerPawn : 0; }
 float CameraVehicleSteer() { return GetTickCount() - g_vehicleTick < 250 ? g_vehicleSteer : 0.0f; }
 void CameraSetEyes(float up, float forward)
 {
@@ -256,13 +264,40 @@ static bool FirstPerson(uintptr_t cam, TPOV* pov, const VREyeView& eye)
     if (!g_fp.ready || !g_pad.ready) return false;
     uintptr_t pc = ReadU32(cam + g_pad.pcOwner);
     uintptr_t pawn = pc ? ReadU32(pc + g_fp.pawn) : 0;
-    if (!pawn || ReadU32(cam + g_fp.viewTarget) != pawn) {
+    if (pawn) { g_playerPawn = pawn; g_playerPawnTick = GetTickCount(); }
+    float loc[3];
+    if (pawn && !ReadVec(pawn + g_fp.location, loc)) return false;
+    // A scripted view (the view target is not the pawn: a cinematic camera) with the player's robot shown and near the
+    // game's camera (a walk-and-talk, a staged moment): seen from the robot's head, as it is animated (CutsceneFirstPerson).
+    // A cutscene that hides the pawn or plays far from it stays the game's camera + the head (3D around you).
+    bool scene = false;
+    bool fake = g_fakeSceneUntil && GetTickCount() < g_fakeSceneUntil;
+    if (pawn && (fake || ReadU32(cam + g_fp.viewTarget) != pawn)) {
+        static int hidOff = -2;
+        static uint32_t hidMask;
+        if (hidOff == -2) { hidOff = PropOffset("Engine.Actor.bHidden", &hidMask); Log("camera: Actor.bHidden +%X mask %X", hidOff, hidMask); }
+        float dx = pov->x - loc[0], dy = pov->y - loc[1], dz = pov->z - loc[2];
+        float head[3];
+        bool nearCam = fake || dx * dx + dy * dy + dz * dz < 2500.0f * 2500.0f;
+        bool shown = hidOff > 0 && hidMask && !(ReadU32(pawn + hidOff) & hidMask);
+        bool ok = g_cfg.cutsceneFirstPerson && nearCam && shown && g_headCalValid && BodyHeadWorld(head) && !WeaponsVehicleForm();
+        if (eye.eye == 0) g_sceneFrames = ok ? g_sceneFrames + 1 : 0;
+        bool was = g_scene;
+        g_scene = ok && (g_scene || g_sceneFrames >= 3);
+        if (g_scene != was)
+            Log("camera: scripted view %s (the game's camera %.0f from the pawn, %s)", g_scene ? "seen from the robot's head" : "left to the game's camera",
+                sqrtf(dx * dx + dy * dy + dz * dz), shown ? "shown" : "hidden");
+        scene = g_scene;
+    } else if (g_scene) {
+        g_scene = false;
+        g_sceneFrames = 0;
+        Log("camera: scripted view over");
+    }
+    if (!pawn || (ReadU32(cam + g_fp.viewTarget) != pawn && !scene)) {
         if (g_bodyInit) Log("camera: first person off (pawn %08X, view target %08X)", (unsigned)pawn, ReadU32(cam + g_fp.viewTarget));
         g_bodyInit = false;
         return false;
     }
-    float loc[3];
-    if (!ReadVec(pawn + g_fp.location, loc)) return false;
 
     LARGE_INTEGER now, f;
     QueryPerformanceCounter(&now);
@@ -278,7 +313,14 @@ static bool FirstPerson(uintptr_t cam, TPOV* pov, const VREyeView& eye)
         g_turnDt = 0.0f;
         Log("camera: first person on, body yaw %.1f deg", g_bodyYaw * 360.0f / 65536.0f);
     }
-    if (eye.eye == 0) {
+    static int rotOff = -2;
+    if (rotOff == -2) { rotOff = PropOffset("Engine.Actor.Rotation"); Log("camera: Actor.Rotation +%X", rotOff); }
+    bool pawnYawOk = rotOff > 0;
+    int pawnYaw = pawnYawOk ? (int)(ReadU32(pawn + rotOff + 4, &pawnYawOk) & 0xFFFF) : 0;
+    if (scene && pawnYawOk) {
+        g_bodyYaw = (float)pawnYaw;
+        g_turnDt = 0.0f;
+    } else if (eye.eye == 0) {
         g_bodyYaw = fmodf(g_bodyYaw + g_turnInput * kSmoothTurnDegPerSec * 65536.0f / 360.0f * g_turnDt + 65536.0f, 65536.0f);
         g_turnDt = 0.0f;
     }
@@ -287,10 +329,17 @@ static bool FirstPerson(uintptr_t cam, TPOV* pov, const VREyeView& eye)
     // (VehicleCamera=1: ChaseDistance behind, ChaseHeight up, along the body's yaw - it never turns with the vehicle,
     // the vehicle steers towards the aim). Transforming glides the eyes there (about half a second); the chase camera
     // catches up with the vehicle smoothly. Made on the left eye; the right eye of the pair follows any pawn motion.
-    bool vehicle = WeaponsVehicleForm();
+    bool vehicle = !scene && WeaponsVehicleForm();
     bool chase = vehicle && g_cfg.vehicleCamera == 1;
     Vec3 base;
-    if (eye.eye == 0 || !g_baseInit) {
+    float headW[3];
+    if (scene && BodyHeadWorld(headW)) {
+        // from the head bone (+ the eyes' offset from it, calibrated in play); the next ordinary frame starts afresh
+        Mat3 py = RotatorToMat(0, pawnYaw, 0);
+        g_base = CAdd(Vec3{ headW[0], headW[1], headW[2] }, Mul(py, g_headCal));
+        g_baseInit = false;
+        g_chaseValid = false;
+    } else if (eye.eye == 0 || !g_baseInit) {
         float height = chase ? g_cfg.chaseHeight : vehicle ? g_cfg.vehicleEyeHeight : g_eyeUp;
         float forward = chase ? -g_cfg.chaseDistance : vehicle ? g_cfg.vehicleEyeForward : g_eyeForward;
         float pdt = g_pairDraw ? dt : dt * 2.0f;
@@ -322,7 +371,16 @@ static bool FirstPerson(uintptr_t cam, TPOV* pov, const VREyeView& eye)
     pov->x = base.x + w.x; pov->y = base.y + w.y; pov->z = base.z + w.z;
     pov->fov = eye.renderFovDeg;
     g_headPov = *pov;
-    if (eye.eye == 0) g_headDrop = -off.z * kWorldScale;   // (LOCAL space: 0 = the head at the start)
+    if (eye.eye == 0) g_headDrop = scene ? 0.0f : -off.z * kWorldScale;   // (LOCAL space: 0 = the head at the start)
+    // calibrate the eyes against the head bone: standing up straight in ordinary play, the robot form
+    if (!scene && !vehicle && eye.eye == 0 && pawnYawOk && fabsf(g_headDrop) < 10.0f && g_baseFwd == g_eyeForward && g_baseUp == g_eyeUp) {
+        float hw[3];
+        if (BodyHeadWorld(hw)) {
+            Vec3 rel = Mul(RotatorToMat(0, (-pawnYaw) & 0xFFFF, 0), CSub(base, Vec3{ hw[0], hw[1], hw[2] }));
+            if (!g_headCalValid) { g_headCal = rel; g_headCalValid = true; Log("camera: eyes from the head bone %.1f %.1f %.1f", rel.x, rel.y, rel.z); }
+            else g_headCal = CAdd(g_headCal, CScl(CSub(rel, g_headCal), 0.02f));
+        }
+    }
     g_fpTick = GetTickCount();
     g_fpPawn = pawn;
 
@@ -330,7 +388,7 @@ static bool FirstPerson(uintptr_t cam, TPOV* pov, const VREyeView& eye)
     if (eye.eye == 0) {
         for (int h = 0; h < 2; h++) {
             const VRHandPose& g = eye.grip[h];
-            g_hand[h].valid = g.valid;
+            g_hand[h].valid = g.valid && !scene;
             if (!g.valid) continue;
             Vec3 o = XrToUE({ g.px, g.py, g.pz });
             const float* ho = g_cfg.handOffset;   // (cm, body frame)
@@ -343,7 +401,9 @@ static bool FirstPerson(uintptr_t cam, TPOV* pov, const VREyeView& eye)
 
     // the aim: the right controller's ray, starting at the hand
     const VRHandPose& a = eye.aim[1];
-    if (vehicle) {
+    if (scene) {
+        g_moveYawDelta = 0.0f;
+    } else if (vehicle) {
         // vehicle form: the vehicle drives towards its aim - the right controller's, or the gaze's (VehicleHeadAim=1).
         // The aim ray starts at the hand (or the eyes) in the view; with the chase camera that is behind the vehicle,
         // so the shots start at the vehicle's top and go to the point 50 m along the ray.

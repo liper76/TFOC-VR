@@ -318,6 +318,9 @@ static void RunLine(const char* line)
         GrepObjects(a, v > 0 ? (int)v : 50);
     } else if (!strncmp(line, "projscan", 8)) {
         ProjScan();
+    } else if (sscanf_s(line, "fakescene %f", &v) == 1) {
+        extern volatile DWORD g_fakeSceneUntil;
+        g_fakeSceneUntil = GetTickCount() + (DWORD)(v * 1000.0f);
     } else if (sscanf_s(line, "poslog %f", &v) == 1) {
         extern volatile DWORD g_posLogUntil;
         g_posLogUntil = GetTickCount() + (DWORD)(v * 1000.0f);

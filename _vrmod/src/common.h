@@ -57,6 +57,7 @@ struct Config {
     float grenadeThrowScale = 3.0f; // thrown grenade speed = hand speed x this
     float grenadeGravity = 1.0f;    // a thrown grenade falls (x 9.8 m/s²; the game's own fly almost straight)
     int   hudMarkersInEyes = 1;     // the HUD's markers (waypoints, names, lock-on marks) drawn into the eyes
+    int   cutsceneFirstPerson = 1;  // scripted views with the player's robot near: from its head
     int   cutscenes3D = 1;          // 1 = in-engine cutscenes in 3D around you (0 = on the virtual screen)
     int   grenadeBelt = 1;          // a grenade is seen on the belt (where they are taken from) while there are any
     float grenadeScale = 0.5f;      // size of the grenade on the belt and in the hand (1 = the game's thrown one)
@@ -210,6 +211,8 @@ uintptr_t CameraFirstPersonPawn();       // the pawn first person is drawn for (
 bool CameraHandPose(int hand, float rel[3], float axes[3][3]);   // grip: world offset from the pawn, axes[0..2] = fwd/right/up
 void CameraDumpBindings();               // debug "binds": the active gamepad bindings to the log
 void VRFingerCurls(int hand, float out[4]); // index, middle, ring, thumb bend (0..1) from the controller
+uintptr_t CameraPlayerPawn();            // the player's pawn while the game camera runs (any view)
+bool BodyHeadWorld(float out[3]);       // body.cpp: the robot's head bone in the world (fresh: true)
 float CameraVehicleSteer();              // vehicle form: right stick x (-1..1) that turns it towards the aim
 float CameraHeadDrop();                  // first person: how far (Unreal units) the head is below its start height
 bool CameraAimRotation(int& pitch, int& yaw);   // the controller aim (first person)

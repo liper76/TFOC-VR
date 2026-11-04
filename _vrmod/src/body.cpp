@@ -172,7 +172,8 @@ static DWORD WINAPI SolidBodyThread(LPVOID)
         }
         uintptr_t fp = CameraFirstPersonPawn();
         bool want = fp != 0;
-        uintptr_t rc = fp ? FindRobotComp(fp) : 0;
+        uintptr_t pp = fp ? fp : CameraPlayerPawn();   // (a scripted scene: its head is needed before first person)
+        uintptr_t rc = pp ? FindRobotComp(pp) : 0;
         if (rc != g_robotComp) {
             char nm[200] = "-";
             if (rc) ObjPath(rc, nm, sizeof nm);
@@ -258,6 +259,7 @@ struct Skeleton {
     int n;
     int parent[kMaxBones];
     char name[kMaxBones][48];
+    int head;                  // the head bone (-1: none)
     int hideRoot[kMaxBones];   // the hidden part's top bone (collapsed onto it), -1: shown
     uint8_t group[kMaxBones];   // 1 = torso (hidden unless ShowBody=2), 2 = waist (hidden with ShowBody=0)
     int legRoot[kMaxBones];     // the thigh a leg bone hangs on (hidden with ShowBody=0), -1: none
@@ -289,6 +291,7 @@ bool ResolveSkeleton(uintptr_t mesh)
     int head = -1;
     for (int i = 0; i < n && head < 0; i++)
         if (strstr(g_sk.name[i], "Head") && !(g_sk.parent[i] >= 0 && strstr(g_sk.name[g_sk.parent[i]], "Head"))) head = i;
+    g_sk.head = head;
     for (int i = 0; i < n; i++) {
         int p = g_sk.parent[i];
         g_sk.hideRoot[i] = i == head ? i : p >= 0 ? g_sk.hideRoot[p] : -1;
@@ -950,6 +953,23 @@ volatile DWORD g_composeLogUntil;
 uintptr_t g_composeSeen[48];
 volatile long g_composeSeenN, g_composeSeenHits[48];
 
+// The robot's head bone in the world, as animated (before first person hides it): the eyes in a scripted scene
+// (camera.cpp). FMatrix rows: the axes, then the origin.
+float g_headWorld[3];
+volatile DWORD g_headTick;
+void NoteHead(uintptr_t comp, const float* a, int n)
+{
+    static int l2wOff = -2;
+    if (l2wOff == -2) l2wOff = PropOffset("Engine.PrimitiveComponent.LocalToWorld");
+    int h = g_sk.head;
+    if (l2wOff <= 0 || h < 0 || h >= n) return;
+    float m[16];
+    for (int i = 0; i < 16; i++) { uint32_t u = ReadU32(comp + l2wOff + i * 4); memcpy(&m[i], &u, 4); }
+    const float* p = a + h * 8 + 4;
+    for (int k = 0; k < 3; k++) g_headWorld[k] = p[0] * m[k] + p[1] * m[4 + k] + p[2] * m[8 + k] + m[12 + k];
+    g_headTick = GetTickCount();
+}
+
 void __fastcall HookCompose(void* comp, void* edx, float arg)
 {
     g_origCompose(comp, edx, arg);
@@ -959,12 +979,14 @@ void __fastcall HookCompose(void* comp, void* edx, float arg)
         if (i < n) g_composeSeenHits[i]++;
         else if (n < 48) { g_composeSeen[n] = (uintptr_t)comp; g_composeSeenHits[n] = 1; g_composeSeenN = n + 1; }
     }
-    if (!g_robotComp || (uintptr_t)comp != g_robotComp || !CameraFirstPersonPawn()) return;
+    if (!g_robotComp || (uintptr_t)comp != g_robotComp) return;
     uintptr_t mesh = ReadU32((uintptr_t)comp + g_off.skelMesh);
     if (!mesh || !ResolveSkeleton(mesh)) return;
     float* a = (float*)ReadU32((uintptr_t)comp + g_off.spaceBases);
     int n = (int)ReadU32((uintptr_t)comp + g_off.spaceBases + 4);
     if (!a || n != g_sk.n) return;
+    NoteHead((uintptr_t)comp, a, n);
+    if (!CameraFirstPersonPawn()) return;
     MeleeHold((uintptr_t)comp, a, n);
     // FBoneAtom (8 floats): quat xyzw, pos xyz, scale. Hidden parts shrink onto their top bone.
     int show = g_cfg.showBody;
@@ -1016,4 +1038,11 @@ void BodyInstallHooks()
         Log("body: ComposeSpaceBases hooked");
     else
         Log("body: ComposeSpaceBases not found");
+}
+
+bool BodyHeadWorld(float out[3])
+{
+    if (GetTickCount() - g_headTick > 250) return false;
+    for (int k = 0; k < 3; k++) out[k] = g_headWorld[k];
+    return true;
 }

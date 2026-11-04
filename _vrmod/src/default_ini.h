@@ -109,6 +109,8 @@ static const char kDefaultIni[] =
     "AutoScale=0\n"
     "UserEyeHeight=1.2425\n"
     "Cutscenes3D=1\n"
+    "; Scripted scenes where your robot is near the game's camera (and shown): seen from its head (0 = the game's camera)\n"
+    "CutsceneFirstPerson=1\n"
     "\n"
     "[HUD]\n"
     "; Game HUD on a floating panel that follows your gaze with a little lag\n"
