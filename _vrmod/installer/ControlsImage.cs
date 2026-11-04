@@ -49,8 +49,8 @@ static class ControlsImage
             using (var fs = new Font("Segoe UI", 19, GraphicsUnit.Pixel))
             using (var b1 = new SolidBrush(Text1)) using (var b2 = new SolidBrush(Text2)) {
                 g.DrawString(T("Transformers: Fall of Cybertron VR — controls", "Transformers: Fall of Cybertron VR — управление"), ft, b1, 40, 26);
-                g.DrawString(T("Shown on Meta Quest controllers; other Touch-style controllers (Rift, Index...) are the same. Early version: grips and gestures are not used yet",
-                               "На контроллерах Meta Quest; у других контроллеров типа Touch (Rift, Index...) так же. Ранняя версия: грипы и жесты пока не используются"), fs, b2, 42, 70);
+                g.DrawString(T("Shown on Meta Quest controllers; other Touch-style controllers (Rift, Index...) are the same. Early version: the grips are not used yet. Melee: punch forward with the left hand",
+                               "На контроллерах Meta Quest; у других контроллеров типа Touch (Rift, Index...) так же. Ранняя версия: грипы пока не используются. Ближний бой: удар левой рукой вперёд"), fs, b2, 42, 70);
             }
             g.DrawImage(photo, new RectangleF(DstX, DstY, Src.Width * Scale, Src.Height * Scale), Src, GraphicsUnit.Pixel);
 

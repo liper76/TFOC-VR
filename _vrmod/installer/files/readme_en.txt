@@ -31,6 +31,7 @@ CONTROLS (the buttons work like an Xbox gamepad)
   B: short press .......... main ability (RB)
   B: hold 0.35 s .......... WEAPON WHEEL at the right hand: point the hand at a weapon and release B
   Y ....................... the game's B button: interact, skip, descend
+  Left hand punch ......... MELEE: punch forward, where you look
   Menu: short press ....... pause;  hold 0.6 s - back
   Grips ................... not used yet
 
@@ -38,7 +39,7 @@ SETTINGS
   BinariesVR\tfocvr.ini (made at the first start; comments inside explain every value).
 
 NOT DONE YET (compared with the War for Cybertron VR mod)
-  melee and grenade gestures, grabbing with the grips, the in-headset VR settings menu.
+  the grenade throw gesture, grabbing with the grips, the in-headset VR settings menu.
 
 PROBLEMS
   Send BinariesVR\tfocvr.log.

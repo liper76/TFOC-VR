@@ -242,4 +242,5 @@ void WeaponsUpdate(uintptr_t pawn);    // game thread, first person
 void WeaponsGetList(WeaponList& out);  // any thread (empty when first person is not running)
 void WeaponsSelect(int index);         // switch to a weapon of the list (the game's "next weapon" until it is in hand)
 bool WeaponsWantPress();               // VR input: a "next weapon" press is wanted now (taken once)
+bool WeaponsRobotForm();               // first person in robot form (TnPawn._CurrentForm)
 void VRDebugWheel(int hand, int hot);  // vr.cpp, debug "wheel <hand> <slot>" (hand -1 = choose and close)

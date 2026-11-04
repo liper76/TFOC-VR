@@ -86,6 +86,7 @@ DWORD g_pressAt;
 void* g_pressFrom;
 volatile long g_pressNext;         // a "next weapon" press wanted by the game thread (read by VR input)
 DWORD g_seenAt;
+volatile bool g_robot;             // the pawn is in robot form (TnPawn._CurrentForm is its _RobotForm)
 
 void UpdateList(uintptr_t pawn)
 {
@@ -113,7 +114,8 @@ void UpdateList(uintptr_t pawn)
     memcpy(g_listWeapon, ptrs, sizeof ptrs);
     static char shown[1100];
     char all[1100];
-    sprintf_s(all, "%s%s%s", text[0] ? text : "nothing", left[0] ? "; left out: " : "", left);
+    sprintf_s(all, "%s%s%s (in hand: %s)", text[0] ? text : "nothing", left[0] ? "; left out: " : "", left,
+              cur ? "a weapon" : "nothing");
     if (strcmp(all, shown)) {
         strcpy_s(shown, all);
         Log("weapons: the wheel lists %s", all);
@@ -160,6 +162,15 @@ void WeaponsUpdate(uintptr_t pawn)
     if (!pawn || !Resolve()) return;
     DWORD now = GetTickCount();
     g_seenAt = now;
+    static int curForm = -2, robotForm;
+    if (curForm == -2) {
+        curForm = PropOffset("TransGame.TnPawn._CurrentForm");
+        robotForm = PropOffset("TransGame.TnPawn._RobotForm");
+        Log("weapons: TnPawn._CurrentForm +%X, _RobotForm +%X", curForm, robotForm);
+    }
+    bool robot = curForm > 0 && robotForm > 0 && ReadU32(pawn + robotForm) && ReadU32(pawn + curForm) == ReadU32(pawn + robotForm);
+    if (robot != g_robot) Log("weapons: %s form", robot ? "robot" : "vehicle");
+    g_robot = robot;
     UpdateList(pawn);
     UpdateSwitch(pawn, now);
 }
@@ -171,5 +182,8 @@ void WeaponsGetList(WeaponList& out)
 }
 
 void WeaponsSelect(int index) { g_wantIndex = index; }
+
+// robot form in first person (first person runs: the list is fresh)
+bool WeaponsRobotForm() { return g_robot && GetTickCount() - g_seenAt < 500; }
 
 bool WeaponsWantPress() { return InterlockedExchange(&g_pressNext, 0) != 0; }

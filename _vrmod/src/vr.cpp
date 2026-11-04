@@ -650,8 +650,8 @@ static void PollEvents()
 //   per flick (previous / next on the wheel's list, weapons.cpp) - its vertical axis is not the game's (the head looks up and down); right trigger = fire (RT), left
 //   trigger = fine aim / boost (LT); A = jump; X = use / reload / pick up; B tapped = main ability (RB), B held = the
 //   right hand's weapon wheel; the right stick click = second ability (LB); Y = the game's B (interact, skip a
-//   cutscene, descend); the left stick click = transform (LS). The game's melee (RS) comes from a punch gesture
-//   (later) - the right stick click is the second ability. The grips stay free for the hands (pickups, two-handed hold).
+//   cutscene, descend); the left stick click = transform (LS). The game's melee (RS) comes from a punch of the left hand
+//   ([Input] MeleeGesture) - the right stick click is the second ability. The grips stay free for the hands (pickups, two-handed hold).
 // - menus: the plain pad, with the grips as the bumpers (tabs).
 // - the menu button: a short press = Start (pause); held 0.6 s = Back (gameplay: Focus, the objective).
 #define kStickDeadzone (g_cfg.stickDeadzone)
@@ -670,6 +670,8 @@ static struct PadLogic {
     int bPulse = 0;          // a tap of B: the main ability (RB) for a few updates
     int stickDir = 0;        // the right stick held up (1) or down (-1)
     int weaponPulse = 0;     // a flick of it: the game's next weapon (Y) for a few updates
+    DWORD meleeAt = 0;       // last punch
+    int meleePulse = 0;      // a punch: the game's melee (RS) for a few updates
     WORD logged = 0;         // buttons last logged
 } g_in;
 
@@ -749,6 +751,7 @@ static void WheelOpenRight();
 static void WheelCloseRight(bool choose);
 static void WheelTrack();
 static void WheelStepWeapon(int dir);
+static bool MeleePunch();
 
 // Render thread, once per presented frame.
 static void UpdateInput()
@@ -780,7 +783,7 @@ static void UpdateInput()
         if (lClick) p.wButtons |= XINPUT_GAMEPAD_LEFT_THUMB;
         if (rClick) p.wButtons |= XINPUT_GAMEPAD_RIGHT_THUMB;
         g_in.bAt = 0; g_in.bHeld = false; g_in.bPulse = 0;
-        g_in.stickDir = 0; g_in.weaponPulse = 0;
+        g_in.stickDir = 0; g_in.weaponPulse = 0; g_in.meleePulse = 0;
         if (WheelIsOpen()) WheelCloseRight(false);
     } else {
         // B: a tap is the main ability, sent when it is let go; held 0.35 s it opens the right hand's weapon wheel,
@@ -806,6 +809,12 @@ static void UpdateInput()
         p.sThumbRY = 0;
         if (g_in.bPulse > 0) { p.wButtons |= XINPUT_GAMEPAD_RIGHT_SHOULDER; g_in.bPulse--; }
         if (g_in.weaponPulse > 0) { p.wButtons |= XINPUT_GAMEPAD_Y; g_in.weaponPulse--; }
+        // a punch forward with the left hand (it holds no gun) is the game's melee attack (RS); not in vehicle form
+        if (g_cfg.meleeGesture && !WheelIsOpen() && WeaponsRobotForm() && now - g_in.meleeAt > 600 && MeleePunch()) {
+            g_in.meleeAt = now;
+            g_in.meleePulse = 10;
+        }
+        if (g_in.meleePulse > 0) { p.wButtons |= XINPUT_GAMEPAD_RIGHT_THUMB; g_in.meleePulse--; }
         if (y) p.wButtons |= XINPUT_GAMEPAD_B;
         if (rClick) p.wButtons |= XINPUT_GAMEPAD_LEFT_SHOULDER;
         if (lClick) p.wButtons |= XINPUT_GAMEPAD_LEFT_THUMB;
@@ -1080,6 +1089,28 @@ static bool LocateSpace(XrSpace s, XrTime t, XrPosef& out)
     const XrSpaceLocationFlags need = XR_SPACE_LOCATION_ORIENTATION_VALID_BIT | XR_SPACE_LOCATION_POSITION_VALID_BIT;
     if ((loc.locationFlags & need) != need) return false;
     out = loc.pose;
+    return true;
+}
+
+// The left hand moving fast (MeleeSpeed, m/s) mostly towards where the head looks: a punch.
+static bool MeleePunch()
+{
+    XrTime t = g_lastDisplayTime.load();
+    XrPosef head;
+    if (!t || !xr.gripSpace[0] || !LocateSpace(xr.viewSpace, t, head)) return false;
+    XrSpaceVelocity vel = { XR_TYPE_SPACE_VELOCITY };
+    XrSpaceLocation loc = { XR_TYPE_SPACE_LOCATION, &vel };
+    if (XR_FAILED(xrLocateSpace(xr.gripSpace[0], xr.localSpace, t, &loc)) ||
+        !(vel.velocityFlags & XR_SPACE_VELOCITY_LINEAR_VALID_BIT))
+        return false;
+    const XrVector3f& v = vel.linearVelocity;
+    float speed = sqrtf(v.x * v.x + v.y * v.y + v.z * v.z);
+    if (speed <= g_cfg.meleeSpeed) return false;
+    const XrQuaternionf& o = head.orientation;   // forward = -Z of the head
+    float fx = -2 * (o.x * o.z + o.y * o.w), fy = -2 * (o.y * o.z - o.x * o.w), fz = -(1 - 2 * (o.x * o.x + o.y * o.y));
+    if ((v.x * fx + v.y * fy + v.z * fz) / speed <= 0.5f) return false;
+    VRHaptic(0, 1.0f, 0.08f);
+    Log("vr: melee punch (left hand, %.1f m/s)", speed);
     return true;
 }
 
