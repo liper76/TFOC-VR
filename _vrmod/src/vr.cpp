@@ -19,6 +19,9 @@
 #include <mutex>
 #include <algorithm>
 #include <math.h>
+#include <string>
+#include <stdio.h>
+#include <intrin.h>
 #include "MinHook.h"
 
 #define XR_CHECK(call) do { XrResult _r = (call); if (XR_FAILED(_r)) { Log("vr: %s failed: %d", #call, (int)_r); return false; } } while (0)
@@ -26,9 +29,9 @@
 template <class T> static void SafeRelease(T*& p) { if (p) { p->Release(); p = nullptr; } }
 
 // Theater screen placement (metres, LOCAL space: origin at the head's position when the session started).
-static const float kScreenWidth = 3.0f;
-static const float kScreenHeight = 0.0f;
-static const float kScreenDistance = 2.5f;
+#define kScreenWidth (g_cfg.screenWidth)         // theater screen ([VR] ScreenWidth / ScreenHeight / ScreenDistance, metres)
+#define kScreenHeight (g_cfg.screenHeight)
+#define kScreenDistance (g_cfg.screenDistance)
 
 // ---------------------------------------------------------------------------------------------
 // Blit: back buffer -> OpenXR swapchain image (handles format / size / gamma differences)
@@ -253,6 +256,151 @@ static bool InitInput()
     vci.poseInReferenceSpace.orientation.w = 1.0f;
     if (XR_FAILED(xrCreateReferenceSpace(xr.session, &vci, &xr.viewSpace))) xr.viewSpace = XR_NULL_HANDLE;
     Log("vr: controller input ready (hand pose spaces %s)", xr.aimSpace[1] ? "ok" : "unavailable");
+    return true;
+}
+
+// The game draws the eyes into its back buffer, which is the size the game is told the screen is
+// (registry.cpp, d3d9modes.cpp, focus.cpp) - fixed before the game reads it at startup. With RenderScale > 0 that
+// size follows the headset: the runtime's recommended eye size (Virtual Desktop: its quality setting), at the same
+// pixels per tangent area over the square frustum the game draws for both eyes (LocateEyes), times RenderScale, at most
+// MaxRenderSize. The runtime is not asked at startup: the headset's name, recommended size and eyes' FOV are kept in
+// tfocvr_headset.txt from the last session (written once one runs), so a new headset or Virtual Desktop quality applies
+// from the next start; never seen one: RenderWidth/RenderHeight from the ini. (Asked at startup - an instance and its
+// system made from DllMain on a thread of their own - and at 3456x3456 for Quest 3, the game ended at its first 3D
+// frame in Virtual Desktop; MockXR ran at that size.)
+
+static void SafeHeadsetName(char* name)
+{
+    for (char* c = name; *c; c++)
+        if (*c == '\t' || *c == '\r' || *c == '\n') *c = ' ';
+    if (!*name) strcpy_s(name, XR_MAX_SYSTEM_NAME_SIZE, "headset");
+}
+
+// The session's headset: its name and the recommended eye size (the larger eye's).
+static bool QueryHeadset(char* name, int rec[2])
+{
+    XrSystemProperties sp = { XR_TYPE_SYSTEM_PROPERTIES };
+    name[0] = 0;
+    if (XR_SUCCEEDED(xrGetSystemProperties(xr.instance, xr.system, &sp))) strcpy_s(name, XR_MAX_SYSTEM_NAME_SIZE, sp.systemName);
+    SafeHeadsetName(name);
+    XrViewConfigurationView v[2] = { { XR_TYPE_VIEW_CONFIGURATION_VIEW }, { XR_TYPE_VIEW_CONFIGURATION_VIEW } };
+    uint32_t n = 0;
+    XrResult r = xrEnumerateViewConfigurationViews(xr.instance, xr.system, XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO, 2, &n, v);
+    if (XR_FAILED(r) || !n) return false;
+    rec[0] = rec[1] = 0;
+    for (uint32_t i = 0; i < n && i < 2; i++) {
+        rec[0] = std::max(rec[0], (int)v[i].recommendedImageRectWidth);
+        rec[1] = std::max(rec[1], (int)v[i].recommendedImageRectHeight);
+    }
+    return rec[0] > 0 && rec[1] > 0;
+}
+
+// tfocvr_headset.txt: a line per headset - "name<TAB>recW recH<TAB>the eyes' FOV tangents (left eye: left right up
+// down, then the right eye's)", the last one used first.
+struct HeadsetLine { std::string name; int rec[2]; float tan[8]; };
+static std::wstring HeadsetFile() { return ModDir() + L"tfocvr_headset.txt"; }
+
+static std::vector<std::string> ReadHeadsetFile()
+{
+    std::vector<std::string> lines;
+    FILE* f = _wfopen(HeadsetFile().c_str(), L"r");
+    if (!f) return lines;
+    char buf[512];
+    while (fgets(buf, sizeof(buf), f)) {
+        buf[strcspn(buf, "\r\n")] = 0;
+        if (buf[0]) lines.push_back(buf);
+    }
+    fclose(f);
+    return lines;
+}
+
+static bool ParseHeadsetLine(const std::string& s, HeadsetLine& h)
+{
+    size_t t = s.find('\t');
+    if (t == std::string::npos) return false;
+    h.name = s.substr(0, t);
+    float* a = h.tan;
+    return sscanf_s(s.c_str() + t + 1, "%d %d %f %f %f %f %f %f %f %f", &h.rec[0], &h.rec[1], &a[0], &a[1], &a[2], &a[3],
+                    &a[4], &a[5], &a[6], &a[7]) == 10 && h.rec[0] > 0 && h.rec[1] > 0;
+}
+
+static int MaxRenderSide() { return g_cfg.maxRenderSize > 0 ? std::max(g_cfg.maxRenderSize, 640) : 8192; }
+
+// The square back buffer's side for a headset: its recommended pixels per tangent area over the frustum LocateEyes
+// draws (both eyes' FOV, symmetric, square; FovScale), times RenderScale, at most MaxRenderSize. (Per area: the
+// recommended size need not have its FOV's shape - Virtual Desktop's Quest 3: 1123 pixels per unit up and down, 810
+// across; the larger of the two gave 3456.)
+static int RenderSideFor(const int rec[2], const float* tan)
+{
+    float density = 0.0f, ext = 0.0f;
+    for (int e = 0; e < 2; e++) {
+        const float* t = tan + 4 * e;   // left right up down
+        float area = (t[1] - t[0]) * (t[2] - t[3]);
+        if (area > 1e-4f) density = std::max(density, sqrtf((float)rec[0] * (float)rec[1] / area));
+        for (int i = 0; i < 4; i++) ext = std::max(ext, fabsf(t[i]));
+    }
+    ext = tanf(std::min(atanf(ext * g_cfg.fovScale), 1.39f));
+    int s = (int)(2.0f * ext * density * g_cfg.renderScale + 4.0f) / 8 * 8;
+    return std::min(std::max(s, 640), MaxRenderSide());
+}
+
+// Called from DllMain, before the game reads its resolution: the last headset's size (the file's first line).
+void VRRenderSizeStart()
+{
+    if (!g_cfg.vrEnabled || g_cfg.fakeHmd || g_cfg.renderScale <= 0.0f) return;
+    HeadsetLine h;
+    for (const std::string& l : ReadHeadsetFile())
+        if (ParseHeadsetLine(l, h)) {
+            g_cfg.renderWidth = g_cfg.renderHeight = RenderSideFor(h.rec, h.tan);
+            Log("vr: render size %dx%d for %s, the last headset (recommended %dx%d per eye, RenderScale %.2f, at most %d)",
+                g_cfg.renderWidth, g_cfg.renderHeight, h.name.c_str(), h.rec[0], h.rec[1], g_cfg.renderScale, MaxRenderSide());
+            return;
+        }
+    Log("vr: render size: no headset seen yet - %dx%d from the ini, the headset's from the next start", g_cfg.renderWidth,
+        g_cfg.renderHeight);
+}
+
+// Once a session runs: the eyes' FOV (and the size now recommended) written to tfocvr_headset.txt for the next start.
+// False while the views are not there yet.
+static bool SaveHeadsetFov(XrTime time)
+{
+    XrViewLocateInfo li = { XR_TYPE_VIEW_LOCATE_INFO };
+    li.viewConfigurationType = XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO;
+    li.displayTime = time;
+    li.space = xr.localSpace;
+    XrViewState vs = { XR_TYPE_VIEW_STATE };
+    XrView views[2] = { { XR_TYPE_VIEW }, { XR_TYPE_VIEW } };
+    uint32_t n = 0;
+    if (XR_FAILED(xrLocateViews(xr.session, &li, &vs, 2, &n, views)) || n != 2) return false;
+    for (const XrView& v : views)
+        if (!(v.fov.angleRight > v.fov.angleLeft && v.fov.angleUp > v.fov.angleDown)) return false;
+    char name[XR_MAX_SYSTEM_NAME_SIZE];
+    int rec[2];
+    if (!QueryHeadset(name, rec)) return true;
+    float tan[8];
+    for (int e = 0; e < 2; e++) {
+        tan[4 * e + 0] = tanf(views[e].fov.angleLeft);
+        tan[4 * e + 1] = tanf(views[e].fov.angleRight);
+        tan[4 * e + 2] = tanf(views[e].fov.angleUp);
+        tan[4 * e + 3] = tanf(views[e].fov.angleDown);
+    }
+    char line[512];
+    sprintf_s(line, "%s\t%d %d\t%.4f %.4f %.4f %.4f %.4f %.4f %.4f %.4f", name, rec[0], rec[1], tan[0], tan[1], tan[2], tan[3],
+              tan[4], tan[5], tan[6], tan[7]);
+    int want = RenderSideFor(rec, tan);
+    Log("vr: headset %s: %dx%d per eye recommended; the game renders %dx%d, at RenderScale %.2f it would be %dx%d", name,
+        rec[0], rec[1], g_cfg.renderWidth, g_cfg.renderHeight, g_cfg.renderScale, want, want);
+    std::vector<std::string> lines = ReadHeadsetFile();
+    if (!lines.empty() && lines[0] == line) return true;
+    FILE* f = _wfopen(HeadsetFile().c_str(), L"w");
+    if (!f) { Log("vr: cannot write tfocvr_headset.txt"); return true; }
+    fprintf(f, "%s\n", line);
+    HeadsetLine h;
+    for (const std::string& l : lines)
+        if (!ParseHeadsetLine(l, h) || h.name != name) fprintf(f, "%s\n", l.c_str());
+    fclose(f);
+    Log("vr: headset FOV saved (tfocvr_headset.txt)%s", g_cfg.renderScale > 0.0f && want != g_cfg.renderWidth ?
+        " - the new render size applies from the next start" : "");
     return true;
 }
 
@@ -500,7 +648,7 @@ static void PollEvents()
 //   (later) - the right stick click is the second ability. The grips stay free for the hands (pickups, two-handed hold).
 // - menus: the plain pad, with the grips as the bumpers (tabs).
 // - the menu button: a short press = Start (pause); held 0.6 s = Back (gameplay: Focus, the objective).
-static const float kStickDeadzone = 0.15f;
+#define kStickDeadzone (g_cfg.stickDeadzone)
 
 static std::mutex g_padMutex;
 static XINPUT_GAMEPAD g_pad;
@@ -688,7 +836,11 @@ static volatile DWORD g_lastStereoTick;
 
 static bool StereoActive() { return GetTickCount() - g_lastStereoTick < 250; }
 
-bool VRBeginGameFrame(VREyeView& out)
+static EyeFrame g_pairEyes[2];         // the stereo pair located for this tick's double drawing
+static volatile int g_drawEye = -1;     // the eye the viewport drawing under way is for (-1: none)
+void VRSetDrawEye(int eye) { g_drawEye = eye; }
+
+static bool LocateEyes(const int* eyes, int count, VREyeView* outs)
 {
     if (!xr.running || !g_lastDisplayTime.load()) return false;
     XrViewLocateInfo li = { XR_TYPE_VIEW_LOCATE_INFO };
@@ -707,30 +859,13 @@ bool VRBeginGameFrame(VREyeView& out)
         tanH = std::max(tanH, std::max(fabsf(tanf(v.fov.angleLeft)), fabsf(tanf(v.fov.angleRight))));
         tanV = std::max(tanV, std::max(fabsf(tanf(v.fov.angleDown)), fabsf(tanf(v.fov.angleUp))));
     }
-    float half = std::min(atanf(std::max(tanH, tanV * aspect)), 1.39f);
+    float half = std::min(atanf(std::max(tanH, tanV * aspect) * g_cfg.fovScale), 1.39f);
     tanH = tanf(half);
-    EyeFrame f;
-    f.eye = g_nextEye;
-    g_nextEye ^= 1;
-    f.pose = views[f.eye].pose;
-    f.fov.angleLeft = -half;
-    f.fov.angleRight = half;
-    f.fov.angleUp = atanf(tanH / aspect);
-    f.fov.angleDown = -f.fov.angleUp;
-    {
-        std::lock_guard<std::mutex> lock(g_stereoMutex);
-        g_pending.push_back(f);
-        while (g_pending.size() > 4) g_pending.pop_front();   // presents fell behind (loading etc.)
-    }
-    g_lastStereoTick = GetTickCount();
-    out.eye = f.eye;
-    out.px = f.pose.position.x; out.py = f.pose.position.y; out.pz = f.pose.position.z;
-    out.qx = f.pose.orientation.x; out.qy = f.pose.orientation.y; out.qz = f.pose.orientation.z; out.qw = f.pose.orientation.w;
-    out.renderFovDeg = half * 2.0f * 57.2957795f;
+    VRHandPose aim[2], grip[2];
     // the controllers at the same time (the actions were synced by the latest UpdateInput)
     for (int h = 0; h < 2; h++) {
         XrSpace sp[2] = { xr.aimSpace[h], xr.gripSpace[h] };
-        VRHandPose* dst[2] = { &out.aim[h], &out.grip[h] };
+        VRHandPose* dst[2] = { &aim[h], &grip[h] };
         for (int k = 0; k < 2; k++) {
             *dst[k] = {};
             if (!sp[k]) continue;
@@ -745,7 +880,66 @@ bool VRBeginGameFrame(VREyeView& out)
             d.qw = loc.pose.orientation.w;
         }
     }
+    for (int i = 0; i < count; i++) {
+        EyeFrame f;
+        f.eye = eyes[i];
+        f.pose = views[f.eye].pose;
+        f.fov.angleLeft = -half;
+        f.fov.angleRight = half;
+        f.fov.angleUp = atanf(tanH / aspect);
+        f.fov.angleDown = -f.fov.angleUp;
+        if (count == 2) {
+            g_pairEyes[f.eye] = f;   // drawn and presented later in this same tick
+        } else {
+            std::lock_guard<std::mutex> lock(g_stereoMutex);
+            g_pending.push_back(f);
+            while (g_pending.size() > 4) g_pending.pop_front();   // presents fell behind (loading etc.)
+        }
+        VREyeView& o = outs[i];
+        o.eye = f.eye;
+        o.px = f.pose.position.x; o.py = f.pose.position.y; o.pz = f.pose.position.z;
+        o.qx = f.pose.orientation.x; o.qy = f.pose.orientation.y; o.qz = f.pose.orientation.z; o.qw = f.pose.orientation.w;
+        o.renderFovDeg = half * 2.0f * 57.2957795f;
+        for (int h = 0; h < 2; h++) { o.aim[h] = aim[h]; o.grip[h] = grip[h]; }
+    }
+    if (count == 1) g_lastStereoTick = GetTickCount();
     return true;
+}
+
+// Alternate-eye mode: one eye per game frame.
+bool VRBeginGameFrame(VREyeView& out)
+{
+    int eye = g_nextEye;
+    if (!LocateEyes(&eye, 1, &out)) return false;
+    g_nextEye ^= 1;
+    return true;
+}
+
+// Both eyes from one game frame (the viewport is drawn twice, see camera.cpp): left, then right.
+bool VRBeginStereoPair(VREyeView& left, VREyeView& right)
+{
+    static const int eyes[2] = { 0, 1 };
+    VREyeView v[2];
+    if (!LocateEyes(eyes, 2, v)) return false;
+    left = v[0];
+    right = v[1];
+    return true;
+}
+
+// A present of a stereo pair's drawing: its image goes to that eye's swapchain.
+static void StorePairEye(ID3D11Texture2D* bb, int eye)
+{
+    const EyeFrame& f = g_pairEyes[eye];
+    Chain& c = g_eyes[eye];
+    g_lastStereoTick = GetTickCount();
+    if (!CopyToChain(c, bb)) return;
+    XrCompositionLayerProjectionView& v = g_eyeViews[eye];
+    v = { XR_TYPE_COMPOSITION_LAYER_PROJECTION_VIEW };
+    v.pose = f.pose;
+    v.fov = f.fov;
+    v.subImage.swapchain = c.sc;
+    v.subImage.imageRect = { { 0, 0 }, { (int32_t)c.width, (int32_t)c.height } };
+    g_eyeHave[eye] = true;
 }
 
 // The image of this present belongs to the oldest queued eye frame (if the 3D view is on).
@@ -771,10 +965,17 @@ static void TakeEyeImage(ID3D11Texture2D* bb)
 
 static void PresentFrame(ID3D11Texture2D* bb)
 {
+    int drawEye = g_drawEye;
+    if (drawEye >= 0) {
+        StorePairEye(bb, drawEye);
+        if (drawEye == 0) return;   // the right eye's present submits the pair (one headset frame per game tick)
+    }
     XrFrameWaitInfo wi = { XR_TYPE_FRAME_WAIT_INFO };
     XrFrameState fs = { XR_TYPE_FRAME_STATE };
     if (XR_FAILED(xrWaitFrame(xr.session, &wi, &fs))) return;
     g_lastDisplayTime = fs.predictedDisplayTime;
+    static bool fovSaved;
+    if (!fovSaved && fs.shouldRender) fovSaved = SaveHeadsetFov(fs.predictedDisplayTime);
     XrFrameBeginInfo bi = { XR_TYPE_FRAME_BEGIN_INFO };
     xrBeginFrame(xr.session, &bi);
 
@@ -783,7 +984,7 @@ static void PresentFrame(ID3D11Texture2D* bb)
         std::lock_guard<std::mutex> lock(g_stereoMutex);
         g_pending.clear();
         g_eyeHave[0] = g_eyeHave[1] = false;
-    } else if (fs.shouldRender) {
+    } else if (fs.shouldRender && drawEye < 0) {
         TakeEyeImage(bb);
     }
     if (stereo && g_eyeHave[0] && g_eyeHave[1]) {
@@ -867,6 +1068,15 @@ static void OnPresent(IDXGISwapChain* sc, UINT flags)
 {
     if (flags & DXGI_PRESENT_TEST) return;
     long n = ++g_frames;
+    static IDXGISwapChain* s_lastSc;
+    static UINT s_lastW, s_lastH;
+    {   // the back buffer's size (the game may resize it or make a new swapchain)
+        DXGI_SWAP_CHAIN_DESC d = {};
+        sc->GetDesc(&d);
+        if (n > 1 && (sc != s_lastSc || d.BufferDesc.Width != s_lastW || d.BufferDesc.Height != s_lastH))
+            Log("vr: Present on swapchain %p: %ux%u (was %p %ux%u)", sc, d.BufferDesc.Width, d.BufferDesc.Height, s_lastSc, s_lastW, s_lastH);
+        s_lastSc = sc; s_lastW = d.BufferDesc.Width; s_lastH = d.BufferDesc.Height;
+    }
     if (n == 1) {
         DXGI_SWAP_CHAIN_DESC d = {};
         sc->GetDesc(&d);
@@ -908,6 +1118,39 @@ static HRESULT STDMETHODCALLTYPE HookPresent1(IDXGISwapChain1* sc, UINT sync, UI
     return g_origPresent1(sc, xr.running ? 0 : sync, flags, pp);
 }
 
+// The game resizes its back buffer when a level starts (to the resolution of its own settings, e.g. 1680x1050):
+// with VR the back buffer stays at the render size (the eyes' square images).
+typedef HRESULT(STDMETHODCALLTYPE* PFN_ResizeBuffers)(IDXGISwapChain*, UINT, UINT, UINT, DXGI_FORMAT, UINT);
+static PFN_ResizeBuffers g_origResizeBuffers;
+static HRESULT STDMETHODCALLTYPE HookResizeBuffers(IDXGISwapChain* sc, UINT count, UINT w, UINT h, DXGI_FORMAT fmt, UINT flags)
+{
+    UINT fw = w, fh = h;
+    if (g_cfg.vrEnabled && g_cfg.renderWidth > 0 && g_cfg.renderHeight > 0) { fw = g_cfg.renderWidth; fh = g_cfg.renderHeight; }
+    HRESULT hr = g_origResizeBuffers(sc, count, fw, fh, fmt, flags);
+    Log("vr: ResizeBuffers %ux%u%s -> %08X", w, h, fw != w || fh != h ? " (kept at the render size)" : "", (unsigned)hr);
+    return hr;
+}
+
+// ... and a new swapchain when a level starts: created at the render size as well.
+typedef HRESULT(STDMETHODCALLTYPE* PFN_CreateSwapChain)(IDXGIFactory*, IUnknown*, DXGI_SWAP_CHAIN_DESC*, IDXGISwapChain**);
+static PFN_CreateSwapChain g_origCreateSwapChain;
+static HRESULT STDMETHODCALLTYPE HookCreateSwapChain(IDXGIFactory* f, IUnknown* dev, DXGI_SWAP_CHAIN_DESC* desc, IDXGISwapChain** out)
+{
+    DXGI_SWAP_CHAIN_DESC d;
+    if (desc) {
+        d = *desc;
+        UINT w = d.BufferDesc.Width, h = d.BufferDesc.Height;
+        if (g_cfg.vrEnabled && g_cfg.renderWidth > 0 && g_cfg.renderHeight > 0 && w > 64 && h > 64) {   // (not its 1x1 one)
+            d.BufferDesc.Width = g_cfg.renderWidth;
+            d.BufferDesc.Height = g_cfg.renderHeight;
+        }
+        Log("vr: CreateSwapChain %ux%u windowed %d%s", w, h, d.Windowed,
+            w != d.BufferDesc.Width || h != d.BufferDesc.Height ? " (made at the render size)" : "");
+        desc = &d;
+    }
+    return g_origCreateSwapChain(f, dev, desc, out);
+}
+
 static LRESULT CALLBACK DummyProc(HWND h, UINT m, WPARAM w, LPARAM l) { return DefWindowProcW(h, m, w, l); }
 
 static bool InstallPresentHooks()
@@ -935,17 +1178,33 @@ static bool InstallPresentHooks()
     if (FAILED(hr)) { Log("vr: dummy swapchain failed %08X", hr); DestroyWindow(hwnd); return false; }
     void** vt = *(void***)sc;
     void* present = vt[8];
+    void* resize = vt[13];
     void* present1 = nullptr;
     IDXGISwapChain1* sc1 = nullptr;
     if (SUCCEEDED(sc->QueryInterface(__uuidof(IDXGISwapChain1), (void**)&sc1))) {
         present1 = (*(void***)sc1)[22];
         sc1->Release();
     }
+    void* createSc = nullptr;
+    {
+        IDXGIDevice* dxgiDev = nullptr;
+        IDXGIAdapter* ad = nullptr;
+        IDXGIFactory* fac = nullptr;
+        if (SUCCEEDED(dev->QueryInterface(__uuidof(IDXGIDevice), (void**)&dxgiDev)) && SUCCEEDED(dxgiDev->GetAdapter(&ad)) &&
+            SUCCEEDED(ad->GetParent(__uuidof(IDXGIFactory), (void**)&fac)))
+            createSc = (*(void***)fac)[10];
+        if (fac) fac->Release();
+        if (ad) ad->Release();
+        if (dxgiDev) dxgiDev->Release();
+    }
     sc->Release(); ctx->Release(); dev->Release();
     DestroyWindow(hwnd);
 
     MH_Initialize();
     bool ok = MH_CreateHook(present, (void*)HookPresent, (void**)&g_origPresent) == MH_OK;
+    if (!createSc || MH_CreateHook(createSc, (void*)HookCreateSwapChain, (void**)&g_origCreateSwapChain) != MH_OK)
+        Log("vr: CreateSwapChain hook FAILED");
+    if (MH_CreateHook(resize, (void*)HookResizeBuffers, (void**)&g_origResizeBuffers) != MH_OK) Log("vr: ResizeBuffers hook FAILED");
     if (present1 && MH_CreateHook(present1, (void*)HookPresent1, (void**)&g_origPresent1) != MH_OK) present1 = nullptr;
     MH_EnableHook(MH_ALL_HOOKS);
     Log("vr: Present hook %s (%p), Present1 hook %s (%p)", ok ? "ok" : "FAILED", present, present1 ? "ok" : "none", present1);

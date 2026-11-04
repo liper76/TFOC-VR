@@ -7,6 +7,136 @@
 #include <stdint.h>
 #include <string>
 
+// config.cpp: tfocvr.ini (the same options as TWFC-VR's twfcvr.ini)
+struct Config {
+    float fpsLimit = 0.0f;          // 0 = leave game default
+    float vrFpsLimit = 0.0f;        // cap while the headset session runs (the headset paces the game)
+    float texturePoolMB = 0.0f;     // texture streaming budget written into the engine (game: 250 at most); 0 = leave it
+    int   vrEnabled = 1;
+    int   vrMode = 1;               // 0 = theater (virtual screen) always, 1 = stereo 3D in gameplay
+    float worldScale = 200.0f;       // Unreal units per real metre for head movement
+    float fovScale = 1.0f;          // >1 renders a wider frustum than the headset needs
+    int   levelView = 1;            // the game draws the eyes without the head's roll (names and markers stay level)
+    int   renderWidth = 1800;       // game resolution override for VR (0 = game setting)
+    int   renderHeight = 1800;
+    float renderScale = 1.0f;       // >0: the render size follows the headset's recommended one, times this (startup)
+    int   maxRenderSize = 2560;     // ... and is at most this (0 = no limit)
+    int   aimMode = 1;              // 0 = aim where you look, 1 = aim with the right controller
+    int   vrHud = 1;                // game HUD on a floating panel instead of painted into the eyes
+    float hudDistance = 1.6f;       // metres
+    float hudWidth = 1.5f;          // metres
+    float hudFollowSpeed = 3.0f;    // how fast the panel catches up with the gaze (1/s)
+    int   hudMinimal = 1;           // HUD panel shows only health, abilities, weapon, ammo and grenades
+    int   hudPrompts = 1;           // ... and the button hints ("Hold X for ...") below the centre
+    int   reticle = 1;              // VR crosshair along the controller ray
+    float reticleDistance = 8.0f;   // metres
+    float reticleSize = 0.2963f;       // the ring's size (x the default, ~3 degrees; the game's crosshair: x its own size)
+    int   reticleStyle = 1;         // 1 = the game's own crosshair on the VR reticle, 0 = a plain ring
+    float beltOffset[3] = { -0.1463f, -0.5878f, 0.0817f };   // grenade pouch from the eyes: right, up, forward (m)
+    int   rightViewState = 1;      // stereo per frame: the right eye keeps its own scene view state (motion blur, occlusion)
+    int   stereoPerFrame = 1;      // stereo: each game frame is drawn twice, once per eye (0 = one eye per frame, alternating)
+    int   syncEyeTime = 1;          // alternating stereo: the right-eye frame shows the same moment as the left
+    int   syncEyeTimeVehicle = 1;   // ... also in vehicle form
+    double heldFrameTime = 0.001;   // the game time a held (right-eye) frame still advances, seconds
+    int   autoScale = 0;            // WorldScale from the robot's arm span and the player's (T-pose in the setup)
+    float userArmSpan = 1.4917f;      // the player's arm span, wrist to wrist (metres; 0 = not calibrated)
+    float emptyGripR[7] = { 0, 0, 0, 1, 0, 0, 0 };   // the empty right hand on the controller (setup; qx qy qz qw tx ty tz)
+    float userEyeHeight = 1.2425f;    // the player's eye height standing (metres; T-pose; 0 = not calibrated)
+    int   singleThreadRender = 1; // the engine renders on the game thread: each image is matched to its eye exactly
+    int   handIK = 1;               // first person: the robot's arms and weapon follow the controllers
+    int   meleeGesture = 1;         // a fast swing of a hand is a melee attack
+    float meleeSpeed = 3.0f;        // hand speed (m/s) that counts as a swing
+    int   meleeContact = 0;       // ... and strikes only when the weapon reaches another robot (melee.cpp)
+    float meleeReach = 0.55f;       // the melee weapon's length from the hand (metres)
+    float meleeHitRadius = 90.0f;   // a robot's body for the weapon: radius (Unreal units; height twice that each way)
+    int   throwGesture = 1;         // a throw with the free left hand throws a grenade
+    float throwSpeed = 2.5f;        // hand speed (m/s) that counts as a throw
+    int   gripUse = 1;              // a free hand's grip away from the body = the game's use button (X)
+    int   grenadeGrab = 1;         // grenades taken from the body with the left hand, armed, thrown (replaces the gesture)
+    float grenadeThrowScale = 3.0f; // thrown grenade speed = hand speed x this
+    float grenadeGravity = 1.0f;    // a thrown grenade falls (x 9.8 m/s²; the game's own fly almost straight)
+    int   hudMarkersInEyes = 1;     // the HUD's markers (waypoints, names, lock-on marks) drawn into the eyes
+    int   cutscenes3D = 1;          // 1 = in-engine cutscenes in 3D around you (0 = on the virtual screen)
+    int   grenadeBelt = 1;          // a grenade is seen on the belt (where they are taken from) while there are any
+    float grenadeScale = 0.5f;      // size of the grenade on the belt and in the hand (1 = the game's thrown one)
+    int   fingerPoses = 1;          // robot fingers follow yours on the controller (trigger, grip, thumb on the buttons)
+    int   fingerPalmSign = 1;       // -1 = fingers bend the other way (if a robot's hand bends them backwards)
+    int   pull = 1;                 // point the free left hand at a pickup and jerk it back: it flies to you
+    float pullRange = 12.0f;        // metres
+    float pullConeDeg = 15.0f;      // degrees around the free hand's ray
+    float pullSpeed = 0.0f;         // m/s of a jerk back that also pulls (0 = off: point and squeeze the grip)
+    int   pullAutoTake = 1;         // a pulled weapon is taken (the interact button held for it) when it arrives
+    int   pullTrace = 1;            // only pickups in sight (not through walls)
+    int   pullMark = 1;             // a ring around the pickup a squeeze of the grip would pull
+    int   twoHanded = 1;            // left grip near the weapon's front = hold it with both hands
+    float twoHandReach = 0.25f;     // metres in front of the right controller where the left hand grabs
+    float twoHandRadius = 0.15f;    // how close the left hand must be to that point
+    int   gunstock = 2;             // held two-handed, a virtual stock: 0 none, 1 at the shoulder, 2 about the front hand
+    float weaponSmoothing = 3.0f;   // the gun's turn filtered: 0 off .. 10 most (fast flicks less)
+    float elbowInGun[3] = { 0.90f };       // TEMPORARY (calibration): where the gun arm's elbow goes into the gun, moved
+                                    // forward, up, out along the gun - in drawn forearm lengths
+    float stockShoulder[3] = { 0.145f, -0.21f, 0.04f };   // the gun hand's shoulder from the eyes: aside, up, back (m)
+    float stockButt[3] = { 0.0f, 0.02f, 0.24f };          // the virtual butt from the gun hand's grip (m, aim axes)
+    float stockSight[3] = { 0.0f, 0.075f, -0.08f };       // the sights from the grip (m, aim axes: x right, y up, -z forward)
+    int   physicalAim = 0;          // weapon held two-handed and raised to the eyes = aiming (the game's FineAim)
+    int   gripAbilities = 0;        // 1 = old layout: grips are the ability buttons (LB/RB), Y = next weapon
+    float wheelSize = 0.30f;        // weapon wheel diameter (metres)
+    float handOffset[3] = { 0, 0, 0 };   // robot hands moved by this (cm, body frame: forward, right, up)
+    float gunGrip[7] = { 0, 0, 0, 1, 0, 0, 0 };   // the gun in the right hand: turn (quaternion) and shift (m), aim axes
+    float foregrip[3] = { 0, 0, 0 };     // two-handed: the left hand's place, relative to the right grip (m, aim axes)
+    int   foregripSet = 0;               // 0 = taken from the gun's model
+    int   scope = 0;                // 1: sniper rifles raised to the eye / held two-handed show a magnifying lens (off: only the main crosshair)
+    float scopeFov = 8.0f;          // degrees of view shown in the scope
+    float scopeSize = 0.07f;        // lens diameter (metres)
+    float scopeForward = 0.10f;     // lens position: metres in front of the right controller
+    float scopeUp = 0.05f;          //   and above its aim ray
+    wchar_t scopeWeapons[128] = L"Sniper,NullRay,Eliminator";   // weapon name parts that get a scope ("*" = all)
+    float abilityYield = 0.0f;     // seconds the arms play the animation after an ability button (0 = never)
+    float noNearFade = 600.0f;      // first person: robots closer than this (Unreal units) are not faded out (0 = game fades)
+    float nearClip = 30.0f;         // near clipping plane (Unreal units; game uses 100 = 0.5 m at VR scale)
+    int   showBody = 1;             // first person: 0 = arms only, 1 = arms + legs (torso hidden), 2 = whole body
+    float limbThickness = 0.65f;     // first person: upper arms drawn thinner (1 = original), on top of armSize
+    float armSize = 0.65f;           // first person: thickness of the whole arms - forearms, armour, arm shell (1 = original)
+    float legThickness = 0.65f;     // first person: legs drawn thinner (1 = original)
+    float handScale = 0.65f;         // first person: size of the robot's hands
+    float weaponScale = 0.65f;       // first person: size of the held weapon
+    float muzzleFlashScale = 0.35f; // first person: size of the weapon's muzzle flash effects
+    int   english = 1;              // the mod's own text: 1 English, 0 Russian ([General] Language=auto|en|ru)
+    int   bodyFollowHead = 1;       // first person: the body stays under the head when you walk around the room
+    int   moveByHead = 1;           // left stick moves where the head looks (0 = where the right controller aims)
+    int   vehicleCamera = 1;        // vehicle form: 0 = driver's seat, 1 = chase camera behind and above
+    float chaseDistance = 651.1461f;   // chase camera: distance behind (Unreal units)
+    float chaseHeight = 358.5327f;     // chase camera: height above the vehicle origin
+    int   vehicleHeadAim = 0;       // vehicle form: 0 = aim (and steer) with the right controller, 1 = where the head looks
+    float vehicleEyeHeight = 154.6557f;  // vehicle form: eye height above the pawn origin
+    float vehicleEyeForward = 20.9122f; // vehicle form: eye offset forward (negative = behind)
+    int   cameraMode = 1;       // 0 = third person (game camera), 1 = first person (at the pawn's eyes)
+    float eyeHeight = 190.0f;     // first person: eye height above the pawn origin (Unreal units)
+    float eyeForward = 30.0f;       // first person: eye offset forward of the pawn origin
+    float turretEyeUp = 0.35f;      // on a mounted turret: eyes (and body) raised by this much (metres, real) to see over it
+    int   keepStickPitch = 0;       // 1 = keep the game camera pitch under the head pitch
+    int   snapTurnDeg = 0;              // >0 = snap turn by this many degrees, 0 = smooth turn
+    float smoothTurnDegPerSec = 225.0f;
+    int   ownTurning = 1;               // main mode: the mod turns the body (game turning/aim assist cannot move the view)
+    unsigned menuCameraVTable = 0x1293D590;   // view target class of the main menu backdrop
+    float screenDistance = 3.0f;    // metres
+    float screenWidth = 4.0f;       // metres
+    float screenHeight = 1.6f;      // metres above floor/eye origin offset
+    int   vrControllers = 1;        // feed VR controllers into XInput
+    float stickDeadzone = 0.15f;
+    int   alwaysFocused = 1;        // game keeps input/rendering when its window is not in front
+    int   blockMouseKeyboard = 1;   // headset on: the game gets no mouse/keyboard
+    int   buttonHints = 1;          // hints name the VR controller buttons instead of keyboard keys (hints.cpp)
+    int   debugAutomation = 0;      // twfcvr_cmd.txt drives a virtual pad
+    int   logFps = 0;
+    int   probeCamera = 0;
+    int   fakeHmd = 0;              // synthetic head pose for testing without a headset
+    int   logCameraSeq = 0;         // debug: mark N camera updates in the log
+};
+extern Config g_cfg;
+void LoadConfig();
+void ConfigReloadIfChanged();   // the ini edited while the game runs: applied live
+
 void Log(const char* fmt, ...);
 std::wstring ModDir();            // folder of this DLL (BinariesVR\), with a trailing backslash
 
@@ -48,6 +178,8 @@ struct VREyeView {
     VRHandPose aim[2], grip[2];  // the controllers at the same time (0 = left, 1 = right)
 };
 bool VRBeginGameFrame(VREyeView& out);   // game thread: locates the eye this game frame is drawn for (alternating)
+bool VRBeginStereoPair(VREyeView& left, VREyeView& right);   // game thread: both eyes, the frame is drawn twice
+void VRSetDrawEye(int eye);              // the viewport drawing under way is for this eye (-1: not a stereo pair)
 bool VRGetPad(XINPUT_GAMEPAD& out);      // the VR controllers as an Xbox pad; false while their input is not running
 void VRSetRumble(float left, float right);   // the game's pad rumble (0..1) -> controller haptics
 
@@ -58,6 +190,7 @@ bool CameraInGameplay();                 // a level's camera was updated just no
 void CameraSetTurnInput(float x);        // the right stick's x (-1..1): turns the VR body in first person
 bool CameraOwnsTurning();                // first person: the game must not turn with the right stick
 float CameraMoveYawDelta();              // radians to turn the left stick by (walk where the head looks)
+void CameraDebugPairSame(int on);        // debug: both drawings of a stereo pair get the left eye's view
 void CameraSetEyes(float up, float forward);   // debug: first-person eye base above / ahead of the pawn
 uintptr_t CameraFirstPersonPawn();       // the pawn first person is drawn for (0: none just now)
 
@@ -72,6 +205,11 @@ void BodyDebugBones(uintptr_t skelMesh, int off, int stride);
 
 // registry.cpp: the game reads Fullscreen:0 (windowed); its writes of ScreenResolution are dropped
 void RegistryInstallHooks();
+void D3D9ModesInstall();                 // d3d9modes.cpp: the square VR render size is in the adapter's mode list
+void VRRenderSizeStart();                // vr.cpp: render size from the last headset (tfocvr_headset.txt), DllMain
+void SingleThreadPatch();               // main.cpp: from Direct3DCreate9
+bool GameSingleThreadRender();           // main.cpp: the engine renders on the game thread (no render thread)
+void LogDeepStack(const char* tag, const void* sp);   // camera.cpp: the exe return addresses on a stack
 
 // debug.cpp: tfocvr_cmd.txt script commands (virtual pad, watchpoints, object lookup) and crash logging
 void DebugStart();

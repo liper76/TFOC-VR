@@ -321,6 +321,8 @@ static void RunLine(const char* line)
         BodyDebugRefTable((int)v, (int)u);
     } else if (!strncmp(line, "skel", 4)) {
         BodyDebugSkel();
+    } else if (sscanf_s(line, "pairsame %f", &v) == 1) {
+        CameraDebugPairSame((int)v);
     } else if (sscanf_s(line, "eyes %f %f", &v, &ms) == 2) {   // first-person eye height / forward (Unreal units)
         CameraSetEyes(v, ms);
         ms = 0;

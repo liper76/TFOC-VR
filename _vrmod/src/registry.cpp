@@ -17,8 +17,29 @@ static PFN_QueryA g_origQueryA;
 static PFN_SetW g_origSetW;
 static PFN_SetA g_origSetA;
 
+static bool ForceSize() { return g_cfg.renderWidth > 0 && g_cfg.renderHeight > 0; }
+
+// RenderWidth x RenderHeight (VR: square, see vr.cpp VRRenderSizeStart), windowed.
+static LSTATUS Answer(LPDWORD type, LPBYTE data, LPDWORD cb, const void* str, DWORD bytes)
+{
+    if (type) *type = REG_SZ;
+    if (!cb) return data ? ERROR_INVALID_PARAMETER : ERROR_SUCCESS;
+    if (!data) { *cb = bytes; return ERROR_SUCCESS; }
+    if (*cb < bytes) { *cb = bytes; return ERROR_MORE_DATA; }
+    memcpy(data, str, bytes);
+    *cb = bytes;
+    return ERROR_SUCCESS;
+}
+
 static LSTATUS WINAPI HookQueryW(HKEY k, LPCWSTR name, LPDWORD res, LPDWORD type, LPBYTE data, LPDWORD cb)
 {
+    if (ForceSize() && name && !_wcsicmp(name, L"ScreenResolution")) {
+        wchar_t s[96];
+        swprintf_s(s, L"Width:%d Height:%d Fullscreen:0", g_cfg.renderWidth, g_cfg.renderHeight);
+        static bool logged;
+        if (!logged) { Log("registry: ScreenResolution -> %dx%d windowed", g_cfg.renderWidth, g_cfg.renderHeight); logged = true; }
+        return Answer(type, data, cb, s, (DWORD)((wcslen(s) + 1) * sizeof(wchar_t)));
+    }
     LSTATUS r = g_origQueryW(k, name, res, type, data, cb);
     if (r == ERROR_SUCCESS && data && cb && name && !_wcsicmp(name, L"ScreenResolution")) {
         wchar_t* s = (wchar_t*)data;
@@ -33,6 +54,13 @@ static LSTATUS WINAPI HookQueryW(HKEY k, LPCWSTR name, LPDWORD res, LPDWORD type
 
 static LSTATUS WINAPI HookQueryA(HKEY k, LPCSTR name, LPDWORD res, LPDWORD type, LPBYTE data, LPDWORD cb)
 {
+    if (ForceSize() && name && !_stricmp(name, "ScreenResolution")) {
+        char s[96];
+        sprintf_s(s, "Width:%d Height:%d Fullscreen:0", g_cfg.renderWidth, g_cfg.renderHeight);
+        static bool logged;
+        if (!logged) { Log("registry: ScreenResolution (A) -> %dx%d windowed", g_cfg.renderWidth, g_cfg.renderHeight); logged = true; }
+        return Answer(type, data, cb, s, (DWORD)(strlen(s) + 1));
+    }
     LSTATUS r = g_origQueryA(k, name, res, type, data, cb);
     if (r == ERROR_SUCCESS && data && cb && name && !_stricmp(name, "ScreenResolution")) {
         char* s = (char*)data;

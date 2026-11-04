@@ -5,7 +5,8 @@ param([switch]$NoContinue, [int]$ContinueAt = 70)
 $root = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
 $bin = Join-Path $root 'BinariesVR'
 if (Get-Process TFOC -ErrorAction SilentlyContinue) { "TFOC is already running - not starting"; exit 1 }
-$saves = Join-Path ([Environment]::GetFolderPath('MyDocuments')) 'My Games\Transformers\TransGame\SaveData'
+# Fall of Cybertron keeps its saves in the game folder (Documents\My Games\Transformers is War for Cybertron's)
+$saves = Join-Path $root 'TransGame\SaveData'
 $bak = Join-Path $root ('_vrmod\backup\saves_' + (Get-Date -Format 'yyyyMMdd_HHmmss'))
 Copy-Item $saves $bak -Recurse
 $cmd = Join-Path $bin 'tfocvr_cmd.txt'

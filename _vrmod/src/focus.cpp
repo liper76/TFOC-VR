@@ -6,6 +6,7 @@
 //   forever, so they are made asynchronous when they come from a thread that does not own the window.
 #include "common.h"
 #include "MinHook.h"
+#include <algorithm>
 #define DIRECTINPUT_VERSION 0x0800
 #include <dinput.h>
 
@@ -16,6 +17,18 @@ static const int kOffX = -6000, kOffY = 100;
 static WNDPROC g_origWndProc;
 typedef HWND(WINAPI* PFN_GetWnd)();
 static PFN_GetWnd g_origGetForeground, g_origGetActive, g_origGetFocus;
+
+// VR render size: the client area is forced to RenderWidth x RenderHeight (it may be larger than the monitor);
+// dgVoodoo sizes its swapchain from the client area, so the headset gets the game's render size, not a copy
+// stretched to the desktop window.
+static bool ForceSize() { return g_cfg.renderWidth > 0 && g_cfg.renderHeight > 0; }
+
+static SIZE WindowSizeFor(HWND h)
+{
+    RECT r = { 0, 0, g_cfg.renderWidth, g_cfg.renderHeight };
+    AdjustWindowRectEx(&r, (DWORD)GetWindowLongW(h, GWL_STYLE), FALSE, (DWORD)GetWindowLongW(h, GWL_EXSTYLE));
+    return { r.right - r.left, r.bottom - r.top };
+}
 
 static bool IsGameClass(const wchar_t* cls)
 {
@@ -34,10 +47,28 @@ static HWND WINAPI HookGetFocus() { return OwnThreadOwnsGame() ? g_gameWnd : g_o
 static LRESULT CALLBACK GameWndProc(HWND h, UINT msg, WPARAM w, LPARAM l)
 {
     switch (msg) {
-    case WM_ACTIVATEAPP: if (!w) return 0; break;
-    case WM_ACTIVATE: if (LOWORD(w) == WA_INACTIVE) return 0; break;
-    case WM_KILLFOCUS: return 0;
+    case WM_ACTIVATEAPP: if (g_cfg.alwaysFocused && !w) return 0; break;
+    case WM_ACTIVATE: if (g_cfg.alwaysFocused && LOWORD(w) == WA_INACTIVE) return 0; break;
+    case WM_KILLFOCUS: if (g_cfg.alwaysFocused) return 0; break;
+    case WM_GETMINMAXINFO:
+        if (ForceSize()) {
+            LRESULT r = CallWindowProcW(g_origWndProc, h, msg, w, l);
+            auto* mmi = (MINMAXINFO*)l;
+            SIZE s = WindowSizeFor(h);
+            mmi->ptMaxTrackSize = { std::max<LONG>(mmi->ptMaxTrackSize.x, s.cx), std::max<LONG>(mmi->ptMaxTrackSize.y, s.cy) };
+            mmi->ptMaxSize = { std::max<LONG>(mmi->ptMaxSize.x, s.cx), std::max<LONG>(mmi->ptMaxSize.y, s.cy) };
+            return r;
+        }
+        break;
     case WM_WINDOWPOSCHANGING:
+        if (ForceSize()) {
+            WINDOWPOS* wp = (WINDOWPOS*)l;
+            if (!(wp->flags & SWP_NOSIZE)) {
+                SIZE s = WindowSizeFor(h);
+                wp->cx = s.cx;
+                wp->cy = s.cy;
+            }
+        }
         // every move, whichever API or thread causes it (dgVoodoo's mode switch, maximise, restore...)
         if (g_offscreen) {
             WINDOWPOS* wp = (WINDOWPOS*)l;
@@ -66,6 +97,11 @@ static void AttachToGameWindow(HWND h)
     g_gameWnd = h;
     if (g_offscreen) SetWindowPos(h, nullptr, kOffX, kOffY, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS);
     g_origWndProc = (WNDPROC)SetWindowLongPtrW(h, GWLP_WNDPROC, (LONG_PTR)GameWndProc);
+    if (ForceSize()) {
+        SIZE s = WindowSizeFor(h);
+        SetWindowPos(h, nullptr, 0, 0, s.cx, s.cy, SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOMOVE | SWP_ASYNCWINDOWPOS);
+        Log("window: client forced to %dx%d", g_cfg.renderWidth, g_cfg.renderHeight);
+    }
     // Tell the game it is active now, in case it was created without focus.
     PostMessageW(h, WM_ACTIVATEAPP, TRUE, 0);
     PostMessageW(h, WM_ACTIVATE, WA_ACTIVE, 0);
@@ -130,7 +166,15 @@ static PFN_CreateWindowExW g_origCreateWindowExW;
 static HWND WINAPI HookCreateWindowExW(DWORD ex, LPCWSTR cls, LPCWSTR name, DWORD style, int x, int y, int w, int h,
     HWND parent, HMENU menu, HINSTANCE inst, LPVOID param)
 {
-    if (g_offscreen && !parent && IsGameClass(cls)) { x = kOffX; y = kOffY; }
+    if (!parent && IsGameClass(cls)) {
+        if (g_offscreen) { x = kOffX; y = kOffY; }
+        if (ForceSize()) {
+            RECT r = { 0, 0, g_cfg.renderWidth, g_cfg.renderHeight };
+            AdjustWindowRectEx(&r, style, FALSE, ex);
+            w = r.right - r.left;
+            h = r.bottom - r.top;
+        }
+    }
     return g_origCreateWindowExW(ex, cls, name, style, x, y, w, h, parent, menu, inst, param);
 }
 
@@ -260,7 +304,7 @@ void FocusStart()
     MH_CreateHookApi(L"user32", "ShowWindow", (void*)HookShowWindow, (void**)&g_origShowWindow);
     MH_CreateHookApi(L"user32", "MoveWindow", (void*)HookMoveWindow, (void**)&g_origMoveWindow);
     MuteMouse();
-    if (g_offscreen) MH_CreateHookApi(L"user32", "CreateWindowExW", (void*)HookCreateWindowExW, (void**)&g_origCreateWindowExW);
+    if (g_offscreen || ForceSize()) MH_CreateHookApi(L"user32", "CreateWindowExW", (void*)HookCreateWindowExW, (void**)&g_origCreateWindowExW);
     MH_EnableHook(MH_ALL_HOOKS);
     CloseHandle(CreateThread(nullptr, 0, FocusThread, nullptr, 0, nullptr));
 }

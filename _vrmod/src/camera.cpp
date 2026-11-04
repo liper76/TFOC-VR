@@ -21,10 +21,11 @@
 #include <intrin.h>
 
 static const uint32_t kFillCameraCacheRva = 0x28CEA0;
-static const float kWorldScale = 200.0f;   // Unreal units per metre (TWFC: WorldScale=200)
+#define kWorldScale (g_cfg.worldScale)   // Unreal units per metre ([VR] WorldScale)
 static const uint32_t kSetFromPOVRva = 0x7E1530, kGetViewPointRva = 0x64F400, kPlayerViewPointRva = 0x3B04E0;
-static float g_eyeUp = 190.0f, g_eyeForward = 30.0f;   // first-person eye base on the pawn (TWFC defaults)
-static const float kSmoothTurnDegPerSec = 225.0f;
+#define g_eyeUp (g_cfg.eyeHeight)          // first-person eye base on the pawn ([VR] FirstPersonEyeHeight / Forward)
+#define g_eyeForward (g_cfg.eyeForward)
+#define kSmoothTurnDegPerSec (g_cfg.smoothTurnDegPerSec)
 static struct {
     volatile bool ready;
     int pawn, viewTarget, location;   // Controller.Pawn, Camera.ViewTarget (FTViewTarget: Target first), Actor.Location
@@ -162,6 +163,15 @@ static LARGE_INTEGER g_lastFrame;
 static volatile DWORD g_fpTick;       // last first-person view
 static TPOV g_aimPov;                 // the aim for this frame (game thread)
 static TPOV g_headPov;                // the view drawn this frame
+static TPOV g_pairPov[2];             // stereo pair: both eyes' views for this tick's double drawing
+static volatile bool g_pairReady;     // a pair was located this tick (the viewport draw takes it)
+static volatile bool g_drawPovOn;     // the viewport drawing under way: the render's view point is g_drawPov
+static TPOV g_drawPov;
+static int g_debugPairSame;           // debug "pairsame 1": both drawings get the left eye's view
+void CameraDebugPairSame(int on) { g_debugPairSame = on; Log("camera: pairsame %d", on); }
+static void* g_pairCam;               // the camera (FillCameraCache's this) of the pair: its cache is the view drawn
+static long g_drawPovCalls;           // debug: view point substitutions in the drawing under way
+static bool g_pairDraw;             // FViewport::Draw is hooked: both eyes per tick
 static volatile bool g_aimValid;
 static uintptr_t g_aimPC;
 static volatile float g_moveYawDelta;
@@ -260,15 +270,37 @@ static bool FirstPerson(uintptr_t cam, TPOV* pov, const VREyeView& eye)
     return true;
 }
 
+static long g_fillsInDraw[3];          // debug: camera updates outside a pair's drawing / in the left / in the right one
+static int g_drawingEye = -1;
 static void __fastcall HookFillCameraCache(void* self, void* edx, TPOV* pov)
 {
     g_updates++;
+    g_fillsInDraw[g_drawingEye + 1]++;
+    {
+        static int stacks;
+        if (stacks < 2 && g_drawingEye >= 0) { stacks++; LogDeepStack("camera update in a pair drawing", _AddressOfReturnAddress()); }
+    }
     uintptr_t cam = (uintptr_t)self - 0x10;
     PreferGamepad(cam);
     if (pov && !IsMenuCamera(cam)) {
         g_gameplayTick = GetTickCount();
-        VREyeView eye;
-        if (VRBeginGameFrame(eye) && !FirstPerson(cam, pov, eye)) ApplyHead(pov, eye);
+        VREyeView eye, eye2;
+        if (g_pairDraw && GameSingleThreadRender()) {
+            // both eyes this tick: the viewport is drawn twice (HookViewportDraw); the game itself sees the left eye
+            if (VRBeginStereoPair(eye, eye2)) {
+                TPOV l = *pov, r = *pov;
+                if (FirstPerson(cam, &l, eye)) FirstPerson(cam, &r, eye2);
+                else { ApplyHead(&l, eye); ApplyHead(&r, eye2); }
+                g_headPov = l;
+                *pov = l;
+                g_pairPov[0] = l;
+                g_pairPov[1] = r;
+                g_pairCam = self;
+                g_pairReady = true;
+            }
+        } else if (VRBeginGameFrame(eye) && !FirstPerson(cam, pov, eye)) {
+            ApplyHead(pov, eye);
+        }
     } else {
         g_aimValid = false;
     }
@@ -301,6 +333,20 @@ static bool LooksLikeReturn(uint32_t v)
         return p[-5] == 0xE8 || (p[-2] == 0xFF && (p[-1] & 0x38) == 0x10) || (p[-3] == 0xFF && (p[-2] & 0x38) == 0x10) ||
                (p[-6] == 0xFF && (p[-5] & 0x38) == 0x10);
     } __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
+}
+
+// debug: the exe return addresses on a stack (the first 24), to find who calls what
+void LogDeepStack(const char* tag, const void* spv)
+{
+    const uint32_t* sp = (const uint32_t*)spv;
+    char buf[640];
+    int len = sprintf_s(buf, "stack %s (thread %lu):", tag, GetCurrentThreadId());
+    int k = 0;
+    __try {
+        for (int i = 0; i < 3000 && k < 24 && len < 600; i++)
+            if (LooksLikeReturn(sp[i])) { len += sprintf_s(buf + len, sizeof buf - len, " +%X", sp[i] - (uint32_t)g_exeLo); k++; }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {}
+    Log("%s", buf);
 }
 
 static void ScanStack(const uint32_t* sp, uint32_t sig[4])
@@ -353,20 +399,141 @@ void CameraDebugHeadStack(int i, const uint32_t sig[4])
     Log("camera: GetPlayerViewPoint from +%X <- +%X <- +%X <- +%X gets the head view (slot %d)", sig[0], sig[1], sig[2], sig[3], i);
 }
 
+static bool IsHeadStack(const void* retAddr)
+{
+    uint32_t sig[4] = {};
+    ScanStack((const uint32_t*)retAddr, sig);
+    for (const uint32_t* h : g_headStacks)
+        if (h[0] && h[0] == sig[0] && (!h[1] || h[1] == sig[1]) && (!h[2] || h[2] == sig[2]) && (!h[3] || h[3] == sig[3]))
+            return true;
+    return false;
+}
+
 static void __fastcall HookPlayerViewPoint(void* self, void* edx, float* loc, int* rot)
 {
     g_origPlayerViewPoint(self, edx, loc, rot);
+    if (g_drawPovOn && loc && rot && IsHeadStack(_AddressOfReturnAddress())) {
+        // a stereo pair's drawing: this eye's view (first or third person)
+        static int logged;
+        if (logged < 6) {
+            logged++;
+            Log("camera: pair view point: was %.1f %.1f %.1f rot %d %d %d -> %.1f %.1f %.1f rot %d %d %d", loc[0], loc[1], loc[2],
+                rot[0], rot[1], rot[2], g_drawPov.x, g_drawPov.y, g_drawPov.z, g_drawPov.pitch, g_drawPov.yaw, g_drawPov.roll);
+        }
+        g_drawPovCalls++;
+        loc[0] = g_drawPov.x; loc[1] = g_drawPov.y; loc[2] = g_drawPov.z;
+        rot[0] = g_drawPov.pitch; rot[1] = g_drawPov.yaw; rot[2] = g_drawPov.roll;
+        return;
+    }
     if (!CameraOwnsTurning()) return;
     NoteCaller(g_pvpCallers, (const uint32_t*)_AddressOfReturnAddress());
     if (!g_aimValid || (uintptr_t)self - 0x10 != g_aimPC || !loc || !rot) return;
-    uint32_t sig[4] = {};
-    ScanStack((const uint32_t*)_AddressOfReturnAddress(), sig);
-    for (const uint32_t* h : g_headStacks)
-        if (h[0] && h[0] == sig[0] && (!h[1] || h[1] == sig[1]) && (!h[2] || h[2] == sig[2]) && (!h[3] || h[3] == sig[3])) {
-            loc[0] = g_headPov.x; loc[1] = g_headPov.y; loc[2] = g_headPov.z;
-            rot[0] = g_headPov.pitch; rot[1] = g_headPov.yaw; rot[2] = g_headPov.roll;
-            return;
+    if (IsHeadStack(_AddressOfReturnAddress())) {
+        loc[0] = g_headPov.x; loc[1] = g_headPov.y; loc[2] = g_headPov.z;
+        rot[0] = g_headPov.pitch; rot[1] = g_headPov.yaw; rot[2] = g_headPov.roll;
+    }
+}
+
+// Both eyes per game tick. At the end of the engine tick, RedrawViewports (exe+0x8FFDA0) tail-calls FViewport::Draw
+// (exe+0x169C90, __thiscall, no arguments): begin drawing, ViewportClient->Draw (the scene, its view point from
+// GetPlayerViewPoint above), end drawing + Present (with SingleThreadRender all of it right here on the game thread).
+// With a stereo pair it runs twice from the exact same game state: the left-eye view, then the right-eye view;
+// each Present hands its image to that eye (vr.cpp), the second one submits the pair to the headset.
+static const uint32_t kViewportDrawRva = 0x169C90;
+typedef void(__fastcall* PFN_ViewportDraw)(void* viewport, void* edx);
+static PFN_ViewportDraw g_origViewportDraw;
+// The right eye gets its own FSceneViewState (like TWFC-VR): with one shared state the second draw of the tick sees the
+// first eye's view as "last frame" - motion blur and temporal effects smear the picture, occlusion queries flicker.
+// LocalPlayer.ViewState is swapped for the right eye's draw; LastViewLocation is saved and restored around it.
+static const uintptr_t kAppMallocRva = 0x59E490;        // appMalloc(size, align), cdecl
+static const uintptr_t kViewStateCtorRva = 0x5F8C70;    // FSceneViewState::FSceneViewState(), thiscall
+static void* g_rightViewState;
+static uint8_t g_rightLastLoc[12];
+static uintptr_t RightEyeLocalPlayer()
+{
+    static int pcPlayer = -2, viewState = -2, lastLoc = -2;
+    if (pcPlayer == -2) {
+        pcPlayer = PropOffset("Engine.PlayerController.Player");
+        viewState = PropOffset("Engine.LocalPlayer.ViewState");
+        lastLoc = PropOffset("Engine.LocalPlayer.LastViewLocation");
+        Log("camera: PlayerController.Player +%X, LocalPlayer.ViewState +%X, LastViewLocation +%X", pcPlayer, viewState, lastLoc);
+        if (viewState != 0x7C || lastLoc != 0x88) { Log("camera: unexpected LocalPlayer layout - one view state for both eyes"); pcPlayer = -1; }
+    }
+    if (pcPlayer < 0 || !g_pairCam || g_pad.pcOwner < 0) return 0;
+    uintptr_t pc = ReadU32((uintptr_t)g_pairCam - 0x10 + g_pad.pcOwner);   // FillCameraCache's this is the camera + 0x10
+    return pc ? ReadU32(pc + pcPlayer) : 0;
+}
+static void* RightViewState()
+{
+    if (g_rightViewState) return g_rightViewState;
+    static bool failed;
+    if (failed) return nullptr;
+    uint8_t* exe = (uint8_t*)GetModuleHandleW(nullptr);
+    static const uint8_t ctorStart[] = { 0x6A, 0xFF, 0x68 };
+    static const uint8_t mallocStart[] = { 0x8B, 0x0D };
+    if (memcmp(exe + kViewStateCtorRva, ctorStart, 3) || memcmp(exe + kAppMallocRva, mallocStart, 2)) {
+        failed = true; Log("camera: FSceneViewState constructor not found - one view state for both eyes"); return nullptr;
+    }
+    auto appMalloc = (void*(__cdecl*)(uint32_t, uint32_t))(exe + kAppMallocRva);
+    auto ctor = (void*(__fastcall*)(void*, void*))(exe + kViewStateCtorRva);
+    void* mem = appMalloc(0x220, 0x40);
+    if (!mem) { failed = true; return nullptr; }
+    g_rightViewState = ctor(mem, nullptr);
+    Log("camera: right eye view state %p", g_rightViewState);
+    return g_rightViewState;
+}
+
+static void __fastcall HookViewportDraw(void* viewport, void* edx)
+{
+    if (!g_pairReady || !CameraInGameplay()) { g_origViewportDraw(viewport, edx); return; }
+    g_pairReady = false;
+    static long pairs;
+    if (++pairs == 1) Log("camera: first stereo pair drawn (viewport %p)", viewport);
+    long calls[2];
+    for (int eye = 0; eye < 2; eye++) {
+        g_drawPov = g_pairPov[g_debugPairSame ? 0 : eye];
+        g_drawPovOn = true;
+        // the scene is drawn from the camera's cached POV (CameraCache.POV, read via GetCameraViewPoint): this eye's
+        // (FillCameraCache only stores the time stamp and the POV)
+        if (g_pairCam) g_origFill(g_pairCam, nullptr, &g_drawPov);
+        g_drawPovCalls = 0;
+        VRSetDrawEye(eye);
+        g_drawingEye = eye;
+        uintptr_t lp = 0;
+        uint32_t savedState = 0;
+        uint8_t savedLoc[12];
+        if (eye == 1 && !g_debugPairSame && g_cfg.rightViewState) {
+            lp = RightEyeLocalPlayer();
+            void* vs = lp && ReadU32(lp + 0x7C) ? RightViewState() : nullptr;
+            static int logged;
+            if (logged < 3) {
+                logged++;
+                Log("camera: right eye: camera %p, local player %X, its view state %X, right eye's %p", g_pairCam,
+                    (unsigned)lp, lp ? ReadU32(lp + 0x7C) : 0, vs);
+            }
+            if (vs) {
+                savedState = *(uint32_t*)(lp + 0x7C);
+                memcpy(savedLoc, (void*)(lp + 0x88), 12);
+                *(uint32_t*)(lp + 0x7C) = (uint32_t)(uintptr_t)vs;
+                memcpy((void*)(lp + 0x88), g_rightLastLoc, 12);
+            } else lp = 0;
         }
+        g_origViewportDraw(viewport, edx);
+        if (lp) {
+            memcpy(g_rightLastLoc, (void*)(lp + 0x88), 12);
+            *(uint32_t*)(lp + 0x7C) = savedState;
+            memcpy((void*)(lp + 0x88), savedLoc, 12);
+        }
+        g_drawingEye = -1;
+        calls[eye] = g_drawPovCalls;
+    }
+    if (pairs <= 3 || (pairs % 600) == 0)
+        Log("camera: pair %ld: camera updates outside/left/right %ld/%ld/%ld; view point substituted %ld / %ld times; left %.1f %.1f %.1f yaw %d, right %.1f %.1f %.1f yaw %d",
+            pairs, g_fillsInDraw[0], g_fillsInDraw[1], g_fillsInDraw[2], calls[0], calls[1], g_pairPov[0].x, g_pairPov[0].y, g_pairPov[0].z, g_pairPov[0].yaw,
+            g_pairPov[1].x, g_pairPov[1].y, g_pairPov[1].z, g_pairPov[1].yaw);
+    VRSetDrawEye(-1);
+    g_drawPovOn = false;
+    if (g_pairCam) g_origFill(g_pairCam, nullptr, &g_pairPov[0]);   // the game goes on with the left eye's view
 }
 
 static DWORD WINAPI LogViewPointCallers(LPVOID)
@@ -423,6 +590,19 @@ void CameraStart()
             Log("camera: GetPlayerViewPoint hooked");
         else
             Log("camera: GetPlayerViewPoint not found");
+        // FViewport::Draw: push ebp; mov ebp, esp; and esp, -16; push -1; push <seh>
+        static const uint8_t vpd[] = { 0x55, 0x8B, 0xEC, 0x83, 0xE4, 0xF0, 0x6A, 0xFF, 0x68 };
+        void* vd = exe + kViewportDrawRva;
+        if (!g_cfg.stereoPerFrame || !g_cfg.singleThreadRender)
+            Log("camera: one eye per frame (StereoPerFrame %d, SingleThreadRender %d)", g_cfg.stereoPerFrame,
+                g_cfg.singleThreadRender);
+        else if (!memcmp(vd, vpd, sizeof vpd) && MH_CreateHook(vd, (void*)HookViewportDraw, (void**)&g_origViewportDraw) == MH_OK &&
+            MH_EnableHook(vd) == MH_OK) {
+            g_pairDraw = true;
+            Log("camera: FViewport::Draw hooked (both eyes per frame)");
+        }
+        else
+            Log("camera: FViewport::Draw not found - one eye per frame");
         void* gv = exe + kGetViewPointRva;
         if (MH_CreateHook(gv, (void*)HookGetViewPoint, (void**)&g_origGetViewPoint) == MH_OK && MH_EnableHook(gv) == MH_OK) {
             Log("camera: GetCameraViewPoint hooked (callers logged)");

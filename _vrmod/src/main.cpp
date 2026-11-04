@@ -45,6 +45,40 @@ static void LogModule()
     if (nt->FileHeader.TimeDateStamp != 1347326875) Log("WARNING: unknown TFOC.exe build");
 }
 
+// UE3 starts its render thread in FEngineLoop::PreInit (exe+776E5C): mov [GUseThreadedRendering], ebp (=1);
+// call StartRenderingThread - unless -ONETHREAD. With SingleThreadRender those 11 bytes are skipped (as -ONETHREAD
+// would): the game thread draws and presents each frame itself, so every image is drawn exactly for the eye
+// (and head pose) the game frame was set up for, and a frame can be drawn twice (both eyes).
+static const uint32_t kStartRenderThreadRva = 0x776E5C, kUseThreadedRenderingRva = 0x15F6D20;
+
+bool GameSingleThreadRender()
+{
+    return *(volatile uint32_t*)((uint8_t*)GetModuleHandleW(nullptr) + kUseThreadedRenderingRva) == 0;
+}
+
+// Called on the game thread from Direct3DCreate9 (d3d9modes.cpp): the engine is running by then (code changed from
+// DllMain made the game end at once - its startup checks the exe), and its render thread is not started yet.
+void SingleThreadPatch()
+{
+    static bool done;
+    if (done) return;
+    done = true;
+    if (!g_cfg.vrEnabled || !g_cfg.singleThreadRender) { Log("render: the engine's render thread is kept"); return; }
+    uint8_t* p = (uint8_t*)GetModuleHandleW(nullptr) + kStartRenderThreadRva;
+    if (p[0] != 0x89 || p[1] != 0x2D || p[6] != 0xE8) {
+        Log("render: render thread start not found (%02X %02X .. %02X) - SingleThreadRender off", p[0], p[1], p[6]);
+        g_cfg.singleThreadRender = 0;
+        return;
+    }
+    DWORD old;
+    VirtualProtect(p, 11, PAGE_EXECUTE_READWRITE, &old);
+    memset(p, 0x90, 11);
+    VirtualProtect(p, 11, old, &old);
+    FlushInstructionCache(GetCurrentProcess(), p, 11);
+    Log("render: single-thread rendering (the render thread is not started)%s",
+        GameSingleThreadRender() ? "" : " - TOO LATE, it already runs");
+}
+
 static DWORD WINAPI InitThread(LPVOID)
 {
     EngineScanStart();
@@ -64,7 +98,16 @@ BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, LPVOID)
         if (!g_log) g_log = _wfsopen((ModDir() + L"tfocvr_2.log").c_str(), L"w", _SH_DENYWR);
         Log("TFOC VR mod loaded (build %s %s)", __DATE__, __TIME__);
         LogModule();
+        LoadConfig();
+        Log("config: vr=%d mode=%d camera=%d aim=%d stereoPerFrame=%d singleThread=%d render %dx%d scale %.2f max %d "
+            "worldScale %.0f eyes %.0f/%.0f controllers %d",
+            g_cfg.vrEnabled, g_cfg.vrMode, g_cfg.cameraMode, g_cfg.aimMode, g_cfg.stereoPerFrame, g_cfg.singleThreadRender,
+            g_cfg.renderWidth, g_cfg.renderHeight, g_cfg.renderScale, g_cfg.maxRenderSize, g_cfg.worldScale, g_cfg.eyeHeight,
+            g_cfg.eyeForward, g_cfg.vrControllers);
+        if (!g_cfg.vrEnabled) g_cfg.renderWidth = g_cfg.renderHeight = 0;
+        VRRenderSizeStart();      // (before the game reads its resolution)
         RegistryInstallHooks();   // initialises MinHook
+        D3D9ModesInstall();
         DebugStart();
         FocusStart();
         CloseHandle(CreateThread(nullptr, 0, InitThread, nullptr, 0, nullptr));
