@@ -480,6 +480,7 @@ static bool InitXR(ID3D11Device* dev)
     dev->AddRef();
     if (!xr.blit.Init(dev)) return false;
     HudInstall(dev);
+    GfxInstall();
     Log("vr: session created");
     if (!InitInput()) Log("vr: no controller input");
     return true;
@@ -1607,9 +1608,75 @@ static bool BuildWheel(XrCompositionLayerQuad& q)
 
 // ---------------------------------------------------------------------------------------------
 // Aim reticle (TWFC-VR's): a small ring drawn by the compositor along the right controller's aim ray, which is
-// where the game shoots in first person. The game's own crosshair stays at the centre of the view (it is hidden
-// from the HUD panel only in TWFC-VR so far).
+// where the game shoots in first person. With ReticleStyle=1 the game's own crosshair is shown on it instead (gfx.cpp
+// draws it into a layer of its own and hides it from the HUD panel).
 static Chain g_reticle;
+
+// The game's own crosshair: the middle of the HUD's crosshair layer - drawn there for the view centre - cut out
+// (kReticleCut of the HUD's width, square) and shown on the VR reticle instead of the ring.
+static Chain g_reticleGame;
+static DWORD g_reticleGameAt;
+static ID3D11Texture2D* g_reticleCut;
+static ID3D11ShaderResourceView* g_reticleCutSrv;
+static UINT g_reticleCutS;
+static const float kReticleCut = 0.6f;
+
+static void UpdateGameReticle(ID3D11ShaderResourceView* hud)
+{
+    if (!hud || g_cfg.reticleStyle != 1) return;
+    ID3D11Resource* r = nullptr;
+    hud->GetResource(&r);
+    ID3D11Texture2D* tex = nullptr;
+    if (r) { r->QueryInterface(__uuidof(ID3D11Texture2D), (void**)&tex); r->Release(); }
+    if (!tex) return;
+    D3D11_TEXTURE2D_DESC d;
+    tex->GetDesc(&d);
+    UINT S = (UINT)(d.Width * kReticleCut) & ~1u;
+    if (!g_reticleCut || g_reticleCutS != S) {
+        SafeRelease(g_reticleCutSrv);
+        SafeRelease(g_reticleCut);
+        D3D11_TEXTURE2D_DESC c = d;
+        c.Width = c.Height = S;
+        c.MipLevels = c.ArraySize = 1;
+        c.SampleDesc = { 1, 0 };
+        c.Usage = D3D11_USAGE_DEFAULT;
+        c.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+        c.CPUAccessFlags = c.MiscFlags = 0;
+        std::vector<uint32_t> zero((size_t)S * S);   // (the rows above and below the HUD's stay transparent)
+        D3D11_SUBRESOURCE_DATA init = { zero.data(), S * 4, 0 };
+        D3D11_SHADER_RESOURCE_VIEW_DESC sd;
+        hud->GetDesc(&sd);
+        if (FAILED(xr.device->CreateTexture2D(&c, &init, &g_reticleCut)) ||
+            FAILED(xr.device->CreateShaderResourceView(g_reticleCut, &sd, &g_reticleCutSrv))) {
+            SafeRelease(g_reticleCut);
+            tex->Release();
+            return;
+        }
+        g_reticleCutS = S;
+    }
+    const UINT C = 768;   // (~0.7 of the HUD's pixels: its thin lines stay)
+    if (!g_reticleGame.sc && !CreateChain(g_reticleGame, C, C)) { tex->Release(); return; }
+    ID3D11DeviceContext* imm = nullptr;
+    xr.device->GetImmediateContext(&imm);
+    UINT rows = std::min(S, d.Height);
+    D3D11_BOX box = { (d.Width - S) / 2, (d.Height - rows) / 2, 0, (d.Width - S) / 2 + S, (d.Height - rows) / 2 + rows, 1 };
+    imm->CopySubresourceRegion(g_reticleCut, 0, 0, (S - rows) / 2, 0, tex, 0, &box);
+    tex->Release();
+    uint32_t idx = 0;
+    XrSwapchainImageAcquireInfo ai = { XR_TYPE_SWAPCHAIN_IMAGE_ACQUIRE_INFO };
+    XrSwapchainImageWaitInfo wi = { XR_TYPE_SWAPCHAIN_IMAGE_WAIT_INFO };
+    wi.timeout = XR_INFINITE_DURATION;
+    if (XR_SUCCEEDED(xrAcquireSwapchainImage(g_reticleGame.sc, &ai, &idx))) {
+        xrWaitSwapchainImage(g_reticleGame.sc, &wi);
+        float clear[4] = {};
+        imm->ClearRenderTargetView(g_reticleGame.rtvs[idx], clear);
+        xr.blit.Draw(xr.device, imm, g_reticleCutSrv, g_reticleGame.rtvs[idx], C, C, xr.linearize, true);
+        XrSwapchainImageReleaseInfo ri = { XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO };
+        xrReleaseSwapchainImage(g_reticleGame.sc, &ri);
+        g_reticleGameAt = GetTickCount();
+    }
+    imm->Release();
+}
 
 static bool CreateReticle()
 {
@@ -1666,12 +1733,16 @@ static bool BuildReticle(XrCompositionLayerQuad& q)
     q.layerFlags = XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT;
     q.space = xr.localSpace;
     q.eyeVisibility = XR_EYE_VISIBILITY_BOTH;
-    q.subImage.swapchain = g_reticle.sc;
-    q.subImage.imageRect = { { 0, 0 }, { (int32_t)g_reticle.width, (int32_t)g_reticle.height } };
+    bool game = g_cfg.reticleStyle == 1 && g_reticleGame.sc && GetTickCount() - g_reticleGameAt < 300;
+    const Chain& rc = game ? g_reticleGame : g_reticle;
+    q.subImage.swapchain = rc.sc;
+    q.subImage.imageRect = { { 0, 0 }, { (int32_t)rc.width, (int32_t)rc.height } };
     q.pose.orientation = o;   // quad front (+Z) faces back along the ray, towards the player
     q.pose.position = { a.px + fx * d, a.py + fy * d, a.pz + fz * d };
     float size = d * 0.05f * g_cfg.reticleSize;   // ~3 degrees x ReticleSize
     q.size = { size, size };
+    // the game's crosshair at its own angular size (x ReticleSize): the cut is kReticleCut of the view's width
+    if (game) q.size.width = q.size.height = d * kReticleCut * 2.0f * tanf(g_pairEyes[0].fov.angleRight) * g_cfg.reticleSize;
     return true;
 }
 
@@ -2097,7 +2168,10 @@ static void VRFrame(IDXGISwapChain* sc)
     bb->GetDesc(&bd);
     if (bd.Height) g_aspect = (float)bd.Width / (float)bd.Height;
     ID3D11ShaderResourceView* hud = HudEndFrame(bd.Width, bd.Height);
-    if (g_drawEye != 0) g_hudHasImage = hud && CopyHud(hud);   // (drawn in the right eye's drawing of a pair)
+    if (g_drawEye != 0) {   // (drawn in the right eye's drawing of a pair)
+        g_hudHasImage = hud && CopyHud(hud);
+        UpdateGameReticle(HudReticleLayer());
+    }
     PresentFrame(bb);
     bb->Release();
 }

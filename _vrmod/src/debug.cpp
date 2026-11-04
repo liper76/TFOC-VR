@@ -316,6 +316,8 @@ static void RunLine(const char* line)
         ListMembers(a);
     } else if (sscanf_s(line, "grep %255s %f", a, 256u, &v) >= 1) {
         GrepObjects(a, v > 0 ? (int)v : 50);
+    } else if (!strncmp(line, "gfx", 3)) {
+        GfxQueue(line);
     } else if (!strncmp(line, "projscan", 8)) {
         ProjScan();
     } else if (sscanf_s(line, "fakescene %f", &v) == 1) {

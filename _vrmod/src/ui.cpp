@@ -126,6 +126,13 @@ void UIScanStep()
 }
 
 
+// the live movie players found by the last scan (any thread)
+std::vector<uintptr_t> UIMoviePlayers()
+{
+    std::lock_guard<std::mutex> lock(g_mutex);
+    return g_movies;
+}
+
 // A Scaleform menu that captures the pad is open (any thread).
 bool UIMenuCapturesInput()
 {

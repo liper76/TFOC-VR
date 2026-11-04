@@ -6,6 +6,8 @@
 // dgVoodoo turns D3D9 calls into D3D11 ones later (at the latest before the present), so the redirect is done on the D3D9
 // device. The D3D11 texture dgVoodoo creates for our D3D9 texture is caught in ID3D11Device::CreateTexture2D while
 // the D3D9 texture is created, and handed to vr.cpp at the right eye's present.
+// gfx.cpp draws the HUD movie in passes (HudSetLayer): the markers into the eye image (the frame's target), the rest
+// into the panel layer, the crosshair into a reticle layer of its own (the VR reticle).
 #include "common.h"
 #include <d3d9.h>
 #include <d3d11.h>
@@ -25,14 +27,20 @@ static ID3D11DeviceContext* g_imm;
 static volatile bool g_catch;          // our D3D9 texture is being created: catch dgVoodoo's D3D11 texture
 static std::vector<ID3D11Texture2D*> g_caught;
 
-static IDirect3DTexture9* g_tex9;      // our layer on the D3D9 side
-static IDirect3DSurface9* g_surf9;
-static UINT g_w, g_h;
-static ID3D11Texture2D* g_tex11;       // its D3D11 texture (dgVoodoo's)
-static ID3D11ShaderResourceView* g_srv;
-static bool g_cleared;                 // the layer was cleared in this pair
-static long g_movies;                  // HUD binds redirected to it in the right eye's drawing
-volatile long g_hudSave;               // debug "hudsave": the next HUD layer saved as hud_panel.bmp
+struct Layer {
+    IDirect3DTexture9* tex9;           // our layer on the D3D9 side
+    IDirect3DSurface9* surf9;
+    UINT w, h;
+    ID3D11Texture2D* tex11;            // its D3D11 texture (dgVoodoo's)
+    ID3D11ShaderResourceView* srv;
+    bool cleared;                      // cleared in this eye's drawing
+    long draws;                        // drawn into in the right eye's drawing
+    int fails;
+};
+static Layer g_layer[2];               // the panel's, the reticle's
+static Layer& g_panel = g_layer[0];
+static ID3D11ShaderResourceView* g_reticleOut;   // the reticle layer of the pair just drawn (or null)
+volatile long g_hudSave;               // debug "hudsave": the next HUD layers saved as hud_panel.bmp, hud_reticle.bmp
 
 static HRESULT STDMETHODCALLTYPE HCreateTex2D(ID3D11Device* d, const D3D11_TEXTURE2D_DESC* desc, const D3D11_SUBRESOURCE_DATA* init,
                                               ID3D11Texture2D** out)
@@ -45,34 +53,35 @@ static HRESULT STDMETHODCALLTYPE HCreateTex2D(ID3D11Device* d, const D3D11_TEXTU
     return hr;
 }
 
-static void FreeLayer()
+static void FreeLayer(Layer& L)
 {
-    if (g_srv) { g_srv->Release(); g_srv = nullptr; }
-    if (g_tex11) { g_tex11->Release(); g_tex11 = nullptr; }
-    if (g_surf9) { g_surf9->Release(); g_surf9 = nullptr; }
-    if (g_tex9) { g_tex9->Release(); g_tex9 = nullptr; }
-    g_w = g_h = 0;
+    if (L.srv) { L.srv->Release(); L.srv = nullptr; }
+    if (L.tex11) { L.tex11->Release(); L.tex11 = nullptr; }
+    if (L.surf9) { L.surf9->Release(); L.surf9 = nullptr; }
+    if (L.tex9) { L.tex9->Release(); L.tex9 = nullptr; }
+    L.w = L.h = 0;
 }
 
+static bool IsOurs(IDirect3DSurface9* s) { return s && (s == g_layer[0].surf9 || s == g_layer[1].surf9); }
+
 // Our D3D9 render target texture of the scene target's size, and the D3D11 texture behind it.
-static bool EnsureLayer(IDirect3DDevice9* dev, UINT w, UINT h)
+static bool EnsureLayer(Layer& L, IDirect3DDevice9* dev, UINT w, UINT h)
 {
-    if (g_surf9 && g_w == w && g_h == h) return g_srv != nullptr;
-    static int fails;
-    if (fails > 3) return false;
-    FreeLayer();
+    if (L.surf9 && L.w == w && L.h == h) return L.srv != nullptr;
+    if (L.fails > 3) return false;
+    FreeLayer(L);
     for (auto t : g_caught) t->Release();
     g_caught.clear();
     g_catch = true;
-    HRESULT hr = dev->CreateTexture(w, h, 1, D3DUSAGE_RENDERTARGET, D3DFMT_A8R8G8B8, D3DPOOL_DEFAULT, &g_tex9, nullptr);
-    if (SUCCEEDED(hr)) hr = g_tex9->GetSurfaceLevel(0, &g_surf9);
+    HRESULT hr = dev->CreateTexture(w, h, 1, D3DUSAGE_RENDERTARGET, D3DFMT_A8R8G8B8, D3DPOOL_DEFAULT, &L.tex9, nullptr);
+    if (SUCCEEDED(hr)) hr = L.tex9->GetSurfaceLevel(0, &L.surf9);
     // (a clear makes dgVoodoo realise the texture if it creates it lazily)
     IDirect3DSurface9* old = nullptr;
     if (SUCCEEDED(hr)) hr = dev->GetRenderTarget(0, &old);
     if (SUCCEEDED(hr)) {
         D3DVIEWPORT9 vp;
         dev->GetViewport(&vp);
-        dev->SetRenderTarget(0, g_surf9);
+        dev->SetRenderTarget(0, L.surf9);
         dev->Clear(0, nullptr, D3DCLEAR_TARGET, 0, 1.0f, 0);
         dev->SetRenderTarget(0, old);
         dev->SetViewport(&vp);
@@ -80,40 +89,40 @@ static bool EnsureLayer(IDirect3DDevice9* dev, UINT w, UINT h)
         D3D9Flush();
     }
     g_catch = false;
-    g_w = w;
-    g_h = h;
+    L.w = w;
+    L.h = h;
     for (auto t : g_caught) {
         D3D11_TEXTURE2D_DESC d;
         t->GetDesc(&d);
         Log("hud: dgVoodoo texture %ux%u fmt %u bind %X", d.Width, d.Height, (unsigned)d.Format, d.BindFlags);
-        if (!g_tex11 && d.Width == w && d.Height == h && (d.BindFlags & D3D11_BIND_RENDER_TARGET) &&
+        if (!L.tex11 && d.Width == w && d.Height == h && (d.BindFlags & D3D11_BIND_RENDER_TARGET) &&
             (d.BindFlags & D3D11_BIND_SHADER_RESOURCE) &&
             (d.Format == DXGI_FORMAT_R8G8B8A8_TYPELESS || d.Format == DXGI_FORMAT_R8G8B8A8_UNORM ||
              d.Format == DXGI_FORMAT_B8G8R8A8_TYPELESS || d.Format == DXGI_FORMAT_B8G8R8A8_UNORM)) {
-            g_tex11 = t;
-            g_tex11->AddRef();
+            L.tex11 = t;
+            L.tex11->AddRef();
         }
     }
     for (auto t : g_caught) t->Release();
     g_caught.clear();
-    if (g_tex11) {
+    if (L.tex11) {
         D3D11_TEXTURE2D_DESC d;
-        g_tex11->GetDesc(&d);
+        L.tex11->GetDesc(&d);
         D3D11_SHADER_RESOURCE_VIEW_DESC sd = {};
         sd.Format = d.Format;
         if (d.Format == DXGI_FORMAT_R8G8B8A8_TYPELESS) sd.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
         if (d.Format == DXGI_FORMAT_B8G8R8A8_TYPELESS) sd.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
         sd.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
         sd.Texture2D.MipLevels = 1;
-        if (FAILED(g_dev->CreateShaderResourceView(g_tex11, &sd, &g_srv))) g_srv = nullptr;
+        if (FAILED(g_dev->CreateShaderResourceView(L.tex11, &sd, &L.srv))) L.srv = nullptr;
     }
-    if (FAILED(hr) || !g_srv) {
-        Log("hud: layer %ux%u FAILED (hr %08lX, d3d11 texture %p) - HUD stays in the eyes", w, h, (unsigned long)hr, g_tex11);
-        fails++;
-        FreeLayer();
+    if (FAILED(hr) || !L.srv) {
+        Log("hud: layer %d %ux%u FAILED (hr %08lX, d3d11 texture %p)", (int)(&L - g_layer), w, h, (unsigned long)hr, L.tex11);
+        L.fails++;
+        FreeLayer(L);
         return false;
     }
-    Log("hud: layer %ux%u (d3d9 %p, d3d11 %p)", w, h, g_surf9, g_tex11);
+    Log("hud: layer %d %ux%u (d3d9 %p, d3d11 %p)", (int)(&L - g_layer), w, h, L.surf9, L.tex11);
     return true;
 }
 
@@ -132,7 +141,7 @@ static void UnbindLayer(IDirect3DDevice9* dev)
     if (!g_frameRT) return;
     IDirect3DSurface9* cur = nullptr;
     if (SUCCEEDED(dev->GetRenderTarget(0, &cur)) && cur) {
-        if (cur == g_surf9) {
+        if (IsOurs(cur)) {
             D3DVIEWPORT9 vp;
             dev->GetViewport(&vp);
             dev->SetRenderTarget(0, g_frameRT);
@@ -159,8 +168,9 @@ static HRESULT STDMETHODCALLTYPE HPresent9(IDirect3DDevice9* d, const RECT* a, c
 static HRESULT STDMETHODCALLTYPE HReset9(IDirect3DDevice9* d, D3DPRESENT_PARAMETERS* pp)
 {
     UnbindLayer(d);
-    FreeLayer();
-    Log("hud: D3D9 reset, layer freed");
+    FreeLayer(g_layer[0]);
+    FreeLayer(g_layer[1]);
+    Log("hud: D3D9 reset, layers freed");
     return g_oReset9(d, pp);
 }
 
@@ -204,19 +214,46 @@ static void __fastcall HookSetRT(void* self, void* edx, void* rt, void* depth)
     D3DSURFACE_DESC cd;
     cur->GetDesc(&cd);
     HookDevice9(dev);
-    if (cur == g_surf9 || !EnsureLayer(dev, cd.Width, cd.Height)) { cur->Release(); return; }
+    if (IsOurs(cur) || !EnsureLayer(g_panel, dev, cd.Width, cd.Height)) { cur->Release(); return; }
     g_frameRT = cur;   // (its reference kept)
     D3DVIEWPORT9 vp;
     dev->GetViewport(&vp);
-    dev->SetRenderTarget(0, g_surf9);
-    if (!g_cleared) {   // once in each eye's drawing: both eyes draw the HUD into it, the right eye's is shown
+    dev->SetRenderTarget(0, g_panel.surf9);
+    if (!g_panel.cleared) {   // once in each eye's drawing: both eyes draw the HUD into it, the right eye's is shown
         dev->Clear(0, nullptr, D3DCLEAR_TARGET, 0, 1.0f, 0);
-        g_cleared = true;
+        g_panel.cleared = true;
     }
     dev->SetViewport(&vp);
     static int dbg;
     if (dbg < 3) { dbg++; Log("hud: eye %d: layer bound for the HUD (vp %lu %lu %lux%lu)", eye, vp.X, vp.Y, vp.Width, vp.Height); }
-    if (eye == 1) g_movies++;
+    if (eye == 1) g_panel.draws++;
+}
+
+// gfx.cpp, in the HUD movie's drawing: the HUD's drawing goes to our layers just now
+bool HudSplitActive() { return g_frameRT != nullptr; }
+
+// gfx.cpp: where the coming draws of the HUD's drawing go - kHudEyes: the eye image, kHudPanel, kHudReticle
+void HudSetLayer(int layer)
+{
+    IDirect3DDevice9* dev = D3D9Device();
+    if (!g_frameRT || !dev) return;
+    IDirect3DSurface9* to = g_frameRT;
+    Layer* L = layer == kHudPanel ? &g_layer[0] : layer == kHudReticle ? &g_layer[1] : nullptr;
+    if (L) {
+        D3DSURFACE_DESC cd;
+        g_frameRT->GetDesc(&cd);
+        if (!EnsureLayer(*L, dev, cd.Width, cd.Height)) return;
+        to = L->surf9;
+    }
+    D3DVIEWPORT9 vp;
+    dev->GetViewport(&vp);
+    dev->SetRenderTarget(0, to);
+    if (L && !L->cleared) {
+        dev->Clear(0, nullptr, D3DCLEAR_TARGET, 0, 1.0f, 0);
+        L->cleared = true;
+    }
+    dev->SetViewport(&vp);
+    if (L && L != &g_panel && VRDrawEye() == 1) L->draws++;
 }
 
 void HudInstall(ID3D11Device* dev)
@@ -239,10 +276,10 @@ void HudInstall(ID3D11Device* dev)
 }
 
 // debug "hudsave": the layer drawn over grey, as the panel's shader takes its coverage
-static void SaveLayer(const wchar_t* name)
+static void SaveLayer(ID3D11Texture2D* tex, const wchar_t* name)
 {
     D3D11_TEXTURE2D_DESC d;
-    g_tex11->GetDesc(&d);
+    tex->GetDesc(&d);
     d.Usage = D3D11_USAGE_STAGING;
     d.BindFlags = 0;
     d.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
@@ -251,7 +288,7 @@ static void SaveLayer(const wchar_t* name)
                 d.Format == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB;
     ID3D11Texture2D* st = nullptr;
     if (FAILED(g_dev->CreateTexture2D(&d, nullptr, &st))) return;
-    g_imm->CopyResource(st, g_tex11);
+    g_imm->CopyResource(st, tex);
     D3D11_MAPPED_SUBRESOURCE m;
     if (SUCCEEDED(g_imm->Map(st, 0, D3D11_MAP_READ, 0, &m))) {
         UINT row = (d.Width * 3 + 3) & ~3u;
@@ -287,16 +324,22 @@ static void SaveLayer(const wchar_t* name)
 // gets null and leaves the state for the right eye's, which hands the layer out and starts the next pair.
 ID3D11ShaderResourceView* HudEndFrame(UINT, UINT)
 {
-    if (VRDrawEye() == 0) { g_cleared = false; return nullptr; }
-    ID3D11ShaderResourceView* out = g_movies ? g_srv : nullptr;
+    g_layer[0].cleared = g_layer[1].cleared = false;
+    if (VRDrawEye() == 0) return nullptr;
+    ID3D11ShaderResourceView* out = g_panel.draws ? g_panel.srv : nullptr;
+    g_reticleOut = g_layer[1].draws ? g_layer[1].srv : nullptr;
     static long frames;
-    if (g_movies && (++frames == 1 || frames % 3000 == 0)) Log("hud: pair %ld: HUD drawn into the layer (%ld binds)", frames, g_movies);
+    if (g_panel.draws && (++frames == 1 || frames % 3000 == 0))
+        Log("hud: pair %ld: HUD drawn into the layer (%ld binds, reticle %ld)", frames, g_panel.draws, g_layer[1].draws);
     if (g_hudSave && out) {
         g_hudSave = 0;
-        SaveLayer(L"hud_panel.bmp");
-        Log("hud: saved hud_panel.bmp");
+        SaveLayer(g_panel.tex11, L"hud_panel.bmp");
+        if (g_reticleOut) SaveLayer(g_layer[1].tex11, L"hud_reticle.bmp");
+        Log("hud: saved hud_panel.bmp%s", g_reticleOut ? ", hud_reticle.bmp" : "");
     }
-    g_cleared = false;
-    g_movies = 0;
+    g_layer[0].draws = g_layer[1].draws = 0;
     return out;
 }
+
+// vr.cpp, right after HudEndFrame: the reticle layer (the game's crosshair) of the pair just drawn, or null
+ID3D11ShaderResourceView* HudReticleLayer() { return g_reticleOut; }

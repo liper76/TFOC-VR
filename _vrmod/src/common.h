@@ -3,6 +3,7 @@
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
 #include <windows.h>
+#include <vector>
 #include <xinput.h>
 #include <stdint.h>
 #include <string>
@@ -192,6 +193,10 @@ struct ID3D11Device;
 struct ID3D11ShaderResourceView;
 void HudInstall(ID3D11Device* dev);
 ID3D11ShaderResourceView* HudEndFrame(UINT bbW, UINT bbH);   // at each present: the frame's HUD layer (or null)
+ID3D11ShaderResourceView* HudReticleLayer();   // ... and its reticle layer (the game's crosshair), or null
+enum { kHudEyes, kHudPanel, kHudReticle };
+bool HudSplitActive();                     // the HUD's drawing goes to our layers just now (game thread)
+void HudSetLayer(int layer);               // where the HUD's coming draws go
 void D3D9Flush();                        // d3d9modes.cpp: the D3D9 draws issued so far reach D3D11 now
 struct IDirect3DDevice9;
 IDirect3DDevice9* D3D9Device();            // d3d9modes.cpp: the game's D3D9 device (dgVoodoo's)
@@ -200,7 +205,11 @@ IDirect3DDevice9* D3D9Device();            // d3d9modes.cpp: the game's D3D9 dev
 void CameraStart();
 long CameraUpdates();
 bool CameraInGameplay();                 // a level's camera was updated just now (not the menus' theater screen)
-bool UIMenuCapturesInput();              // ui.cpp: a Scaleform menu over gameplay takes the pad (the store...)
+bool UIMenuCapturesInput();
+std::vector<uintptr_t> UIMoviePlayers();   // ui.cpp: the live GFxMoviePlayer objects
+void GfxQueue(const char* line);           // gfx.cpp: a gfx debug command, run on the game thread
+void GfxTick();
+void GfxInstall();                         // gfx.cpp: the HUD movie drawn in layers (markers, panel, crosshair)              // ui.cpp: a Scaleform menu over gameplay takes the pad (the store...)
 void UIScanStep();                       // ui.cpp: game thread, each camera update
 void CameraSetTurnInput(float x);        // the right stick's x (-1..1): turns the VR body in first person
 bool CameraOwnsTurning();                // first person: the game must not turn with the right stick
@@ -211,6 +220,7 @@ uintptr_t CameraFirstPersonPawn();       // the pawn first person is drawn for (
 bool CameraHandPose(int hand, float rel[3], float axes[3][3]);   // grip: world offset from the pawn, axes[0..2] = fwd/right/up
 void CameraDumpBindings();               // debug "binds": the active gamepad bindings to the log
 void VRFingerCurls(int hand, float out[4]); // index, middle, ring, thumb bend (0..1) from the controller
+uintptr_t CameraPlayerController();      // the player's controller the aim was last set for (0: none yet)
 uintptr_t CameraPlayerPawn();            // the player's pawn while the game camera runs (any view)
 bool BodyHeadWorld(float out[3]);       // body.cpp: the robot's head bone in the world (fresh: true)
 float CameraVehicleSteer();              // vehicle form: right stick x (-1..1) that turns it towards the aim

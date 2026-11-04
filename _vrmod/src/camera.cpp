@@ -219,6 +219,7 @@ static volatile DWORD g_vehicleTick;
 void CameraSetTurnInput(float x) { g_turnInput = x; }
 bool CameraOwnsTurning() { return GetTickCount() - g_fpTick < 250; }
 float CameraMoveYawDelta() { return CameraOwnsTurning() ? g_moveYawDelta : 0.0f; }
+uintptr_t CameraPlayerController() { return g_aimPC; }
 uintptr_t CameraPlayerPawn() { return GetTickCount() - g_playerPawnTick < 500 ? g_playerPawn : 0; }
 float CameraVehicleSteer() { return GetTickCount() - g_vehicleTick < 250 ? g_vehicleSteer : 0.0f; }
 void CameraSetEyes(float up, float forward)
@@ -513,6 +514,7 @@ static void __fastcall HookFillCameraCache(void* self, void* edx, TPOV* pov)
     }
     if (uintptr_t pawn = CameraFirstPersonPawn()) WeaponsUpdate(pawn);
     UIScanStep();
+    GfxTick();
     g_origFill(self, edx, pov);
 }
 
