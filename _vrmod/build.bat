@@ -11,7 +11,7 @@ if not exist "%ROOT%build" mkdir "%ROOT%build"
 pushd "%ROOT%build"
 cl /nologo /LD /O2 /MT /EHsc /std:c++17 /W3 /DUNICODE /D_UNICODE /D_CRT_SECURE_NO_WARNINGS ^
   /I"%MH%\include" /I"%XR%\include" ^
-  "%ROOT%src\main.cpp" "%ROOT%src\xinput_proxy.cpp" "%ROOT%src\engine.cpp" "%ROOT%src\vr.cpp" "%ROOT%src\registry.cpp" "%ROOT%src\debug.cpp" "%ROOT%src\focus.cpp" "%ROOT%src\camera.cpp" "%ROOT%src\body.cpp" "%ROOT%src\config.cpp" "%ROOT%src\d3d9modes.cpp" "%ROOT%src\hud.cpp" "%ROOT%src\weapons.cpp" "%ROOT%src\ui.cpp" "%ROOT%src\gfx.cpp" ^
+  "%ROOT%src\main.cpp" "%ROOT%src\xinput_proxy.cpp" "%ROOT%src\engine.cpp" "%ROOT%src\vr.cpp" "%ROOT%src\registry.cpp" "%ROOT%src\debug.cpp" "%ROOT%src\focus.cpp" "%ROOT%src\camera.cpp" "%ROOT%src\body.cpp" "%ROOT%src\config.cpp" "%ROOT%src\d3d9modes.cpp" "%ROOT%src\hud.cpp" "%ROOT%src\weapons.cpp" "%ROOT%src\ui.cpp" "%ROOT%src\gfx.cpp" "%ROOT%src\pull.cpp" ^
   "%MH%\src\buffer.c" "%MH%\src\hook.c" "%MH%\src\trampoline.c" "%MH%\src\hde\hde32.c" ^
   /Fe:xinput1_3.dll /link /MAP /DEF:"%ROOT%src\exports.def" "%XR%\Win32\lib\openxr_loader.lib" d3d11.lib dxgi.lib user32.lib gdi32.lib dxguid.lib
 set ERR=%ERRORLEVEL%

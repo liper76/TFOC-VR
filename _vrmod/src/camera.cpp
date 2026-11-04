@@ -257,6 +257,21 @@ bool CameraAimRotation(int& pitch, int& yaw)
 float CameraHeadDrop() { return GetTickCount() - g_fpTick < 250 ? g_headDrop : 0.0f; }
 uintptr_t CameraFirstPersonPawn() { return GetTickCount() - g_fpTick < 250 ? g_fpPawn : 0; }
 
+// The pickup a squeeze of the grip would pull (pull.cpp): its place in the headset's LOCAL space for the dot (vr.cpp)
+// - the inverse of the eyes' world = base + body x (XrToUE(local) x scale).
+static void PullMarkToVR()
+{
+    float c[3] = {}, r = 0;
+    if (!PullMarkWorld(c, r)) { VRSetPullMark(false, c, 0); return; }
+    Mat3 body = RotatorToMat(0, (int)g_bodyYaw & 0xFFFF, 0);
+    Vec3 d = CSub(Vec3{ c[0], c[1], c[2] }, g_base), u;
+    u.x = body.m[0][0] * d.x + body.m[1][0] * d.y + body.m[2][0] * d.z;   // (body transposed: world -> body axes)
+    u.y = body.m[0][1] * d.x + body.m[1][1] * d.y + body.m[2][1] * d.z;
+    u.z = body.m[0][2] * d.x + body.m[1][2] * d.y + body.m[2][2] * d.z;
+    float s = 1.0f / kWorldScale, local[3] = { u.y * s, u.z * s, -u.x * s };   // (UE x fwd, y right, z up -> OpenXR)
+    VRSetPullMark(true, local, r * s);
+}
+
 // The player's own pawn is the view target: draw from its eyes, aim with the right controller. false = not the
 // player's view (the caller applies the head only).
 static bool FirstPerson(uintptr_t cam, TPOV* pov, const VREyeView& eye)
@@ -513,6 +528,8 @@ static void __fastcall HookFillCameraCache(void* self, void* edx, TPOV* pov)
         g_aimValid = false;
     }
     if (uintptr_t pawn = CameraFirstPersonPawn()) WeaponsUpdate(pawn);
+    PullUpdate(CameraFirstPersonPawn());
+    PullMarkToVR();
     UIScanStep();
     GfxTick();
     g_origFill(self, edx, pov);

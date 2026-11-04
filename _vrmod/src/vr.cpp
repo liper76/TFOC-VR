@@ -941,12 +941,15 @@ static void UpdateInput()
         float grip1 = GetFloat(xr.grip[1]);
         bool grip1Down = g_in.grip1Was ? grip1 > 0.4f : grip1 > 0.6f;
         bool useOk = g_cfg.gripUse && !WheelIsOpen() && WeaponsRobotForm();
-        if (useOk && gripDown && !g_in.gripWas && !g_in.equipHeld && !defense) { g_in.use[0] = true; VRHaptic(0, 0.2f, 0.02f); }
-        if (useOk && grip1Down && !g_in.grip1Was) { g_in.use[1] = true; VRHaptic(1, 0.2f, 0.02f); }
+        // (a free hand pointing at a pickup pulls it instead: pull.cpp)
+        bool pulled0 = gripDown && !g_in.gripWas && !g_in.equipHeld && !defense && !WheelIsOpen() && PullGrab(0);
+        bool pulled1 = grip1Down && !g_in.grip1Was && !WheelIsOpen() && PullGrab(1);
+        if (useOk && gripDown && !g_in.gripWas && !g_in.equipHeld && !defense && !pulled0) { g_in.use[0] = true; VRHaptic(0, 0.2f, 0.02f); }
+        if (useOk && grip1Down && !g_in.grip1Was && !pulled1) { g_in.use[1] = true; VRHaptic(1, 0.2f, 0.02f); }
         if (!gripDown || !useOk) g_in.use[0] = false;
         if (!grip1Down || !useOk) g_in.use[1] = false;
         g_in.grip1Was = grip1Down;
-        if (g_in.use[0] || g_in.use[1]) p.wButtons |= XINPUT_GAMEPAD_X;
+        if (g_in.use[0] || g_in.use[1] || PullWantInteract()) p.wButtons |= XINPUT_GAMEPAD_X;
         if (!gripDown && g_in.equipHeld) {
             g_in.equipHeld = false;
             if (LeftThrow()) {
@@ -1350,6 +1353,15 @@ static const wchar_t kLabelEmpty[] = L"\x041F\x0443\x0441\x0442\x0430\x044F \x04
 // the right hand is free like the left one. Choosing a weapon, or the right stick flicked, takes the gun back.
 static volatile bool g_rightEmpty;
 bool VRRightEmpty() { return g_rightEmpty && WeaponsRobotForm(); }
+
+// pull.cpp: a hand that holds nothing and may pull a pickup (robot form, not the equipment, no wheel open)
+bool VRHandFree(int hand)
+{
+    if (!WeaponsRobotForm() || g_wheel.open) return false;
+    return hand == 0 ? !g_in.equipHeld : VRRightEmpty();
+}
+
+void VRBuzz(int hand, float amplitude, float seconds) { VRHaptic(hand, amplitude, seconds); }
 DWORD VRMeleeAt() { return g_in.punchAt; }
 
 static void WheelAdd(Wheel& w, int item, const wchar_t* label)
@@ -1710,6 +1722,83 @@ static bool CreateReticle()
         }
     }
     Log("vr: aim reticle ready");
+    return true;
+}
+
+// The pickup a squeeze of the pointing hand's grip would pull (pull.cpp, placed by camera.cpp): a small pulsing blue
+// dot at its middle, over the scene (TWFC-VR's, as Boneworks marks it).
+static std::mutex g_pullMarkMutex;
+static struct { bool on; XrVector3f at; float radius; DWORD tick; } g_pullMark;
+static Chain g_pullDot;
+
+void VRSetPullMark(bool on, const float local[3], float radiusM)
+{
+    std::lock_guard<std::mutex> lock(g_pullMarkMutex);
+    g_pullMark.on = on;
+    if (on) { g_pullMark.at = { local[0], local[1], local[2] }; g_pullMark.radius = radiusM; g_pullMark.tick = GetTickCount(); }
+}
+
+static bool MakeDotChain(Chain& c, float r, float g, float b)
+{
+    const UINT S = 64;
+    if (!CreateChain(c, S, S)) return false;
+    std::vector<uint32_t> px(S * S);
+    bool rgba = xr.format == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB || xr.format == DXGI_FORMAT_R8G8B8A8_UNORM;
+    auto clamp01 = [](float v) { return v < 0.0f ? 0.0f : v > 1.0f ? 1.0f : v; };
+    for (UINT y = 0; y < S; y++)
+        for (UINT x = 0; x < S; x++) {
+            float dx = x + 0.5f - S / 2.0f, dy = y + 0.5f - S / 2.0f, d = sqrtf(dx * dx + dy * dy);
+            // a coloured disc (radius 20 of 32), lighter in the middle, in a thin dark outline (to 25), soft edges;
+            // premultiplied alpha
+            float core = clamp01(20.5f - d), edge = clamp01(25.5f - d);
+            float hi = 0.45f * clamp01((9.0f - d) / 6.0f);
+            float a = core * 0.95f + (edge - core) * 0.55f;
+            float cr = (r + (1.0f - r) * hi) * core, cg = (g + (1.0f - g) * hi) * core, cb = (b + (1.0f - b) * hi) * core;
+            uint32_t R = (uint32_t)(255 * cr * 0.95f), G = (uint32_t)(255 * cg * 0.95f), B = (uint32_t)(255 * cb * 0.95f);
+            px[y * S + x] = (rgba ? (R | (G << 8) | (B << 16)) : (B | (G << 8) | (R << 16))) | ((uint32_t)(255 * a) << 24);
+        }
+    ID3D11DeviceContext* imm = nullptr;
+    xr.device->GetImmediateContext(&imm);
+    for (auto& img : c.images) imm->UpdateSubresource(img.texture, 0, nullptr, px.data(), S * 4, 0);
+    imm->Release();
+    for (size_t i = 0; i < c.images.size(); i++) {   // (each image once, so the runtime has released content to show)
+        uint32_t idx;
+        XrSwapchainImageAcquireInfo ai = { XR_TYPE_SWAPCHAIN_IMAGE_ACQUIRE_INFO };
+        XrSwapchainImageWaitInfo wi = { XR_TYPE_SWAPCHAIN_IMAGE_WAIT_INFO };
+        wi.timeout = XR_INFINITE_DURATION;
+        XrSwapchainImageReleaseInfo ri = { XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO };
+        if (XR_SUCCEEDED(xrAcquireSwapchainImage(c.sc, &ai, &idx))) {
+            xrWaitSwapchainImage(c.sc, &wi);
+            xrReleaseSwapchainImage(c.sc, &ri);
+        }
+    }
+    return true;
+}
+
+static bool BuildPullMark(const XrPosef& head, XrCompositionLayerQuad& q)
+{
+    XrVector3f at;
+    {
+        std::lock_guard<std::mutex> lock(g_pullMarkMutex);
+        if (!g_pullMark.on || GetTickCount() - g_pullMark.tick > 300) return false;
+        at = g_pullMark.at;
+    }
+    if (!g_cfg.pullMark) return false;
+    if (!g_pullDot.sc && !MakeDotChain(g_pullDot, 0.3f, 0.8f, 1.0f)) { g_cfg.pullMark = 0; return false; }
+    float dx = at.x - head.position.x, dy = at.y - head.position.y, dz = at.z - head.position.z;
+    float dist = sqrtf(dx * dx + dy * dy + dz * dz);
+    if (dist < 0.05f) return false;
+    // the same small size in view whatever the item (~1 degree, not under ~1 cm close up), gently pulsing
+    float size = std::max(dist * 0.028f, 0.014f) * (1.0f + 0.12f * sinf(GetTickCount() * 0.0094f));
+    q = { XR_TYPE_COMPOSITION_LAYER_QUAD };
+    q.layerFlags = XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT;
+    q.space = xr.localSpace;
+    q.eyeVisibility = XR_EYE_VISIBILITY_BOTH;
+    q.subImage.swapchain = g_pullDot.sc;
+    q.subImage.imageRect = { { 0, 0 }, { 64, 64 } };
+    q.pose.orientation = head.orientation;
+    q.pose.position = at;
+    q.size = { size, size };
     return true;
 }
 
@@ -2094,7 +2183,7 @@ static void PresentFrame(ID3D11Texture2D* bb)
         proj.space = xr.localSpace;
         proj.viewCount = 2;
         proj.views = g_eyeViews;
-        const XrCompositionLayerBaseHeader* layers[5] = { (const XrCompositionLayerBaseHeader*)&proj };
+        const XrCompositionLayerBaseHeader* layers[6] = { (const XrCompositionLayerBaseHeader*)&proj };
         uint32_t count = 1;
         XrCompositionLayerQuad hud;
         XrPosef head = g_eyeViews[0].pose;   // (between the eyes, the left eye's turn)
@@ -2102,6 +2191,8 @@ static void PresentFrame(ID3D11Texture2D* bb)
         head.position.y = (head.position.y + g_eyeViews[1].pose.position.y) * 0.5f;
         head.position.z = (head.position.z + g_eyeViews[1].pose.position.z) * 0.5f;
         if (BuildHud(head, hud)) layers[count++] = (const XrCompositionLayerBaseHeader*)&hud;
+        XrCompositionLayerQuad pullMark;
+        if (BuildPullMark(head, pullMark)) layers[count++] = (const XrCompositionLayerBaseHeader*)&pullMark;
         XrCompositionLayerQuad wheel;
         XrCompositionLayerQuad reticle;
         if (BuildReticle(reticle)) layers[count++] = (const XrCompositionLayerBaseHeader*)&reticle;

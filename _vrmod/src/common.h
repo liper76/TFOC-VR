@@ -267,4 +267,11 @@ bool WeaponsWantPress();               // VR input: a "next weapon" press is wan
 bool WeaponsVehicleForm();               // weapons.cpp: vehicle form in first person
 bool WeaponsRobotForm();               // first person in robot form (TnPawn._CurrentForm)
 void VRDebugWheel(int hand, int hot);  // vr.cpp, debug "wheel <hand> <slot>" (hand -1 = choose and close)
-void VRDebugSettings(int open);       // vr.cpp, debug "settings <1|0>": open / close the VR settings menu
+void VRDebugSettings(int open);
+// pull.cpp: pickups pulled from a distance with a free hand (point, squeeze the grip)
+void PullUpdate(uintptr_t pawn);       // game thread, each camera update (0: no first-person pawn)
+bool PullGrab(int hand);               // VR input: a new squeeze of the hand's grip - true when it pulls something
+bool PullWantInteract();               // a pulled pickup arrived: hold the interact button (X)
+bool PullMarkWorld(float centre[3], float& radius);   // the pickup a squeeze would pull (world, Unreal units)
+void PullDebug(int what);              // debug "pull <n>"
+void VRSetPullMark(bool on, const float local[3], float radiusM);   // vr.cpp: the dot on that pickup (LOCAL space)       // vr.cpp, debug "settings <1|0>": open / close the VR settings menu
