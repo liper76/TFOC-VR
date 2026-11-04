@@ -57,7 +57,7 @@ static class ControlsImage
             var left = new[] {
                 new L("Y", T("the game's B: interact, skip, descend", "кнопка B игры: действие, пропуск, спуск"), M(252, 131), true),
                 new L(T("Left stick", "Левый стик"), T("move; click: transform", "движение; нажатие: трансформация"), M(217, 125)),
-                new L(T("Menu", "Меню"), T("pause; hold 0.6 s: back", "пауза; удерживать 0.6 с: назад"), M(208, 148)),
+                new L(T("Menu", "Меню"), T("pause; hold 0.6 s: back; +A: VR settings", "пауза; держать 0.6 с: назад; +A: настройки VR"), M(208, 148)),
                 new L("X", T("use / reload / pick up", "использовать / перезарядка / подобрать"), M(233, 147)),
                 new L(T("Left trigger", "Левый курок"), T("fine aim; vehicle: boost", "точное прицеливание; в машине — ускорение"), M(240, 200)),
                 new L(T("Left grip", "Левый грип"), T("at the body: equipment, throw; at the head: defensive; elsewhere: use (X)", "у тела: снаряжение, бросок; у головы: защитное; в стороне: использовать (X)"), M(212, 240)),

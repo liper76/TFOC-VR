@@ -245,3 +245,4 @@ void WeaponsSelect(int index);         // switch to a weapon of the list (the ga
 bool WeaponsWantPress();               // VR input: a "next weapon" press is wanted now (taken once)
 bool WeaponsRobotForm();               // first person in robot form (TnPawn._CurrentForm)
 void VRDebugWheel(int hand, int hot);  // vr.cpp, debug "wheel <hand> <slot>" (hand -1 = choose and close)
+void VRDebugSettings(int open);       // vr.cpp, debug "settings <1|0>": open / close the VR settings menu

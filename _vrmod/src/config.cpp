@@ -191,10 +191,16 @@ void ConfigReloadIfChanged()
     if (CompareFileTime(&a.ftLastWriteTime, &last) == 0) return;
     last = a.ftLastWriteTime;
     // Startup-only values (render size) keep their original effect; everything else applies live.
-    int rw = g_cfg.renderWidth, rh = g_cfg.renderHeight;
+    Config keep = g_cfg;
     LoadConfig();
-    g_cfg.renderWidth = rw;
-    g_cfg.renderHeight = rh;
+    g_cfg.renderWidth = keep.renderWidth;
+    g_cfg.renderHeight = keep.renderHeight;
+    g_cfg.renderScale = keep.renderScale;
+    g_cfg.maxRenderSize = keep.maxRenderSize;
+    g_cfg.vrEnabled = keep.vrEnabled;
+    g_cfg.vrMode = keep.vrMode;
+    g_cfg.singleThreadRender = keep.singleThreadRender;
+    g_cfg.stereoPerFrame = keep.stereoPerFrame;
     Log("config reloaded: worldScale %.0f eyeHeight %.0f camera %d aim %d snap %d", g_cfg.worldScale,
         g_cfg.eyeHeight, g_cfg.cameraMode, g_cfg.aimMode, g_cfg.snapTurnDeg);
 }

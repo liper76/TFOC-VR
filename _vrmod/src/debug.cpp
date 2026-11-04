@@ -365,6 +365,8 @@ static void RunLine(const char* line)
     } else if (sscanf_s(line, "wheel %f %f", &v, &ms) == 2) {   // open the weapon wheel of a hand on a slot (hand -1: choose)
         VRDebugWheel((int)v, (int)ms);
         ms = 0;
+    } else if (sscanf_s(line, "settings %f", &v) == 1) {   // open (1) / close (0) the VR settings menu
+        VRDebugSettings((int)v);
     } else if (sscanf_s(line, "showbody %f", &v) == 1) {
         BodyDebugShowBody((int)v);
     } else if (sscanf_s(line, "eyes %f %f", &v, &ms) == 2) {   // first-person eye height / forward (Unreal units)

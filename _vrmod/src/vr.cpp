@@ -678,6 +678,8 @@ static struct PadLogic {
     int defPulse = 0;        // the left grip at the head: the game's defensive equipment (d-pad right) for a few updates
     bool grip1Was = false;   // the right grip squeezed
     bool use[2] = {};        // a grip squeeze that is the game's use button (X) while held
+    bool menuCombo = false;  // the menu button opened / closed the settings menu: no Start / Back until let go
+    bool afterMenu = false;  // the settings menu closed: A and the right trigger stay out of the game until let go
     WORD logged = 0;         // buttons last logged
 } g_in;
 
@@ -752,6 +754,12 @@ static int StickVertical(XrVector2f s, int was)
     return 0;
 }
 
+static bool SettingsIsOpen();
+static void SettingsOpen();
+static void SettingsClose();
+static void SettingsUpdate(DWORD now);
+static volatile long g_dbgSettings = -1;   // debug "settings <0|1>"
+void VRDebugSettings(int open) { g_dbgSettings = open; }
 static bool WheelIsOpen();
 static void WheelOpenRight();
 static void WheelCloseRight(bool choose);
@@ -774,13 +782,48 @@ static void UpdateInput()
 
     DWORD now = GetTickCount();
     bool gameplay = CameraInGameplay();
+    static DWORD cfgAt;   // tfocvr.ini edited (the settings menu, or by hand): applied live
+    if (now - cfgAt > 500) { cfgAt = now; ConfigReloadIfChanged(); }
+
+    // the VR settings menu: Menu + A opens it (gameplay); Menu again, a cutscene or the pause menu closes it.
+    // While it is open the game gets an empty pad.
+    bool menuBtn = GetBool(xr.btn[kMenu]);
+    long dbgSet = InterlockedExchange(&g_dbgSettings, -1);
+    if (!SettingsIsOpen() && gameplay && ((menuBtn && GetBool(xr.btn[kA]) && !g_in.menuCombo) || dbgSet == 1)) {
+        SettingsOpen();
+        g_in.menuCombo = menuBtn;
+    } else if (SettingsIsOpen() && ((menuBtn && !g_in.menuWas) || !gameplay || dbgSet == 0)) {
+        SettingsClose();
+        g_in.menuCombo = menuBtn;
+    }
+    if (SettingsIsOpen()) SettingsUpdate(now);
+    if (SettingsIsOpen()) {
+        g_in.menuWas = menuBtn;
+        g_in.startPulse = 0;
+        g_in.afterMenu = true;
+        g_in.bAt = 0; g_in.bHeld = false; g_in.bPulse = 0;
+        g_in.stickDir = 0; g_in.weaponPulse = 0; g_in.meleePulse = 0;
+        g_in.equipHeld = false; g_in.equipPulse = 0; g_in.defPulse = 0;
+        g_in.gripWas = GetFloat(xr.grip[0]) > 0.6f;
+        g_in.grip1Was = GetFloat(xr.grip[1]) > 0.6f;
+        g_in.use[0] = g_in.use[1] = false;
+        if (WheelIsOpen()) WheelCloseRight(false);
+        std::lock_guard<std::mutex> lock(g_padMutex);
+        g_pad = {};
+        g_padTick = now;
+        return;
+    }
     XINPUT_GAMEPAD p = {};
     XrVector2f ls = GetStick(xr.stick[0]), rs = GetStick(xr.stick[1]);
     p.sThumbLX = AxisToShort(ls.x); p.sThumbLY = AxisToShort(ls.y);
     p.sThumbRX = AxisToShort(rs.x); p.sThumbRY = AxisToShort(rs.y);
     p.bLeftTrigger = (BYTE)(std::min(GetFloat(xr.trigger[0]), 1.0f) * 255.0f);
     p.bRightTrigger = (BYTE)(std::min(GetFloat(xr.trigger[1]), 1.0f) * 255.0f);
-    if (GetBool(xr.btn[kA])) p.wButtons |= XINPUT_GAMEPAD_A;
+    if (g_in.afterMenu) {   // (the menu's last press is no jump or shot)
+        if (GetBool(xr.btn[kA]) || p.bRightTrigger > 76) p.bRightTrigger = 0;
+        else g_in.afterMenu = false;
+    }
+    if (GetBool(xr.btn[kA]) && !g_in.afterMenu) p.wButtons |= XINPUT_GAMEPAD_A;
     if (GetBool(xr.btn[kX])) p.wButtons |= XINPUT_GAMEPAD_X;
     bool b = GetBool(xr.btn[kB]), y = GetBool(xr.btn[kY]);
     bool lClick = GetBool(xr.btn[kLClick]), rClick = GetBool(xr.btn[kRClick]);
@@ -873,10 +916,15 @@ static void UpdateInput()
         if (lClick) p.wButtons |= XINPUT_GAMEPAD_LEFT_THUMB;
     }
 
-    bool menu = GetBool(xr.btn[kMenu]);
-    if (menu && !g_in.menuWas) g_in.menuDownAt = now;
-    if (menu && now - g_in.menuDownAt > 600) p.wButtons |= XINPUT_GAMEPAD_BACK;
-    if (!menu && g_in.menuWas && now - g_in.menuDownAt <= 600) g_in.startPulse = 8;
+    bool menu = menuBtn;
+    if (g_in.menuCombo) {   // (pressed for the settings menu: not the game's)
+        if (!menu) g_in.menuCombo = false;
+        g_in.startPulse = 0;
+    } else {
+        if (menu && !g_in.menuWas) g_in.menuDownAt = now;
+        if (menu && now - g_in.menuDownAt > 600) p.wButtons |= XINPUT_GAMEPAD_BACK;
+        if (!menu && g_in.menuWas && now - g_in.menuDownAt <= 600) g_in.startPulse = 8;
+    }
     g_in.menuWas = menu;
     if (g_in.startPulse > 0) { p.wButtons |= XINPUT_GAMEPAD_START; g_in.startPulse--; }
 
@@ -1561,6 +1609,314 @@ static bool BuildReticle(XrCompositionLayerQuad& q)
     return true;
 }
 
+// ---------------------------------------------------------------------------------------------
+// The VR settings menu (TWFC-VR's): Menu + A in gameplay opens a panel in front of the player. The right hand's ray
+// and trigger, or the left stick and A, pick and change; the right stick scrolls; Menu again (or "Exit") closes it.
+// Every change is written to tfocvr.ini at once and applied live (ConfigReloadIfChanged). Render thread.
+static XrVector3f QRotate(XrQuaternionf q, XrVector3f v)
+{
+    XrVector3f t = { 2 * (q.y * v.z - q.z * v.y), 2 * (q.z * v.x - q.x * v.z), 2 * (q.x * v.y - q.y * v.x) };
+    return { v.x + q.w * t.x + (q.y * t.z - q.z * t.y), v.y + q.w * t.y + (q.z * t.x - q.x * t.z),
+             v.z + q.w * t.z + (q.x * t.y - q.y * t.x) };
+}
+
+struct SettingItem { const wchar_t* sec; const wchar_t* key; const wchar_t* label; const wchar_t* en; float def, step, lo, hi; };   // sec null: an action
+static const SettingItem kSettings[] = {
+    { nullptr, L"@lang", L"Language / \x042F\x0437\x044B\x043A", L"Language / \x042F\x0437\x044B\x043A", 0, 0, 0, 0 },
+    { L"VR", L"WorldScale", L"\x041C\x0430\x0441\x0448\x0442\x0430\x0431 \x043C\x0438\x0440\x0430", L"World scale", 200, 10, 100, 400 },
+    { L"VR", L"FirstPersonEyeHeight", L"\x0412\x044B\x0441\x043E\x0442\x0430 \x0433\x043B\x0430\x0437", L"Eye height", 190, 5, 50, 300 },
+    { L"VR", L"FirstPersonEyeForward", L"\x0413\x043B\x0430\x0437\x0430: \x0432\x043F\x0435\x0440\x0451\x0434", L"Eyes: forward", 30, 5, -100, 150 },
+    { L"VR", L"ShowBody", L"\x0422\x0435\x043B\x043E: 0 \x0440\x0443\x043A\x0438, 1 + \x043D\x043E\x0433\x0438, 2 \x0432\x0441\x0451", L"Body: 0 arms, 1 + legs, 2 all", 1, 1, 0, 2 },
+    { L"VR", L"HandIK", L"\x0420\x0443\x043A\x0438 \x0437\x0430 \x043A\x043E\x043D\x0442\x0440\x043E\x043B\x043B\x0435\x0440\x0430\x043C\x0438", L"Arms follow the controllers", 1, 1, 0, 1 },
+    { L"VR", L"Reticle", L"\x041A\x043E\x043B\x044C\x0446\x043E \x043F\x0440\x0438\x0446\x0435\x043B\x0430", L"Aim ring", 1, 1, 0, 1 },
+    { L"VR", L"ReticleSize", L"\x0420\x0430\x0437\x043C\x0435\x0440 \x043F\x0440\x0438\x0446\x0435\x043B\x0430 \x0438\x0433\x0440\x044B", L"Game crosshair size", 0.3f, 0.05f, 0.1f, 3 },
+    { L"VR", L"NearClip", L"\x0411\x043B\x0438\x0436\x043D\x044F\x044F \x0433\x0440\x0430\x043D\x0438\x0446\x0430 \x0432\x0438\x0434\x0438\x043C\x043E\x0441\x0442\x0438", L"Near clipping distance", 30, 5, 1, 100 },
+    { L"VR", L"FovScale", L"\x041F\x043E\x043B\x0435 \x0437\x0440\x0435\x043D\x0438\x044F \x00D7", L"Field of view \x00D7", 1, 0.05f, 0.5f, 1.5f },
+    { L"VR", L"RenderScale", L"\x0420\x0430\x0437\x0440\x0435\x0448\x0435\x043D\x0438\x0435: \x0448\x043B\x0435\x043C \x00D7 (\x043F\x043E\x0441\x043B\x0435 \x043F\x0435\x0440\x0435\x0437\x0430\x043F\x0443\x0441\x043A\x0430)", L"Resolution: headset \x00D7 (after restart)", 1, 0.05f, 0, 2 },
+    { L"HUD", L"FloatingHud", L"\x041F\x043B\x0430\x0432\x0430\x044E\x0449\x0430\x044F \x043F\x0430\x043D\x0435\x043B\x044C HUD", L"Floating HUD panel", 1, 1, 0, 1 },
+    { L"HUD", L"Distance", L"\x041F\x0430\x043D\x0435\x043B\x044C HUD: \x0440\x0430\x0441\x0441\x0442\x043E\x044F\x043D\x0438\x0435", L"HUD panel distance", 1.6f, 0.1f, 0.5f, 4 },
+    { L"HUD", L"Width", L"\x041F\x0430\x043D\x0435\x043B\x044C HUD: \x0448\x0438\x0440\x0438\x043D\x0430", L"HUD panel width", 1.5f, 0.1f, 0.5f, 4 },
+    { L"Input", L"SmoothTurnSpeed", L"\x0421\x043A\x043E\x0440\x043E\x0441\x0442\x044C \x043F\x043E\x0432\x043E\x0440\x043E\x0442\x0430", L"Turn speed", 225, 15, 30, 360 },
+    { L"Input", L"StickDeadzone", L"\x041C\x0451\x0440\x0442\x0432\x0430\x044F \x0437\x043E\x043D\x0430 \x0441\x0442\x0438\x043A\x043E\x0432", L"Stick dead zone", 0.15f, 0.05f, 0, 0.5f },
+    { L"Input", L"MeleeGesture", L"\x0423\x0434\x0430\x0440 \x0432\x0437\x043C\x0430\x0445\x043E\x043C \x0440\x0443\x043A\x0438", L"Melee by swinging the hand", 1, 1, 0, 1 },
+    { L"Input", L"MeleeSpeed", L"\x0423\x0434\x0430\x0440: \x0441\x043A\x043E\x0440\x043E\x0441\x0442\x044C \x0432\x0437\x043C\x0430\x0445\x0430 (\x043C/\x0441)", L"Melee: swing speed (m/s)", 3, 0.25f, 1, 8 },
+    { L"Input", L"ThrowGesture", L"\x0421\x043D\x0430\x0440\x044F\x0436\x0435\x043D\x0438\x0435 \x0431\x0440\x043E\x0441\x043A\x043E\x043C \x0440\x0443\x043A\x0438", L"Equipment by a throw of the hand", 1, 1, 0, 1 },
+    { L"Input", L"ThrowSpeed", L"\x0411\x0440\x043E\x0441\x043E\x043A: \x0441\x043A\x043E\x0440\x043E\x0441\x0442\x044C (\x043C/\x0441)", L"Throw: speed (m/s)", 2.5f, 0.25f, 1, 8 },
+    { L"Input", L"GrenadeGrab", L"\x041B\x0435\x0432\x044B\x0439 \x0433\x0440\x0438\x043F \x0443 \x0442\x0435\x043B\x0430 / \x0433\x043E\x043B\x043E\x0432\x044B", L"Left grip at the body / head", 1, 1, 0, 1 },
+    { L"Input", L"GripUse", L"\x0413\x0440\x0438\x043F = \x0434\x0435\x0439\x0441\x0442\x0432\x0438\x0435 (\x0432\x0437\x044F\x0442\x044C, \x0440\x044B\x0447\x0430\x0433)", L"Grip = use (take, lever)", 1, 1, 0, 1 },
+    { L"Input", L"WheelSize", L"\x0420\x0430\x0437\x043C\x0435\x0440 \x043A\x043E\x043B\x0435\x0441\x0430 \x043E\x0440\x0443\x0436\x0438\x044F", L"Weapon wheel size", 0.3f, 0.05f, 0.15f, 0.6f },
+    { nullptr, L"@exit", L"\x0412\x044B\x0439\x0442\x0438", L"Exit", 0, 0, 0, 0 },
+};
+static const int kSettingCount = sizeof(kSettings) / sizeof(kSettings[0]);
+static const int kMenuRows = 12, kMenuTop = 62, kMenuRowH = 29, kMenuValueX = 470;   // panel pixels
+static const UINT kSetW = 640, kSetH = 500;                                          // 1 px = 1 mm
+static struct SettingsMenu {
+    bool open = false, dirty = true;
+    DWORD openedAt = 0, repeatAt = 0;
+    XrPosef panel = {};
+    float value[kSettingCount] = {};
+    int sel = 0, first = 0, hover = -1, heldDir = 0;
+    bool ptr = false;          // the right hand's ray is on the panel
+    float u = 0, v = 0;        // ... there (0..1)
+    bool trigWas = true, aWas = true;
+} g_set;
+static Chain g_setChain;
+
+static std::wstring IniFile() { return ModDir() + L"tfocvr.ini"; }
+static bool SettingsIsOpen() { return g_set.open; }
+static bool IsSwitch(const SettingItem& it) { return it.sec && it.lo == 0 && it.hi == 1 && it.step == 1; }
+
+static void SettingsLoad()
+{
+    std::wstring ini = IniFile();
+    for (int i = 0; i < kSettingCount; i++) {
+        const SettingItem& it = kSettings[i];
+        if (!it.sec) continue;
+        wchar_t b[32] = {};
+        GetPrivateProfileStringW(it.sec, it.key, L"", b, 32, ini.c_str());
+        g_set.value[i] = b[0] ? (float)_wtof(b) : it.def;
+    }
+}
+
+static void SettingsOpen()
+{
+    XrTime t = g_lastDisplayTime.load();
+    XrPosef head;
+    if (!LocateSpace(xr.viewSpace, t, head)) return;
+    // in front, a little low, facing the head, upright
+    XrVector3f f = QRotate(head.orientation, { 0, 0, -1 });
+    float l = sqrtf(f.x * f.x + f.z * f.z);
+    f = l > 1e-3f ? XrVector3f{ f.x / l, 0, f.z / l } : XrVector3f{ 0, 0, -1 };
+    g_set.panel.position = { head.position.x + f.x * 0.9f, head.position.y - 0.12f, head.position.z + f.z * 0.9f };
+    XrVector3f back = { -f.x, 0, -f.z }, right = { back.z, 0, -back.x }, up = { 0, 1, 0 };
+    g_set.panel.orientation = BasisToQuat(right, up, back);
+    SettingsLoad();
+    g_set.open = true;
+    g_set.openedAt = GetTickCount();
+    g_set.trigWas = g_set.aWas = true;   // (held buttons do nothing yet)
+    g_set.heldDir = 0;
+    g_set.hover = -1;
+    g_set.dirty = true;
+    VRHaptic(0, 0.5f, 0.1f);
+    VRHaptic(1, 0.5f, 0.1f);
+    Log("vr: settings menu open");
+}
+
+static void SettingsClose()
+{
+    if (!g_set.open) return;
+    g_set.open = false;
+    g_set.ptr = false;
+    VRHaptic(0, 0.6f, 0.12f);
+    VRHaptic(1, 0.6f, 0.12f);
+    Log("vr: settings menu closed");
+}
+
+static void SettingChange(int i, int dir)
+{
+    const SettingItem& it = kSettings[i];
+    g_set.dirty = true;
+    if (!it.sec) {
+        if (!wcscmp(it.key, L"@lang")) {   // English <-> Russian, kept in the ini
+            g_cfg.english = !g_cfg.english;
+            WritePrivateProfileStringW(L"General", L"Language", g_cfg.english ? L"en" : L"ru", IniFile().c_str());
+            g_wheel.dirty = true;
+            Log("vr: menu: language %s", g_cfg.english ? "en" : "ru");
+        } else if (!wcscmp(it.key, L"@exit")) {
+            SettingsClose();
+            return;
+        }
+        VRHaptic(1, 0.4f, 0.04f);
+        return;
+    }
+    float& v = g_set.value[i];
+    if (IsSwitch(it)) v = v > 0.5f ? 0.0f : 1.0f;   // a switch: any press flips it
+    else v = std::min(std::max(roundf((v + dir * it.step) / it.step) * it.step, it.lo), it.hi);
+    wchar_t b[32];
+    swprintf_s(b, it.step >= 1.0f ? L"%.0f" : L"%.2f", v);
+    WritePrivateProfileStringW(it.sec, it.key, b, IniFile().c_str());
+    Log("vr: menu: [%ls] %ls = %ls", it.sec, it.key, b);
+    VRHaptic(1, 0.2f, 0.02f);
+}
+
+static void SettingsUpdate(DWORD now)
+{
+    SettingsMenu& m = g_set;
+    if (now - m.openedAt > 180000) { SettingsClose(); return; }   // (left open: back to the game after 3 min)
+    XrTime t = g_lastDisplayTime.load();
+    // the right hand's ray onto the panel (its front, +Z, faces the player)
+    XrPosef aim;
+    bool was = m.ptr;
+    m.ptr = false;
+    if (LocateSpace(xr.aimSpace[1], t, aim)) {
+        XrVector3f d = QRotate(aim.orientation, { 0, 0, -1 }), nrm = QRotate(m.panel.orientation, { 0, 0, 1 });
+        float den = d.x * nrm.x + d.y * nrm.y + d.z * nrm.z;
+        const XrVector3f& c = m.panel.position;
+        if (den < -1e-3f) {
+            float k = ((c.x - aim.position.x) * nrm.x + (c.y - aim.position.y) * nrm.y + (c.z - aim.position.z) * nrm.z) / den;
+            XrVector3f hit = { aim.position.x + d.x * k, aim.position.y + d.y * k, aim.position.z + d.z * k };
+            XrQuaternionf inv = { -m.panel.orientation.x, -m.panel.orientation.y, -m.panel.orientation.z, m.panel.orientation.w };
+            XrVector3f lp = QRotate(inv, { hit.x - c.x, hit.y - c.y, hit.z - c.z });
+            float u = lp.x / (kSetW / 1000.0f) + 0.5f, v = 0.5f - lp.y / (kSetH / 1000.0f);
+            if (k > 0 && k < 5 && u > -0.05f && u < 1.05f && v > -0.05f && v < 1.05f) { m.ptr = true; m.u = u; m.v = v; }
+        }
+    }
+    int hover = -1;
+    if (m.ptr) {
+        int row = (int)floorf((m.v * kSetH - kMenuTop) / kMenuRowH);
+        if (row >= 0 && row < kMenuRows && m.first + row < kSettingCount) hover = m.first + row;
+    }
+    if (hover != m.hover || m.ptr || was) { m.hover = hover; m.dirty = true; }
+    // the right trigger: on a number's label only picks it, on its value lowers (left half) / raises (right half)
+    bool trig = GetFloat(xr.trigger[1]) > 0.7f;
+    if (trig && !m.trigWas && hover >= 0) {
+        m.sel = hover;
+        const SettingItem& it = kSettings[hover];
+        int x = (int)(m.u * kSetW);
+        if (!it.sec || IsSwitch(it) || x >= kMenuValueX) SettingChange(hover, x < kMenuValueX + 70 ? -1 : 1);
+    }
+    m.trigWas = trig;
+    if (!m.open) return;
+    // A presses the picked item
+    bool a = GetBool(xr.btn[kA]);
+    if (a && !m.aWas) SettingChange(m.sel, 1);
+    m.aWas = a;
+    if (!m.open) return;
+    // sticks: left - pick and change (held: repeats), right - scroll
+    XrVector2f ls = GetStick(xr.stick[0]), rs = GetStick(xr.stick[1]);
+    int dir = ls.y > 0.6f ? 1 : ls.y < -0.6f ? 2 : ls.x > 0.6f ? 3 : ls.x < -0.6f ? 4 : rs.y > 0.6f ? 5 : rs.y < -0.6f ? 6 : 0;
+    if (!dir) { m.heldDir = 0; return; }
+    if (dir == m.heldDir && now < m.repeatAt) return;
+    m.repeatAt = now + (dir == m.heldDir ? 120 : 400);
+    m.heldDir = dir;
+    if (dir == 1) m.sel = (m.sel + kSettingCount - 1) % kSettingCount;
+    else if (dir == 2) m.sel = (m.sel + 1) % kSettingCount;
+    else if (dir == 5) m.first = std::max(m.first - 1, 0);
+    else if (dir == 6) m.first = std::min(m.first + 1, std::max(kSettingCount - kMenuRows, 0));
+    else if (kSettings[m.sel].sec) SettingChange(m.sel, dir == 3 ? 1 : -1);
+    if (dir <= 2) {   // the picked one stays in view
+        if (m.sel < m.first) m.first = m.sel;
+        if (m.sel >= m.first + kMenuRows) m.first = m.sel - kMenuRows + 1;
+    }
+    m.dirty = true;
+}
+
+// The panel in the look of the weapon wheel: dark, a thin cyan edge, the picked row in orange.
+static bool DrawSettings()
+{
+    SettingsMenu& m = g_set;
+    if (!g_setChain.sc && !CreateChain(g_setChain, kSetW, kSetH)) return false;
+    static std::vector<uint32_t> px;
+    if (m.dirty || px.empty()) {
+        BITMAPINFO bi = {};
+        bi.bmiHeader = { sizeof(BITMAPINFOHEADER), (LONG)kSetW, -(LONG)kSetH, 1, 32, BI_RGB };
+        void* bits = nullptr;
+        HDC dc = CreateCompatibleDC(nullptr);
+        HBITMAP bmp = CreateDIBSection(dc, &bi, DIB_RGB_COLORS, &bits, nullptr, 0);
+        if (!bmp) { DeleteDC(dc); return false; }
+        HGDIOBJ oldBmp = SelectObject(dc, bmp);
+        {
+            HBRUSH bg = CreateSolidBrush(RGB(10, 22, 28)), edge = CreateSolidBrush(RGB(64, 186, 222));
+            RECT all = { 0, 0, (LONG)kSetW, (LONG)kSetH };
+            FillRect(dc, &all, edge);
+            RECT in = { 3, 3, (LONG)kSetW - 3, (LONG)kSetH - 3 };
+            FillRect(dc, &in, bg);
+            DeleteObject(bg); DeleteObject(edge);
+        }
+        HFONT title = CreateFontW(-34, 0, 0, 0, FW_SEMIBOLD, 0, 0, 0, DEFAULT_CHARSET, 0, 0, ANTIALIASED_QUALITY, 0, L"Bahnschrift SemiBold Condensed");
+        HFONT body = CreateFontW(-24, 0, 0, 0, FW_SEMIBOLD, 0, 0, 0, DEFAULT_CHARSET, 0, 0, ANTIALIASED_QUALITY, 0, L"Bahnschrift SemiBold Condensed");
+        HGDIOBJ oldFont = SelectObject(dc, title);
+        SetBkMode(dc, TRANSPARENT);
+        SetTextColor(dc, RGB(255, 147, 51));
+        RECT rt = { 18, 12, (LONG)kSetW - 18, 50 };
+        DrawTextW(dc, Tr(L"\x041D\x0410\x0421\x0422\x0420\x041E\x0419\x041A\x0418 VR", L"VR SETTINGS"), -1, &rt, DT_LEFT | DT_SINGLELINE);
+        SelectObject(dc, body);
+        int y = kMenuTop;
+        for (int i = m.first; i < m.first + kMenuRows && i < kSettingCount; i++) {
+            const SettingItem& it = kSettings[i];
+            RECT rr = { 12, y - 2, (LONG)kSetW - 14, y + kMenuRowH - 3 };
+            bool sel = i == m.sel, hot = i == m.hover;
+            if (sel || hot) {
+                HBRUSH hb = CreateSolidBrush(sel ? RGB(255, 147, 51) : RGB(30, 70, 86));
+                FillRect(dc, &rr, hb);
+                DeleteObject(hb);
+            }
+            SetTextColor(dc, sel ? RGB(26, 16, 6) : !it.sec ? RGB(255, 214, 150) : RGB(150, 222, 245));
+            RECT rl = { 22, y, kMenuValueX, y + 26 };
+            DrawTextW(dc, Tr(it.label, it.en), -1, &rl, DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS);
+            wchar_t v[32] = L"\x25B8";   // an action
+            if (!wcscmp(it.key, L"@lang")) wcscpy_s(v, g_cfg.english ? L"English" : L"\x0420\x0443\x0441\x0441\x043A\x0438\x0439");
+            else if (IsSwitch(it)) wcscpy_s(v, m.value[i] > 0.5f ? Tr(L"\x0412\x041A\x041B", L"ON") : Tr(L"\x0412\x042B\x041A\x041B", L"OFF"));
+            else if (it.sec) swprintf_s(v, it.step >= 1.0f ? L"\x25C2  %.0f  \x25B8" : L"\x25C2  %.2f  \x25B8", m.value[i]);
+            RECT rv = { kMenuValueX, y, (LONG)kSetW - 22, y + 26 };
+            DrawTextW(dc, v, -1, &rv, DT_CENTER | DT_SINGLELINE);
+            y += kMenuRowH;
+        }
+        if (kSettingCount > kMenuRows) {   // scroll bar
+            int h = kMenuRows * kMenuRowH, top = kMenuTop + h * m.first / kSettingCount, len = h * kMenuRows / kSettingCount;
+            RECT sb = { (LONG)kSetW - 11, top, (LONG)kSetW - 6, top + len };
+            HBRUSH hb = CreateSolidBrush(RGB(64, 186, 222));
+            FillRect(dc, &sb, hb);
+            DeleteObject(hb);
+        }
+        y = kMenuTop + kMenuRows * kMenuRowH + 12;
+        SetTextColor(dc, RGB(110, 170, 190));
+        RECT rh = { 18, y, (LONG)kSetW - 18, y + 28 };
+        DrawTextW(dc, Tr(L"\x041B\x0443\x0447 \x043F\x0440\x0430\x0432\x043E\x0439 \x0440\x0443\x043A\x0438 + \x043A\x0443\x0440\x043E\x043A, \x0438\x043B\x0438 \x043B\x0435\x0432\x044B\x0439 \x0441\x0442\x0438\x043A \x0438 A; \x043F\x0440\x0430\x0432\x044B\x0439 \x0441\x0442\x0438\x043A \x2014 \x043F\x0440\x043E\x043A\x0440\x0443\x0442\x043A\x0430", L"Right hand ray + trigger, or left stick and A; right stick \x2014 scroll"), -1, &rh, DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS);
+        rh.top += 30; rh.bottom += 30;
+        DrawTextW(dc, Tr(L"\x041C\x0435\x043D\x044E \x2014 \x0437\x0430\x043A\x0440\x044B\x0442\x044C. \x0421\x043E\x0445\x0440\x0430\x043D\x044F\x0435\x0442\x0441\x044F \x0432 tfocvr.ini \x0441\x0440\x0430\x0437\x0443", L"Menu \x2014 close. Saved to tfocvr.ini at once"), -1, &rh, DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS);
+        if (m.ptr) {   // the ray's dot
+            int cx = (int)(m.u * kSetW), cy = (int)(m.v * kSetH);
+            HBRUSH hb = CreateSolidBrush(RGB(255, 255, 255));
+            HGDIOBJ ob = SelectObject(dc, hb);
+            HGDIOBJ op = SelectObject(dc, GetStockObject(NULL_PEN));
+            Ellipse(dc, cx - 6, cy - 6, cx + 7, cy + 7);
+            SelectObject(dc, op);
+            SelectObject(dc, ob);
+            DeleteObject(hb);
+        }
+        GdiFlush();
+        const uint32_t* src = (const uint32_t*)bits;
+        bool rgba = xr.format == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB || xr.format == DXGI_FORMAT_R8G8B8A8_UNORM;
+        px.assign(kSetW * kSetH, 0);
+        const float a = 0.92f;   // premultiplied, slightly see-through
+        for (UINT i = 0; i < kSetW * kSetH; i++) {
+            uint32_t c = src[i], b = (uint32_t)((c & 0xFF) * a), g = (uint32_t)(((c >> 8) & 0xFF) * a), r = (uint32_t)(((c >> 16) & 0xFF) * a);
+            px[i] = (rgba ? (r | (g << 8) | (b << 16)) : (b | (g << 8) | (r << 16))) | ((uint32_t)(255 * a) << 24);
+        }
+        SelectObject(dc, oldFont); DeleteObject(title); DeleteObject(body);
+        SelectObject(dc, oldBmp); DeleteObject(bmp); DeleteDC(dc);
+        m.dirty = false;
+    }
+    uint32_t idx = 0;
+    XrSwapchainImageAcquireInfo ai = { XR_TYPE_SWAPCHAIN_IMAGE_ACQUIRE_INFO };
+    XrSwapchainImageWaitInfo wi = { XR_TYPE_SWAPCHAIN_IMAGE_WAIT_INFO };
+    wi.timeout = XR_INFINITE_DURATION;
+    if (XR_FAILED(xrAcquireSwapchainImage(g_setChain.sc, &ai, &idx))) return false;
+    xrWaitSwapchainImage(g_setChain.sc, &wi);
+    ID3D11DeviceContext* imm = nullptr;
+    xr.device->GetImmediateContext(&imm);
+    imm->UpdateSubresource(g_setChain.images[idx].texture, 0, nullptr, px.data(), kSetW * 4, 0);
+    imm->Release();
+    XrSwapchainImageReleaseInfo ri = { XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO };
+    xrReleaseSwapchainImage(g_setChain.sc, &ri);
+    return true;
+}
+
+static bool BuildSettings(XrCompositionLayerQuad& q)
+{
+    if (!g_set.open || !DrawSettings()) return false;
+    q = { XR_TYPE_COMPOSITION_LAYER_QUAD };
+    q.layerFlags = XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT;
+    q.space = xr.localSpace;
+    q.eyeVisibility = XR_EYE_VISIBILITY_BOTH;
+    q.subImage.swapchain = g_setChain.sc;
+    q.subImage.imageRect = { { 0, 0 }, { (int32_t)kSetW, (int32_t)kSetH } };
+    q.pose = g_set.panel;
+    q.size = { kSetW / 1000.0f, kSetH / 1000.0f };
+    return true;
+}
+
 static void PresentFrame(ID3D11Texture2D* bb)
 {
     int drawEye = g_drawEye;
@@ -1590,7 +1946,7 @@ static void PresentFrame(ID3D11Texture2D* bb)
         proj.space = xr.localSpace;
         proj.viewCount = 2;
         proj.views = g_eyeViews;
-        const XrCompositionLayerBaseHeader* layers[4] = { (const XrCompositionLayerBaseHeader*)&proj };
+        const XrCompositionLayerBaseHeader* layers[5] = { (const XrCompositionLayerBaseHeader*)&proj };
         uint32_t count = 1;
         XrCompositionLayerQuad hud;
         XrPosef head = g_eyeViews[0].pose;   // (between the eyes, the left eye's turn)
@@ -1602,6 +1958,8 @@ static void PresentFrame(ID3D11Texture2D* bb)
         XrCompositionLayerQuad reticle;
         if (BuildReticle(reticle)) layers[count++] = (const XrCompositionLayerBaseHeader*)&reticle;
         if (BuildWheel(wheel)) layers[count++] = (const XrCompositionLayerBaseHeader*)&wheel;
+        XrCompositionLayerQuad settings;
+        if (BuildSettings(settings)) layers[count++] = (const XrCompositionLayerBaseHeader*)&settings;
         XrFrameEndInfo ei = { XR_TYPE_FRAME_END_INFO };
         ei.displayTime = fs.predictedDisplayTime;
         ei.environmentBlendMode = XR_ENVIRONMENT_BLEND_MODE_OPAQUE;
