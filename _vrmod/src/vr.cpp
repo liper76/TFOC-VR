@@ -744,6 +744,12 @@ static int StickVertical(XrVector2f s, int was)
     return 0;
 }
 
+static bool WheelIsOpen();
+static void WheelOpenRight();
+static void WheelCloseRight(bool choose);
+static void WheelTrack();
+static void WheelStepWeapon(int dir);
+
 // Render thread, once per presented frame.
 static void UpdateInput()
 {
@@ -775,21 +781,27 @@ static void UpdateInput()
         if (rClick) p.wButtons |= XINPUT_GAMEPAD_RIGHT_THUMB;
         g_in.bAt = 0; g_in.bHeld = false; g_in.bPulse = 0;
         g_in.stickDir = 0; g_in.weaponPulse = 0;
+        if (WheelIsOpen()) WheelCloseRight(false);
     } else {
-        // B: a tap is the main ability, sent when it is let go; held it is the weapon wheel's (not ported yet)
+        // B: a tap is the main ability, sent when it is let go; held 0.35 s it opens the right hand's weapon wheel,
+        // let go to take the slot under the hand
         if (b) {
             if (!g_in.bAt) g_in.bAt = now;
-            if (!g_in.bHeld && now - g_in.bAt > 350) { g_in.bHeld = true; Log("vr: B held (the weapon wheel is not ported yet)"); }
+            if (!g_in.bHeld && now - g_in.bAt > 350) { g_in.bHeld = true; WheelOpenRight(); }
         } else if (g_in.bAt) {
-            if (!g_in.bHeld) g_in.bPulse = 8;
+            if (WheelIsOpen()) WheelCloseRight(true);
+            else if (!g_in.bHeld) g_in.bPulse = 8;
             g_in.bAt = 0;
             g_in.bHeld = false;
         }
+        WheelTrack();
+        // the right stick flicked up / down: the previous / next weapon, once per flick (not while the wheel is open)
         int dir = StickVertical(rs, g_in.stickDir);
         if (dir != g_in.stickDir) {
             g_in.stickDir = dir;
-            if (dir) g_in.weaponPulse = 8;
+            if (dir && !WheelIsOpen()) WheelStepWeapon(dir);
         }
+        if (WeaponsWantPress()) g_in.weaponPulse = 6;   // (weapons.cpp: one press at a time towards the wheel's choice)
         if (g_in.stickDir) p.sThumbRX = 0;   // (held up or down: no turning meanwhile)
         p.sThumbRY = 0;
         if (g_in.bPulse > 0) { p.wButtons |= XINPUT_GAMEPAD_RIGHT_SHOULDER; g_in.bPulse--; }
@@ -1051,6 +1063,296 @@ static bool BuildHud(const XrPosef& headPose, XrCompositionLayerQuad& q)
     return true;
 }
 
+// ---------------------------------------------------------------------------------------------
+// Weapon wheel (TWFC-VR's, like Half-Life: Alyx): B held opens a ring of the weapons around the right hand; move the
+// hand onto one and let go of B to take it. Render thread (UpdateInput).
+static bool LocateSpace(XrSpace s, XrTime t, XrPosef& out)
+{
+    if (!s || !t) return false;
+    XrSpaceLocation loc = { XR_TYPE_SPACE_LOCATION };
+    if (XR_FAILED(xrLocateSpace(s, xr.localSpace, t, &loc))) return false;
+    const XrSpaceLocationFlags need = XR_SPACE_LOCATION_ORIENTATION_VALID_BIT | XR_SPACE_LOCATION_POSITION_VALID_BIT;
+    if ((loc.locationFlags & need) != need) return false;
+    out = loc.pose;
+    return true;
+}
+
+static XrQuaternionf BasisToQuat(XrVector3f x, XrVector3f y, XrVector3f z)
+{
+    float tr = x.x + y.y + z.z;
+    if (tr > 0) { float s = sqrtf(tr + 1.0f) * 2; return { (y.z - z.y) / s, (z.x - x.z) / s, (x.y - y.x) / s, 0.25f * s }; }
+    if (x.x > y.y && x.x > z.z) { float s = sqrtf(1.0f + x.x - y.y - z.z) * 2; return { 0.25f * s, (y.x + x.y) / s, (z.x + x.z) / s, (y.z - z.y) / s }; }
+    if (y.y > z.z) { float s = sqrtf(1.0f + y.y - x.x - z.z) * 2; return { (y.x + x.y) / s, 0.25f * s, (z.y + y.z) / s, (z.x - x.z) / s }; }
+    float s = sqrtf(1.0f + z.z - x.x - y.y) * 2;
+    return { (z.x + x.z) / s, (z.y + y.z) / s, 0.25f * s, (x.y - y.x) / s };
+}
+
+struct Wheel {
+    bool open = false;
+    int hand = 1;
+    XrVector3f center = {}, right = {}, up = {};
+    XrQuaternionf orient = { 0, 0, 0, 1 };
+    int count = 0, hot = -1, current = -1;
+    int item[10] = {};                       // weapon list index per slot, or kItemNext
+    wchar_t label[10][40] = {};
+    bool dirty = true;
+};
+enum { kItemNext = -2 };
+static Wheel g_wheel;
+static Chain g_wheelChain;
+static const UINT kWheelPx = 384;
+static volatile int g_dbgWheelHand = -2, g_dbgWheelHot = -1;   // debug "wheel <hand> <slot>" (hand -1 = choose)
+void VRDebugWheel(int hand, int hot) { g_dbgWheelHot = hot; g_dbgWheelHand = hand; }
+static bool WheelIsOpen() { return g_wheel.open; }
+static const wchar_t* Tr(const wchar_t* ru, const wchar_t* en) { return g_cfg.english ? en : ru; }
+static const wchar_t kLabelNext[] = L"\x0421\x043B\x0435\x0434. \x043E\x0440\x0443\x0436\x0438\x0435";   // "Next weapon" in Russian
+
+static void WheelAdd(Wheel& w, int item, const wchar_t* label)
+{
+    if (w.count >= 10) return;
+    w.item[w.count] = item;
+    wcscpy_s(w.label[w.count++], label);
+}
+
+static void WheelOpen(int handIndex)
+{
+    XrTime t = g_lastDisplayTime.load();
+    XrPosef hand, head;
+    if (!LocateSpace(xr.gripSpace[handIndex], t, hand) || !LocateSpace(xr.viewSpace, t, head)) {
+        Log("vr: weapon wheel: no hand / head pose");
+        return;
+    }
+    Wheel& w = g_wheel;
+    w.count = 0;
+    w.current = -1;
+    WeaponList wl;
+    WeaponsGetList(wl);
+    for (int i = 0; i < wl.count && w.count < 8; i++) {
+        if (i == wl.current) w.current = w.count;
+        WheelAdd(w, i, wl.name[i]);
+    }
+    if (!wl.count) WheelAdd(w, kItemNext, Tr(kLabelNext, L"Next weapon"));   // inventory unknown: still "next weapon"
+    // the ring faces the head, upright
+    w.center = hand.position;
+    XrVector3f f = { head.position.x - hand.position.x, head.position.y - hand.position.y, head.position.z - hand.position.z };
+    float l = sqrtf(f.x * f.x + f.y * f.y + f.z * f.z);
+    f = l > 0.05f ? XrVector3f{ f.x / l, f.y / l, f.z / l } : XrVector3f{ 0, 0, 1 };
+    XrVector3f r = { f.z, 0.0f, -f.x };   // up(0,1,0) x f
+    float lr = sqrtf(r.x * r.x + r.z * r.z);
+    if (lr < 1e-3f) return;
+    r = { r.x / lr, 0.0f, r.z / lr };
+    XrVector3f u = { f.y * r.z - f.z * r.y, f.z * r.x - f.x * r.z, f.x * r.y - f.y * r.x };
+    w.right = r; w.up = u;
+    w.orient = BasisToQuat(r, u, f);
+    w.hand = handIndex;
+    w.hot = -1;
+    w.dirty = true;
+    w.open = true;
+    VRHaptic(handIndex, 0.3f, 0.03f);
+    Log("vr: weapon wheel open (%d slots)", w.count);
+}
+
+static void WheelChoose()
+{
+    Wheel& w = g_wheel;
+    if (w.hot < 0 || w.hot >= w.count) return;
+    int item = w.item[w.hot];
+    if (item == kItemNext) g_in.weaponPulse = 6;
+    else WeaponsSelect(item);
+    Log("vr: weapon wheel -> slot %d (item %d)", w.hot, item);
+    VRHaptic(w.hand, 0.6f, 0.05f);
+}
+
+static void WheelOpenRight() { if (!g_wheel.open && g_dbgWheelHand == -2) WheelOpen(1); }
+
+static void WheelCloseRight(bool choose)
+{
+    if (!g_wheel.open || g_dbgWheelHand != -2) return;
+    if (choose) WheelChoose();
+    g_wheel.open = false;
+}
+
+// the slot under the hand (slot 0 at the top, then clockwise); the debug command's slot instead
+static void WheelTrack()
+{
+    Wheel& w = g_wheel;
+    if (g_dbgWheelHand >= 0) {
+        if (!w.open) WheelOpen(g_dbgWheelHand);
+        if (w.open && w.hot != g_dbgWheelHot) { w.hot = g_dbgWheelHot; w.dirty = true; }
+        return;
+    }
+    if (g_dbgWheelHand == -1) {
+        if (w.open) WheelChoose();
+        w.open = false;
+        g_dbgWheelHand = -2;
+        return;
+    }
+    XrPosef hand;
+    if (!w.open || !LocateSpace(xr.gripSpace[w.hand], g_lastDisplayTime.load(), hand)) return;
+    XrVector3f d = { hand.position.x - w.center.x, hand.position.y - w.center.y, hand.position.z - w.center.z };
+    float x = d.x * w.right.x + d.y * w.right.y + d.z * w.right.z, y = d.x * w.up.x + d.y * w.up.y + d.z * w.up.z;
+    int hot = -1;
+    if (sqrtf(x * x + y * y) > g_cfg.wheelSize * 0.12f && w.count) {
+        float a = atan2f(x, y);
+        if (a < 0) a += 6.2831853f;
+        hot = (int)floorf(a / (6.2831853f / w.count) + 0.5f) % w.count;
+    }
+    if (hot != w.hot) { w.hot = hot; w.dirty = true; if (hot >= 0) VRHaptic(w.hand, 0.15f, 0.02f); }
+}
+
+// The right stick flicked up (dir 1) = the previous weapon of the list, down (-1) = the next one; the list unknown:
+// the game's "next weapon".
+static void WheelStepWeapon(int dir)
+{
+    VRHaptic(1, 0.6f, 0.05f);
+    WeaponList wl;
+    WeaponsGetList(wl);
+    if (wl.count < 2 || wl.current < 0) {
+        g_in.weaponPulse = 6;
+        Log("vr: right stick %s -> next weapon (list unknown)", dir > 0 ? "up" : "down");
+        return;
+    }
+    int i = (wl.current + (dir > 0 ? wl.count - 1 : 1)) % wl.count;
+    WeaponsSelect(i);
+    Log("vr: right stick %s -> weapon %d of %d", dir > 0 ? "up" : "down", i, wl.count);
+}
+
+// Draws the ring in the look of the game's own interface: dark see-through panels with thin cyan edges, the choice
+// under the hand lit in orange, the weapon in hand in cyan, names in capitals in a square condensed face. GDI into a
+// bitmap twice the size (no anti-aliasing of its own), then halved into the swapchain image.
+static bool DrawWheel()
+{
+    Wheel& w = g_wheel;
+    const UINT S = kWheelPx, K = 2, B = S * K;
+    if (!g_wheelChain.sc && !CreateChain(g_wheelChain, S, S)) return false;
+    static std::vector<uint32_t> px;
+    if (w.dirty || px.empty()) {
+        BITMAPINFO bi = {};
+        bi.bmiHeader = { sizeof(BITMAPINFOHEADER), (LONG)B, -(LONG)B, 1, 32, BI_RGB };
+        void* bits = nullptr;
+        HDC dc = CreateCompatibleDC(nullptr);
+        HBITMAP bmp = CreateDIBSection(dc, &bi, DIB_RGB_COLORS, &bits, nullptr, 0);
+        if (!bmp) { DeleteDC(dc); return false; }
+        HGDIOBJ oldBmp = SelectObject(dc, bmp);
+        const COLORREF kKey = RGB(255, 0, 255);   // background: left transparent
+        const COLORREF kPanel = RGB(10, 22, 28), kCurrent = RGB(18, 62, 76), kHot = RGB(255, 147, 51);
+        const COLORREF kEdge = RGB(64, 186, 222), kHotEdge = RGB(255, 214, 150), kText = RGB(150, 222, 245), kHotText = RGB(26, 16, 6);
+        {
+            HBRUSH key = CreateSolidBrush(kKey);
+            RECT all = { 0, 0, (LONG)B, (LONG)B };
+            FillRect(dc, &all, key);
+            DeleteObject(key);
+        }
+        float c = B / 2.0f, R = B / 2.0f - 2.0f * K;
+        float rIn = R * 0.36f, rOut = R - 1.0f * K;
+        auto pt = [&](float a, float r) { return POINT{ (LONG)lroundf(c + sinf(a) * r), (LONG)lroundf(c - cosf(a) * r) }; };
+        int n = std::max(w.count, 1);
+        float step = 6.2831853f / n, gap = std::min(0.05f, step * 0.08f);
+        HPEN edge = CreatePen(PS_SOLID, 2 * K, kEdge), hotEdge = CreatePen(PS_SOLID, 3 * K, kHotEdge);
+        HBRUSH panel = CreateSolidBrush(kPanel), current = CreateSolidBrush(kCurrent), hot = CreateSolidBrush(kHot);
+        HGDIOBJ oldPen = SelectObject(dc, edge), oldBrush = SelectObject(dc, panel);
+        for (int i = 0; i < w.count; i++) {
+            float a0 = i * step - step / 2 + gap, a1 = i * step + step / 2 - gap;
+            POINT p[48];
+            int m = 0;
+            const int arc = 20;
+            for (int k = 0; k <= arc; k++) p[m++] = pt(a0 + (a1 - a0) * k / arc, rOut);
+            for (int k = arc; k >= 0; k--) p[m++] = pt(a0 + (a1 - a0) * k / arc, rIn);
+            SelectObject(dc, i == w.hot ? hot : i == w.current ? current : panel);
+            SelectObject(dc, i == w.hot ? hotEdge : edge);
+            Polygon(dc, p, m);
+        }
+        {
+            POINT p[8];
+            float r0 = R * 0.29f;
+            for (int k = 0; k < 8; k++) p[k] = pt(6.2831853f * (k + 0.5f) / 8, r0);
+            SelectObject(dc, panel);
+            SelectObject(dc, edge);
+            Polygon(dc, p, 8);
+        }
+        HFONT font = CreateFontW(-(int)(B / 15), 0, 0, 0, FW_SEMIBOLD, 0, 0, 0, DEFAULT_CHARSET, 0, 0, ANTIALIASED_QUALITY, 0,
+                                 L"Bahnschrift SemiBold Condensed");
+        HFONT smallFont = CreateFontW(-(int)(B / 19), 0, 0, 0, FW_SEMIBOLD, 0, 0, 0, DEFAULT_CHARSET, 0, 0, ANTIALIASED_QUALITY, 0,
+                                      L"Bahnschrift SemiBold Condensed");
+        HGDIOBJ oldFont = SelectObject(dc, font);
+        SetBkMode(dc, TRANSPARENT);
+        auto text = [&](const wchar_t* s, POINT q, int hw, COLORREF col) {
+            wchar_t u[48];
+            wcsncpy_s(u, s, _TRUNCATE);
+            CharUpperW(u);
+            RECT m = { q.x - hw, 0, q.x + hw, 0 };
+            DrawTextW(dc, u, -1, &m, DT_CENTER | DT_WORDBREAK | DT_CALCRECT);
+            int th = m.bottom - m.top;
+            RECT rc = { q.x - hw, q.y - th / 2, q.x + hw, q.y - th / 2 + th };
+            SetTextColor(dc, col);
+            DrawTextW(dc, u, -1, &rc, DT_CENTER | DT_WORDBREAK);
+        };
+        for (int i = 0; i < w.count; i++) {
+            float mid = (rIn + rOut) / 2;
+            int hw = (int)std::min(R * 0.30f, mid * 2.0f * sinf(std::min(step / 2 - gap, 1.4f)) * 0.45f + R * 0.05f);
+            text(w.label[i], pt(i * step, mid), hw, i == w.hot ? kHotText : kText);
+        }
+        int centerItem = w.hot >= 0 ? w.hot : w.current;
+        if (centerItem >= 0 && centerItem < w.count) {
+            SelectObject(dc, smallFont);
+            text(w.label[centerItem], POINT{ (LONG)c, (LONG)c }, (int)(R * 0.24f), w.hot >= 0 ? kHot : kText);
+        }
+        GdiFlush();
+        // halve: covered sub-pixels give the alpha (panels slightly see-through), their colours the colour
+        const uint32_t* src = (const uint32_t*)bits;
+        bool rgba = xr.format == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB || xr.format == DXGI_FORMAT_R8G8B8A8_UNORM;
+        const uint32_t key = 0xFF00FF;
+        px.assign(S * S, 0);
+        for (UINT y = 0; y < S; y++)
+            for (UINT x = 0; x < S; x++) {
+                uint32_t r = 0, g = 0, b = 0, cov = 0;
+                for (UINT sy = 0; sy < K; sy++)
+                    for (UINT sx = 0; sx < K; sx++) {
+                        uint32_t v = src[(y * K + sy) * B + x * K + sx] & 0xFFFFFF;
+                        if (v == key) continue;
+                        b += v & 0xFF; g += (v >> 8) & 0xFF; r += (v >> 16) & 0xFF; cov++;
+                    }
+                if (!cov) continue;
+                float a = 0.9f * cov / (K * K);
+                r = (uint32_t)(r / cov * a); g = (uint32_t)(g / cov * a); b = (uint32_t)(b / cov * a);   // premultiplied
+                px[y * S + x] = (rgba ? (r | (g << 8) | (b << 16)) : (b | (g << 8) | (r << 16))) | ((uint32_t)(255 * a) << 24);
+            }
+        SelectObject(dc, oldFont); DeleteObject(font); DeleteObject(smallFont);
+        SelectObject(dc, oldPen); SelectObject(dc, oldBrush);
+        DeleteObject(edge); DeleteObject(hotEdge); DeleteObject(panel); DeleteObject(current); DeleteObject(hot);
+        SelectObject(dc, oldBmp); DeleteObject(bmp); DeleteDC(dc);
+        w.dirty = false;
+    }
+    uint32_t idx = 0;
+    XrSwapchainImageAcquireInfo ai = { XR_TYPE_SWAPCHAIN_IMAGE_ACQUIRE_INFO };
+    XrSwapchainImageWaitInfo wi = { XR_TYPE_SWAPCHAIN_IMAGE_WAIT_INFO };
+    wi.timeout = XR_INFINITE_DURATION;
+    if (XR_FAILED(xrAcquireSwapchainImage(g_wheelChain.sc, &ai, &idx))) return false;
+    xrWaitSwapchainImage(g_wheelChain.sc, &wi);
+    ID3D11DeviceContext* imm = nullptr;
+    xr.device->GetImmediateContext(&imm);
+    imm->UpdateSubresource(g_wheelChain.images[idx].texture, 0, nullptr, px.data(), S * 4, 0);
+    imm->Release();
+    XrSwapchainImageReleaseInfo ri = { XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO };
+    xrReleaseSwapchainImage(g_wheelChain.sc, &ri);
+    return true;
+}
+
+static bool BuildWheel(XrCompositionLayerQuad& q)
+{
+    if (!g_wheel.open || !DrawWheel()) return false;
+    q = { XR_TYPE_COMPOSITION_LAYER_QUAD };
+    q.layerFlags = XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT;
+    q.space = xr.localSpace;
+    q.eyeVisibility = XR_EYE_VISIBILITY_BOTH;
+    q.subImage.swapchain = g_wheelChain.sc;
+    q.subImage.imageRect = { { 0, 0 }, { (int32_t)kWheelPx, (int32_t)kWheelPx } };
+    q.pose.orientation = g_wheel.orient;
+    q.pose.position = g_wheel.center;
+    q.size = { g_cfg.wheelSize, g_cfg.wheelSize };
+    return true;
+}
+
 static void PresentFrame(ID3D11Texture2D* bb)
 {
     int drawEye = g_drawEye;
@@ -1080,7 +1382,7 @@ static void PresentFrame(ID3D11Texture2D* bb)
         proj.space = xr.localSpace;
         proj.viewCount = 2;
         proj.views = g_eyeViews;
-        const XrCompositionLayerBaseHeader* layers[2] = { (const XrCompositionLayerBaseHeader*)&proj };
+        const XrCompositionLayerBaseHeader* layers[3] = { (const XrCompositionLayerBaseHeader*)&proj };
         uint32_t count = 1;
         XrCompositionLayerQuad hud;
         XrPosef head = g_eyeViews[0].pose;   // (between the eyes, the left eye's turn)
@@ -1088,6 +1390,8 @@ static void PresentFrame(ID3D11Texture2D* bb)
         head.position.y = (head.position.y + g_eyeViews[1].pose.position.y) * 0.5f;
         head.position.z = (head.position.z + g_eyeViews[1].pose.position.z) * 0.5f;
         if (BuildHud(head, hud)) layers[count++] = (const XrCompositionLayerBaseHeader*)&hud;
+        XrCompositionLayerQuad wheel;
+        if (BuildWheel(wheel)) layers[count++] = (const XrCompositionLayerBaseHeader*)&wheel;
         XrFrameEndInfo ei = { XR_TYPE_FRAME_END_INFO };
         ei.displayTime = fs.predictedDisplayTime;
         ei.environmentBlendMode = XR_ENVIRONMENT_BLEND_MODE_OPAQUE;

@@ -1,0 +1,175 @@
+// The player's weapons for the VR weapon wheel (TWFC-VR's weapons.cpp: the list and the switch).
+//
+// Weapons: Pawn.InvManager's inventory chain (Inventory.Inventory links them). The wheel lists the ones the game's
+// "next weapon" button cycles through; choosing one presses that button until it is the weapon in hand (works
+// whatever order the game uses). The offsets come from the engine's reflection (PropOffset).
+#include "common.h"
+#include <mutex>
+#include <wctype.h>
+
+namespace {
+
+struct {
+    bool tried, ok;
+    int invManager, weapon, chain, next;
+} g_o;
+
+bool Resolve()
+{
+    if (g_o.tried) return g_o.ok;
+    g_o.tried = true;
+    g_o.invManager = PropOffset("Engine.Pawn.InvManager");
+    g_o.weapon = PropOffset("Engine.Pawn.weapon");   // (the FName is lower case in this build);
+    g_o.chain = PropOffset("Engine.InventoryManager.InventoryChain");
+    g_o.next = PropOffset("Engine.Inventory.Inventory");
+    g_o.ok = g_o.invManager > 0 && g_o.weapon > 0 && g_o.chain > 0 && g_o.next > 0;
+    Log("weapons: Pawn.InvManager +%X, Pawn.Weapon +%X, InventoryChain +%X, Inventory.Inventory +%X", g_o.invManager,
+        g_o.weapon, g_o.chain, g_o.next);
+    return g_o.ok;
+}
+
+bool ClassName(uintptr_t o, char* out, int n)
+{
+    out[0] = 0;
+    uintptr_t c = o ? ObjClass(o) : 0;
+    return c && ObjName(c, out, n);
+}
+
+// "TnWeaponAssaultRifle" -> "Assault Rifle"
+void DisplayName(const char* cls, wchar_t* out, size_t n)
+{
+    const char* s = cls;
+    if (!strncmp(s, "TnWeapon", 8) && s[8]) s += 8;
+    size_t k = 0;
+    for (size_t i = 0; s[i] && k + 2 < n; i++) {
+        if (s[i] == '_') { if (k && out[k - 1] != L' ') out[k++] = L' '; continue; }
+        if (i && isupper((unsigned char)s[i]) && !isupper((unsigned char)s[i - 1]) && k && out[k - 1] != L' ') out[k++] = L' ';
+        out[k++] = (wchar_t)(unsigned char)s[i];
+    }
+    out[k] = 0;
+}
+
+// Never on the wheel: grenades (their own button), melee weapons, the game's "no weapon", carried objects, the
+// abilities that are weapons in this game (sentries, drones, jammers...) and vehicle weapons.
+bool OffWheelClass(const char* cls)
+{
+    static const char* const kinds[] = { "Grenade", "Empty", "Axe", "Sword", "Club", "Hammer", "Maul", "Mace", "Staff",
+                                         "Dagger", "Spear", "Blade", "Melee", "CarryObject", "Ability", "Sentry", "Drone",
+                                         "Vehicle", "Plane", "Jammer", "Data" };
+    for (const char* k : kinds)
+        if (strstr(cls, k)) return true;
+    return false;
+}
+
+bool Contains(void* const* arr, int n, void* v) { for (int i = 0; i < n; i++) if (arr[i] == v) return true; return false; }
+void Remember(void** arr, void* v)
+{
+    if (!v || Contains(arr, 16, v)) return;
+    for (int i = 0; i < 16; i++) if (!arr[i]) { arr[i] = v; return; }
+    memmove(arr, arr + 1, 15 * sizeof(void*));
+    arr[15] = v;
+}
+void Prune(void** arr, void* const* live, int n)
+{
+    for (int i = 0; i < 16; i++) if (arr[i] && !Contains(live, n, arr[i])) arr[i] = nullptr;
+}
+
+std::mutex g_listMutex;
+WeaponList g_list;
+void* g_listWeapon[8];             // game objects behind g_list (game thread)
+void* g_unreachable[16];           // weapons the "next weapon" button did not reach
+void* g_switchStart;               // weapon in hand when the switch began
+void* volatile g_want;             // weapon to switch to (game thread)
+volatile long g_wantIndex = -1;    // ... asked for by the wheel (list index; any thread)
+int g_tries;
+DWORD g_pressAt;
+void* g_pressFrom;
+volatile long g_pressNext;         // a "next weapon" press wanted by the game thread (read by VR input)
+DWORD g_seenAt;
+
+void UpdateList(uintptr_t pawn)
+{
+    void* cur = (void*)(uintptr_t)ReadU32(pawn + g_o.weapon);
+    uintptr_t inv = ReadU32(pawn + g_o.invManager);
+    void* live[17] = {};
+    int n = 0;
+    for (uintptr_t w = inv ? ReadU32(inv + g_o.chain) : 0; w && n < 16; w = ReadU32(w + g_o.next)) live[n++] = (void*)w;
+    if (n) Prune(g_unreachable, live, n);
+    WeaponList l;
+    void* ptrs[8] = {};
+    char text[512] = {}, left[512] = {};
+    for (int i = 0; i < n && l.count < 8; i++) {
+        char cls[128];
+        if (!ClassName((uintptr_t)live[i], cls, sizeof cls)) continue;
+        if (OffWheelClass(cls) || Contains(g_unreachable, 16, live[i])) {
+            if (strlen(left) + strlen(cls) + 3 < sizeof left) { if (left[0]) strcat_s(left, ", "); strcat_s(left, cls); }
+            continue;
+        }
+        if (live[i] == cur) l.current = l.count;
+        DisplayName(cls, l.name[l.count], 40);
+        ptrs[l.count++] = live[i];
+        if (strlen(text) + strlen(cls) + 3 < sizeof text) { if (text[0]) strcat_s(text, ", "); strcat_s(text, cls); }
+    }
+    memcpy(g_listWeapon, ptrs, sizeof ptrs);
+    static char shown[1100];
+    char all[1100];
+    sprintf_s(all, "%s%s%s", text[0] ? text : "nothing", left[0] ? "; left out: " : "", left);
+    if (strcmp(all, shown)) {
+        strcpy_s(shown, all);
+        Log("weapons: the wheel lists %s", all);
+    }
+    std::lock_guard<std::mutex> lock(g_listMutex);
+    g_list = l;
+}
+
+void UpdateSwitch(uintptr_t pawn, DWORD now)
+{
+    long wi = InterlockedExchange(&g_wantIndex, -1);
+    if (wi >= 0 && wi < 8 && g_listWeapon[wi]) {
+        g_want = g_listWeapon[wi];
+        g_tries = 10;
+        g_pressAt = 0;
+    }
+    void* want = g_want;
+    if (!want) return;
+    void* cur = (void*)(uintptr_t)ReadU32(pawn + g_o.weapon);
+    if (cur == want) { g_want = nullptr; return; }
+    // back where we started (a whole round of "next weapon") or out of tries: that weapon cannot be reached this
+    // way - stop, and leave it out of the wheel from now on
+    if (g_tries <= 0 || (g_pressAt && cur == g_switchStart && cur != g_pressFrom)) {
+        Remember(g_unreachable, want);
+        Log("weapons: cannot switch to that weapon - left out of the wheel");
+        g_want = nullptr;
+        return;
+    }
+    if (!g_pressAt) g_switchStart = cur;
+    // one press at a time: wait until the weapon has changed (or a second has passed)
+    if (g_pressAt && cur == g_pressFrom && now - g_pressAt < 1200) return;
+    if (g_pressAt && now - g_pressAt < 250) return;
+    g_pressNext = 1;
+    g_pressAt = now;
+    g_pressFrom = cur;
+    g_tries--;
+}
+
+}  // namespace
+
+// Game thread, once per eye pair while first person runs.
+void WeaponsUpdate(uintptr_t pawn)
+{
+    if (!pawn || !Resolve()) return;
+    DWORD now = GetTickCount();
+    g_seenAt = now;
+    UpdateList(pawn);
+    UpdateSwitch(pawn, now);
+}
+
+void WeaponsGetList(WeaponList& out)
+{
+    std::lock_guard<std::mutex> lock(g_listMutex);
+    out = GetTickCount() - g_seenAt < 500 ? g_list : WeaponList();
+}
+
+void WeaponsSelect(int index) { g_wantIndex = index; }
+
+bool WeaponsWantPress() { return InterlockedExchange(&g_pressNext, 0) != 0; }

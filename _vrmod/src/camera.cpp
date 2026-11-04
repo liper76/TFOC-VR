@@ -338,6 +338,7 @@ static void __fastcall HookFillCameraCache(void* self, void* edx, TPOV* pov)
     } else {
         g_aimValid = false;
     }
+    if (uintptr_t pawn = CameraFirstPersonPawn()) WeaponsUpdate(pawn);
     g_origFill(self, edx, pov);
 }
 
