@@ -357,6 +357,9 @@ static void RunLine(const char* line)
     } else if (sscanf_s(line, "hidebones %f %f", &v, &ms) == 2) {
         BodyDebugHide((int)v, (int)ms);
         ms = 0;
+    } else if (!strncmp(line, "hudsave", 7)) {
+        extern volatile long g_hudSave;
+        g_hudSave = 1;
     } else if (sscanf_s(line, "showbody %f", &v) == 1) {
         BodyDebugShowBody((int)v);
     } else if (sscanf_s(line, "eyes %f %f", &v, &ms) == 2) {   // first-person eye height / forward (Unreal units)

@@ -182,6 +182,16 @@ bool VRBeginStereoPair(VREyeView& left, VREyeView& right);   // game thread: bot
 void VRSetDrawEye(int eye);              // the viewport drawing under way is for this eye (-1: not a stereo pair)
 bool VRGetPad(XINPUT_GAMEPAD& out);      // the VR controllers as an Xbox pad; false while their input is not running
 void VRSetRumble(float left, float right);   // the game's pad rumble (0..1) -> controller haptics
+int VRDrawEye();                         // the eye of the stereo pair drawing under way (-1: none)
+
+// hud.cpp: the game's Scaleform movies drawn into a layer of their own (the floating HUD panel) in stereo gameplay
+struct ID3D11Device;
+struct ID3D11ShaderResourceView;
+void HudInstall(ID3D11Device* dev);
+ID3D11ShaderResourceView* HudEndFrame(UINT bbW, UINT bbH);   // at each present: the frame's HUD layer (or null)
+void D3D9Flush();                        // d3d9modes.cpp: the D3D9 draws issued so far reach D3D11 now
+struct IDirect3DDevice9;
+IDirect3DDevice9* D3D9Device();            // d3d9modes.cpp: the game's D3D9 device (dgVoodoo's)
 
 // camera.cpp: the head pose applied to the game's final view
 void CameraStart();

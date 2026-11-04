@@ -1,0 +1,302 @@
+// HUD split (port of TWFC-VR's HUD panel): in stereo gameplay the game's HUD is not painted into the eyes.
+// TFOC draws its Scaleform HUD inside the viewport drawing, after the scene: the GFx renderer binds the frame's target
+// through the RHI's SetRenderTarget (exe+0x619600) called from exe+0x1FB674's function, and the HUD's draws follow.
+// For that one bind the D3D9 render target is swapped for a transparent texture of ours, until the next
+// SetRenderTarget call or the present; vr.cpp shows the texture on a floating panel.
+// dgVoodoo turns D3D9 calls into D3D11 ones later (at the latest before the present), so the redirect is done on the D3D9
+// device. The D3D11 texture dgVoodoo creates for our D3D9 texture is caught in ID3D11Device::CreateTexture2D while
+// the D3D9 texture is created, and handed to vr.cpp at the right eye's present.
+#include "common.h"
+#include <d3d9.h>
+#include <d3d11.h>
+#include "MinHook.h"
+#include <intrin.h>
+#include <stdio.h>
+#include <vector>
+#include <algorithm>
+#include <math.h>
+
+typedef HRESULT(STDMETHODCALLTYPE* PFN_CreateTex2D)(ID3D11Device*, const D3D11_TEXTURE2D_DESC*, const D3D11_SUBRESOURCE_DATA*,
+                                                     ID3D11Texture2D**);
+static PFN_CreateTex2D g_oCreateTex2D;
+
+static ID3D11Device* g_dev;
+static ID3D11DeviceContext* g_imm;
+static volatile bool g_catch;          // our D3D9 texture is being created: catch dgVoodoo's D3D11 texture
+static std::vector<ID3D11Texture2D*> g_caught;
+
+static IDirect3DTexture9* g_tex9;      // our layer on the D3D9 side
+static IDirect3DSurface9* g_surf9;
+static UINT g_w, g_h;
+static ID3D11Texture2D* g_tex11;       // its D3D11 texture (dgVoodoo's)
+static ID3D11ShaderResourceView* g_srv;
+static bool g_cleared;                 // the layer was cleared in this pair
+static long g_movies;                  // HUD binds redirected to it in the right eye's drawing
+volatile long g_hudSave;               // debug "hudsave": the next HUD layer saved as hud_panel.bmp
+
+static HRESULT STDMETHODCALLTYPE HCreateTex2D(ID3D11Device* d, const D3D11_TEXTURE2D_DESC* desc, const D3D11_SUBRESOURCE_DATA* init,
+                                              ID3D11Texture2D** out)
+{
+    HRESULT hr = g_oCreateTex2D(d, desc, init, out);
+    if (g_catch && SUCCEEDED(hr) && out && *out) {
+        (*out)->AddRef();
+        g_caught.push_back(*out);
+    }
+    return hr;
+}
+
+static void FreeLayer()
+{
+    if (g_srv) { g_srv->Release(); g_srv = nullptr; }
+    if (g_tex11) { g_tex11->Release(); g_tex11 = nullptr; }
+    if (g_surf9) { g_surf9->Release(); g_surf9 = nullptr; }
+    if (g_tex9) { g_tex9->Release(); g_tex9 = nullptr; }
+    g_w = g_h = 0;
+}
+
+// Our D3D9 render target texture of the scene target's size, and the D3D11 texture behind it.
+static bool EnsureLayer(IDirect3DDevice9* dev, UINT w, UINT h)
+{
+    if (g_surf9 && g_w == w && g_h == h) return g_srv != nullptr;
+    static int fails;
+    if (fails > 3) return false;
+    FreeLayer();
+    for (auto t : g_caught) t->Release();
+    g_caught.clear();
+    g_catch = true;
+    HRESULT hr = dev->CreateTexture(w, h, 1, D3DUSAGE_RENDERTARGET, D3DFMT_A8R8G8B8, D3DPOOL_DEFAULT, &g_tex9, nullptr);
+    if (SUCCEEDED(hr)) hr = g_tex9->GetSurfaceLevel(0, &g_surf9);
+    // (a clear makes dgVoodoo realise the texture if it creates it lazily)
+    IDirect3DSurface9* old = nullptr;
+    if (SUCCEEDED(hr)) hr = dev->GetRenderTarget(0, &old);
+    if (SUCCEEDED(hr)) {
+        D3DVIEWPORT9 vp;
+        dev->GetViewport(&vp);
+        dev->SetRenderTarget(0, g_surf9);
+        dev->Clear(0, nullptr, D3DCLEAR_TARGET, 0, 1.0f, 0);
+        dev->SetRenderTarget(0, old);
+        dev->SetViewport(&vp);
+        old->Release();
+        D3D9Flush();
+    }
+    g_catch = false;
+    g_w = w;
+    g_h = h;
+    for (auto t : g_caught) {
+        D3D11_TEXTURE2D_DESC d;
+        t->GetDesc(&d);
+        Log("hud: dgVoodoo texture %ux%u fmt %u bind %X", d.Width, d.Height, (unsigned)d.Format, d.BindFlags);
+        if (!g_tex11 && d.Width == w && d.Height == h && (d.BindFlags & D3D11_BIND_RENDER_TARGET) &&
+            (d.BindFlags & D3D11_BIND_SHADER_RESOURCE) &&
+            (d.Format == DXGI_FORMAT_R8G8B8A8_TYPELESS || d.Format == DXGI_FORMAT_R8G8B8A8_UNORM ||
+             d.Format == DXGI_FORMAT_B8G8R8A8_TYPELESS || d.Format == DXGI_FORMAT_B8G8R8A8_UNORM)) {
+            g_tex11 = t;
+            g_tex11->AddRef();
+        }
+    }
+    for (auto t : g_caught) t->Release();
+    g_caught.clear();
+    if (g_tex11) {
+        D3D11_TEXTURE2D_DESC d;
+        g_tex11->GetDesc(&d);
+        D3D11_SHADER_RESOURCE_VIEW_DESC sd = {};
+        sd.Format = d.Format;
+        if (d.Format == DXGI_FORMAT_R8G8B8A8_TYPELESS) sd.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+        if (d.Format == DXGI_FORMAT_B8G8R8A8_TYPELESS) sd.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+        sd.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+        sd.Texture2D.MipLevels = 1;
+        if (FAILED(g_dev->CreateShaderResourceView(g_tex11, &sd, &g_srv))) g_srv = nullptr;
+    }
+    if (FAILED(hr) || !g_srv) {
+        Log("hud: layer %ux%u FAILED (hr %08lX, d3d11 texture %p) - HUD stays in the eyes", w, h, (unsigned long)hr, g_tex11);
+        fails++;
+        FreeLayer();
+        return false;
+    }
+    Log("hud: layer %ux%u (d3d9 %p, d3d11 %p)", w, h, g_surf9, g_tex11);
+    return true;
+}
+
+// ---- FD3D9DynamicRHI::SetRenderTarget (exe+0x619600, __thiscall: colour and depth surface refs; ret 8) ----
+// It unbinds the textures and binds a render target: the argument's or, with none, the default one (this+0x10: the
+// frame's target), then the full viewport. this+0xC is the D3D9 device. The whole frame's drawing goes through it;
+// only the HUD's bind of the frame's target (see above) is redirected to our layer.
+static const uintptr_t kSetRTRva = 0x619600;
+typedef void(__fastcall* SetRTFn)(void* self, void* edx, void* rt, void* depth);
+static SetRTFn g_origSetRT;
+
+static IDirect3DSurface9* g_frameRT;   // the frame's target our layer replaced (restored before the present)
+
+static void UnbindLayer(IDirect3DDevice9* dev)
+{
+    if (!g_frameRT) return;
+    IDirect3DSurface9* cur = nullptr;
+    if (SUCCEEDED(dev->GetRenderTarget(0, &cur)) && cur) {
+        if (cur == g_surf9) {
+            D3DVIEWPORT9 vp;
+            dev->GetViewport(&vp);
+            dev->SetRenderTarget(0, g_frameRT);
+            dev->SetViewport(&vp);
+        }
+        cur->Release();
+    }
+    g_frameRT->Release();
+    g_frameRT = nullptr;
+}
+
+// dgVoodoo stops presenting while a texture of ours is the bound target, and a reset needs our D3DPOOL_DEFAULT texture gone
+typedef HRESULT(STDMETHODCALLTYPE* PFN_Present9)(IDirect3DDevice9*, const RECT*, const RECT*, HWND, const RGNDATA*);
+typedef HRESULT(STDMETHODCALLTYPE* PFN_Reset9)(IDirect3DDevice9*, D3DPRESENT_PARAMETERS*);
+static PFN_Present9 g_oPresent9;
+static PFN_Reset9 g_oReset9;
+
+static HRESULT STDMETHODCALLTYPE HPresent9(IDirect3DDevice9* d, const RECT* a, const RECT* b, HWND w, const RGNDATA* r)
+{
+    UnbindLayer(d);
+    return g_oPresent9(d, a, b, w, r);
+}
+
+static HRESULT STDMETHODCALLTYPE HReset9(IDirect3DDevice9* d, D3DPRESENT_PARAMETERS* pp)
+{
+    UnbindLayer(d);
+    FreeLayer();
+    Log("hud: D3D9 reset, layer freed");
+    return g_oReset9(d, pp);
+}
+
+static void HookDevice9(IDirect3DDevice9* dev)
+{
+    static IDirect3DDevice9* hooked;
+    if (hooked) return;
+    hooked = dev;
+    void** vt = *(void***)dev;
+    MH_CreateHook(vt[17], (void*)HPresent9, (void**)&g_oPresent9);   // IDirect3DDevice9::Present
+    MH_CreateHook(vt[16], (void*)HReset9, (void**)&g_oReset9);       // IDirect3DDevice9::Reset
+    MH_EnableHook(vt[17]);
+    MH_EnableHook(vt[16]);
+}
+
+// Is one of the exe's return addresses (rva) on the stack just above this frame?
+static bool CalledFrom(const void* sp, uintptr_t rva)
+{
+    uintptr_t want = (uintptr_t)GetModuleHandleW(nullptr) + rva;
+    const uintptr_t* p = (const uintptr_t*)sp;
+    for (int k = 0; k < 0xC0; k++)
+        if (p[k] == want) return true;
+    return false;
+}
+
+// the HUD's draw call (in the viewport client's drawing after the scene) - see the top of the file
+static const uintptr_t kHudBindCallerRva = 0x1FB674;
+
+static void __fastcall HookSetRT(void* self, void* edx, void* rt, void* depth)
+{
+    if (g_frameRT) { g_frameRT->Release(); g_frameRT = nullptr; }   // the HUD's drawing ended: the call binds another target
+    g_origSetRT(self, edx, rt, depth);
+    int eye = VRDrawEye();
+    IDirect3DDevice9* dev = D3D9Device();
+    if (!g_cfg.vrHud || !g_dev || !dev || eye < 0) return;
+    void* target = rt ? (uint8_t*)rt - 0xC : nullptr;
+    if (target && target != *(void**)((uint8_t*)self + 0x10)) return;   // not the frame's target
+    if (!CalledFrom(_AddressOfReturnAddress(), kHudBindCallerRva)) return;   // not the HUD's bind
+    IDirect3DSurface9* cur = nullptr;
+    if (FAILED(dev->GetRenderTarget(0, &cur)) || !cur) return;
+    D3DSURFACE_DESC cd;
+    cur->GetDesc(&cd);
+    HookDevice9(dev);
+    if (cur == g_surf9 || !EnsureLayer(dev, cd.Width, cd.Height)) { cur->Release(); return; }
+    g_frameRT = cur;   // (its reference kept)
+    D3DVIEWPORT9 vp;
+    dev->GetViewport(&vp);
+    dev->SetRenderTarget(0, g_surf9);
+    if (!g_cleared) {   // once in each eye's drawing: both eyes draw the HUD into it, the right eye's is shown
+        dev->Clear(0, nullptr, D3DCLEAR_TARGET, 0, 1.0f, 0);
+        g_cleared = true;
+    }
+    dev->SetViewport(&vp);
+    static int dbg;
+    if (dbg < 3) { dbg++; Log("hud: eye %d: layer bound for the HUD (vp %lu %lu %lux%lu)", eye, vp.X, vp.Y, vp.Width, vp.Height); }
+    if (eye == 1) g_movies++;
+}
+
+void HudInstall(ID3D11Device* dev)
+{
+    static bool done;
+    if (done || !g_cfg.vrHud) return;
+    done = true;
+    g_dev = dev;
+    dev->AddRef();
+    dev->GetImmediateContext(&g_imm);
+    void** vt = *(void***)dev;
+    MH_CreateHook(vt[5], (void*)HCreateTex2D, (void**)&g_oCreateTex2D);   // ID3D11Device::CreateTexture2D
+    MH_EnableHook(vt[5]);
+    // sub esp, 0x20; mov eax, [__security_cookie]
+    static const uint8_t sig[] = { 0x83, 0xEC, 0x20, 0xA1 };
+    uint8_t* fn = (uint8_t*)GetModuleHandleW(nullptr) + kSetRTRva;
+    bool ok = !memcmp(fn, sig, sizeof sig) && MH_CreateHook(fn, (void*)HookSetRT, (void**)&g_origSetRT) == MH_OK &&
+              MH_EnableHook(fn) == MH_OK;
+    Log("hud: GFx SetRenderTarget %p %s", fn, ok ? "hooked" : "NOT FOUND - HUD stays in the eyes");
+}
+
+// debug "hudsave": the layer drawn over grey, as the panel's shader takes its coverage
+static void SaveLayer(const wchar_t* name)
+{
+    D3D11_TEXTURE2D_DESC d;
+    g_tex11->GetDesc(&d);
+    d.Usage = D3D11_USAGE_STAGING;
+    d.BindFlags = 0;
+    d.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+    d.MiscFlags = 0;
+    bool bgra = d.Format == DXGI_FORMAT_B8G8R8A8_UNORM || d.Format == DXGI_FORMAT_B8G8R8A8_TYPELESS ||
+                d.Format == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB;
+    ID3D11Texture2D* st = nullptr;
+    if (FAILED(g_dev->CreateTexture2D(&d, nullptr, &st))) return;
+    g_imm->CopyResource(st, g_tex11);
+    D3D11_MAPPED_SUBRESOURCE m;
+    if (SUCCEEDED(g_imm->Map(st, 0, D3D11_MAP_READ, 0, &m))) {
+        UINT row = (d.Width * 3 + 3) & ~3u;
+        std::vector<uint8_t> px((size_t)row * d.Height);
+        for (UINT y = 0; y < d.Height; y++) {
+            const uint8_t* s = (const uint8_t*)m.pData + (size_t)y * m.RowPitch;
+            uint8_t* o = &px[(size_t)(d.Height - 1 - y) * row];   // (bottom-up)
+            for (UINT x = 0; x < d.Width; x++, s += 4, o += 3) {
+                float r = s[bgra ? 2 : 0] / 255.0f, g = s[1] / 255.0f, b = s[bgra ? 0 : 2] / 255.0f;
+                float a = std::min(1.0f, std::max(sqrtf(s[3] / 255.0f), std::max(r, std::max(g, b))));
+                float bg = 0.3f * (1.0f - a);
+                o[0] = (uint8_t)(std::min(1.0f, b + bg) * 255);
+                o[1] = (uint8_t)(std::min(1.0f, g + bg) * 255);
+                o[2] = (uint8_t)(std::min(1.0f, r + bg) * 255);
+            }
+        }
+        g_imm->Unmap(st, 0);
+        BITMAPFILEHEADER fh = { 0x4D42, (DWORD)(sizeof(BITMAPFILEHEADER) + sizeof(BITMAPINFOHEADER) + px.size()), 0, 0,
+                                sizeof(BITMAPFILEHEADER) + sizeof(BITMAPINFOHEADER) };
+        BITMAPINFOHEADER ih = { sizeof(BITMAPINFOHEADER), (LONG)d.Width, (LONG)d.Height, 1, 24, BI_RGB };
+        FILE* f = nullptr;
+        if (!_wfopen_s(&f, (ModDir() + name).c_str(), L"wb") && f) {
+            fwrite(&fh, sizeof fh, 1, f);
+            fwrite(&ih, sizeof ih, 1, f);
+            fwrite(px.data(), 1, px.size(), f);
+            fclose(f);
+        }
+    }
+    st->Release();
+}
+
+// vr.cpp, at each present: the HUD layer of the pair just drawn (null: no HUD was drawn into it). The left eye's present
+// gets null and leaves the state for the right eye's, which hands the layer out and starts the next pair.
+ID3D11ShaderResourceView* HudEndFrame(UINT, UINT)
+{
+    if (VRDrawEye() == 0) { g_cleared = false; return nullptr; }
+    ID3D11ShaderResourceView* out = g_movies ? g_srv : nullptr;
+    static long frames;
+    if (g_movies && (++frames == 1 || frames % 3000 == 0)) Log("hud: pair %ld: HUD drawn into the layer (%ld binds)", frames, g_movies);
+    if (g_hudSave && out) {
+        g_hudSave = 0;
+        SaveLayer(L"hud_panel.bmp");
+        Log("hud: saved hud_panel.bmp");
+    }
+    g_cleared = false;
+    g_movies = 0;
+    return out;
+}

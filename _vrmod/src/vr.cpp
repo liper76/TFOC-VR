@@ -38,15 +38,20 @@ template <class T> static void SafeRelease(T*& p) { if (p) { p->Release(); p = n
 static const char* kBlitHLSL = R"(
 Texture2D src : register(t0);
 SamplerState smp : register(s0);
-cbuffer C : register(b0) { float linearize; float3 pad; };
+cbuffer C : register(b0) { float linearize; float hud; float2 pad; };
 void VS(uint id : SV_VertexID, out float4 pos : SV_Position, out float2 uv : TEXCOORD0) {
     uv = float2((id << 1) & 2, id & 2);
     pos = float4(uv * float2(2, -2) + float2(-1, 1), 0, 1);
 }
 float4 PS(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target {
-    float3 c = src.Sample(smp, uv).rgb;
+    float4 s = src.Sample(smp, uv);
+    float3 c = s.rgb;
+    float a = 1;
+    // the HUD layer: drawn onto transparent black with SRCALPHA/INVSRCALPHA, so rgb is premultiplied and alpha ends
+    // up as a*a; additive elements may leave alpha at 0, so their brightness counts as coverage
+    if (hud > 0.5) a = saturate(max(sqrt(saturate(s.a)), max(c.r, max(c.g, c.b))));
     if (linearize > 0.5) c = pow(abs(c), 2.2);
-    return float4(c, 1);
+    return float4(c, a);
 }
 )";
 
@@ -83,11 +88,11 @@ struct Blitter {
 
     // Draws on a deferred context so the game's immediate-context state is untouched.
     void Draw(ID3D11Device* dev, ID3D11DeviceContext* imm, ID3D11ShaderResourceView* srv, ID3D11RenderTargetView* rtv,
-              UINT w, UINT h, bool linearize)
+              UINT w, UINT h, bool linearize, bool hud = false)
     {
         ID3D11DeviceContext* dc = nullptr;
         if (FAILED(dev->CreateDeferredContext(0, &dc))) return;
-        float consts[4] = { linearize ? 1.0f : 0.0f, 0, 0, 0 };
+        float consts[4] = { linearize ? 1.0f : 0.0f, hud ? 1.0f : 0.0f, 0, 0 };
         dc->UpdateSubresource(cb, 0, nullptr, consts, 0, 0);
         D3D11_VIEWPORT vp = { 0, 0, (float)w, (float)h, 0, 1 };
         dc->RSSetViewports(1, &vp);
@@ -461,6 +466,7 @@ static bool InitXR(ID3D11Device* dev)
     xr.device = dev;
     dev->AddRef();
     if (!xr.blit.Init(dev)) return false;
+    HudInstall(dev);
     Log("vr: session created");
     if (!InitInput()) Log("vr: no controller input");
     return true;
@@ -839,6 +845,7 @@ static bool StereoActive() { return GetTickCount() - g_lastStereoTick < 250; }
 static EyeFrame g_pairEyes[2];         // the stereo pair located for this tick's double drawing
 static volatile int g_drawEye = -1;     // the eye the viewport drawing under way is for (-1: none)
 void VRSetDrawEye(int eye) { g_drawEye = eye; }
+int VRDrawEye() { return g_drawEye; }
 
 static bool LocateEyes(const int* eyes, int count, VREyeView* outs)
 {
@@ -963,6 +970,87 @@ static void TakeEyeImage(ID3D11Texture2D* bb)
     g_eyeHave[f.eye] = true;
 }
 
+// ---------------------------------------------------------------------------------------------
+// Floating HUD: the game's HUD (split off by hud.cpp) on a panel in front of the player that follows the head with
+// some lag, like a helmet display that settles where you look.
+static Chain g_hudChain;
+static bool g_hudHasImage;
+static float g_hudYaw, g_hudPitch;             // smoothed panel direction (radians, OpenXR LOCAL)
+static bool g_hudPoseInit;
+static LARGE_INTEGER g_hudLastT;
+
+static bool CopyHud(ID3D11ShaderResourceView* srv)
+{
+    ID3D11Resource* r = nullptr;
+    srv->GetResource(&r);
+    UINT w = 0, h = 0;
+    ID3D11Texture2D* t = nullptr;
+    if (r && SUCCEEDED(r->QueryInterface(__uuidof(ID3D11Texture2D), (void**)&t))) {
+        D3D11_TEXTURE2D_DESC d;
+        t->GetDesc(&d);
+        w = d.Width;
+        h = d.Height;
+        t->Release();
+    }
+    SafeRelease(r);
+    if (!w) return false;
+    if (!g_hudChain.sc || g_hudChain.width != w || g_hudChain.height != h)
+        if (!CreateChain(g_hudChain, w, h)) return false;
+    uint32_t idx = 0;
+    XrSwapchainImageAcquireInfo ai = { XR_TYPE_SWAPCHAIN_IMAGE_ACQUIRE_INFO };
+    XrSwapchainImageWaitInfo wi = { XR_TYPE_SWAPCHAIN_IMAGE_WAIT_INFO };
+    wi.timeout = XR_INFINITE_DURATION;
+    if (XR_FAILED(xrAcquireSwapchainImage(g_hudChain.sc, &ai, &idx))) return false;
+    xrWaitSwapchainImage(g_hudChain.sc, &wi);
+    ID3D11DeviceContext* imm = nullptr;
+    xr.device->GetImmediateContext(&imm);
+    xr.blit.Draw(xr.device, imm, srv, g_hudChain.rtvs[idx], w, h, xr.linearize, true);
+    imm->Release();
+    XrSwapchainImageReleaseInfo ri = { XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO };
+    xrReleaseSwapchainImage(g_hudChain.sc, &ri);
+    return true;
+}
+
+static bool BuildHud(const XrPosef& headPose, XrCompositionLayerQuad& q)
+{
+    if (!g_hudHasImage) return false;
+    // head yaw / pitch from the orientation (forward = -Z)
+    const XrQuaternionf& o = headPose.orientation;
+    float fx = -2 * (o.x * o.z + o.y * o.w), fy = -2 * (o.y * o.z - o.x * o.w), fz = -(1 - 2 * (o.x * o.x + o.y * o.y));
+    float yaw = atan2f(-fx, -fz), pitch = asinf(std::max(-1.0f, std::min(1.0f, fy)));
+    LARGE_INTEGER now, freq;
+    QueryPerformanceCounter(&now);
+    QueryPerformanceFrequency(&freq);
+    float dt = g_hudPoseInit ? (float)(now.QuadPart - g_hudLastT.QuadPart) / freq.QuadPart : 0.0f;
+    g_hudLastT = now;
+    if (!g_hudPoseInit || dt > 1.0f) { g_hudYaw = yaw; g_hudPitch = pitch; g_hudPoseInit = true; dt = 0.0f; }
+    float k = 1.0f - expf(-dt * g_cfg.hudFollowSpeed);
+    float dy = yaw - g_hudYaw;
+    while (dy > 3.14159265f) dy -= 6.2831853f;
+    while (dy < -3.14159265f) dy += 6.2831853f;
+    g_hudYaw += dy * k;
+    g_hudPitch += (pitch - g_hudPitch) * k;
+
+    float cy = cosf(g_hudYaw), sy = sinf(g_hudYaw), cp = cosf(g_hudPitch), sp = sinf(g_hudPitch);
+    float d = g_cfg.hudDistance;
+    // direction for yaw (about +Y, 0 = -Z) and pitch (positive = up)
+    float dx = -sy * cp, dyv = sp, dz = -cy * cp;
+    q = { XR_TYPE_COMPOSITION_LAYER_QUAD };
+    q.layerFlags = XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT;
+    q.space = xr.localSpace;
+    q.eyeVisibility = XR_EYE_VISIBILITY_BOTH;
+    q.subImage.swapchain = g_hudChain.sc;
+    q.subImage.imageRect = { { 0, 0 }, { (int32_t)g_hudChain.width, (int32_t)g_hudChain.height } };
+    q.pose.position = { headPose.position.x + dx * d, headPose.position.y + dyv * d, headPose.position.z + dz * d };
+    // orientation: yaw about Y, then pitch about X (quad faces +Z, i.e. back towards the player)
+    float hy = g_hudYaw * 0.5f, hp = g_hudPitch * 0.5f;
+    float qy0 = sinf(hy), qw0 = cosf(hy), qx1 = sinf(hp), qw1 = cosf(hp);
+    q.pose.orientation = { qw0 * qx1, qy0 * qw1, -qy0 * qx1, qw0 * qw1 };
+    float w = g_cfg.hudWidth;
+    q.size = { w, w * (float)g_hudChain.height / (float)g_hudChain.width };
+    return true;
+}
+
 static void PresentFrame(ID3D11Texture2D* bb)
 {
     int drawEye = g_drawEye;
@@ -992,11 +1080,18 @@ static void PresentFrame(ID3D11Texture2D* bb)
         proj.space = xr.localSpace;
         proj.viewCount = 2;
         proj.views = g_eyeViews;
-        const XrCompositionLayerBaseHeader* layers[1] = { (const XrCompositionLayerBaseHeader*)&proj };
+        const XrCompositionLayerBaseHeader* layers[2] = { (const XrCompositionLayerBaseHeader*)&proj };
+        uint32_t count = 1;
+        XrCompositionLayerQuad hud;
+        XrPosef head = g_eyeViews[0].pose;   // (between the eyes, the left eye's turn)
+        head.position.x = (head.position.x + g_eyeViews[1].pose.position.x) * 0.5f;
+        head.position.y = (head.position.y + g_eyeViews[1].pose.position.y) * 0.5f;
+        head.position.z = (head.position.z + g_eyeViews[1].pose.position.z) * 0.5f;
+        if (BuildHud(head, hud)) layers[count++] = (const XrCompositionLayerBaseHeader*)&hud;
         XrFrameEndInfo ei = { XR_TYPE_FRAME_END_INFO };
         ei.displayTime = fs.predictedDisplayTime;
         ei.environmentBlendMode = XR_ENVIRONMENT_BLEND_MODE_OPAQUE;
-        ei.layerCount = fs.shouldRender ? 1 : 0;
+        ei.layerCount = fs.shouldRender ? count : 0;
         ei.layers = fs.shouldRender ? layers : nullptr;
         XrResult r = xrEndFrame(xr.session, &ei);
         static DWORD logged;
@@ -1052,6 +1147,8 @@ static void VRFrame(IDXGISwapChain* sc)
     D3D11_TEXTURE2D_DESC bd;
     bb->GetDesc(&bd);
     if (bd.Height) g_aspect = (float)bd.Width / (float)bd.Height;
+    ID3D11ShaderResourceView* hud = HudEndFrame(bd.Width, bd.Height);
+    if (g_drawEye != 0) g_hudHasImage = hud && CopyHud(hud);   // (drawn in the right eye's drawing of a pair)
     PresentFrame(bb);
     bb->Release();
 }
