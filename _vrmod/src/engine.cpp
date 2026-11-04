@@ -8,6 +8,8 @@
 #include <vector>
 #include <map>
 #include <algorithm>
+#include <string>
+#include <unordered_map>
 
 static uintptr_t g_imgLo, g_imgHi;          // the exe image
 static uintptr_t g_dataLo, g_dataHi;        // its .data section (with the zero-filled part)
@@ -44,6 +46,19 @@ static bool g_nameWide;
 static bool ReadNameAt(uintptr_t s, bool wide, char* out, int n)
 {
     if (!s) return false;
+    if (!wide && n > 1) {   // one read up to the end of the page (or n), then character by character
+        size_t room = 0x1000 - (s & 0xFFF);
+        size_t take = room < (size_t)(n - 1) ? room : (size_t)(n - 1);
+        char buf[512];
+        if (take <= sizeof buf && Rd(s, buf, take)) {
+            for (size_t i = 0; i < take; i++) {
+                char c = buf[i];
+                out[i] = c;
+                if (!c) return i > 0;
+                if (c < 0x20 || c > 0x7e) return false;
+            }
+        }
+    }
     for (int i = 0; i < n - 1; i++) {
         uint16_t c = 0;
         if (!Rd(s + (wide ? i * 2 : i), &c, wide ? 2 : 1)) return false;
@@ -55,15 +70,33 @@ static bool ReadNameAt(uintptr_t s, bool wide, char* out, int n)
     return true;
 }
 
+// The names read so far, by index: a name never changes once made, and reading one is a ReadProcessMemory call per
+// character - FindObject going through every object's path that way stalled the game for seconds per lookup.
+static std::unordered_map<uint32_t, std::string> g_nameCache;
+static SRWLOCK g_nameLock = SRWLOCK_INIT;
+
 static bool NameStr(uint32_t idx, char* out, int n)
 {
+    if (n <= 0) return false;
+    AcquireSRWLockShared(&g_nameLock);
+    auto it = g_nameCache.find(idx);
+    bool cached = it != g_nameCache.end();
+    if (cached) strncpy_s(out, n, it->second.c_str(), _TRUNCATE);
+    ReleaseSRWLockShared(&g_nameLock);
+    if (cached) return true;
     if (g_names.addr) {   // the table moves to a new buffer as it grows; the old one is freed
         TArr t;
         if (ReadArr(g_names.addr, t)) g_names = t;
     }
     if (!g_names.data || idx >= g_names.num) return false;
     uintptr_t e = U32(g_names.data + idx * 4);
-    return e && ReadNameAt(e + g_nameOff, g_nameWide, out, n);
+    char full[256];
+    if (!e || !ReadNameAt(e + g_nameOff, g_nameWide, full, sizeof full)) return false;
+    AcquireSRWLockExclusive(&g_nameLock);
+    g_nameCache.emplace(idx, full);
+    ReleaseSRWLockExclusive(&g_nameLock);
+    strncpy_s(out, n, full, _TRUNCATE);
+    return true;
 }
 
 static bool FindNames()
@@ -190,15 +223,50 @@ bool ObjPath(uintptr_t o, char* out, int n)
     return k > 0;
 }
 
+// Goes through all objects (~70000 at the menu, more in a level) comparing each one's own name (one read of its
+// header, the name from the cache) with the path's last part first; only those go on to the whole path.
+static uintptr_t FindObjectScan(const char* path, uintptr_t cls);
 uintptr_t FindObject(const char* path, uintptr_t cls)
 {
+    DWORD t0 = GetTickCount();
+    uintptr_t o = FindObjectScan(path, cls);
+    DWORD ms = GetTickCount() - t0;
+    if (ms > 100) Log("engine: looking up %s took %lu ms (%s)", path, ms, o ? "found" : "not found");
+    return o;
+}
+
+static uintptr_t FindObjectScan(const char* path, uintptr_t cls)
+{
     RefreshObjs();
+    TArr t = g_objs;
+    if (!t.data || !t.num) return 0;
     bool full = strchr(path, '.') != nullptr;
+    const char* last = strrchr(path, '.');
+    last = last ? last + 1 : path;
+    std::vector<uint32_t> objs(t.num);
+    if (!Rd(t.data, objs.data(), t.num * 4)) return 0;
+    std::vector<uint32_t> classTab;
+    if (cls && g_classTab) {
+        classTab.resize(0x2000);
+        if (!Rd(g_classTab, classTab.data(), classTab.size() * 4)) classTab.clear();
+    }
     char s[512];
-    for (uint32_t i = 0; i < g_objs.num; i++) {
-        uintptr_t o = ObjAt(i);
-        if (!o || (cls && ObjClass(o) != cls)) continue;
-        if ((full ? ObjPath(o, s, sizeof s) : ObjName(o, s, sizeof s)) && !strcmp(s, path)) return o;
+    for (uint32_t i = 0; i < t.num; i++) {
+        uintptr_t o = objs[i];
+        uint32_t h[6];   // the header up to the class: +0x04 name, +0x14 class
+        if (!o || !Rd(o, h, sizeof h)) continue;
+        if (cls) {
+            uintptr_t c = classTab.empty() ? ObjClass(o) : classTab[h[kOffClass / 4] & 0x1FFF];
+            if (c != cls) continue;
+        }
+        uint32_t f = h[kOffName / 4];
+        if (!NameStr(f >> 14, s, sizeof s)) continue;
+        if (f & 0x3FFF) {
+            size_t l = strlen(s);
+            sprintf_s(s + l, sizeof s - l, "_%u", (f & 0x3FFF) - 1);
+        }
+        if (strcmp(s, last)) continue;
+        if (!full || (ObjPath(o, s, sizeof s) && !strcmp(s, path))) return o;
     }
     return 0;
 }

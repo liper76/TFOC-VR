@@ -832,7 +832,7 @@ static void UpdateInput()
     DWORD now = GetTickCount();
     bool gameplay = CameraInGameplay();
     // a game menu over gameplay (the Teletraan-1 store...) takes the pad: the plain pad layout (B = back)
-    if (gameplay && UIMenuCapturesInput()) gameplay = false;
+    if (gameplay && (UIMenuCapturesInput() || StoreInUse())) gameplay = false;
     static DWORD cfgAt;   // tfocvr.ini edited (the settings menu, or by hand): applied live
     if (now - cfgAt > 500) { cfgAt = now; ConfigReloadIfChanged(); }
 

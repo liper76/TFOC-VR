@@ -37,16 +37,23 @@ static volatile long g_updates;
 
 // Only a camera placed in a level (Map.TheWorld.PersistentLevel.TnCamera_N) is the gameplay camera; the main menu's
 // camera (UI_FrontEnd_m..., or a transient one without a level) stays on the theater screen.
+// The verdict is checked again every second even for the same address: a level's camera can take the freed menu
+// camera's memory (or be asked about while still being set up), and a verdict cached by address alone kept a level
+// on the theater screen in third person.
 static bool IsMenuCamera(uintptr_t cam)
 {
     static uintptr_t lastCam;
     static bool lastMenu;
-    if (cam == lastCam) return lastMenu;
+    static DWORD checkedAt;
+    DWORD now = GetTickCount();
+    if (cam == lastCam && now - checkedAt < 1000) return lastMenu;
+    checkedAt = now;
     char path[512] = "";
     ObjPath(cam, path, sizeof path);
+    bool menu = !_strnicmp(path, "UI_FrontEnd", 11) || !strstr(path, ".PersistentLevel.");
+    if (cam != lastCam || menu != lastMenu) Log("camera: %s camera %08X %s", menu ? "menu" : "game", (unsigned)cam, path);
     lastCam = cam;
-    lastMenu = !_strnicmp(path, "UI_FrontEnd", 11) || !strstr(path, ".PersistentLevel.");
-    Log("camera: %s camera %08X %s", lastMenu ? "menu" : "game", (unsigned)cam, path);
+    lastMenu = menu;
     return lastMenu;
 }
 

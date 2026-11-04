@@ -106,23 +106,37 @@ bool ClassName(uintptr_t obj, char* out, int n)
     return c && ObjName(c, out, n);
 }
 
-// what a class is for the pull (cached): 0 no pickup, 1 factory, 2 dropped item; | 4 a weapon
+// what a class is for the pull (cached): 0 no pickup, 1 factory, 2 dropped item; | 4 a weapon; 8 the Teletraan-1
+// store (no pickup: StoreInUse)
 std::unordered_map<uintptr_t, int> g_classKind;
-int KindOf(uintptr_t actor)
+int KindOfClass(uintptr_t c)
 {
-    uintptr_t c = ObjClass(actor);
     if (!c) return 0;
     auto it = g_classKind.find(c);
     if (it != g_classKind.end()) return it->second;
     char name[128] = {};
     int kind = 0;
-    if (ObjName(c, name, sizeof name) && !strstr(name, "AudioLog")) {
+    if (ObjName(c, name, sizeof name) && strstr(name, "TnInteractStore")) kind = 8;
+    else if (ObjName(c, name, sizeof name) && !strstr(name, "AudioLog")) {
         if (strstr(name, "PickupFactory")) kind = 1;
         else if (strstr(name, "DroppedPickup")) kind = 2;
         if (kind && strstr(name, "Weapon")) kind |= 4;
     }
     g_classKind[c] = kind;
     return kind;
+}
+
+// The same by the object's class id (UObject +0x14, low 13 bits: engine.cpp), read straight from the actor: the
+// scan's actors come from the levels' live actor arrays this same update, and a ReadProcessMemory call per actor
+// (~2 us, ~25000 actors) was a hitch. -1: not known yet.
+int8_t g_kindById[0x2000];
+bool g_kindByIdInit;
+int KindOf(uintptr_t actor)
+{
+    if (!g_kindByIdInit) { memset(g_kindById, -1, sizeof g_kindById); g_kindByIdInit = true; }
+    uint32_t id = *(volatile uint32_t*)(actor + 0x14) & 0x1FFF;
+    if (g_kindById[id] < 0) g_kindById[id] = (int8_t)KindOfClass(ObjClass(actor));
+    return g_kindById[id];
 }
 
 bool Alive(uintptr_t a)
@@ -205,7 +219,6 @@ volatile bool g_points[2];       // each free hand points at a pickup now
 DWORD g_interactUntil;           // a pulled pickup arrived: the interact button is held until then
 Pickup g_list[64];
 int g_count;
-DWORD g_scanAt;
 
 uintptr_t g_target;          // pickup the pointing hand (g_hand) points at
 DWORD g_targetAt;            // last time it was pointed at (the flick may turn the hand away)
@@ -218,28 +231,59 @@ bool g_debugAim, g_debugFlick;
 
 struct Flight { uintptr_t actor; Vec3f from, home, landing, drawn; bool factory, weapon; int hand; float t, duration; DWORD landedAt, retryAt; bool landed; } g_fly;
 
+// The scan of all levels' actors for pickups goes in slices of kScanSlice actors per camera update (a round over
+// ~25000 actors); a round done, its list replaces the last one. log: the whole round at once, listed.
+const uint32_t kScanSlice = 6000;
+struct { uint32_t level, actor; Pickup list[64]; int n; } g_round;
+
+// The Teletraan-1 stores (TnInteractStore) the scan came across: one in use (TnInteractBase.Users not empty: the
+// player stands at it, in its menu) makes the controllers the plain pad (vr.cpp: B = back, A = buy).
+volatile uintptr_t g_stores[4];
+const int g_storeUsers = 0x308;   // TnInteractBase.Users (TFOC's; a PropOffset lookup of it fails: ~1.7 s stall)
+
+void NoteStore(uintptr_t a)
+{
+    for (auto& s : g_stores) if (s == a) return;
+    for (auto& s : g_stores) if (!s) { s = a; Log("pull: store %08X", (unsigned)a); return; }
+}
+
 void Scan(bool log)
 {
-    int n = 0;
     uintptr_t world = World();
     uint32_t lv[2] = {};
-    if (!world || !Read(world + g_off.worldLevels, lv, 8) || !lv[0] || lv[1] > 256) { g_count = 0; return; }
+    if (!world || !Read(world + g_off.worldLevels, lv, 8) || !lv[0] || lv[1] > 256) { g_count = 0; g_round = {}; return; }
+    static uint32_t lastLevels;   // (levels streamed in or out: class ids may have been given to other classes)
+    if (lv[1] != lastLevels) {
+        lastLevels = lv[1];
+        g_kindByIdInit = false;
+        g_classKind.clear();
+        for (auto& s : g_stores) s = 0;
+    }
     std::vector<uint32_t> levels(lv[1]);
-    if (!Read(lv[0], levels.data(), lv[1] * 4)) { g_count = 0; return; }
+    if (!Read(lv[0], levels.data(), lv[1] * 4)) { g_count = 0; g_round = {}; return; }
+    if (log) g_round = {};
+    uint32_t budget = log ? 0xFFFFFFFF : kScanSlice;
     std::vector<uint32_t> actors;
-    for (uint32_t level : levels) {
-        uint32_t ar[2];
+    int& n = g_round.n;
+    for (; g_round.level < lv[1] && budget; g_round.level++, g_round.actor = 0) {
+        uint32_t level = levels[g_round.level], ar[2];
         if (!level || !Read(level + g_off.levelActors, ar, 8) || !ar[0] || ar[1] > 200000) continue;
-        actors.resize(ar[1]);
-        if (!Read(ar[0], actors.data(), ar[1] * 4)) continue;
+        if (g_round.actor >= ar[1]) continue;
+        uint32_t take = std::min(ar[1] - g_round.actor, budget);
+        actors.resize(take);
+        if (!Read(ar[0] + g_round.actor * 4, actors.data(), take * 4)) continue;
+        budget -= take;
+        g_round.actor += take;
+        if (g_round.actor < ar[1]) g_round.level--;   // (this level goes on in the next slice)
         for (uint32_t a : actors) {
             if (!a || n >= 64) continue;
             int kind = KindOf(a);
             if (!kind) continue;
+            if (kind & 8) { NoteStore(a); continue; }
             bool factory = (kind & 3) == 1;
             if (factory && FactoryEmpty(a) && g_fly.actor != a) continue;   // taken (empty)
             if (!Alive(a)) continue;
-            Pickup& p = g_list[n];
+            Pickup& p = g_round.list[n];
             p.actor = a;
             if (!ActorLocation(a, p.loc)) continue;
             Vec3f off = DrawnOffset(a);
@@ -254,8 +298,11 @@ void Scan(bool log)
             }
         }
     }
+    if (g_round.level < lv[1]) return;   // (the round goes on)
+    memcpy(g_list, g_round.list, sizeof g_list);
     g_count = n;
     if (log) Log("pull: %d pickups in %u levels", n, lv[1]);
+    g_round = {};
 }
 
 bool Listed(uintptr_t a)
@@ -474,12 +521,16 @@ void PullUpdate(uintptr_t pawn)
     float dt = g_prevT.QuadPart ? fminf((float)(t.QuadPart - g_prevT.QuadPart) / f.QuadPart, 0.1f) : 0.0f;
     g_prevT = t;
     long dbg = InterlockedExchange(&g_debugPull, 0);
-    if (!g_cfg.pull || !pawn || !InitOffsets() || !FindLevelArrays(pawn)) {
+    if (!pawn || !InitOffsets() || !FindLevelArrays(pawn)) {
         g_target = 0; g_fly.actor = 0; g_prevValid = false; g_points[0] = g_points[1] = false;
         if (dbg) Log("pull: not running (pull %d, pawn %08X)", g_cfg.pull, (unsigned)pawn);
         return;
     }
-    if (now - g_scanAt > 250 || dbg == 1) { Scan(dbg == 1); g_scanAt = now; }
+    Scan(dbg == 1);   // (the next slice, each update)
+    if (!g_cfg.pull) {   // (the scan still finds the stores)
+        g_target = 0; g_fly.actor = 0; g_prevValid = false; g_points[0] = g_points[1] = false;
+        return;
+    }
     if (dbg == 4) g_debugAim = true;
     if (dbg == 5) g_debugFlick = true;
     if (!WeaponsRobotForm()) { g_target = 0; g_prevValid = false; g_points[0] = g_points[1] = false; }
@@ -526,4 +577,21 @@ bool PullMarkWorld(float centre[3], float& radius)
 }
 
 // 1 = log the pickups, 2 = pull the nearest, 4 = log where the pointing hand points, 5 = a flick now
+// A Teletraan-1 store is in use (any thread).
+bool StoreInUse()
+{
+    static uintptr_t told;
+    for (uintptr_t s : g_stores) {
+        if (!s) continue;
+        bool ok = false;
+        int n = (int)ReadU32(s + g_storeUsers + 4, &ok);
+        if (ok && n > 0 && n < 16) {
+            if (told != s) { Log("pull: store %08X in use", (unsigned)s); told = s; }
+            return true;
+        }
+    }
+    if (told) { Log("pull: no store in use"); told = 0; }
+    return false;
+}
+
 void PullDebug(int what) { g_debugPull = what; }
