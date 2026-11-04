@@ -85,6 +85,7 @@ static DWORD WINAPI InitThread(LPVOID)
     VRStart();
     CameraStart();
     BodyStart();
+    InputBlockInstall();
     return 0;
 }
 

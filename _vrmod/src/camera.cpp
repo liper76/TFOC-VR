@@ -59,7 +59,8 @@ static bool IsMenuCamera(uintptr_t cam)
 
 static void ApplyHead(TPOV* pov, const VREyeView& eye)
 {
-    Mat3 body = RotatorToMat(0, pov->yaw, 0);
+    // KeepStickPitch=1: the game camera's own pitch stays under the head's (the classic view: cutscenes, menus)
+    Mat3 body = RotatorToMat(g_cfg.keepStickPitch ? pov->pitch : 0, pov->yaw, 0);
     Mat3 view = Mul(body, XrRotToUE(QuatToMat(eye.qx, eye.qy, eye.qz, eye.qw)));
     MatToRotator(view, pov->pitch, pov->yaw, pov->roll);
     Vec3 off = XrToUE({ eye.px, eye.py, eye.pz });
@@ -344,7 +345,21 @@ static bool FirstPerson(uintptr_t cam, TPOV* pov, const VREyeView& eye)
         g_bodyYaw = (float)pawnYaw;
         g_turnDt = 0.0f;
     } else if (eye.eye == 0) {
-        g_bodyYaw = fmodf(g_bodyYaw + g_turnInput * kSmoothTurnDegPerSec * 65536.0f / 360.0f * g_turnDt + 65536.0f, 65536.0f);
+        // SnapTurnDegrees > 0: a flick of the right stick past 0.7 turns by that much at once (again after it is back
+        // under 0.3); else the smooth turn
+        static bool snapLatched;
+        float turn = 0.0f;
+        if (g_cfg.snapTurnDeg > 0) {
+            if (fabsf(g_turnInput) > 0.7f && !snapLatched) {
+                turn = g_cfg.snapTurnDeg * 65536.0f / 360.0f * (g_turnInput > 0 ? 1 : -1);
+                snapLatched = true;
+            } else if (fabsf(g_turnInput) < 0.3f) {
+                snapLatched = false;
+            }
+        } else {
+            turn = g_turnInput * kSmoothTurnDegPerSec * 65536.0f / 360.0f * g_turnDt;
+        }
+        g_bodyYaw = fmodf(g_bodyYaw + turn + 65536.0f, 65536.0f);
         g_turnDt = 0.0f;
     }
     float yr = g_bodyYaw * kUURotToRad;

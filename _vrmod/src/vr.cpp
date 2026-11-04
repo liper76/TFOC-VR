@@ -1605,6 +1605,9 @@ static const wchar_t kLabelEmpty[] = L"\x041F\x0443\x0441\x0442\x0430\x044F \x04
 static volatile bool g_rightEmpty;
 bool VRRightEmpty() { return g_rightEmpty && WeaponsRobotForm(); }
 
+// inputblock.cpp: the headset session is running (mouse/keyboard blocked meanwhile)
+bool VRIsRunning() { return xr.running; }
+
 // pull.cpp: a hand that holds nothing and may pull a pickup (robot form, not the equipment, no wheel open)
 bool VRHandFree(int hand)
 {
@@ -2124,6 +2127,7 @@ static const SettingItem kSettings[] = {
     { L"HUD", L"Distance", L"\x041F\x0430\x043D\x0435\x043B\x044C HUD: \x0440\x0430\x0441\x0441\x0442\x043E\x044F\x043D\x0438\x0435", L"HUD panel distance", 1.6f, 0.1f, 0.5f, 4 },
     { L"HUD", L"Width", L"\x041F\x0430\x043D\x0435\x043B\x044C HUD: \x0448\x0438\x0440\x0438\x043D\x0430", L"HUD panel width", 1.5f, 0.1f, 0.5f, 4 },
     { L"Input", L"SmoothTurnSpeed", L"\x0421\x043A\x043E\x0440\x043E\x0441\x0442\x044C \x043F\x043E\x0432\x043E\x0440\x043E\x0442\x0430", L"Turn speed", 225, 15, 30, 360 },
+    { L"Input", L"SnapTurnDegrees", L"\x041F\x043E\x0432\x043E\x0440\x043E\x0442 \x0440\x044B\x0432\x043A\x0430\x043C\x0438, \x00B0 (0 \x043F\x043B\x0430\x0432\x043D\x043E)", L"Snap turn, \x00B0 (0 smooth)", 0, 15, 0, 90 },
     { L"Input", L"MoveByHead", L"\x0418\x0434\x0442\x0438 \x043A\x0443\x0434\x0430 \x0441\x043C\x043E\x0442\x0440\x044E", L"Walk where I look", 1, 1, 0, 1 },
     { L"Input", L"StickDeadzone", L"\x041C\x0451\x0440\x0442\x0432\x0430\x044F \x0437\x043E\x043D\x0430 \x0441\x0442\x0438\x043A\x043E\x0432", L"Stick dead zone", 0.15f, 0.05f, 0, 0.5f },
     { L"Input", L"MeleeGesture", L"\x0423\x0434\x0430\x0440 \x0432\x0437\x043C\x0430\x0445\x043E\x043C \x0440\x0443\x043A\x0438", L"Melee by swinging the hand", 1, 1, 0, 1 },
