@@ -262,6 +262,7 @@ struct WeaponList {
 };
 void WeaponsUpdate(uintptr_t pawn);    // game thread, first person
 bool BodyRightHandFree();              // body.cpp: no gun in the right hand (none given yet)
+bool VRTwoHanded();                    // vr.cpp: the left hand holds the right hand's gun too
 bool VRRightEmpty();                   // vr.cpp: the wheel's "empty hand" (the gun put away), robot form
 DWORD VRMeleeAt();                      // vr.cpp: GetTickCount of the last melee punch (0: none yet)
 void WeaponsGetList(WeaponList& out);  // any thread (empty when first person is not running)

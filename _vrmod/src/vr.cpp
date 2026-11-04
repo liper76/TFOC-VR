@@ -817,6 +817,144 @@ static bool MeleePunch();
 static bool LeftGripAtBody();
 static bool LeftGripAtHead();
 static bool LeftThrow();
+static bool LocateSpace(XrSpace s, XrTime t, XrPosef& out);
+static std::atomic<XrTime> g_lastDisplayTime{ 0 };
+
+// ---------------------------------------------------------------------------------------------
+// Two-handed hold (TWFC-VR's): the left grip squeezed at the held gun's front - TwoHandReach in front of the right
+// controller, within TwoHandRadius - holds it with both hands until let go: the barrel then runs from the right hand
+// to the left one (Gunstock=2: the right hand's sideways shake damped). The left grip then is no equipment, use or
+// pull, the left hand no punch. WeaponSmoothing filters the gun's turn (a slow turn hard, a fast flick hardly).
+static volatile bool g_twoHand;
+bool VRTwoHanded() { return g_twoHand; }
+
+static XrQuaternionf QMul(const XrQuaternionf& a, const XrQuaternionf& b)
+{
+    return { a.w * b.x + a.x * b.w + a.y * b.z - a.z * b.y, a.w * b.y - a.x * b.z + a.y * b.w + a.z * b.x,
+             a.w * b.z + a.x * b.y - a.y * b.x + a.z * b.w, a.w * b.w - a.x * b.x - a.y * b.y - a.z * b.z };
+}
+static XrQuaternionf QConj(const XrQuaternionf& q) { return { -q.x, -q.y, -q.z, q.w }; }
+static XrVector3f QRot(const XrQuaternionf& q, XrVector3f v)
+{
+    XrVector3f t = { 2 * (q.y * v.z - q.z * v.y), 2 * (q.z * v.x - q.x * v.z), 2 * (q.x * v.y - q.y * v.x) };
+    return { v.x + q.w * t.x + (q.y * t.z - q.z * t.y), v.y + q.w * t.y + (q.z * t.x - q.x * t.z),
+             v.z + q.w * t.z + (q.x * t.y - q.y * t.x) };
+}
+// Rotation taking direction a onto direction b.
+static XrQuaternionf QFromTo(XrVector3f a, XrVector3f b)
+{
+    float la = sqrtf(a.x * a.x + a.y * a.y + a.z * a.z), lb = sqrtf(b.x * b.x + b.y * b.y + b.z * b.z);
+    if (la < 1e-4f || lb < 1e-4f) return { 0, 0, 0, 1 };
+    a = { a.x / la, a.y / la, a.z / la };
+    b = { b.x / lb, b.y / lb, b.z / lb };
+    float d = a.x * b.x + a.y * b.y + a.z * b.z;
+    if (d < -0.999f) return { 0, 0, 0, 1 };   // opposite: not a hold anyone does
+    XrQuaternionf q = { a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z, a.x * b.y - a.y * b.x, 1.0f + d };
+    float l = sqrtf(q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w);
+    return { q.x / l, q.y / l, q.z / l, q.w / l };
+}
+static XrQuaternionf QSlerp(XrQuaternionf a, XrQuaternionf b, float t)
+{
+    float d = a.x * b.x + a.y * b.y + a.z * b.z + a.w * b.w;
+    if (d < 0) { b = { -b.x, -b.y, -b.z, -b.w }; d = -d; }
+    float wa = 1.0f - t, wb = t;
+    if (d < 0.9995f) {
+        float th = acosf(d), s = sinf(th);
+        wa = sinf((1.0f - t) * th) / s;
+        wb = sinf(t * th) / s;
+    }
+    XrQuaternionf q = { a.x * wa + b.x * wb, a.y * wa + b.y * wb, a.z * wa + b.z * wb, a.w * wa + b.w * wb };
+    float l = sqrtf(q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w);
+    return { q.x / l, q.y / l, q.z / l, q.w / l };
+}
+static float QAngleDeg(const XrQuaternionf& a, const XrQuaternionf& b)
+{
+    float d = fabsf(a.x * b.x + a.y * b.y + a.z * b.z + a.w * b.w);
+    return 2.0f * acosf(d > 1.0f ? 1.0f : d) * 57.29578f;
+}
+
+// A gun in the right hand that the left one may hold too (robot form, no wheel, not put away).
+static bool TwoHandGun()
+{
+    return g_cfg.twoHanded && WeaponsRobotForm() && !WheelIsOpen() && !VRRightEmpty() && !BodyRightHandFree();
+}
+
+// The left grip at the gun's front (UpdateInput, a new squeeze).
+static bool LeftAtForegrip()
+{
+    XrTime t = g_lastDisplayTime.load();
+    XrPosef aim, left;
+    if (!t || !LocateSpace(xr.aimSpace[1], t, aim) || !LocateSpace(xr.gripSpace[0], t, left)) return false;
+    XrVector3f f = QRot(aim.orientation, { 0, 0, -g_cfg.twoHandReach });
+    float dx = left.position.x - aim.position.x - f.x, dy = left.position.y - aim.position.y - f.y,
+          dz = left.position.z - aim.position.z - f.z;
+    return dx * dx + dy * dy + dz * dz < g_cfg.twoHandRadius * g_cfg.twoHandRadius;
+}
+
+static struct GunPose {
+    XrTime t = 0;
+    bool filtered = false, damped = false;
+    XrQuaternionf smooth = { 0, 0, 0, 1 };
+    XrVector3f rear = {};
+    DWORD logAt = 0;
+} g_gp;
+
+// The right hand's aim and grip poses (LOCAL) as the gun is held (LocateEyes, every located frame): the two-handed
+// hold's turn and the smoothing applied about the grip.
+static void GunPoseApply(VRHandPose& aim, VRHandPose& grip, const VRHandPose& left, XrTime t)
+{
+    bool gun = TwoHandGun();
+    if (!gun) g_twoHand = false;
+    if (!aim.valid || !grip.valid || !gun) { g_gp.filtered = g_gp.damped = false; g_gp.t = t; return; }
+    float dt = g_gp.t && t > g_gp.t ? (float)((t - g_gp.t) * 1e-9) : 0.0f;
+    g_gp.t = t;
+    if (dt > 0.1f) dt = 0.1f;
+    const XrQuaternionf q0 = { aim.qx, aim.qy, aim.qz, aim.qw };
+    XrVector3f rear = { grip.px, grip.py, grip.pz };
+    XrQuaternionf q = q0;
+    bool two = g_twoHand && left.valid;
+    if (two && g_cfg.gunstock == 2) {   // the gun hand: along the barrel as it goes, sideways damped
+        if (!g_gp.damped) { g_gp.rear = rear; g_gp.damped = true; }
+        XrVector3f fwd = QRot(q0, { 0, 0, -1 });
+        XrVector3f d = { rear.x - g_gp.rear.x, rear.y - g_gp.rear.y, rear.z - g_gp.rear.z };
+        float along = d.x * fwd.x + d.y * fwd.y + d.z * fwd.z;
+        float k = dt > 0.0f ? 1.0f - expf(-30.0f * dt) : 0.0f;
+        g_gp.rear.x += fwd.x * along + (d.x - fwd.x * along) * k;
+        g_gp.rear.y += fwd.y * along + (d.y - fwd.y * along) * k;
+        g_gp.rear.z += fwd.z * along + (d.z - fwd.z * along) * k;
+        rear = g_gp.rear;
+    } else g_gp.damped = false;
+    if (two) {   // the barrel (the aim's forward) along the line from the gun hand to the front hand
+        XrVector3f fwd = QRot(q0, { 0, 0, -1 });
+        XrVector3f to = { left.px - rear.x, left.py - rear.y, left.pz - rear.z };
+        q = QMul(QFromTo(fwd, to), q0);
+    }
+    float level = g_cfg.weaponSmoothing;
+    if (level > 0.0f && g_gp.filtered) {
+        if (dt > 0.0f) {
+            float n = std::min(std::max(level / 10.0f, 0.0f), 1.0f);
+            float flick = std::min(QAngleDeg(g_gp.smooth, q) / dt / 120.0f, 1.0f);
+            float lo = 35.0f + (4.0f - 35.0f) * n, hi = 90.0f + (35.0f - 90.0f) * n;
+            g_gp.smooth = QSlerp(g_gp.smooth, q, 1.0f - expf(-(lo + (hi - lo) * flick) * dt));
+        }
+        q = g_gp.smooth;
+    } else g_gp.smooth = q;
+    g_gp.filtered = level > 0.0f;
+    // the change applied to both poses about the (damped) grip
+    XrQuaternionf r = QMul(q, QConj(q0));
+    XrVector3f da = QRot(r, { aim.px - grip.px, aim.py - grip.py, aim.pz - grip.pz });
+    aim.px = rear.x + da.x; aim.py = rear.y + da.y; aim.pz = rear.z + da.z;
+    aim.qx = q.x; aim.qy = q.y; aim.qz = q.z; aim.qw = q.w;
+    XrQuaternionf g = QMul(r, { grip.qx, grip.qy, grip.qz, grip.qw });
+    grip.px = rear.x; grip.py = rear.y; grip.pz = rear.z;
+    grip.qx = g.x; grip.qy = g.y; grip.qz = g.z; grip.qw = g.w;
+    DWORD now = GetTickCount();
+    if (g_cfg.logFps && two && now - g_gp.logAt > 1000) {
+        g_gp.logAt = now;
+        XrVector3f f = QRot(q, { 0, 0, -1 });
+        Log("vr: two-handed: %.1f deg from the one-hand aim, aim (%.3f %.3f %.3f)", QAngleDeg(q, q0), f.x, f.y, f.z);
+    }
+}
 
 // Render thread, once per presented frame.
 static void UpdateInput()
@@ -921,14 +1059,23 @@ static void UpdateInput()
         // takes it (GrenadeGrab=0: anywhere), let go while throwing forward uses it; let go without a throw puts it back
         float grip0 = GetFloat(xr.grip[0]);
         bool gripDown = g_in.gripWas ? grip0 > 0.4f : grip0 > 0.6f;
-        if (g_cfg.throwGesture && gripDown && !g_in.gripWas && !WheelIsOpen() && WeaponsRobotForm() && LeftGripAtBody()) {
+        // the two-handed hold: a new squeeze at the gun's front, kept while the grip stays squeezed
+        if (!TwoHandGun()) g_twoHand = false;
+        else if (g_twoHand) g_twoHand = grip0 > 0.35f;
+        else if (gripDown && !g_in.gripWas && !g_in.equipHeld && LeftAtForegrip()) {
+            g_twoHand = true;
+            VRHaptic(0, 0.4f, 0.05f);
+            Log("vr: two-handed hold");
+        }
+        const bool twoHand = g_twoHand;
+        if (g_cfg.throwGesture && gripDown && !g_in.gripWas && !twoHand && !WheelIsOpen() && WeaponsRobotForm() && LeftGripAtBody()) {
             g_in.equipHeld = true;
             VRHaptic(0, 0.4f, 0.04f);
             Log("vr: equipment taken (left hand)");
         }
         // the defensive equipment (d-pad right): a new squeeze of the left grip at the head / shoulder
         bool defense = false;
-        if (g_cfg.throwGesture && gripDown && !g_in.gripWas && !g_in.equipHeld && !WheelIsOpen() && WeaponsRobotForm() &&
+        if (g_cfg.throwGesture && gripDown && !g_in.gripWas && !twoHand && !g_in.equipHeld && !WheelIsOpen() && WeaponsRobotForm() &&
             LeftGripAtHead()) {
             defense = true;
             g_in.defPulse = 10;
@@ -942,11 +1089,11 @@ static void UpdateInput()
         bool grip1Down = g_in.grip1Was ? grip1 > 0.4f : grip1 > 0.6f;
         bool useOk = g_cfg.gripUse && !WheelIsOpen() && WeaponsRobotForm();
         // (a free hand pointing at a pickup pulls it instead: pull.cpp)
-        bool pulled0 = gripDown && !g_in.gripWas && !g_in.equipHeld && !defense && !WheelIsOpen() && PullGrab(0);
+        bool pulled0 = gripDown && !g_in.gripWas && !twoHand && !g_in.equipHeld && !defense && !WheelIsOpen() && PullGrab(0);
         bool pulled1 = grip1Down && !g_in.grip1Was && !WheelIsOpen() && PullGrab(1);
-        if (useOk && gripDown && !g_in.gripWas && !g_in.equipHeld && !defense && !pulled0) { g_in.use[0] = true; VRHaptic(0, 0.2f, 0.02f); }
+        if (useOk && gripDown && !g_in.gripWas && !twoHand && !g_in.equipHeld && !defense && !pulled0) { g_in.use[0] = true; VRHaptic(0, 0.2f, 0.02f); }
         if (useOk && grip1Down && !g_in.grip1Was && !pulled1) { g_in.use[1] = true; VRHaptic(1, 0.2f, 0.02f); }
-        if (!gripDown || !useOk) g_in.use[0] = false;
+        if (!gripDown || !useOk || twoHand) g_in.use[0] = false;
         if (!grip1Down || !useOk) g_in.use[1] = false;
         g_in.grip1Was = grip1Down;
         if (g_in.use[0] || g_in.use[1] || PullWantInteract()) p.wButtons |= XINPUT_GAMEPAD_X;
@@ -1013,7 +1160,6 @@ static Chain g_eyes[2];
 static XrCompositionLayerProjectionView g_eyeViews[2];
 static bool g_eyeHave[2];
 static int g_nextEye;
-static std::atomic<XrTime> g_lastDisplayTime{ 0 };
 static std::atomic<float> g_aspect{ 16.0f / 9.0f };
 static volatile DWORD g_lastStereoTick;
 
@@ -1065,6 +1211,7 @@ static bool LocateEyes(const int* eyes, int count, VREyeView* outs)
             d.qw = loc.pose.orientation.w;
         }
     }
+    GunPoseApply(aim[1], grip[1], grip[0], li.displayTime);   // (two-handed, smoothed)
     // the right aim of the newest located frame: the VR reticle (the game shoots along this same ray)
     if (aim[1].valid) {
         std::lock_guard<std::mutex> lock(g_stereoMutex);
@@ -1281,7 +1428,7 @@ static bool MeleePunch()
 {
     XrPosef hand, head;
     float speed, along;
-    for (int h = 0; h < 2; h++) {
+    for (int h = g_twoHand ? 1 : 0; h < 2; h++) {   // (the left hand on the gun's front moves with it)
         if (h == 1 && !VRRightEmpty() && !(WeaponsRobotForm() && BodyRightHandFree())) break;
         if (!HandMotion(h, hand, head, speed, along) || speed <= g_cfg.meleeSpeed || along <= 0.3f) continue;
         VRHaptic(h, 1.0f, 0.08f);

@@ -230,3 +230,9 @@ USER32 via the Steam overlay). `engine.cpp` reads through ReadProcessMemory on i
 - Sizes: every *_XB segment's pieces (the *_XT armour) shrink about the segment's middle - not seen in the headset yet.
 - Melee: the right hand swings too when it holds no gun (the wheel's empty hand, or a left-handed gun) - not tested.
 - Pulling: TFOC's pickups are not PickupFactory/DroppedPickup classes ("pull 1" found 0 in L02a) - to find.
+- Two-handed hold (`vr.cpp` GunPoseApply / LeftAtForegrip, TWFC-VR's): a new left grip squeeze within TwoHandRadius
+  of TwoHandReach in front of the right controller holds the gun with both hands while squeezed (> 0.35): the right
+  aim and grip turn about the grip so the barrel points at the left hand (Gunstock=2: the right hand's sideways shake
+  damped). The left grip then gives no equipment / use / pull, the left hand no punch. WeaponSmoothing filters the
+  gun's turn always (robot form, gun in hand). MockXR chapter II: 25.9 deg turn toward the left hand, as computed;
+  released on let go. Not done from TWFC: the per-weapon foregrip point, Gunstock=1 (shoulder), the sight-at-eye pull.
