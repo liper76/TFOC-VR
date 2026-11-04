@@ -45,7 +45,11 @@ bool Read(uintptr_t a, void* out, size_t n)
 }
 
 bool ReadVec(uintptr_t a, Vec3f& v) { return Read(a, &v, sizeof v); }
-uintptr_t World() { return ReadU32(g_exe + kRvaGWorld); }
+uintptr_t World()
+{
+    if (!g_exe) g_exe = (uintptr_t)GetModuleHandleW(nullptr);   // (WorldLineHit may be called before InitOffsets)
+    return ReadU32(g_exe + kRvaGWorld);
+}
 
 bool InitOffsets()
 {

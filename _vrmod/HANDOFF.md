@@ -112,6 +112,11 @@ The TWFC sources (`_vrmod\src\` there) are the reference for the OpenXR renderer
 - Verified on MockXR (L02a): the head turns the view, the aim (60 deg) turns the pawn without moving the view, the
   left stick walks where the head looks. Not on a headset. To do: hide the pawn's own head/body (a red glow at the
   bottom of the view), check that shots go along the aim, vehicles in first person (TWFC: third person in vehicles).
+- The VR reticle sits on what the gun points at (TWFC-VR's way, 2026-11-05): `UpdateAimHit` traces the controller's
+  ray from the hand (pull.cpp `WorldLineHit` = UWorld::SingleLineCheck, ~30 times a second, 15000 units = 75 m); the
+  reticle quad (vr.cpp BuildReticle) goes to that distance, 0.4..75 m, ReticleDistance only while no trace is fresh.
+  "camera: aim hits N m away" is logged on big changes. MockXR (L01): floor 2.1 m, ceiling 22.2 m. `World()` sets
+  g_exe itself - the trace runs before InitOffsets (it crashed at exe+0 = 0005C7B0 once).
 - Test run: `tools\run_test.ps1 -NoContinue`, ~75 s, then `wait 1 / press UP 200 / wait 800 / press A 300` into
   `tfocvr_cmd.txt` (Continue on the title menu; the plain Continue press of the script is unreliable). Never pick the
   "delete checkpoint" item. Saves are backed up to `_vrmod\backup\saves_*` by the script - compare after the run.

@@ -219,6 +219,7 @@ bool BodyHeadWorld(float out[3]);       // body.cpp: the robot's head bone in th
 float CameraVehicleSteer();              // vehicle form: right stick x (-1..1) that turns it towards the aim
 float CameraHeadDrop();                  // first person: how far (Unreal units) the head is below its start height
 bool CameraAimRotation(int& pitch, int& yaw);   // the controller aim (first person)
+float CameraAimHitMeters();                      // how far the controller's ray hits something (metres; 0 = unknown)
 
 // body.cpp
 void BodyInstallHooks();                 // after MH_Initialize, once the engine scan is done

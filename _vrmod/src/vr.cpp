@@ -2206,7 +2206,9 @@ static bool BuildReticle(XrCompositionLayerQuad& q)
     XrQuaternionf o = { a.qx, a.qy, a.qz, a.qw };
     // forward = -Z of the aim pose
     float fx = -2 * (o.x * o.z + o.y * o.w), fy = -2 * (o.y * o.z - o.x * o.w), fz = -(1 - 2 * (o.x * o.x + o.y * o.y));
-    float d = std::min(std::max(g_cfg.reticleDistance, 0.4f), 60.0f);
+    // on what the gun points at, near or far (ReticleDistance only while that is unknown)
+    float hit = CameraAimHitMeters();
+    float d = std::min(std::max(hit > 0.0f ? hit : g_cfg.reticleDistance, 0.4f), 75.0f);
     q = { XR_TYPE_COMPOSITION_LAYER_QUAD };
     q.layerFlags = XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT;
     q.space = xr.localSpace;

@@ -297,6 +297,31 @@ static void PullMarkToVR()
 // turning (the scene does not look around, or it is at its limit) is let go for 5 s.
 static const float kSceneLookDist = 5000.0f;   // (nothing hit along the gaze)
 bool WorldLineHit(uintptr_t source, const float a[3], const float b[3], float hit[3], uintptr_t* actor);   // pull.cpp
+
+// What the gun points at (TWFC-VR's aim hit): a trace along the controller's ray from the hand, ~30 times a second.
+// The VR reticle is drawn at that distance, so it sits on the aimed-at thing near or far (nothing hit: kAimTraceDist).
+static const float kAimTraceDist = 15000.0f;
+static volatile float g_aimHitMeters;
+static volatile DWORD g_aimHitTick;
+static void UpdateAimHit(uintptr_t pawn, const Vec3& o, const Vec3& dir)
+{
+    static DWORD at;
+    DWORD now = GetTickCount();
+    if (now - at < 33) return;
+    at = now;
+    float a[3] = { o.x + dir.x * 40.0f, o.y + dir.y * 40.0f, o.z + dir.z * 40.0f };
+    float b[3] = { o.x + dir.x * kAimTraceDist, o.y + dir.y * kAimTraceDist, o.z + dir.z * kAimTraceDist }, h[3];
+    float d = kAimTraceDist;
+    if (WorldLineHit(pawn, a, b, h, nullptr)) {
+        float dx = h[0] - o.x, dy = h[1] - o.y, dz = h[2] - o.z;
+        d = sqrtf(dx * dx + dy * dy + dz * dz);
+    }
+    g_aimHitMeters = d / kWorldScale;
+    static float logged; static DWORD logAt;
+    if (now - logAt > 2000 && fabsf(g_aimHitMeters - logged) > logged * 0.3f + 0.5f) { logAt = now; logged = g_aimHitMeters; Log("camera: aim hits %.1f m away", logged); }
+    g_aimHitTick = now;
+}
+float CameraAimHitMeters() { return GetTickCount() - g_aimHitTick < 250 ? g_aimHitMeters : 0.0f; }
 static uintptr_t g_sceneLookPawn;
 static struct { bool on; bool dead[2]; int last[2]; float pushed[2], moved[2]; DWORD at[2]; } g_sceneLook;
 
@@ -689,6 +714,7 @@ static bool FirstPerson(uintptr_t cam, TPOV* pov, const VREyeView& eye)
         Vec3 h = XrToUE({ a.px, a.py, a.pz });
         Vec3 hw = Mul(body, Vec3{ h.x * kWorldScale, h.y * kWorldScale, h.z * kWorldScale });
         aim.x = base.x + hw.x; aim.y = base.y + hw.y; aim.z = base.z + hw.z;
+        if (eye.eye == 0) UpdateAimHit(pawn, Vec3{ aim.x, aim.y, aim.z }, RotatorToMat(aim.pitch, aim.yaw, 0).col(0));
         // running / dashing: the game turns the robot to the controller's rotation and runs that way - it goes where
         // the head looks instead
         bool sprint = VRSprinting();
