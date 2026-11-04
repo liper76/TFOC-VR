@@ -262,6 +262,12 @@ struct WeaponList {
 };
 void WeaponsUpdate(uintptr_t pawn);    // game thread, first person
 bool BodyRightHandFree();              // body.cpp: no gun in the right hand (none given yet)
+void GrenadesUpdate(uintptr_t pawn);   // grenades.cpp: game thread, first person
+void GrenadeGrab();                    // ... the left hand took one at the body
+void GrenadeArm();                     // ... its trigger
+void GrenadeRelease();                 // ... let go (armed: thrown)
+bool GrenadeHeld();
+bool GrenadeWantPress();               // ... the game's equipment button, once
 bool VRTwoHanded();                    // vr.cpp: the left hand holds the right hand's gun too
 bool VRRightEmpty();                   // vr.cpp: the wheel's "empty hand" (the gun put away), robot form
 DWORD VRMeleeAt();                      // vr.cpp: GetTickCount of the last melee punch (0: none yet)

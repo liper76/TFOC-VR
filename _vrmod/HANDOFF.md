@@ -236,3 +236,17 @@ USER32 via the Steam overlay). `engine.cpp` reads through ReadProcessMemory on i
   damped). The left grip then gives no equipment / use / pull, the left hand no punch. WeaponSmoothing filters the
   gun's turn always (robot form, gun in hand). MockXR chapter II: 25.9 deg turn toward the left hand, as computed;
   released on let go. Not done from TWFC: the per-weapon foregrip point, Gunstock=1 (shoulder), the sight-at-eye pull.
+
+## Grenades in the hand (`grenades.cpp`, TWFC's GrenadeGrab, simplified)
+
+- GrenadeGrab=1: the left grip squeezed at the body presses the game's offensive equipment (d-pad left) and catches
+  the first new projectile the pawn instigates within 1.5 s (class name with Grenade/Mine/Flash/Emp/Bomb/Equip, not
+  Launcher) into the left hand (moved there each frame, velocity 0, mesh scaled to GrenadeScale). LT arms it; let go
+  armed = thrown with the hand's velocity x GrenadeThrowScale along a gravity arc (GrenadeGravity) until it hits
+  something, then the game's physics; let go unarmed = parked far below as a spare for the next grab.
+- Offsets by reflection (log: "grenades: Velocity +0xFC, Instigator +0xA0, ..."). pull.cpp exports ActorPos /
+  ActorMoveTo / WorldLineClear / HandWorldPose / ForEachActor for it.
+- Tested on MockXR in chapter II: the grab and release run without errors, but Optimus has no equipment there
+  (d-pad left does nothing; "grenades: the game threw none"). TFOC's equipment projectile class names are still
+  unknown - check the "grenades: new projectile <class>" log once equipment is bought at Teletraan. Not ported: the
+  belt model (a grenade shown at the belt).

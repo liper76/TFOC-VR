@@ -1072,6 +1072,7 @@ static void UpdateInput()
             g_in.equipHeld = true;
             VRHaptic(0, 0.4f, 0.04f);
             Log("vr: equipment taken (left hand)");
+            if (g_cfg.grenadeGrab) GrenadeGrab();   // (grenades.cpp: caught from the game's throw, held in the hand)
         }
         // the defensive equipment (d-pad right): a new squeeze of the left grip at the head / shoulder
         bool defense = false;
@@ -1097,7 +1098,17 @@ static void UpdateInput()
         if (!grip1Down || !useOk) g_in.use[1] = false;
         g_in.grip1Was = grip1Down;
         if (g_in.use[0] || g_in.use[1] || PullWantInteract()) p.wButtons |= XINPUT_GAMEPAD_X;
-        if (!gripDown && g_in.equipHeld) {
+        // GrenadeGrab: the left trigger arms the grenade in the hand (no fine aim meanwhile)
+        if (g_in.equipHeld && g_cfg.grenadeGrab) {
+            if (p.bLeftTrigger > 150) GrenadeArm();
+            p.bLeftTrigger = 0;
+        }
+        if (GrenadeWantPress()) g_in.equipPulse = 10;
+        if (!gripDown && g_in.equipHeld && g_cfg.grenadeGrab) {
+            g_in.equipHeld = false;
+            GrenadeRelease();
+            g_in.meleeAt = now;   // (the throw is no punch)
+        } else if (!gripDown && g_in.equipHeld) {
             g_in.equipHeld = false;
             if (LeftThrow()) {
                 g_in.equipPulse = 10;

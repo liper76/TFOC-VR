@@ -595,3 +595,40 @@ bool StoreInUse()
 }
 
 void PullDebug(int what) { g_debugPull = what; }
+
+// ---- for grenades.cpp (game thread) ----
+bool ActorsReady(uintptr_t pawn) { return pawn && InitOffsets() && FindLevelArrays(pawn); }
+bool ActorAlive(uintptr_t a) { return a && Alive(a); }
+bool ActorPos(uintptr_t a, float out[3]) { Vec3f v; if (!ActorLocation(a, v)) return false; out[0] = v.x; out[1] = v.y; out[2] = v.z; return true; }
+bool ActorMoveTo(uintptr_t a, const float p[3]) { return MoveActor(a, { p[0], p[1], p[2] }, true); }
+// nothing in the way from a to b (the world; pawns too with pawns set)
+bool WorldLineClear(uintptr_t source, const float a[3], const float b[3], bool pawns)
+{
+    uintptr_t world = World();
+    if (!world) return true;
+    Vec3f from = { a[0], a[1], a[2] }, to = { b[0], b[1], b[2] }, extent = { 0, 0, 0 };
+    return ((LineCheckFn)(g_exe + kRvaLineCheck))((void*)world, nullptr, nullptr, (void*)source, nullptr, &to, &from,
+                                                   pawns ? 0x2287u : 0x2286u, &extent, nullptr, nullptr) != 0;
+}
+bool HandWorldPose(uintptr_t pawn, int h, float pos[3], float fwd[3])
+{
+    float rel[3];
+    return g_off.ready && HandWorld(pawn, h, pos, fwd, rel);
+}
+// every actor of the world's levels to fn (stops when fn returns false)
+void ForEachActor(bool (*fn)(uintptr_t actor, void* ctx), void* ctx)
+{
+    uintptr_t world = World();
+    uint32_t lv[2] = {};
+    if (!world || g_off.worldLevels < 0 || !Read(world + g_off.worldLevels, lv, 8) || !lv[0] || lv[1] > 256) return;
+    std::vector<uint32_t> levels(lv[1]), actors;
+    if (!Read(lv[0], levels.data(), lv[1] * 4)) return;
+    for (uint32_t level : levels) {
+        uint32_t ar[2];
+        if (!level || !Read(level + g_off.levelActors, ar, 8) || !ar[0] || ar[1] > 200000) continue;
+        actors.resize(ar[1]);
+        if (!Read(ar[0], actors.data(), ar[1] * 4)) continue;
+        for (uint32_t a : actors)
+            if (a && !fn(a, ctx)) return;
+    }
+}
