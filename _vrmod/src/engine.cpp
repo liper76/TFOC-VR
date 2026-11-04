@@ -183,7 +183,8 @@ bool ObjPath(uintptr_t o, char* out, int n)
     out[0] = 0;
     for (int i = k - 1; i >= 0; i--) {
         size_t l = strlen(out);
-        if (l && l + 2 < (size_t)n) { out[l++] = '.'; out[l] = 0; }
+        if (l + 2 >= (size_t)n) return false;   // (no room left: the path is cut off here)
+        if (l) { out[l++] = '.'; out[l] = 0; }
         if (!ObjName(chain[i], out + l, n - (int)l)) return false;
     }
     return k > 0;

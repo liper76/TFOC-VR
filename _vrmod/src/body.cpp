@@ -1,6 +1,7 @@
 // First-person VR body (TWFC-VR's ik.cpp, ported step by step): the player's skeleton after the engine poses it.
 // Stage 3: research - `skel` logs the pawn's mesh, its pose (SpaceBases) and the skeleton's bones.
 #include "common.h"
+#include "vrmath.h"
 #include "MinHook.h"
 
 static struct {
@@ -291,6 +292,271 @@ bool ResolveSkeleton(uintptr_t mesh)
     return true;
 }
 
+// ---- the arms follow the controllers (TWFC-VR's ik.cpp, simplified) ----
+// Per arm: the hand bone goes where the controller grip is, the elbow bends down, out and back, the shoulder and
+// the forearm turn to reach it. Every change is a rigid turn of a bone with all its children (armour, fingers, the
+// weapon bone), so the body parts and the gun attached to them follow.
+struct Arm { int clav, shoulder, elbow, hand, weapon, finger, thumb; };
+Arm g_arm[2];                // 0 left, 1 right (-1: not in this skeleton)
+Mat3 g_weaponMap;            // the right weapon bone's axes in the controller's frame (calibrated from the aim pose)
+bool g_weaponMapOk;
+uintptr_t g_ikMesh;          // the skeleton the arms were found for
+
+Vec3 V3(const float* f) { return { f[0], f[1], f[2] }; }
+Vec3 Add(Vec3 a, Vec3 b) { return { a.x + b.x, a.y + b.y, a.z + b.z }; }
+Vec3 Sub(Vec3 a, Vec3 b) { return { a.x - b.x, a.y - b.y, a.z - b.z }; }
+Vec3 Scl(Vec3 a, float k) { return { a.x * k, a.y * k, a.z * k }; }
+float Dot(Vec3 a, Vec3 b) { return a.x * b.x + a.y * b.y + a.z * b.z; }
+Vec3 Cross(Vec3 a, Vec3 b) { return { a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z, a.x * b.y - a.y * b.x }; }
+float Len(Vec3 a) { return sqrtf(Dot(a, a)); }
+Vec3 Nrm(Vec3 a) { float l = Len(a); return l > 1e-6f ? Scl(a, 1.0f / l) : Vec3{ 1, 0, 0 }; }
+Mat3 Tr(const Mat3& a) { Mat3 r; for (int i = 0; i < 3; i++) for (int j = 0; j < 3; j++) r.m[i][j] = a.m[j][i]; return r; }
+Mat3 FromCols(Vec3 x, Vec3 y, Vec3 z)
+{
+    Mat3 r;
+    r.m[0][0] = x.x; r.m[1][0] = x.y; r.m[2][0] = x.z;
+    r.m[0][1] = y.x; r.m[1][1] = y.y; r.m[2][1] = y.z;
+    r.m[0][2] = z.x; r.m[1][2] = z.y; r.m[2][2] = z.z;
+    return r;
+}
+// an orthonormal frame: x along `x`, y towards `yHint`
+Mat3 Frame(Vec3 x, Vec3 yHint)
+{
+    x = Nrm(x);
+    Vec3 y = Nrm(Sub(yHint, Scl(x, Dot(yHint, x))));
+    return FromCols(x, y, Cross(x, y));
+}
+Mat3 RotFromTo(Vec3 a, Vec3 b)
+{
+    a = Nrm(a); b = Nrm(b);
+    Vec3 v = Cross(a, b);
+    float c = Dot(a, b), s = Len(v);
+    if (s < 1e-6f) { Mat3 r = { { { 1, 0, 0 }, { 0, 1, 0 }, { 0, 0, 1 } } }; return r; }   // (no half turns here)
+    Vec3 k = Scl(v, 1.0f / s);
+    float t = 1 - c;
+    Mat3 r = { { { c + k.x * k.x * t, k.x * k.y * t - k.z * s, k.x * k.z * t + k.y * s },
+                 { k.y * k.x * t + k.z * s, c + k.y * k.y * t, k.y * k.z * t - k.x * s },
+                 { k.z * k.x * t - k.y * s, k.z * k.y * t + k.x * s, c + k.z * k.z * t } } };
+    return r;
+}
+// FBoneAtom quat (x y z w): UE3's FQuat gives the same axes as QuatToMat's columns
+Mat3 BoneRot(const float* b) { return QuatToMat(b[0], b[1], b[2], b[3]); }
+void SetBoneRot(float* b, const Mat3& m)
+{
+    float tr = m.m[0][0] + m.m[1][1] + m.m[2][2], x, y, z, w;
+    if (tr > 0) {
+        float s = sqrtf(tr + 1.0f) * 2;
+        w = 0.25f * s; x = (m.m[2][1] - m.m[1][2]) / s; y = (m.m[0][2] - m.m[2][0]) / s; z = (m.m[1][0] - m.m[0][1]) / s;
+    } else if (m.m[0][0] > m.m[1][1] && m.m[0][0] > m.m[2][2]) {
+        float s = sqrtf(1.0f + m.m[0][0] - m.m[1][1] - m.m[2][2]) * 2;
+        w = (m.m[2][1] - m.m[1][2]) / s; x = 0.25f * s; y = (m.m[0][1] + m.m[1][0]) / s; z = (m.m[0][2] + m.m[2][0]) / s;
+    } else if (m.m[1][1] > m.m[2][2]) {
+        float s = sqrtf(1.0f + m.m[1][1] - m.m[0][0] - m.m[2][2]) * 2;
+        w = (m.m[0][2] - m.m[2][0]) / s; x = (m.m[0][1] + m.m[1][0]) / s; y = 0.25f * s; z = (m.m[1][2] + m.m[2][1]) / s;
+    } else {
+        float s = sqrtf(1.0f + m.m[2][2] - m.m[0][0] - m.m[1][1]) * 2;
+        w = (m.m[1][0] - m.m[0][1]) / s; x = (m.m[0][2] + m.m[2][0]) / s; y = (m.m[1][2] + m.m[2][1]) / s; z = 0.25f * s;
+    }
+    float l = sqrtf(x * x + y * y + z * z + w * w);
+    b[0] = x / l; b[1] = y / l; b[2] = z / l; b[3] = w / l;
+}
+
+bool IsUnder(int i, int root)
+{
+    for (; i >= 0; i = g_sk.parent[i]) if (i == root) return true;
+    return false;
+}
+
+// bone `root` gets rotation `rot` at `pos`; its children keep their place on it
+void MoveSubtree(float* a, int n, int root, const Mat3& rot, Vec3 pos)
+{
+    float* r = a + root * 8;
+    Vec3 p0 = V3(r + 4);
+    Mat3 d = Mul(rot, Tr(BoneRot(r)));
+    for (int i = root; i < n; i++) {
+        if (!IsUnder(i, root)) continue;
+        float* b = a + i * 8;
+        Vec3 p = Add(pos, Mul(d, Sub(V3(b + 4), p0)));
+        SetBoneRot(b, Mul(d, BoneRot(b)));
+        b[4] = p.x; b[5] = p.y; b[6] = p.z;
+    }
+}
+
+int FindBone(const char* name)
+{
+    for (int i = 0; i < g_sk.n; i++) if (!strcmp(g_sk.name[i], name)) return i;
+    return -1;
+}
+
+void FindArms(uintptr_t mesh)
+{
+    if (g_ikMesh == mesh) return;
+    g_ikMesh = mesh;
+    g_weaponMapOk = false;
+    const char* sideName[2] = { "L", "R" };
+    for (int s = 0; s < 2; s++) {
+        char b[64];
+        Arm& a = g_arm[s];
+        sprintf_s(b, "%s_Arm01_Clav_XB", sideName[s]);          a.clav = FindBone(b);
+        sprintf_s(b, "%s_Arm02_Shoulder_XB", sideName[s]);      a.shoulder = FindBone(b);
+        sprintf_s(b, "%s_Arm03_Elbow_XB", sideName[s]);         a.elbow = FindBone(b);
+        sprintf_s(b, "%s_Arm04_Hand_XB", sideName[s]);          a.hand = FindBone(b);
+        sprintf_s(b, "%s_Weapon01_Wpn_XW", sideName[s]);        a.weapon = FindBone(b);
+        sprintf_s(b, "%s_Finger03_Middle01_XL2", sideName[s]);  a.finger = FindBone(b);
+        sprintf_s(b, "%s_Finger01_Thumb01_XL2", sideName[s]);   a.thumb = FindBone(b);
+        Log("body: %s arm: clavicle %d shoulder %d elbow %d hand %d weapon %d finger %d thumb %d", sideName[s], a.clav,
+            a.shoulder, a.elbow, a.hand, a.weapon, a.finger, a.thumb);
+    }
+}
+
+struct CompFrame { Mat3 rot; float scale; Vec3 pos; };   // component -> world
+
+Vec3 ToComp(const CompFrame& c, Vec3 w) { return Scl(Mul(Tr(c.rot), Sub(w, c.pos)), 1.0f / c.scale); }
+Vec3 DirToComp(const CompFrame& c, Vec3 d) { return Mul(Tr(c.rot), d); }
+
+// Two-bone solve of arm `s` to the hand pose (handRot at T), component space. `fwd`: the controller's forward,
+// `up`: world up, `out`: away from the body on this side.
+void SolveArm(float* a, int n, int s, const Mat3& handRot, Vec3 T, Vec3 fwd, Vec3 up, Vec3 out)
+{
+    const Arm& A = g_arm[s];
+    Vec3 S = V3(a + A.shoulder * 8 + 4), E0 = V3(a + A.elbow * 8 + 4), W0 = V3(a + A.hand * 8 + 4);
+    float l1 = Len(Sub(E0, S)), l2 = Len(Sub(W0, E0));
+    if (l1 < 1e-3f || l2 < 1e-3f) return;
+    Vec3 toT = Sub(T, S);
+    Vec3 dir = Nrm(toT);
+    float dist = fminf(fmaxf(Len(toT), fabsf(l1 - l2) + 0.5f), (l1 + l2) * 0.999f);
+    // pole: like a human elbow - behind the hand along the forearm, down, and out to the side
+    Vec3 pole = Nrm(Add(Add(Scl(fwd, -0.6f), Scl(up, -0.8f)), Scl(out, 0.5f)));
+    Vec3 perp = Sub(pole, Scl(dir, Dot(pole, dir)));
+    if (Len(perp) < 1e-3f) perp = Sub(out, Scl(dir, Dot(out, dir)));
+    perp = Nrm(perp);
+    float cosA = fminf(fmaxf((l1 * l1 + dist * dist - l2 * l2) / (2.0f * l1 * dist), -1.0f), 1.0f);
+    float sinA = sqrtf(1.0f - cosA * cosA);
+    Vec3 E = Add(S, Scl(Add(Scl(dir, cosA), Scl(perp, sinA)), l1));
+    // the upper arm turned onto the shoulder-elbow line, the forearm from the elbow onto the hand
+    MoveSubtree(a, n, A.shoulder, Mul(RotFromTo(Sub(E0, S), Sub(E, S)), BoneRot(a + A.shoulder * 8)), S);
+    Vec3 W1 = V3(a + A.hand * 8 + 4);
+    MoveSubtree(a, n, A.elbow, Mul(RotFromTo(Sub(W1, E), Sub(T, E)), BoneRot(a + A.elbow * 8)), E);
+    // the hand: the controller's orientation, at the target (out of reach it leaves the forearm a little behind)
+    MoveSubtree(a, n, A.hand, handRot, T);
+}
+
+static void SafeNames(uint32_t obj, uint32_t fname, char* nm, int nn, char* b, int bnn)
+{
+    __try {
+        if (obj) ObjPath(obj, nm, nn);
+        FNameStr(fname, b, bnn);
+    } __except (EXCEPTION_EXECUTE_HANDLER) { strcpy_s(nm, nn, "(bad)"); }
+}
+
+// The pose's arms on the controllers. Called after the engine posed the robot (ComposeSpaceBases).
+void ArmsIK(uintptr_t comp, float* a, int n)
+{
+    static int locOff = -2, l2wOff = -2;
+    if (locOff == -2) {
+        locOff = PropOffset("Engine.Actor.Location");
+        l2wOff = PropOffset("Engine.PrimitiveComponent.LocalToWorld");
+        Log("body: Actor.Location +%X, PrimitiveComponent.LocalToWorld +%X", locOff, l2wOff);
+    }
+    uintptr_t pawn = CameraFirstPersonPawn();
+    if (!g_cfg.handIK || locOff < 0 || l2wOff < 0 || !pawn) return;
+    FindArms(g_sk.mesh);
+    float l2w[16], loc[3];
+    for (int i = 0; i < 16; i++) { uint32_t u = ReadU32(comp + l2wOff + i * 4); memcpy(&l2w[i], &u, 4); }
+    for (int i = 0; i < 3; i++) { uint32_t u = ReadU32(pawn + locOff + i * 4); memcpy(&loc[i], &u, 4); }
+    CompFrame cf;
+    Vec3 rx = V3(l2w), ry = V3(l2w + 4), rz = V3(l2w + 8);
+    cf.scale = Len(rx);
+    if (cf.scale < 1e-4f) return;
+    cf.rot = FromCols(Nrm(rx), Nrm(ry), Nrm(rz));   // (FMatrix rows are the axes)
+    cf.pos = V3(l2w + 12);
+    Vec3 up = DirToComp(cf, { 0, 0, 1 });
+
+    // the gun in hand: TnRobotForm._ArmAttachmentManager._CurrentWeapon (none while weapons are put away or not
+    // given yet), in the hand _CurrentHandedness names
+    static int aamOff = -2, curOff = -2, handedOff = -2;
+    if (aamOff == -2) {
+        aamOff = PropOffset("TransGame.TnRobotForm._ArmAttachmentManager");
+        curOff = PropOffset("TransGame.TnArmAttachmentManager._CurrentWeapon");
+        handedOff = PropOffset("TransGame.TnArmAttachmentManager._CurrentHandedness");
+        Log("body: TnRobotForm._ArmAttachmentManager +%X, _CurrentWeapon +%X, _CurrentHandedness +%X", aamOff, curOff, handedOff);
+    }
+    uintptr_t form = ObjOuter(comp);
+    uint32_t aam = aamOff > 0 && form ? ReadU32(form + aamOff) : 0;
+    uint32_t weapon = aam && curOff > 0 ? ReadU32(aam + curOff) : 0;
+    int gunSide = weapon && handedOff > 0 && (ReadU32(aam + handedOff) & 0xFF) == 1 ? 0 : 1;
+    static uint32_t loggedWeapon = ~0u;
+    if (weapon != loggedWeapon) {
+        loggedWeapon = weapon;
+        char wn[256] = "none", d[8];
+        if (weapon) SafeNames(weapon, 0, wn, sizeof wn, d, sizeof d);
+        Log("body: weapon in hand: %s (%s hand)", wn, gunSide ? "right" : "left");
+    }
+
+    // calibration (per weapon): the game's pose holds the gun along the aim - the gun hand's weapon bone axes in
+    // the aim's frame, snapped to whole axes
+    static uint32_t mapWeapon;
+    static int mapSide;
+    const Arm& G = g_arm[gunSide];
+    if (weapon && G.weapon >= 0 && (!g_weaponMapOk || mapWeapon != weapon || mapSide != gunSide)) {
+        int pitch, yaw;
+        if (CameraAimRotation(pitch, yaw)) {
+            Mat3 aim = Mul(Tr(cf.rot), RotatorToMat(pitch, yaw, 0));   // in component space
+            Mat3 m = Mul(Tr(aim), BoneRot(a + G.weapon * 8));
+            Mat3 snap = {};
+            bool used[3] = {};
+            for (int c = 0; c < 3; c++) {
+                int best = 0; float bv = -1;
+                for (int r = 0; r < 3; r++) if (!used[r] && fabsf(m.m[r][c]) > bv) { bv = fabsf(m.m[r][c]); best = r; }
+                used[best] = true;
+                snap.m[best][c] = m.m[best][c] < 0 ? -1.0f : 1.0f;
+            }
+            g_weaponMap = snap;
+            g_weaponMapOk = true;
+            mapWeapon = weapon;
+            mapSide = gunSide;
+            Log("body: weapon bone in the aim's frame %.2f %.2f %.2f | %.2f %.2f %.2f | %.2f %.2f %.2f", m.m[0][0], m.m[0][1],
+                m.m[0][2], m.m[1][0], m.m[1][1], m.m[1][2], m.m[2][0], m.m[2][1], m.m[2][2]);
+        }
+    }
+
+    Vec3 right = g_arm[0].shoulder >= 0 && g_arm[1].shoulder >= 0
+                     ? Nrm(Sub(V3(a + g_arm[1].shoulder * 8 + 4), V3(a + g_arm[0].shoulder * 8 + 4))) : Vec3{ 0, 1, 0 };
+    for (int s = 0; s < 2; s++) {
+        const Arm& A = g_arm[s];
+        if (A.shoulder < 0 || A.elbow < 0 || A.hand < 0) continue;
+        float rel[3], ax[3][3];
+        if (!CameraHandPose(s, rel, ax)) continue;
+        Mat3 ctrl = Mul(Tr(cf.rot), FromCols(V3(ax[0]), V3(ax[1]), V3(ax[2])));   // controller axes, component space
+        Vec3 grip = ToComp(cf, { loc[0] + rel[0], loc[1] + rel[1], loc[2] + rel[2] });
+        float* hb = a + A.hand * 8;
+        Mat3 handNow = BoneRot(hb);
+        Mat3 handWant;
+        Vec3 handPos;
+        if (weapon && s == gunSide && A.weapon >= 0 && g_weaponMapOk) {
+            // the gun hand: the weapon bone (the grip in the palm) on the controller's grip, along its aim
+            float* wb = a + A.weapon * 8;
+            Mat3 inHand = Mul(Tr(handNow), BoneRot(wb));                 // the weapon bone in the hand's frame
+            Vec3 off = Mul(Tr(handNow), Sub(V3(wb + 4), V3(hb + 4)));
+            handWant = Mul(Mul(ctrl, g_weaponMap), Tr(inHand));
+            handPos = Sub(grip, Mul(handWant, off));
+        } else if (A.finger >= 0 && A.thumb >= 0) {
+            // a free hand: the fingers along the controller, the thumb up (a little inward)
+            Vec3 fl = Mul(Tr(handNow), Sub(V3(a + A.finger * 8 + 4), V3(hb + 4)));
+            Vec3 tl = Mul(Tr(handNow), Sub(V3(a + A.thumb * 8 + 4), V3(hb + 4)));
+            Mat3 local = Frame(fl, tl);                                  // finger/thumb frame in the hand's frame
+            Vec3 inward = Scl(ctrl.col(1), s ? -0.3f : 0.3f);
+            handWant = Mul(Frame(ctrl.col(0), Add(ctrl.col(2), inward)), Tr(local));
+            handPos = Sub(grip, Scl(Mul(handWant, fl), 0.5f));           // the palm on the grip
+        } else {
+            continue;
+        }
+        SolveArm(a, n, s, handWant, handPos, ctrl.col(0), up, Scl(right, s ? 1.0f : -1.0f));
+    }
+    static bool logged;
+    if (!logged) { logged = true; Log("body: arms on the controllers (component scale %.2f)", cf.scale); }
+}
+
 typedef void(__fastcall* PFN_Compose)(void* comp, void* edx, float arg);
 PFN_Compose g_origCompose;
 
@@ -323,6 +589,7 @@ void __fastcall HookCompose(void* comp, void* edx, float arg)
         if (i != r) for (int k = 4; k < 7; k++) b[k] = t[k] + (b[k] - t[k]) * 0.01f;
         b[7] *= 0.01f;
     }
+    ArmsIK((uintptr_t)comp, a, n);
 }
 }
 

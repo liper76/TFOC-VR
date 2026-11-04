@@ -194,6 +194,23 @@ static bool ReadVec(uintptr_t a, float v[3])
 }
 
 static volatile uintptr_t g_fpPawn;
+static struct { bool valid; Vec3 rel; Mat3 rot; } g_hand[2];   // grip poses: world offset from the pawn, axes
+static volatile DWORD g_handTick;
+
+bool CameraHandPose(int hand, float rel[3], float axes[3][3])
+{
+    if (hand < 0 || hand > 1 || !g_hand[hand].valid || GetTickCount() - g_handTick > 250) return false;
+    rel[0] = g_hand[hand].rel.x; rel[1] = g_hand[hand].rel.y; rel[2] = g_hand[hand].rel.z;
+    for (int c = 0; c < 3; c++) for (int r = 0; r < 3; r++) axes[c][r] = g_hand[hand].rot.m[r][c];
+    return true;
+}
+
+bool CameraAimRotation(int& pitch, int& yaw)
+{
+    if (!g_aimValid) return false;
+    pitch = g_aimPov.pitch; yaw = g_aimPov.yaw;
+    return true;
+}
 uintptr_t CameraFirstPersonPawn() { return GetTickCount() - g_fpTick < 250 ? g_fpPawn : 0; }
 
 // The player's own pawn is the view target: draw from its eyes, aim with the right controller. false = not the
@@ -242,6 +259,21 @@ static bool FirstPerson(uintptr_t cam, TPOV* pov, const VREyeView& eye)
     g_headPov = *pov;
     g_fpTick = GetTickCount();
     g_fpPawn = pawn;
+
+    // the hands for the body's IK (body.cpp): grip poses relative to the pawn, once per eye pair
+    if (eye.eye == 0) {
+        for (int h = 0; h < 2; h++) {
+            const VRHandPose& g = eye.grip[h];
+            g_hand[h].valid = g.valid;
+            if (!g.valid) continue;
+            Vec3 o = XrToUE({ g.px, g.py, g.pz });
+            const float* ho = g_cfg.handOffset;   // (cm, body frame)
+            Vec3 hw = Mul(body, Vec3{ o.x * kWorldScale + ho[0], o.y * kWorldScale + ho[1], o.z * kWorldScale + ho[2] });
+            g_hand[h].rel = { base.x + hw.x - loc[0], base.y + hw.y - loc[1], base.z + hw.z - loc[2] };
+            g_hand[h].rot = Mul(body, XrRotToUE(QuatToMat(g.qx, g.qy, g.qz, g.qw)));
+        }
+        g_handTick = GetTickCount();
+    }
 
     // the aim: the right controller's ray, starting at the hand
     const VRHandPose& a = eye.aim[1];
@@ -322,7 +354,8 @@ static PFN_GetViewPoint g_origGetViewPoint;
 static uintptr_t g_exeLo, g_exeHi;
 struct Caller { uint32_t sig[4]; long n; DWORD tid; };
 struct CallerTable { const char* name; Caller c[24]; volatile long n; };
-static CallerTable g_cvpCallers = { "GetCameraViewPoint" }, g_pvpCallers = { "GetPlayerViewPoint" };
+static CallerTable g_cvpCallers = { "GetCameraViewPoint" }, g_pvpCallers = { "GetPlayerViewPoint" },
+    g_cvpDraw = { "GetCameraViewPoint in the pair draw" }, g_pvpDraw = { "GetPlayerViewPoint in the pair draw" };
 static SRWLOCK g_callerLock = SRWLOCK_INIT;
 
 static bool LooksLikeReturn(uint32_t v)
@@ -378,6 +411,7 @@ void CameraDebugViewPointSub(uint32_t rva) { g_vpSub = rva; Log("camera: GetCame
 static void __fastcall HookGetViewPoint(void* self, void* edx, float* loc, int* rot)
 {
     g_origGetViewPoint(self, edx, loc, rot);
+    if (g_drawPovOn) NoteCaller(g_cvpDraw, (const uint32_t*)_AddressOfReturnAddress());
     if (g_vpSub && g_aimValid && (uint32_t)(uintptr_t)_ReturnAddress() - (uint32_t)g_exeLo == g_vpSub && loc && rot) {
         loc[0] = g_aimPov.x; loc[1] = g_aimPov.y; loc[2] = g_aimPov.z;
         rot[0] = g_aimPov.pitch; rot[1] = g_aimPov.yaw; rot[2] = 0;
@@ -401,17 +435,31 @@ void CameraDebugHeadStack(int i, const uint32_t sig[4])
 
 static bool IsHeadStack(const void* retAddr)
 {
-    uint32_t sig[4] = {};
-    ScanStack((const uint32_t*)retAddr, sig);
-    for (const uint32_t* h : g_headStacks)
-        if (h[0] && h[0] == sig[0] && (!h[1] || h[1] == sig[1]) && (!h[2] || h[2] == sig[2]) && (!h[3] || h[3] == sig[3]))
-            return true;
+    // the first return must match; the later ones must appear in order, with other return-like values between them
+    // allowed (stale stack slots that look like return addresses, e.g. +C447BC in the single-thread render)
+    const uint32_t* sp = (const uint32_t*)retAddr;
+    uint32_t sig[8] = {};
+    int n = 1;
+    sig[0] = sp[0] - (uint32_t)g_exeLo;
+    __try {
+        for (int i = 3; i < 200 && n < 8; i++)
+            if (LooksLikeReturn(sp[i])) sig[n++] = sp[i] - (uint32_t)g_exeLo;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {}
+    for (const uint32_t* h : g_headStacks) {
+        if (!h[0] || h[0] != sig[0]) continue;
+        int k = 1;
+        for (int j = 1; j < n && k < 4; j++)
+            if (!h[k] || h[k] == sig[j]) k++;
+        while (k < 4 && !h[k]) k++;
+        if (k == 4) return true;
+    }
     return false;
 }
 
 static void __fastcall HookPlayerViewPoint(void* self, void* edx, float* loc, int* rot)
 {
     g_origPlayerViewPoint(self, edx, loc, rot);
+    if (g_drawPovOn) NoteCaller(g_pvpDraw, (const uint32_t*)_AddressOfReturnAddress());
     if (g_drawPovOn && loc && rot && IsHeadStack(_AddressOfReturnAddress())) {
         // a stereo pair's drawing: this eye's view (first or third person)
         static int logged;
@@ -543,7 +591,7 @@ static DWORD WINAPI LogViewPointCallers(LPVOID)
         if (!g_cvpCallers.n && !g_pvpCallers.n) continue;
         round++;
         AcquireSRWLockShared(&g_callerLock);
-        for (CallerTable* t : { &g_cvpCallers, &g_pvpCallers }) {
+        for (CallerTable* t : { &g_cvpCallers, &g_pvpCallers, &g_cvpDraw, &g_pvpDraw }) {
             Log("camera: %s callers (%ld):", t->name, t->n);
             for (long i = 0; i < t->n; i++) {
                 const Caller& c = t->c[i];
