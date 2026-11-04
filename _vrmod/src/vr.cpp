@@ -684,6 +684,7 @@ static struct PadLogic {
     int stickDir = 0;        // the right stick held up (1) or down (-1)
     int weaponPulse = 0;     // a flick of it: the game's next weapon (Y) for a few updates
     DWORD meleeAt = 0;       // last punch
+    DWORD punchAt = 0;       // last punch that went to the game (meleeAt: a throw too)
     int meleePulse = 0;      // a punch: the game's melee (RS) for a few updates
     bool gripWas = false;    // the left grip squeezed
     bool equipHeld = false;  // ... at the body: the equipment is in the hand
@@ -957,7 +958,7 @@ static void UpdateInput()
         // a punch forward with the left hand (it holds no gun) is the game's melee attack (RS); not in vehicle form
         if (g_cfg.meleeGesture && !g_in.equipHeld && !WheelIsOpen() && WeaponsRobotForm() && now - g_in.meleeAt > 600 &&
             MeleePunch()) {
-            g_in.meleeAt = now;
+            g_in.meleeAt = g_in.punchAt = now;
             g_in.meleePulse = 10;
         }
         if (g_in.meleePulse > 0) { p.wButtons |= XINPUT_GAMEPAD_RIGHT_THUMB; g_in.meleePulse--; }
@@ -1348,6 +1349,7 @@ static const wchar_t kLabelEmpty[] = L"\x041F\x0443\x0441\x0442\x0430\x044F \x04
 // the right hand is free like the left one. Choosing a weapon, or the right stick flicked, takes the gun back.
 static volatile bool g_rightEmpty;
 bool VRRightEmpty() { return g_rightEmpty && WeaponsRobotForm(); }
+DWORD VRMeleeAt() { return g_in.punchAt; }
 
 static void WheelAdd(Wheel& w, int item, const wchar_t* label)
 {

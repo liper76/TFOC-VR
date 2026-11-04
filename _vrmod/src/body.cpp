@@ -885,6 +885,63 @@ void Crouch(uintptr_t comp, float* a, int n)
     }
 }
 
+// ---- the melee attack unseen: the game's attack animation swings the whole body (the torso turns, the legs
+// step); in first person the body keeps the pose it had just before the punch while the attack plays (the arms stay on
+// the controllers anyway). The attack: from the punch (vr.cpp) until TnMeleeManager._AttackCompleted, at least
+// 0.7 s, at most 2 s; the body blends back over 0.2 s. ----
+float g_held[kMaxBones * 8];
+int g_heldN;
+uintptr_t g_heldMesh;
+
+bool MeleeAttacking(uintptr_t comp)
+{
+    DWORD at = VRMeleeAt(), now = GetTickCount();
+    if (!at || now - at >= 2000) return false;
+    if (now - at < 700) return true;
+    static int mmOff = -2, doneOff = -2;
+    static uint32_t doneMask;
+    if (mmOff == -2) {
+        mmOff = PropOffset("TransGame.TnRobotForm._MeleeManager");
+        doneOff = PropOffset("TransGame.TnMeleeManager._AttackCompleted", &doneMask);
+        Log("body: TnRobotForm._MeleeManager +%X, TnMeleeManager._AttackCompleted +%X mask %X", mmOff, doneOff, doneMask);
+    }
+    uintptr_t form = ObjOuter(comp);
+    uint32_t mm = mmOff > 0 && form ? ReadU32(form + mmOff) : 0;
+    if (!mm || doneOff <= 0 || !doneMask) return true;
+    return !(ReadU32(mm + doneOff) & doneMask);
+}
+
+void MeleeHold(uintptr_t comp, float* a, int n)
+{
+    static DWORD endAt;
+    static bool was;
+    DWORD now = GetTickCount();
+    bool attacking = g_cfg.showBody > 0 && MeleeAttacking(comp);
+    if (attacking != was) {
+        was = attacking;
+        Log("body: melee attack %s (%u ms after the punch)", attacking ? "starts: the body holds its pose" : "over", now - VRMeleeAt());
+        if (!attacking) endAt = now - VRMeleeAt() < 2300 ? now : 0;   // (seen late: no blend back from an old pose)
+    }
+    float w = attacking ? 1.0f : now - endAt < 200 ? 1.0f - (now - endAt) / 200.0f : 0.0f;
+    if (w <= 0.0f || g_heldMesh != g_sk.mesh || g_heldN != n) {
+        if (!attacking) {   // (the pose to hold: the last one before the attack)
+            memcpy(g_held, a, n * 8 * sizeof(float));
+            g_heldN = n;
+            g_heldMesh = g_sk.mesh;
+        }
+        return;
+    }
+    for (int i = 0; i < n; i++) {
+        float* b = a + i * 8;
+        const float* h = g_held + i * 8;
+        float d = b[0] * h[0] + b[1] * h[1] + b[2] * h[2] + b[3] * h[3], sg = d < 0 ? -1.0f : 1.0f, q2 = 0;
+        for (int k = 0; k < 4; k++) { b[k] += (h[k] * sg - b[k]) * w; q2 += b[k] * b[k]; }
+        float inv = q2 > 1e-12f ? 1.0f / sqrtf(q2) : 1.0f;
+        for (int k = 0; k < 4; k++) b[k] *= inv;
+        for (int k = 4; k < 8; k++) b[k] += (h[k] - b[k]) * w;
+    }
+}
+
 typedef void(__fastcall* PFN_Compose)(void* comp, void* edx, float arg);
 PFN_Compose g_origCompose;
 
@@ -908,6 +965,7 @@ void __fastcall HookCompose(void* comp, void* edx, float arg)
     float* a = (float*)ReadU32((uintptr_t)comp + g_off.spaceBases);
     int n = (int)ReadU32((uintptr_t)comp + g_off.spaceBases + 4);
     if (!a || n != g_sk.n) return;
+    MeleeHold((uintptr_t)comp, a, n);
     // FBoneAtom (8 floats): quat xyzw, pos xyz, scale. Hidden parts shrink onto their top bone.
     int show = g_cfg.showBody;
     for (int i = g_dbgHideLo; i >= 0 && i <= g_dbgHideHi && i < n; i++) a[i * 8 + 7] *= 0.01f;
