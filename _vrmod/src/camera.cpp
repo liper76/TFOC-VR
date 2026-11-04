@@ -217,6 +217,10 @@ static int g_sceneYawOff;              // the scene's body yaw - the pawn's (a l
 static int g_sceneFrames;
 volatile DWORD g_fakeSceneUntil;       // debug `fakescene <s>`: treat the player's own view as a scripted one
 volatile DWORD g_posLogUntil;          // debug `poslog <s>`: log the pawn, body, head and aim yaw
+static volatile LONG g_faceYaw = -1;   // debug `face`: the body turns to this yaw (rotator units) on the next frame
+void CameraFaceYaw(int yaw) { g_faceYaw = yaw & 0xFFFF; }
+float CameraBodyYawDeg() { return g_bodyYaw * 360.0f / 65536.0f; }
+bool CameraSceneOn() { return g_scene; }
 static Vec3 CAdd(Vec3 a, Vec3 b) { return { a.x + b.x, a.y + b.y, a.z + b.z }; }
 static Vec3 CSub(Vec3 a, Vec3 b) { return { a.x - b.x, a.y - b.y, a.z - b.z }; }
 static Vec3 CScl(Vec3 a, float k) { return { a.x * k, a.y * k, a.z * k }; }
@@ -584,6 +588,8 @@ static bool FirstPerson(uintptr_t cam, TPOV* pov, const VREyeView& eye)
         } else {
             turn = g_turnInput * kSmoothTurnDegPerSec * 65536.0f / 360.0f * g_turnDt;
         }
+        LONG face = InterlockedExchange(&g_faceYaw, -1);
+        if (face >= 0) { g_bodyYaw = (float)face; turn = 0.0f; Log("camera: body faces %.1f deg", face * 360.0f / 65536.0f); }
         g_bodyYaw = fmodf(g_bodyYaw + turn + 65536.0f, 65536.0f);
         g_turnDt = 0.0f;
     }

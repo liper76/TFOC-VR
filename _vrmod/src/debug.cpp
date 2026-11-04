@@ -7,6 +7,10 @@
 //   dump <hex> <bytes>                      objs <ClassName> [max]     find <name or Pkg.Outer.Name>
 //   countexec <hex> | countlog              members <Pkg.Class>   grep <text in object paths> [max]
 //   poke <hex> <hex dword>                  setbits <hex> <hex mask>      (a write: for experiments)
+//   state                                   the player: level, place, yaw, health, view, weapon, objective
+//   near <m> [filter|*filter|-] [max]       actors around the player, nearest first (* = static ones too)
+//   tp <x> <y> <z> | step <m> [m right] | goto <actor> [m short] | face <actor | x y | <deg>d>   (the player moves)
+//   markers                                 objective markers     kismet <0|1>   log the Kismet ops run
 // The exe is ASLR-relocated: hex addresses are absolute; "exe+<hex>" is accepted too.
 #include "common.h"
 #include <stdio.h>
@@ -14,6 +18,8 @@
 #include <ctype.h>
 #include <vector>
 #include <mutex>
+#include <algorithm>
+#include <unordered_map>
 #include <intrin.h>
 #include <tlhelp32.h>
 #include "MinHook.h"
@@ -178,6 +184,39 @@ static void ListObjects(const char* cls, int max)
     Log("objs: %d of class %s", n, cls);
 }
 
+// Debug navigation: each objective marker action (SeqAct_TnObjectiveMarker) of the level, how often Kismet ran it, its
+// actors, where they are and how far from the player. `goto <actor>` then moves the player there (pull.cpp).
+static void ListMarkers()
+{
+    uintptr_t c = FindObject("SeqAct_TnObjectiveMarker", FindObject("Class"));
+    int arr = PropOffset("TransGame.SeqAct_TnObjectiveMarker.MarkerActors");
+    int loc = PropOffset("Engine.Actor.Location");
+    int act = PropOffset("Engine.SequenceOp.ActivateCount");
+    if (!c || arr < 0 || loc < 0) { Log("markers: not found (%d %d)", arr, loc); return; }
+    auto rd = [](uintptr_t a) { uint32_t u = ReadU32(a); float f; memcpy(&f, &u, 4); return f; };
+    uintptr_t pawn = CameraPlayerPawn();
+    float p[3] = {};
+    if (pawn) for (int k = 0; k < 3; k++) p[k] = rd(pawn + loc + 4 * k);
+    Log("markers: player %08X at %.0f %.0f %.0f", (unsigned)pawn, p[0], p[1], p[2]);
+    char path[256], an[128];
+    for (uint32_t i = 0, cnt = ObjCount(); i < cnt; i++) {
+        uintptr_t o = ObjAt(i);
+        if (!o || ObjClass(o) != c) continue;
+        ObjName(o, path, sizeof path);
+        uintptr_t data = ReadU32(o + arr);
+        int n = (int)ReadU32(o + arr + 4);
+        Log("markers: %s activated %d, %d actors", path, act >= 0 ? (int)ReadU32(o + act) : -1, n);
+        for (int j = 0; j < n && j < 8; j++) {
+            uintptr_t a = ReadU32(data + 4 * j);
+            if (!a) continue;
+            ObjName(a, an, sizeof an);
+            float x = rd(a + loc), y = rd(a + loc + 4), z = rd(a + loc + 8);
+            float d = sqrtf((x - p[0]) * (x - p[0]) + (y - p[1]) * (y - p[1]) + (z - p[2]) * (z - p[2]));
+            Log("markers:   %08X %s at %.0f %.0f %.0f, %.1f m", (unsigned)a, an, x, y, z, d / 200.0f);
+        }
+    }
+}
+
 // The fields and functions declared in a class or struct (objects whose outer it is): a property's offset, element
 // size and, for a bool, its bit mask (UProperty +0x30 packs ArrayDim/ElementSize/Offset, the BitMask is at +0x40).
 static void ListMembers(const char* owner)
@@ -255,6 +294,251 @@ static void ProjScan()
     Log("projscan: %d found", found);
 }
 
+// ---- Text views of the game for tests: the player, what is around, the Kismet actions run ----
+bool ActorAlive(uintptr_t a);                                   // pull.cpp
+void ForEachActor(bool (*fn)(uintptr_t actor, void* ctx), void* ctx);
+float CameraAimHitMeters();
+
+static float RdF(uintptr_t a) { uint32_t u = ReadU32(a); float f; memcpy(&f, &u, 4); return f; }
+static int OffLoc() { static int o = PropOffset("Engine.Actor.Location"); return o; }
+static int OffRot() { static int o = PropOffset("Engine.Actor.Rotation"); return o; }
+static int OffHealth() { static int o = PropOffset("Engine.Pawn.health"); return o; }   // (a float in TFOC)
+static bool ActorXYZ(uintptr_t a, float p[3])
+{
+    bool ok = false;
+    int l = OffLoc();
+    if (!a || l < 0) return false;
+    ReadU32(a + l, &ok);
+    for (int k = 0; k < 3; k++) p[k] = RdF(a + l + 4 * k);
+    return ok;
+}
+// an actor by address (hex) or object name ("TnInteractFuseBox_557", "Level.Name")
+static uintptr_t ActorArg(const char* s)
+{
+    if (strchr(s, '_') || strchr(s, '.')) return FindObject(s);
+    return ParseAddr(s);
+}
+
+static void FStr(uintptr_t at, char* out, int n);
+static std::mutex g_kisMutex;
+static char g_lastObjective[512];   // the last string an objective-like Kismet action ran with
+
+static void State()
+{
+    uintptr_t pawn = CameraPlayerPawn();
+    char path[256] = "-", cn[96] = "-", hand[96] = "";
+    float p[3] = {};
+    if (pawn) { ObjPath(pawn, path, sizeof path); ObjName(ObjClass(pawn), cn, sizeof cn); ActorXYZ(pawn, p); }
+    int yaw = pawn && OffRot() >= 0 ? (int)ReadU32(pawn + OffRot() + 4) : 0;
+    float hp = pawn && OffHealth() >= 0 ? RdF(pawn + OffHealth()) : -1.0f;
+    WeaponsInHandName(hand, sizeof hand);
+    Log("state: pawn %08X %s (%s)", (unsigned)pawn, path, cn);
+    Log("state: at %.0f %.0f %.0f, pawn yaw %.1f, body yaw %.1f, health %.0f", p[0], p[1], p[2],
+        (float)(yaw & 0xFFFF) * 360.0f / 65536.0f, CameraBodyYawDeg(), hp);
+    Log("state: first person %d, scene %d, menu has the pad %d, in hand \"%s\", aim hits %.1f m", CameraFirstPersonPawn() != 0,
+        CameraSceneOn(), UIMenuCapturesInput(), hand, CameraAimHitMeters());
+    static int descOff = PropOffset("TransGame.SeqAct_TnSetCurrentObjective.Description");
+    static int actOff = PropOffset("Engine.SequenceOp.ActivateCount");
+    uintptr_t oc = FindObject("SeqAct_TnSetCurrentObjective", FindObject("Class"));
+    char d[256], on[96];
+    for (uint32_t i = 0, cnt = ObjCount(); oc && descOff >= 0 && actOff >= 0 && i < cnt; i++) {
+        uintptr_t o = ObjAt(i);
+        if (!o || ObjClass(o) != oc) continue;
+        int n = (int)ReadU32(o + actOff);
+        if (n <= 0) continue;
+        FStr(o + descOff, d, sizeof d);
+        ObjName(o, on, sizeof on);
+        Log("state: objective set by Kismet: \"%s\" (%s, %d times)", d, on, n);
+    }
+    std::lock_guard<std::mutex> lock(g_kisMutex);
+    Log("state: last objective-like Kismet string \"%s\"", g_lastObjective);
+}
+
+struct NearHit { float d; uintptr_t a; };
+struct NearCtx { float p[3], r2; const char* filter; bool all; std::vector<NearHit> hits; uintptr_t self; };
+static bool ContainsI(const char* s, const char* key)
+{
+    for (; *s; s++) {
+        int k = 0;
+        while (key[k] && tolower((unsigned char)s[k]) == tolower((unsigned char)key[k])) k++;
+        if (!key[k]) return true;
+    }
+    return false;
+}
+static bool NearOne(uintptr_t a, void* c)
+{
+    NearCtx& x = *(NearCtx*)c;
+    if (a == x.self) return true;
+    bool ok = false;
+    uint32_t flags = ReadU32(a + 0x84, &ok);
+    if (!ok || (!x.all && (flags & 1))) return true;   // bStatic: level geometry, lights...
+    float q[3];
+    if (!ActorXYZ(a, q)) return true;
+    float d2 = (q[0] - x.p[0]) * (q[0] - x.p[0]) + (q[1] - x.p[1]) * (q[1] - x.p[1]) + (q[2] - x.p[2]) * (q[2] - x.p[2]);
+    if (d2 > x.r2 || !ActorAlive(a)) return true;
+    if (x.filter[0]) {
+        char n[128] = "", cn[128] = "";
+        ObjName(a, n, sizeof n);
+        ObjName(ObjClass(a), cn, sizeof cn);
+        if (!ContainsI(n, x.filter) && !ContainsI(cn, x.filter)) return true;
+    }
+    if (x.hits.size() < 20000) x.hits.push_back({ sqrtf(d2), a });
+    return true;
+}
+// near <metres> [filter|*] [max]: the movable actors around the player, nearest first ("*": static ones too)
+static void Near(float metres, const char* filter, int max)
+{
+    uintptr_t pawn = CameraPlayerPawn();
+    NearCtx x;
+    if (!pawn || !ActorXYZ(pawn, x.p)) { Log("near: no player"); return; }
+    float r = metres * g_cfg.worldScale;
+    x.r2 = r * r;
+    x.all = filter[0] == '*';
+    x.filter = x.all ? filter + 1 : filter;
+    x.self = pawn;
+    ForEachActor(NearOne, &x);
+    std::sort(x.hits.begin(), x.hits.end(), [](const NearHit& a, const NearHit& b) { return a.d < b.d; });
+    float body = CameraBodyYawDeg();
+    char n[128], cn[128], extra[48];
+    for (int i = 0; i < (int)x.hits.size() && i < max; i++) {
+        uintptr_t a = x.hits[i].a;
+        float q[3];
+        ActorXYZ(a, q);
+        ObjName(a, n, sizeof n);
+        ObjName(ObjClass(a), cn, sizeof cn);
+        float bearing = atan2f(q[1] - x.p[1], q[0] - x.p[0]) * 57.29578f - body;
+        while (bearing > 180) bearing -= 360;
+        while (bearing < -180) bearing += 360;
+        extra[0] = 0;
+        if (strstr(cn, "Pawn") && OffHealth() >= 0) sprintf_s(extra, " health %.0f", RdF(a + OffHealth()));
+        Log("near: %5.1f m %+4.0f deg %+5.1f up  %08X %-28s %s%s", x.hits[i].d / g_cfg.worldScale, bearing,
+            (q[2] - x.p[2]) / g_cfg.worldScale, (unsigned)a, cn, n, extra);
+    }
+    Log("near: %d within %.0f m (%s; + deg = right of the body)", (int)x.hits.size(), metres, filter[0] ? filter : "all movable");
+}
+
+// ---- Kismet: each sequence op whose ActivateCount changes, with its strings (an objective's text...) ----
+struct KisOp { uintptr_t op, cls; int count, logged; };
+static std::vector<KisOp> g_kisOps;
+static volatile long g_kisOn;
+
+static void FStr(uintptr_t at, char* out, int n)
+{
+    out[0] = 0;
+    uintptr_t data = ReadU32(at);
+    int num = (int)ReadU32(at + 4);
+    if (!data || num <= 1 || num > 2048) return;
+    wchar_t w[512] = {};
+    int take = std::min(num, 511);
+    SIZE_T got = 0;
+    if (!ReadProcessMemory(GetCurrentProcess(), (LPCVOID)data, w, take * 2, &got)) return;
+    w[take] = 0;
+    WideCharToMultiByte(CP_UTF8, 0, w, -1, out, n, nullptr, nullptr);
+    for (char* c = out; *c; c++) if (*c == '\n' || *c == '\r') *c = ' ';
+}
+
+static void KismetWatch()
+{
+    static std::unordered_map<uintptr_t, int> isOp;              // class -> 1 an op class (by name), 0 not
+    static std::unordered_map<uintptr_t, std::vector<int>> strs;  // class -> its own StrProperty offsets
+    static std::unordered_map<uintptr_t, int> mutedClass;         // class -> lines logged
+    static uint32_t builtCount;
+    static DWORD builtAt;
+    static int actOff = -1, commentOff = -1;
+    uint32_t cnt = ObjCount();
+    DWORD now = GetTickCount();
+    if (actOff < 0) {
+        actOff = PropOffset("Engine.SequenceOp.ActivateCount");
+        commentOff = PropOffset("Engine.SequenceObject.ObjComment");
+        if (actOff < 0) return;
+    }
+    if (cnt != builtCount && now - builtAt > 8000) {   // (re)build the op list
+        builtCount = cnt;
+        builtAt = now;
+        uintptr_t strProp = FindObject("StrProperty", FindObject("Class"));
+        std::unordered_map<uintptr_t, int> known, logged;
+        for (auto& k : g_kisOps) { known[k.op] = k.count; logged[k.op] = k.logged; }
+        std::vector<KisOp> ops;
+        strs.clear();
+        const uint32_t kRun = 4096;
+        static uintptr_t objs[kRun];
+        static uint16_t ids[kRun];
+        char cn[128];
+        for (uint32_t first = 0; first < cnt;) {
+            uint32_t got = ObjRun(first, kRun, objs, ids);
+            if (!got) break;
+            first += got;
+            for (uint32_t i = 0; i < got; i++) {
+                if (!objs[i] || ids[i] == 0xFFFF) continue;
+                uintptr_t c = ClassById(ids[i]);
+                if (!c) continue;
+                if (c == strProp) { strs[ObjOuter(objs[i])].push_back((int)(ReadU32(objs[i] + 0x30) >> 20)); continue; }
+                auto it = isOp.find(c);
+                if (it == isOp.end()) {
+                    cn[0] = 0;
+                    ObjName(c, cn, sizeof cn);
+                    bool op = strstr(cn, "SeqAct_") || strstr(cn, "SeqEvent_") || strstr(cn, "SeqCond_");
+                    // (ambience that runs all the time: not logged)
+                    static const char* quiet[] = { "SeqAct_PlaySound", "SeqAct_Delay", "SeqAct_CameraShake", "SeqAct_Reverb",
+                        "SeqAct_AmbientAudioZone", "SeqAct_PlayPlayerPositionalSound", "SeqAct_RandomSwitch", "SeqAct_Toggle",
+                        "SeqAct_Gate", "TnSeqAct_AiUseInteract", "SeqAct_SetPostProcessChain" };
+                    for (const char* q : quiet) if (!strcmp(cn, q)) op = false;
+                    it = isOp.emplace(c, op ? 1 : 0).first;
+                }
+                if (!it->second) continue;
+                char on[64];
+                if (ObjName(objs[i], on, sizeof on) && !strncmp(on, "Default__", 9)) continue;
+                auto k = known.find(objs[i]);
+                auto lg = logged.find(objs[i]);
+                ops.push_back({ objs[i], c, k != known.end() ? k->second : (int)ReadU32(objs[i] + actOff),
+                                lg != logged.end() ? lg->second : 0 });
+            }
+        }
+        if (ops.size() != g_kisOps.size()) Log("kismet: watching %d sequence ops", (int)ops.size());
+        g_kisOps.swap(ops);
+    }
+    int lines = 0;
+    for (auto& k : g_kisOps) {
+        bool ok = false;
+        int c = (int)ReadU32(k.op + actOff, &ok);
+        if (!ok || c == k.count) continue;
+        int was = k.count;
+        k.count = c;
+        if (ObjClass(k.op) != k.cls || !ObjOuter(k.op)) { k.logged = 99; continue; }   // freed (its memory reused)
+        if (c < was || k.logged >= 5 || lines >= 40) continue;
+        int& mc = mutedClass[k.cls];
+        if (mc >= 60) continue;
+        char cn[96] = "?", on[96] = "?", outer[96] = "?", text[1024] = "", s[512];
+        ObjName(k.cls, cn, sizeof cn);
+        ObjName(k.op, on, sizeof on);
+        ObjName(ObjOuter(k.op), outer, sizeof outer);
+        int len = 0;
+        if (commentOff >= 0) { FStr(k.op + commentOff, s, sizeof s); if (s[0]) len += sprintf_s(text + len, sizeof text - len, " //%s", s); }
+        // the class's own strings (the parent classes' are not found: the class chain is not decoded)
+        auto st = strs.find(k.cls);
+        bool objective = ContainsI(cn, "Objective") || ContainsI(cn, "Hint") || ContainsI(cn, "Tutorial");
+        if (st != strs.end())
+            for (int off : st->second) {
+                FStr(k.op + off, s, sizeof s);
+                if (!s[0] || len > (int)sizeof text - 80) continue;
+                len += sprintf_s(text + len, sizeof text - len, " \"%s\"", s);
+                if (objective) { std::lock_guard<std::mutex> lock(g_kisMutex); strcpy_s(g_lastObjective, s); }
+            }
+        k.logged++;
+        mc++;
+        Log("kismet: %s %s in %s ran (%d)%s%s", cn, on, outer, c, text, k.logged >= 5 || mc >= 60 ? " [muted now]" : "");
+        lines++;
+    }
+}
+
+static DWORD WINAPI KismetThread(LPVOID)
+{
+    for (;;) {
+        Sleep(500);
+        if (g_kisOn) KismetWatch();
+    }
+}
+
 static void RunLine(const char* line)
 {
     char cmd[32] = {}, a[256] = {};
@@ -312,6 +596,42 @@ static void RunLine(const char* line)
         Dump(ParseAddr(a), (int)v);
     } else if (sscanf_s(line, "objs %255s %f", a, 256u, &v) >= 1) {
         ListObjects(a, v > 0 ? (int)v : 20);
+    } else if (!strncmp(line, "markers", 7)) {
+        ListMarkers();
+    } else if (!strncmp(line, "state", 5)) {
+        State();
+    } else if (sscanf_s(line, "near %f %255s %f", &v, a, 256u, &ms) >= 1) {   // near <m> [filter|*filter|-] [max]
+        Near(v, a[0] == '-' ? "" : a, ms > 0 ? (int)ms : 30);
+        ms = 0;
+    } else if (sscanf_s(line, "tp %f %f %f", &s[0], &s[1], &s[2]) == 3) {   // tp <x> <y> <z>: onto the floor there
+        PullDebugMove(s[0], s[1], s[2], 0);
+    } else if (sscanf_s(line, "step %f %f", &s[0], &s[1]) >= 1) {   // step <m forward> [m right]: along the body's yaw
+        float p[3], y = CameraBodyYawDeg() / 57.29578f, sc = g_cfg.worldScale;
+        if (ActorXYZ(CameraPlayerPawn(), p))
+            PullDebugMove(p[0] + (cosf(y) * s[0] - sinf(y) * s[1]) * sc, p[1] + (sinf(y) * s[0] + cosf(y) * s[1]) * sc, p[2], 0);
+    } else if (sscanf_s(line, "goto %255s %f", a, 256u, &v) >= 1) {   // goto <actor> [m short of it]: there, facing it
+        uintptr_t t = ActorArg(a);
+        float p[3], q[3], back = (v > 0 ? v : 2.0f) * g_cfg.worldScale;
+        if (!ActorXYZ(t, q) || !ActorXYZ(CameraPlayerPawn(), p)) {
+            Log("goto: no actor %s or no player", a);
+        } else {
+            float dx = p[0] - q[0], dy = p[1] - q[1], l = sqrtf(dx * dx + dy * dy);
+            if (l < 1.0f) { dx = 1; dy = 0; l = 1; }
+            PullDebugMove(q[0] + dx / l * back, q[1] + dy / l * back, q[2], t);
+        }
+    } else if ((isdigit((unsigned char)line[5]) || line[5] == '-') && sscanf_s(line, "face %f %f", &s[0], &s[1]) == 2) {
+        float p[3];   // face <x> <y>
+        if (ActorXYZ(CameraPlayerPawn(), p)) CameraFaceYaw((int)(atan2f(s[1] - p[1], s[0] - p[0]) * 32768.0f / 3.14159265f));
+    } else if (sscanf_s(line, "face %255s", a, 256u) == 1) {   // face <actor> | face <degrees>d
+        float p[3], q[3];
+        size_t al = strlen(a);
+        if (al > 1 && a[al - 1] == 'd') CameraFaceYaw((int)(atof(a) * 65536.0f / 360.0f));
+        else if (ActorXYZ(ActorArg(a), q) && ActorXYZ(CameraPlayerPawn(), p))
+            CameraFaceYaw((int)(atan2f(q[1] - p[1], q[0] - p[0]) * 32768.0f / 3.14159265f));
+        else Log("face: no actor %s", a);
+    } else if (sscanf_s(line, "kismet %f", &v) == 1) {
+        g_kisOn = (long)v;
+        Log("kismet: watch %s", v ? "on" : "off");
     } else if (sscanf_s(line, "members %255s", a, 256u) == 1) {
         ListMembers(a);
     } else if (sscanf_s(line, "grep %255s %f", a, 256u, &v) >= 1) {
@@ -410,7 +730,7 @@ static DWORD WINAPI DebugThread(LPVOID)
         _wremove(path.c_str());
         // The game checks for a newly connected pad only now and then: the virtual pad is plugged in a moment before
         // the first command and stays connected (idle) afterwards, so short presses are not missed.
-        if (!g_dbgActive) { SetPad({}, true); Sleep(1500); }
+        if (!g_dbgActive) { SetPad({}, true); g_kisOn = 1; Sleep(1500); }   // (a test run: the Kismet log too)
         for (auto& l : lines) RunLine(l.c_str());
         SetPad({}, true);
         Log("debug: script done");
@@ -507,4 +827,5 @@ void DebugStart()
     if (!(ep && MH_CreateHook(ep, (void*)ExitProcessHook, (void**)&g_origExitProcess) == MH_OK && MH_EnableHook(ep) == MH_OK))
         Log("debug: exit hook failed");
     CloseHandle(CreateThread(nullptr, 0, DebugThread, nullptr, 0, nullptr));
+    CloseHandle(CreateThread(nullptr, 0, KismetThread, nullptr, 0, nullptr));
 }

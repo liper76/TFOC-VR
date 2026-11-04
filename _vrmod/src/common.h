@@ -276,6 +276,11 @@ bool WeaponsRobotForm();               // first person in robot form (TnPawn._Cu
 void VRDebugWheel(int hand, int hot);  // vr.cpp, debug "wheel <hand> <slot>" (hand -1 = choose and close)
 void VRDebugSettings(int open);
 // pull.cpp: pickups pulled from a distance with a free hand (point, squeeze the grip)
+void PullDebugMove(float x, float y, float z, uintptr_t face);   // debug: the player onto the floor at x y z (next PullUpdate), facing face
+bool WorldLineHit(uintptr_t source, const float a[3], const float b[3], float hit[3], uintptr_t* actor);   // pull.cpp
+void CameraFaceYaw(int yaw);           // debug: turn the first-person body to this yaw (rotator units)
+float CameraBodyYawDeg();
+bool CameraSceneOn();
 void PullUpdate(uintptr_t pawn);       // game thread, each camera update (0: no first-person pawn)
 bool PullGrab(int hand);               // VR input: a new squeeze of the hand's grip - true when it pulls something
 bool PullWantInteract();               // a pulled pickup arrived: hold the interact button (X)

@@ -512,6 +512,28 @@ void Aim(uintptr_t pawn, float dt, DWORD now)
 }
 
 volatile long g_debugPull;
+static struct { volatile LONG pending; float x, y, z; uintptr_t face; } g_dbgMove;   // debug: move the player
+// The player onto the floor under (x y z): a trace down from 1.5 m above it; the pawn keeps its height above the floor.
+void DebugMove(uintptr_t pawn)
+{
+    Vec3f p, d = { g_dbgMove.x, g_dbgMove.y, g_dbgMove.z };
+    if (!pawn || !InitOffsets() || !ReadVec(pawn + g_off.location, p)) { Log("pull: move: no player pawn"); return; }
+    float half = 100.0f, a[3] = { p.x, p.y, p.z }, b[3] = { p.x, p.y, p.z - 1000.0f }, h[3];
+    if (WorldLineHit(pawn, a, b, h, nullptr) && p.z - h[2] > 30.0f && p.z - h[2] < 400.0f) half = p.z - h[2];
+    float a2[3] = { d.x, d.y, d.z + 150.0f }, b2[3] = { d.x, d.y, d.z - 3000.0f };
+    if (!WorldLineHit(pawn, a2, b2, h, nullptr)) { Log("pull: move to %.0f %.0f %.0f: no floor there", d.x, d.y, d.z); return; }
+    bool ok = false;
+    for (int up = 5; up <= 365 && !ok; up += 60) { Vec3f t = { d.x, d.y, h[2] + half + up }; ok = MoveActor(pawn, t, false); }
+    static int vel = PropOffset("Engine.Actor.Velocity");
+    if (ok && vel >= 0) { volatile float* v = (float*)(pawn + vel); v[0] = v[1] = v[2] = 0.0f; }
+    Vec3f now = {};
+    ReadVec(pawn + g_off.location, now);
+    Log("pull: move to %.0f %.0f %.0f (floor %.0f): %s, at %.0f %.0f %.0f", d.x, d.y, d.z, h[2], ok ? "done" : "FAILED (blocked)",
+        now.x, now.y, now.z);
+    Vec3f f;
+    if (ok && g_dbgMove.face && ReadVec(g_dbgMove.face + g_off.location, f))
+        CameraFaceYaw((int)(atan2f(f.y - now.y, f.x - now.x) * 32768.0f / 3.14159265f));
+}
 
 }   // namespace
 
@@ -525,6 +547,7 @@ void PullUpdate(uintptr_t pawn)
     float dt = g_prevT.QuadPart ? fminf((float)(t.QuadPart - g_prevT.QuadPart) / f.QuadPart, 0.1f) : 0.0f;
     g_prevT = t;
     long dbg = InterlockedExchange(&g_debugPull, 0);
+    if (InterlockedExchange(&g_dbgMove.pending, 0)) DebugMove(pawn);   // debug navigation (tp / step / goto)
     if (!pawn || !InitOffsets() || !FindLevelArrays(pawn)) {
         g_target = 0; g_fly.actor = 0; g_prevValid = false; g_points[0] = g_points[1] = false;
         if (dbg) Log("pull: not running (pull %d, pawn %08X)", g_cfg.pull, (unsigned)pawn);
@@ -599,6 +622,11 @@ bool StoreInUse()
 }
 
 void PullDebug(int what) { g_debugPull = what; }
+void PullDebugMove(float x, float y, float z, uintptr_t face)
+{
+    g_dbgMove.x = x; g_dbgMove.y = y; g_dbgMove.z = z; g_dbgMove.face = face;
+    InterlockedExchange(&g_dbgMove.pending, 1);
+}
 
 // ---- for grenades.cpp (game thread) ----
 bool ActorsReady(uintptr_t pawn) { return pawn && InitOffsets() && FindLevelArrays(pawn); }

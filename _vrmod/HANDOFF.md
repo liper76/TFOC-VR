@@ -161,6 +161,16 @@ Property objects: +0x30 packs ArrayDim (bits 0-9), ElementSize (10-19), Offset (
 +0x68 = native function pointer.
 Results go to `tfocvr.log` (watchpoints log exe-relative stacks). The debug pad is merged into XInput user 0.
 
+Testing without pictures (2026-11-05): `state` (place, yaw, health, view, weapon, the objectives Kismet has set: text
+ids such as `L01_Exodus_OBJ03`), `near <m> [filter|*filter] [max]` (actors by distance and bearing, + = right; `*` =
+static ones too), `markers`, `tp x y z` / `step <m> [m right]` / `goto <actor> [m short]` (put on the floor under the
+target, faces it) / `face <actor|x y|<deg>d>`, `kismet 1` (logs each Kismet op that runs: `kismet: <class> <name> in
+<sequence> ran (n) //comment "strings"`, ambience ops quiet, muted after 5). Scripts in `_vrmod\tools`:
+`vrstart.sh` (saves backup, game off screen, Campaign > Continue, returns in first person), `vrcmd.sh "cmd; cmd"
+[timeout] [all]` (runs and prints the new log lines), `vrstop.sh` (kills the test PID, restores the first run's saves
+and diffs them, clears the MockXR dumps). `goto` far away can find no floor (area not streamed in): go via a marker.
+In the game X = interact (the fuse into the fuse box). Coalesced.RUS is packed: objective texts are not readable.
+
 ## Window focus (`focus.cpp`, from TWFC)
 
 UE3 ignores pad input while its window is not focused (off-screen tests, VR). The game window (class
