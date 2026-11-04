@@ -122,6 +122,7 @@ struct XR {
     XrActionSet actionSet = XR_NULL_HANDLE;
     XrAction stick[2] = {}, trigger[2] = {}, grip[2] = {}, btn[kBtnCount] = {};
     XrAction aimPose[2] = {}, gripPose[2] = {};
+    XrAction triggerTouch[2] = {}, thumbTouch[2] = {};   // finger curls of the free hands
     XrAction haptic = XR_NULL_HANDLE;    // per hand (subaction paths)
     XrSpace aimSpace[2] = {}, gripSpace[2] = {};
     XrSpace viewSpace = XR_NULL_HANDLE;  // the head
@@ -212,6 +213,8 @@ static bool InitInput()
         sprintf_s(n, "%s_grip", names[h]);      if (!CreateAction(XR_ACTION_TYPE_FLOAT_INPUT, n, &xr.grip[h], false)) return false;
         sprintf_s(n, "%s_aim_pose", names[h]);  if (!CreateAction(XR_ACTION_TYPE_POSE_INPUT, n, &xr.aimPose[h], false)) return false;
         sprintf_s(n, "%s_grip_pose", names[h]); if (!CreateAction(XR_ACTION_TYPE_POSE_INPUT, n, &xr.gripPose[h], false)) return false;
+        sprintf_s(n, "%s_trigger_touch", names[h]); if (!CreateAction(XR_ACTION_TYPE_BOOLEAN_INPUT, n, &xr.triggerTouch[h], false)) xr.triggerTouch[h] = XR_NULL_HANDLE;
+        sprintf_s(n, "%s_thumb_touch", names[h]);   if (!CreateAction(XR_ACTION_TYPE_BOOLEAN_INPUT, n, &xr.thumbTouch[h], false)) xr.thumbTouch[h] = XR_NULL_HANDLE;
     }
     const char* bn[kBtnCount] = { "button_a", "button_b", "button_x", "button_y", "left_stick_click", "right_stick_click", "menu" };
     for (int i = 0; i < kBtnCount; i++)
@@ -226,6 +229,11 @@ static bool InitInput()
         { xr.btn[kX], "/user/hand/left/input/x/click" }, { xr.btn[kY], "/user/hand/left/input/y/click" },
         { xr.btn[kLClick], "/user/hand/left/input/thumbstick/click" }, { xr.btn[kRClick], "/user/hand/right/input/thumbstick/click" },
         { xr.btn[kMenu], "/user/hand/left/input/menu/click" },
+        { xr.triggerTouch[0], "/user/hand/left/input/trigger/touch" }, { xr.triggerTouch[1], "/user/hand/right/input/trigger/touch" },
+        { xr.thumbTouch[0], "/user/hand/left/input/thumbstick/touch" }, { xr.thumbTouch[0], "/user/hand/left/input/thumbrest/touch" },
+        { xr.thumbTouch[0], "/user/hand/left/input/x/touch" }, { xr.thumbTouch[0], "/user/hand/left/input/y/touch" },
+        { xr.thumbTouch[1], "/user/hand/right/input/thumbstick/touch" }, { xr.thumbTouch[1], "/user/hand/right/input/thumbrest/touch" },
+        { xr.thumbTouch[1], "/user/hand/right/input/a/touch" }, { xr.thumbTouch[1], "/user/hand/right/input/b/touch" },
         { xr.aimPose[0], "/user/hand/left/input/aim/pose" }, { xr.aimPose[1], "/user/hand/right/input/aim/pose" },
         { xr.gripPose[0], "/user/hand/left/input/grip/pose" }, { xr.gripPose[1], "/user/hand/right/input/grip/pose" },
         { xr.haptic, "/user/hand/left/output/haptic" }, { xr.haptic, "/user/hand/right/output/haptic" },
@@ -238,6 +246,11 @@ static bool InitInput()
         { xr.btn[kX], "/user/hand/left/input/a/click" }, { xr.btn[kY], "/user/hand/left/input/b/click" },
         { xr.btn[kLClick], "/user/hand/left/input/thumbstick/click" }, { xr.btn[kRClick], "/user/hand/right/input/thumbstick/click" },
         { xr.btn[kMenu], "/user/hand/left/input/trackpad/force" },
+        { xr.triggerTouch[0], "/user/hand/left/input/trigger/touch" }, { xr.triggerTouch[1], "/user/hand/right/input/trigger/touch" },
+        { xr.thumbTouch[0], "/user/hand/left/input/thumbstick/touch" }, { xr.thumbTouch[0], "/user/hand/left/input/trackpad/touch" },
+        { xr.thumbTouch[0], "/user/hand/left/input/a/touch" }, { xr.thumbTouch[0], "/user/hand/left/input/b/touch" },
+        { xr.thumbTouch[1], "/user/hand/right/input/thumbstick/touch" }, { xr.thumbTouch[1], "/user/hand/right/input/trackpad/touch" },
+        { xr.thumbTouch[1], "/user/hand/right/input/a/touch" }, { xr.thumbTouch[1], "/user/hand/right/input/b/touch" },
         { xr.aimPose[0], "/user/hand/left/input/aim/pose" }, { xr.aimPose[1], "/user/hand/right/input/aim/pose" },
         { xr.gripPose[0], "/user/hand/left/input/grip/pose" }, { xr.gripPose[1], "/user/hand/right/input/grip/pose" },
         { xr.haptic, "/user/hand/left/output/haptic" }, { xr.haptic, "/user/hand/right/output/haptic" },
@@ -715,6 +728,39 @@ static bool GetBool(XrAction a)
     return s.isActive && s.currentState;
 }
 
+static int GetTouch(XrAction a)
+{
+    if (!a) return -1;
+    XrActionStateGetInfo gi = { XR_TYPE_ACTION_STATE_GET_INFO };
+    gi.action = a;
+    XrActionStateBoolean s = { XR_TYPE_ACTION_STATE_BOOLEAN };
+    if (XR_FAILED(xrGetActionStateBoolean(xr.session, &gi, &s)) || !s.isActive) return -1;
+    return s.currentState ? 1 : 0;
+}
+
+// How bent the fingers of a free hand are (0 = straight, 1 = closed): index, middle, ring, thumb (TWFC-VR's). The
+// trigger bends the index (resting on it: a little; lifted off: pointing), the grip the middle and ring fingers, and
+// the thumb lies down while it touches the stick, the buttons or the thumb rest (lifted: thumbs up).
+static float g_fingers[2][4] = { { 0.3f, 0.2f, 0.2f, 1.0f }, { 0.3f, 0.2f, 0.2f, 1.0f } };
+
+static void UpdateFingers()
+{
+    for (int h = 0; h < 2; h++) {
+        float trig = GetFloat(xr.trigger[h]), grip = GetFloat(xr.grip[h]);
+        int tt = GetTouch(xr.triggerTouch[h]), th = GetTouch(xr.thumbTouch[h]);
+        float index = trig > 0.02f ? 0.35f + 0.65f * trig : (tt == 0 ? 0.0f : 0.3f);
+        float rest = 0.15f + 0.85f * grip;
+        float thumb = th == 0 ? 0.0f : 1.0f;
+        float want[4] = { index, rest, rest, thumb };
+        for (int k = 0; k < 4; k++) g_fingers[h][k] += (want[k] - g_fingers[h][k]) * 0.5f;   // (a little smoothing)
+    }
+}
+
+void VRFingerCurls(int hand, float out[4])
+{
+    for (int k = 0; k < 4; k++) out[k] = g_fingers[hand & 1][k];
+}
+
 static XrVector2f GetStick(XrAction a)
 {
     XrActionStateGetInfo gi = { XR_TYPE_ACTION_STATE_GET_INFO };
@@ -780,6 +826,7 @@ static void UpdateInput()
     si.activeActionSets = &as;
     if (XR_FAILED(xrSyncActions(xr.session, &si))) return;
 
+    UpdateFingers();
     DWORD now = GetTickCount();
     bool gameplay = CameraInGameplay();
     // a game menu over gameplay (the Teletraan-1 store...) takes the pad: the plain pad layout (B = back)
@@ -1650,6 +1697,7 @@ static const SettingItem kSettings[] = {
     { L"VR", L"LegThickness", L"\x0422\x043E\x043B\x0449\x0438\x043D\x0430 \x043D\x043E\x0433", L"Leg thickness", 0.65f, 0.05f, 0.3f, 1.5f },
     { L"VR", L"HandScale", L"\x0420\x0430\x0437\x043C\x0435\x0440 \x043A\x0438\x0441\x0442\x0435\x0439", L"Hand size", 0.65f, 0.05f, 0.3f, 1.5f },
     { L"VR", L"WeaponScale", L"\x0420\x0430\x0437\x043C\x0435\x0440 \x043E\x0440\x0443\x0436\x0438\x044F", L"Weapon size", 0.65f, 0.05f, 0.3f, 1.5f },
+    { L"VR", L"FingerPoses", L"\x041F\x0430\x043B\x044C\x0446\x044B\x0020\x043F\x043E\x0020\x043A\x043E\x043D\x0442\x0440\x043E\x043B\x043B\x0435\x0440\x0443", L"Fingers follow the controller", 1, 1, 0, 1 },
     { L"VR", L"CrouchLegs", L"\x041F\x0440\x0438\x0441\x0435\x0434\x0430\x043D\x0438\x0435\x0020\x0441\x0433\x0438\x0431\x0430\x0435\x0442\x0020\x043D\x043E\x0433\x0438", L"Crouching bends the legs", 1, 1, 0, 1 },
     { L"VR", L"Reticle", L"\x041A\x043E\x043B\x044C\x0446\x043E \x043F\x0440\x0438\x0446\x0435\x043B\x0430", L"Aim ring", 1, 1, 0, 1 },
     { L"VR", L"ReticleSize", L"\x0420\x0430\x0437\x043C\x0435\x0440 \x043F\x0440\x0438\x0446\x0435\x043B\x0430 \x0438\x0433\x0440\x044B", L"Game crosshair size", 0.3f, 0.05f, 0.1f, 3 },

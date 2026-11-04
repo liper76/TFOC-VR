@@ -261,6 +261,7 @@ struct Skeleton {
     int hideRoot[kMaxBones];   // the hidden part's top bone (collapsed onto it), -1: shown
     uint8_t group[kMaxBones];   // 1 = torso (hidden unless ShowBody=2), 2 = waist (hidden with ShowBody=0)
     int legRoot[kMaxBones];     // the thigh a leg bone hangs on (hidden with ShowBody=0), -1: none
+    float ref[kMaxBones][7];    // the reference (bind) pose, relative to the parent: quat xyzw, pos
 } g_sk;
 
 uint8_t* g_exe;
@@ -281,6 +282,7 @@ bool ResolveSkeleton(uintptr_t mesh)
         g_sk.parent[i] = (int)ReadU32(b + kBoneParent);
         if (g_sk.parent[i] >= i) g_sk.parent[i] = -1;
         if (!FNameStr(ReadU32(b + kBoneName), g_sk.name[i], sizeof g_sk.name[i])) strcpy_s(g_sk.name[i], "?");
+        for (int k = 0; k < 7; k++) { uint32_t u = ReadU32(b + (k < 4 ? k * 4 : 0x10 + (k - 4) * 4)); memcpy(&g_sk.ref[i][k], &u, 4); }
     }
     g_sk.n = n;
     // hidden in first person: the head (the eyes are inside it) with all its children
@@ -525,6 +527,81 @@ void SizeGun(uintptr_t weapon, float k)
     }
 }
 
+// ---- fingers (TWFC-VR's PoseFingers): a free hand's fingers follow the ones on the controller ----
+// From the reference pose (an open hand, relative to the hand bone), each finger laid straight along the hand and
+// bent towards the palm (the palm side: where the thumb sits) by curl[] (0..1: index, middle, ring, thumb).
+int g_fingerBone[2][4][2];   // [side][index, middle, ring, thumb][base, tip], -1: none
+uintptr_t g_fingerMesh;
+
+Mat3 AxisAngle(Vec3 k, float ang)
+{
+    float c = cosf(ang), s = sinf(ang), t = 1.0f - c;
+    Mat3 r;
+    r.m[0][0] = c + t * k.x * k.x;       r.m[0][1] = t * k.x * k.y - s * k.z; r.m[0][2] = t * k.x * k.z + s * k.y;
+    r.m[1][0] = t * k.x * k.y + s * k.z; r.m[1][1] = c + t * k.y * k.y;       r.m[1][2] = t * k.y * k.z - s * k.x;
+    r.m[2][0] = t * k.x * k.z - s * k.y; r.m[2][1] = t * k.y * k.z + s * k.x; r.m[2][2] = c + t * k.z * k.z;
+    return r;
+}
+
+Mat3 RefRot(int i) { return QuatToMat(g_sk.ref[i][0], g_sk.ref[i][1], g_sk.ref[i][2], g_sk.ref[i][3]); }
+Vec3 RefPos(int i) { return { g_sk.ref[i][4], g_sk.ref[i][5], g_sk.ref[i][6] }; }
+
+void FindFingers()
+{
+    if (g_fingerMesh == g_sk.mesh) return;
+    g_fingerMesh = g_sk.mesh;
+    const char* sideName[2] = { "L", "R" };
+    const char* fname[4] = { "Finger02_Index", "Finger03_Middle", "Finger04_Ring", "Finger01_Thumb" };
+    for (int s = 0; s < 2; s++)
+        for (int f = 0; f < 4; f++)
+            for (int j = 0; j < 2; j++) {
+                char b[64];
+                sprintf_s(b, "%s_%s%02d_XL2", sideName[s], fname[f], j + 1);
+                g_fingerBone[s][f][j] = FindBone(b);
+            }
+    Log("body: fingers L %d %d %d %d, R %d %d %d %d", g_fingerBone[0][0][0], g_fingerBone[0][1][0], g_fingerBone[0][2][0],
+        g_fingerBone[0][3][0], g_fingerBone[1][0][0], g_fingerBone[1][1][0], g_fingerBone[1][2][0], g_fingerBone[1][3][0]);
+}
+
+void PoseFingers(float* a, int n, int s, const float curl[4])
+{
+    FindFingers();
+    int hand = g_arm[s].hand;
+    const auto& fb = g_fingerBone[s];
+    if (hand < 0) return;
+    for (int f = 0; f < 4; f++) if (fb[f][0] < 0 || g_sk.parent[fb[f][0]] != hand) return;
+    Vec3 along = Nrm(RefPos(fb[1][0]));
+    Vec3 across = Nrm(Sub(RefPos(fb[0][0]), RefPos(fb[2][0])));
+    Vec3 palm = Nrm(Cross(along, across));
+    if (Dot(palm, RefPos(fb[3][0])) < 0.0f) palm = Scl(palm, -1.0f);
+    if (g_cfg.fingerPalmSign < 0) palm = Scl(palm, -1.0f);
+    Vec3 straight = Nrm(Sub(along, Scl(palm, Dot(along, palm))));
+    const float kBase = 75.0f * 0.0174533f, kTip = 85.0f * 0.0174533f, kThumbBase = 35.0f * 0.0174533f, kThumbTip = 50.0f * 0.0174533f;
+    const float* hb = a + hand * 8;
+    Mat3 H = BoneRot(hb);
+    Vec3 HP = V3(hb + 4);
+    float hs = hb[7];
+    for (int f = 0; f < 4; f++) {
+        int b1 = fb[f][0], b2 = fb[f][1];
+        bool tip = b2 >= 0 && g_sk.parent[b2] == b1;
+        float c = fminf(fmaxf(curl[f], 0.0f), 1.0f);
+        Mat3 r1 = RefRot(b1);
+        Vec3 boneDir = tip ? Nrm(Mul(r1, RefPos(b2))) : straight;
+        Vec3 dir = f == 3 ? boneDir : straight;
+        Vec3 axis = Nrm(Cross(dir, palm));   // turning dir about it moves it towards the palm
+        Mat3 l1 = r1;
+        if (f != 3) l1 = Mul(RotFromTo(boneDir, straight), l1);
+        l1 = Mul(AxisAngle(axis, c * (f == 3 ? kThumbBase : kBase)), l1);
+        Mat3 w1 = Mul(H, l1);
+        Vec3 p1 = Add(HP, Scl(Mul(H, RefPos(b1)), hs));
+        MoveSubtree(a, n, b1, w1, p1);
+        if (!tip) continue;
+        Mat3 l2 = f == 3 ? RefRot(b2) : Mat3{ { { 1, 0, 0 }, { 0, 1, 0 }, { 0, 0, 1 } } };
+        l2 = Mul(AxisAngle(Nrm(Mul(Tr(l1), axis)), c * (f == 3 ? kThumbTip : kTip)), l2);
+        MoveSubtree(a, n, b2, Mul(w1, l2), Add(p1, Scl(Mul(w1, RefPos(b2)), a[b1 * 8 + 7])));
+    }
+}
+
 void ArmsIK(uintptr_t comp, float* a, int n)
 {
     static int locOff = -2, l2wOff = -2;
@@ -661,6 +738,11 @@ void ArmsIK(uintptr_t comp, float* a, int n)
         // the gun exactly on the controller (whatever the game's aim pose did to the weapon bone, wherever the arm
         // reached), the hand as solved
         if (gunHand) MoveSubtree(a, n, A.weapon, gunRot, grip);
+        else if (g_cfg.fingerPoses) {   // (the gun hand keeps the game's fingers round the grip)
+            float curl[4];
+            VRFingerCurls(s, curl);
+            PoseFingers(a, n, s, curl);
+        }
     }
     static bool logged;
     if (!logged) { logged = true; Log("body: arms on the controllers (component scale %.2f)", cf.scale); }

@@ -209,6 +209,7 @@ void CameraSetEyes(float up, float forward);   // debug: first-person eye base a
 uintptr_t CameraFirstPersonPawn();       // the pawn first person is drawn for (0: none just now)
 bool CameraHandPose(int hand, float rel[3], float axes[3][3]);   // grip: world offset from the pawn, axes[0..2] = fwd/right/up
 void CameraDumpBindings();               // debug "binds": the active gamepad bindings to the log
+void VRFingerCurls(int hand, float out[4]); // index, middle, ring, thumb bend (0..1) from the controller
 float CameraHeadDrop();                  // first person: how far (Unreal units) the head is below its start height
 bool CameraAimRotation(int& pitch, int& yaw);   // the controller aim (first person)
 
