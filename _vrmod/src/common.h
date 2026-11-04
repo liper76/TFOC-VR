@@ -48,9 +48,6 @@ struct Config {
     int   handIK = 1;               // first person: the robot's arms and weapon follow the controllers
     int   meleeGesture = 1;         // a fast swing of a hand is a melee attack
     float meleeSpeed = 3.0f;        // hand speed (m/s) that counts as a swing
-    int   meleeContact = 0;       // ... and strikes only when the weapon reaches another robot (melee.cpp)
-    float meleeReach = 0.55f;       // the melee weapon's length from the hand (metres)
-    float meleeHitRadius = 90.0f;   // a robot's body for the weapon: radius (Unreal units; height twice that each way)
     int   throwGesture = 1;         // a throw with the free left hand throws a grenade
     float throwSpeed = 2.5f;        // hand speed (m/s) that counts as a throw
     int   gripUse = 1;              // a free hand's grip away from the body = the game's use button (X)
@@ -281,9 +278,6 @@ bool PullGrab(int hand);               // VR input: a new squeeze of the hand's 
 bool PullWantInteract();               // a pulled pickup arrived: hold the interact button (X)
 bool PullMarkWorld(float centre[3], float& radius);   // the pickup a squeeze would pull (world, Unreal units)
 void PullDebug(int what);
-void MeleeUpdate(uintptr_t pawn);      // melee.cpp, game thread, each camera update: which fist touches a robot
-bool MeleeTouching(int hand);          // VR input: that fist touched one just now (MeleeContact=1)
-void MeleeDebug();
-void VRDebugCalib(int confirm, int left);   // vr.cpp, debug: the grip adjustment (Menu + B / the trigger)                     // debug "melee": log the robots
+void VRDebugCalib(int confirm, int left);   // vr.cpp, debug: the grip adjustment (Menu + B / the trigger)
 bool StoreInUse();                     // pull.cpp: the player is at a Teletraan-1 store (its menu)              // debug "pull <n>"
 void VRSetPullMark(bool on, const float local[3], float radiusM);   // vr.cpp: the dot on that pickup (LOCAL space)       // vr.cpp, debug "settings <1|0>": open / close the VR settings menu

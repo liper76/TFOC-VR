@@ -371,8 +371,6 @@ static void RunLine(const char* line)
         VRDebugCalib(1, (int)v);
     } else if (!strncmp(line, "calib", 5)) {   // the grip adjustment: Menu + B
         VRDebugCalib(0, 0);
-    } else if (!strncmp(line, "melee", 5)) {   // log the robots the fists can hit
-        MeleeDebug();
     } else if (!strncmp(line, "binds", 5)) {
         CameraDumpBindings();
     } else if (!strncmp(line, "hudsave", 7)) {

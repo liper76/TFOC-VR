@@ -57,9 +57,6 @@ void LoadConfig()
     g_cfg.handIK = (int)IniFloat(ini, L"VR", L"HandIK", (float)g_cfg.handIK);
     g_cfg.meleeGesture = (int)IniFloat(ini, L"Input", L"MeleeGesture", (float)g_cfg.meleeGesture);
     g_cfg.meleeSpeed = IniFloat(ini, L"Input", L"MeleeSpeed", g_cfg.meleeSpeed);
-    g_cfg.meleeContact = (int)IniFloat(ini, L"Input", L"MeleeContact", (float)g_cfg.meleeContact);
-    g_cfg.meleeReach = IniFloat(ini, L"Input", L"MeleeReach", g_cfg.meleeReach);
-    g_cfg.meleeHitRadius = IniFloat(ini, L"Input", L"MeleeHitRadius", g_cfg.meleeHitRadius);
     g_cfg.throwGesture = (int)IniFloat(ini, L"Input", L"ThrowGesture", (float)g_cfg.throwGesture);
     g_cfg.throwSpeed = IniFloat(ini, L"Input", L"ThrowSpeed", g_cfg.throwSpeed);
     g_cfg.grenadeGrab = (int)IniFloat(ini, L"Input", L"GrenadeGrab", (float)g_cfg.grenadeGrab);
