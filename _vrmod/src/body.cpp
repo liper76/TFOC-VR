@@ -471,6 +471,55 @@ static void SafeNames(uint32_t obj, uint32_t fname, char* nm, int nn, char* b, i
 }
 
 // The pose's arms on the controllers. Called after the engine posed the robot (ComposeSpaceBases).
+// The wheel's empty hand: the gun's meshes (HmWeapon._WeaponMeshes, actors whose mesh components hang on the arm)
+// shrink to nothing; their sizes go back when the hand takes a gun again or the gun changes.
+struct Shrunk { uintptr_t comp; uint32_t scale; };
+Shrunk g_shrunk[16];
+int g_shrunkN;
+
+void RestoreGun()
+{
+    static int scaleOff = PropOffset("Engine.PrimitiveComponent.Scale");
+    for (int i = 0; i < g_shrunkN; i++)
+        if (scaleOff > 0 && ReadU32(g_shrunk[i].comp)) *(uint32_t*)(g_shrunk[i].comp + scaleOff) = g_shrunk[i].scale;
+    if (g_shrunkN) Log("body: the gun shown again (%d meshes)", g_shrunkN);
+    g_shrunkN = 0;
+}
+
+void HideGun(uintptr_t weapon, bool hide)
+{
+    static uintptr_t hidden;
+    if (!hide || weapon != hidden) { RestoreGun(); hidden = 0; }
+    if (!hide || !weapon) return;
+    static int meshesOff = -2, compsOff, scaleOff;
+    if (meshesOff == -2) {
+        meshesOff = PropOffset("HM_Engine.HmWeapon._WeaponMeshes");
+        compsOff = PropOffset("Engine.Actor.Components");
+        scaleOff = PropOffset("Engine.PrimitiveComponent.Scale");
+        Log("body: HmWeapon._WeaponMeshes +%X, Actor.Components +%X, PrimitiveComponent.Scale +%X", meshesOff, compsOff, scaleOff);
+    }
+    if (meshesOff <= 0 || compsOff <= 0 || scaleOff <= 0) return;
+    if (hidden != weapon) {   // collect the gun's mesh components once
+        hidden = weapon;
+        uint32_t arr = ReadU32(weapon + meshesOff), num = ReadU32(weapon + meshesOff + 4);
+        for (uint32_t m = 0; m < num && m < 8; m++) {
+            uintptr_t actor = ReadU32(arr + m * 4);
+            uint32_t carr = actor ? ReadU32(actor + compsOff) : 0, cnum = actor ? ReadU32(actor + compsOff + 4) : 0;
+            for (uint32_t c = 0; c < cnum && c < 32 && g_shrunkN < 16; c++) {
+                uintptr_t comp = ReadU32(carr + c * 4);
+                char cls[256];
+                uintptr_t k = comp ? ObjClass(comp) : 0;
+                size_t l = k && ObjName(k, cls, sizeof cls) ? strlen(cls) : 0;
+                if (l < 13 || strcmp(cls + l - 13, "MeshComponent")) continue;   // (meshes only: no light environments)
+                g_shrunk[g_shrunkN++] = { comp, ReadU32(comp + scaleOff) };
+            }
+        }
+        Log("body: the gun put away (%d meshes)", g_shrunkN);
+    }
+    const float tiny = 0.001f;
+    for (int i = 0; i < g_shrunkN; i++) memcpy((void*)(g_shrunk[i].comp + scaleOff), &tiny, 4);
+}
+
 void ArmsIK(uintptr_t comp, float* a, int n)
 {
     static int locOff = -2, l2wOff = -2;
@@ -506,6 +555,9 @@ void ArmsIK(uintptr_t comp, float* a, int n)
     uint32_t aam = aamOff > 0 && form ? ReadU32(form + aamOff) : 0;
     uint32_t weapon = aam && curOff > 0 ? ReadU32(aam + curOff) : 0;
     int gunSide = weapon && handedOff > 0 && (ReadU32(aam + handedOff) & 0xFF) == 1 ? 0 : 1;
+    bool putAway = weapon && gunSide == 1 && VRRightEmpty();   // the wheel's empty hand: no gun, a free hand
+    HideGun(weapon, putAway);
+    if (putAway) weapon = 0;
     static uint32_t loggedWeapon = ~0u;
     if (weapon != loggedWeapon) {
         loggedWeapon = weapon;

@@ -863,6 +863,7 @@ static void UpdateInput()
             if (dir && !WheelIsOpen()) WheelStepWeapon(dir);
         }
         if (WeaponsWantPress()) g_in.weaponPulse = 6;   // (weapons.cpp: one press at a time towards the wheel's choice)
+        if (VRRightEmpty()) p.bRightTrigger = 0;   // the gun put away: nothing to fire
         if (g_in.stickDir) p.sThumbRX = 0;   // (held up or down: no turning meanwhile)
         p.sThumbRY = 0;
         if (g_in.bPulse > 0) { p.wButtons |= XINPUT_GAMEPAD_RIGHT_SHOULDER; g_in.bPulse--; }
@@ -1285,7 +1286,7 @@ struct Wheel {
     wchar_t label[10][40] = {};
     bool dirty = true;
 };
-enum { kItemNext = -2 };
+enum { kItemNext = -2, kItemEmpty = -3 };
 static Wheel g_wheel;
 static Chain g_wheelChain;
 static const UINT kWheelPx = 384;
@@ -1294,6 +1295,12 @@ void VRDebugWheel(int hand, int hot) { g_dbgWheelHot = hot; g_dbgWheelHand = han
 static bool WheelIsOpen() { return g_wheel.open; }
 static const wchar_t* Tr(const wchar_t* ru, const wchar_t* en) { return g_cfg.english ? en : ru; }
 static const wchar_t kLabelNext[] = L"\x0421\x043B\x0435\x0434. \x043E\x0440\x0443\x0436\x0438\x0435";   // "Next weapon" in Russian
+static const wchar_t kLabelEmpty[] = L"\x041F\x0443\x0441\x0442\x0430\x044F \x0440\x0443\x043A\x0430";   // "Empty hand"
+
+// "Empty hand" chosen on the wheel (always offered): the gun is put away - hidden (body.cpp), it does not fire - and
+// the right hand is free like the left one. Choosing a weapon, or the right stick flicked, takes the gun back.
+static volatile bool g_rightEmpty;
+bool VRRightEmpty() { return g_rightEmpty && WeaponsRobotForm(); }
 
 static void WheelAdd(Wheel& w, int item, const wchar_t* label)
 {
@@ -1316,10 +1323,12 @@ static void WheelOpen(int handIndex)
     WeaponList wl;
     WeaponsGetList(wl);
     for (int i = 0; i < wl.count && w.count < 8; i++) {
-        if (i == wl.current) w.current = w.count;
+        if (i == wl.current && !g_rightEmpty) w.current = w.count;
         WheelAdd(w, i, wl.name[i]);
     }
     if (!wl.count) WheelAdd(w, kItemNext, Tr(kLabelNext, L"Next weapon"));   // inventory unknown: still "next weapon"
+    if (g_rightEmpty || wl.current < 0) w.current = w.count;
+    WheelAdd(w, kItemEmpty, Tr(kLabelEmpty, L"Empty hand"));
     // the ring faces the head, upright
     w.center = hand.position;
     XrVector3f f = { head.position.x - hand.position.x, head.position.y - hand.position.y, head.position.z - hand.position.z };
@@ -1345,8 +1354,9 @@ static void WheelChoose()
     Wheel& w = g_wheel;
     if (w.hot < 0 || w.hot >= w.count) return;
     int item = w.item[w.hot];
+    g_rightEmpty = item == kItemEmpty;
     if (item == kItemNext) g_in.weaponPulse = 6;
-    else WeaponsSelect(item);
+    else if (item >= 0) WeaponsSelect(item);
     Log("vr: weapon wheel -> slot %d (item %d)", w.hot, item);
     VRHaptic(w.hand, 0.6f, 0.05f);
 }
@@ -1393,6 +1403,11 @@ static void WheelTrack()
 static void WheelStepWeapon(int dir)
 {
     VRHaptic(1, 0.6f, 0.05f);
+    if (g_rightEmpty) {   // the empty hand takes the gun back first
+        g_rightEmpty = false;
+        Log("vr: right stick -> the gun back in the hand");
+        return;
+    }
     WeaponList wl;
     WeaponsGetList(wl);
     if (wl.count < 2 || wl.current < 0) {
@@ -1584,7 +1599,7 @@ static bool CreateReticle()
 
 static bool BuildReticle(XrCompositionLayerQuad& q)
 {
-    if (!g_cfg.reticle || g_cfg.aimMode != 1 || g_wheel.open || !CameraOwnsTurning()) return false;   // first person only
+    if (!g_cfg.reticle || g_cfg.aimMode != 1 || g_wheel.open || !CameraOwnsTurning() || VRRightEmpty()) return false;   // first person, a gun in hand
     int pitch, yaw;
     if (!CameraAimRotation(pitch, yaw)) return false;   // (the game aims with the controller just now)
     VRHandPose a;

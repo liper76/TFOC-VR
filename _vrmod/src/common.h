@@ -242,6 +242,7 @@ struct WeaponList {
     wchar_t name[8][40] = {};
 };
 void WeaponsUpdate(uintptr_t pawn);    // game thread, first person
+bool VRRightEmpty();                   // vr.cpp: the wheel's "empty hand" (the gun put away), robot form
 void WeaponsGetList(WeaponList& out);  // any thread (empty when first person is not running)
 void WeaponsSelect(int index);         // switch to a weapon of the list (the game's "next weapon" until it is in hand)
 bool WeaponsWantPress();               // VR input: a "next weapon" press is wanted now (taken once)
