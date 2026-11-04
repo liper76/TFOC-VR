@@ -552,6 +552,7 @@ static void __fastcall HookFillCameraCache(void* self, void* edx, TPOV* pov)
     if (uintptr_t pawn = CameraFirstPersonPawn()) WeaponsUpdate(pawn);
     PullUpdate(CameraFirstPersonPawn());
     GrenadesUpdate(CameraFirstPersonPawn());
+    MeleeUpdate(CameraFirstPersonPawn());
     PullMarkToVR();
     UIScanStep();
     GfxTick();

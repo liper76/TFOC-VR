@@ -1525,8 +1525,9 @@ static bool MeleePunch()
     for (int h = g_twoHand ? 1 : 0; h < 2; h++) {   // (the left hand on the gun's front moves with it)
         if (h == 1 && !VRRightEmpty() && !(WeaponsRobotForm() && BodyRightHandFree())) break;
         if (!HandMotion(h, hand, head, speed, along) || speed <= g_cfg.meleeSpeed || along <= 0.3f) continue;
-        VRHaptic(h, 1.0f, 0.08f);
-        Log("vr: melee swing (%s hand, %.1f m/s)", h ? "right" : "left", speed);
+        if (g_cfg.meleeContact && !MeleeTouching(h)) continue;   // (MeleeContact=1: only a fist that reaches a robot)
+        VRHaptic(h, 1.0f, g_cfg.meleeContact ? 0.12f : 0.08f);
+        Log("vr: melee %s (%s hand, %.1f m/s)", g_cfg.meleeContact ? "hit" : "swing", h ? "right" : "left", speed);
         return true;
     }
     return false;
@@ -2132,6 +2133,7 @@ static const SettingItem kSettings[] = {
     { L"Input", L"StickDeadzone", L"\x041C\x0451\x0440\x0442\x0432\x0430\x044F \x0437\x043E\x043D\x0430 \x0441\x0442\x0438\x043A\x043E\x0432", L"Stick dead zone", 0.15f, 0.05f, 0, 0.5f },
     { L"Input", L"MeleeGesture", L"\x0423\x0434\x0430\x0440 \x0432\x0437\x043C\x0430\x0445\x043E\x043C \x0440\x0443\x043A\x0438", L"Melee by swinging the hand", 1, 1, 0, 1 },
     { L"Input", L"MeleeSpeed", L"\x0423\x0434\x0430\x0440: \x0441\x043A\x043E\x0440\x043E\x0441\x0442\x044C \x0432\x0437\x043C\x0430\x0445\x0430 (\x043C/\x0441)", L"Melee: swing speed (m/s)", 3, 0.25f, 1, 8 },
+    { L"Input", L"MeleeContact", L"\x0423\x0434\x0430\x0440 \x0442\x043E\x043B\x044C\x043A\x043E \x043F\x0440\x0438 \x043A\x0430\x0441\x0430\x043D\x0438\x0438 \x0440\x043E\x0431\x043E\x0442\x0430", L"Melee only on contact with a robot", 1, 1, 0, 1 },
     { L"Input", L"ThrowGesture", L"\x0421\x043D\x0430\x0440\x044F\x0436\x0435\x043D\x0438\x0435 \x0431\x0440\x043E\x0441\x043A\x043E\x043C \x0440\x0443\x043A\x0438", L"Equipment by a throw of the hand", 1, 1, 0, 1 },
     { L"Input", L"ThrowSpeed", L"\x0411\x0440\x043E\x0441\x043E\x043A: \x0441\x043A\x043E\x0440\x043E\x0441\x0442\x044C (\x043C/\x0441)", L"Throw: speed (m/s)", 2.5f, 0.25f, 1, 8 },
     { L"Input", L"GrenadeGrab", L"\x041B\x0435\x0432\x044B\x0439 \x0433\x0440\x0438\x043F \x0443 \x0442\x0435\x043B\x0430 / \x0433\x043E\x043B\x043E\x0432\x044B", L"Left grip at the body / head", 1, 1, 0, 1 },

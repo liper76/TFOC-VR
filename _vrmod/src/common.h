@@ -287,5 +287,8 @@ bool PullGrab(int hand);               // VR input: a new squeeze of the hand's 
 bool PullWantInteract();               // a pulled pickup arrived: hold the interact button (X)
 bool PullMarkWorld(float centre[3], float& radius);   // the pickup a squeeze would pull (world, Unreal units)
 void PullDebug(int what);
+void MeleeUpdate(uintptr_t pawn);      // melee.cpp, game thread, each camera update: which fist touches a robot
+bool MeleeTouching(int hand);          // VR input: that fist touched one just now (MeleeContact=1)
+void MeleeDebug();                     // debug "melee": log the robots
 bool StoreInUse();                     // pull.cpp: the player is at a Teletraan-1 store (its menu)              // debug "pull <n>"
 void VRSetPullMark(bool on, const float local[3], float radiusM);   // vr.cpp: the dot on that pickup (LOCAL space)       // vr.cpp, debug "settings <1|0>": open / close the VR settings menu
