@@ -205,6 +205,7 @@ void CameraDebugPairSame(int on);        // debug: both drawings of a stereo pai
 void CameraSetEyes(float up, float forward);   // debug: first-person eye base above / ahead of the pawn
 uintptr_t CameraFirstPersonPawn();       // the pawn first person is drawn for (0: none just now)
 bool CameraHandPose(int hand, float rel[3], float axes[3][3]);   // grip: world offset from the pawn, axes[0..2] = fwd/right/up
+void CameraDumpBindings();               // debug "binds": the active gamepad bindings to the log
 bool CameraAimRotation(int& pitch, int& yaw);   // the controller aim (first person)
 
 // body.cpp

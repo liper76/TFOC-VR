@@ -11,9 +11,9 @@ Early version, tested only on a mock OpenXR runtime (MockXR), not yet in a real 
 
 Working: stereo 3D with head tracking, first person with the body and hands placed by IK, aiming with the right controller (with an aim ring along its ray),
 VR controllers mapped to the gamepad, the game's HUD on a panel in front of you, menus and movies on a
-virtual screen, the right hand's weapon wheel (hold B), melee by a punch of the left hand, settings in `BinariesVR\tfocvr.ini`, and an installer.
+virtual screen, the right hand's weapon wheel (hold B), melee by a punch of the left hand, the offensive equipment (grenades) thrown from the left grip at the body, settings in `BinariesVR\tfocvr.ini`, and an installer.
 
-Not yet ported from TWFC-VR: the grenade throw gesture, grabbing with the grips and the in-headset VR settings menu.
+Not yet ported from TWFC-VR: grabbing objects with the grips and the in-headset VR settings menu (and the defensive equipment, d-pad right, has no control yet).
 
 ![Controls](_vrmod/docs/controls_en.png)
 

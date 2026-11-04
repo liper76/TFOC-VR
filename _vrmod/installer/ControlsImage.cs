@@ -49,8 +49,8 @@ static class ControlsImage
             using (var fs = new Font("Segoe UI", 19, GraphicsUnit.Pixel))
             using (var b1 = new SolidBrush(Text1)) using (var b2 = new SolidBrush(Text2)) {
                 g.DrawString(T("Transformers: Fall of Cybertron VR — controls", "Transformers: Fall of Cybertron VR — управление"), ft, b1, 40, 26);
-                g.DrawString(T("Shown on Meta Quest controllers; other Touch-style controllers (Rift, Index...) are the same. Early version: the grips are not used yet. Melee: punch forward with the left hand",
-                               "На контроллерах Meta Quest; у других контроллеров типа Touch (Rift, Index...) так же. Ранняя версия: грипы пока не используются. Ближний бой: удар левой рукой вперёд"), fs, b2, 42, 70);
+                g.DrawString(T("Shown on Meta Quest controllers; other Touch-style controllers (Rift, Index...) are the same. Early version. Melee: punch forward with the left hand. Equipment: left grip at the body, throw",
+                               "На контроллерах Meta Quest; у других контроллеров типа Touch (Rift, Index...) так же. Ранняя версия. Ближний бой: удар левой рукой вперёд. Снаряжение: левый грип у тела, бросок"), fs, b2, 42, 70);
             }
             g.DrawImage(photo, new RectangleF(DstX, DstY, Src.Width * Scale, Src.Height * Scale), Src, GraphicsUnit.Pixel);
 
@@ -60,7 +60,7 @@ static class ControlsImage
                 new L(T("Menu", "Меню"), T("pause; hold 0.6 s: back", "пауза; удерживать 0.6 с: назад"), M(208, 148)),
                 new L("X", T("use / reload / pick up", "использовать / перезарядка / подобрать"), M(233, 147)),
                 new L(T("Left trigger", "Левый курок"), T("fine aim; vehicle: boost", "точное прицеливание; в машине — ускорение"), M(240, 200)),
-                new L(T("Left grip", "Левый грип"), T("not used yet", "пока не используется"), M(212, 240)),
+                new L(T("Left grip", "Левый грип"), T("at the body: equipment, throw", "у тела: снаряжение, бросок"), M(212, 240)),
             };
             var right = new[] {
                 new L("B", T("tap: main ability; hold: weapon wheel", "коротко: главная абилка; держать: колесо оружия"), M(361, 131), true),

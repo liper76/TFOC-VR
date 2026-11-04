@@ -123,6 +123,28 @@ static DWORD WINAPI ResolvePadFields(LPVOID)
     return 0;
 }
 
+static volatile uintptr_t g_playerInput;   // the local player's TnPlayerInput (last seen)
+
+// debug "binds": the gamepad keys of the active bindings (Engine.Input.Bindings +6C: KeyBind {FName Name,
+// FString Command, bits}, 0x14 bytes)
+void CameraDumpBindings()
+{
+    uintptr_t pi = g_playerInput;
+    if (!pi) { Log("binds: no player input yet"); return; }
+    uintptr_t data = ReadU32(pi + 0x6C);
+    int num = (int)ReadU32(pi + 0x70);
+    Log("binds: %d bindings", num);
+    for (int i = 0; data && i < num && i < 2000; i++) {
+        uintptr_t e = data + i * 0x14;
+        char name[128] = "";
+        if (!FNameStr(ReadU32(e), name, sizeof name) || _strnicmp(name, "XboxTypeS", 9)) continue;
+        const wchar_t* cmd = (const wchar_t*)(uintptr_t)ReadU32(e + 4);
+        char text[256] = "";
+        if (cmd && ReadU32(e + 8) > 0) WideCharToMultiByte(CP_UTF8, 0, cmd, -1, text, sizeof text, nullptr, nullptr);
+        Log("binds: %s = %s", name, text);
+    }
+}
+
 static void PreferGamepad(uintptr_t cam)
 {
     auto& p = g_pad;
@@ -130,6 +152,7 @@ static void PreferGamepad(uintptr_t cam)
     uintptr_t pc = ReadU32(cam + p.pcOwner);
     uintptr_t pi = pc ? ReadU32(pc + p.playerInput) : 0;
     if (!pi || ObjClass(pi) != p.tnPlayerInput) return;
+    g_playerInput = pi;
     uint32_t* using_ = (uint32_t*)(pi + p.usingPad);
     uint32_t* prefers = (uint32_t*)(pi + p.prefersPad);
     uint32_t* connected = (uint32_t*)(pc + p.connected);

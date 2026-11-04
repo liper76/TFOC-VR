@@ -357,6 +357,8 @@ static void RunLine(const char* line)
     } else if (sscanf_s(line, "hidebones %f %f", &v, &ms) == 2) {
         BodyDebugHide((int)v, (int)ms);
         ms = 0;
+    } else if (!strncmp(line, "binds", 5)) {
+        CameraDumpBindings();
     } else if (!strncmp(line, "hudsave", 7)) {
         extern volatile long g_hudSave;
         g_hudSave = 1;

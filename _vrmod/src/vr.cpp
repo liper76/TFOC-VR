@@ -672,6 +672,9 @@ static struct PadLogic {
     int weaponPulse = 0;     // a flick of it: the game's next weapon (Y) for a few updates
     DWORD meleeAt = 0;       // last punch
     int meleePulse = 0;      // a punch: the game's melee (RS) for a few updates
+    bool gripWas = false;    // the left grip squeezed
+    bool equipHeld = false;  // ... at the body: the equipment is in the hand
+    int equipPulse = 0;      // thrown: the game's offensive equipment (d-pad left) for a few updates
     WORD logged = 0;         // buttons last logged
 } g_in;
 
@@ -752,6 +755,8 @@ static void WheelCloseRight(bool choose);
 static void WheelTrack();
 static void WheelStepWeapon(int dir);
 static bool MeleePunch();
+static bool LeftGripAtBody();
+static bool LeftThrow();
 
 // Render thread, once per presented frame.
 static void UpdateInput()
@@ -784,6 +789,8 @@ static void UpdateInput()
         if (rClick) p.wButtons |= XINPUT_GAMEPAD_RIGHT_THUMB;
         g_in.bAt = 0; g_in.bHeld = false; g_in.bPulse = 0;
         g_in.stickDir = 0; g_in.weaponPulse = 0; g_in.meleePulse = 0;
+        g_in.equipHeld = false; g_in.equipPulse = 0;
+        g_in.gripWas = GetFloat(xr.grip[0]) > 0.6f;
         if (WheelIsOpen()) WheelCloseRight(false);
     } else {
         // B: a tap is the main ability, sent when it is let go; held 0.35 s it opens the right hand's weapon wheel,
@@ -809,8 +816,27 @@ static void UpdateInput()
         p.sThumbRY = 0;
         if (g_in.bPulse > 0) { p.wButtons |= XINPUT_GAMEPAD_RIGHT_SHOULDER; g_in.bPulse--; }
         if (g_in.weaponPulse > 0) { p.wButtons |= XINPUT_GAMEPAD_Y; g_in.weaponPulse--; }
+        // the game's equipment (offensive: d-pad left - this game's grenades): the left grip squeezed at the body
+        // takes it (GrenadeGrab=0: anywhere), let go while throwing forward uses it; let go without a throw puts it back
+        float grip0 = GetFloat(xr.grip[0]);
+        bool gripDown = g_in.gripWas ? grip0 > 0.4f : grip0 > 0.6f;
+        if (g_cfg.throwGesture && gripDown && !g_in.gripWas && !WheelIsOpen() && WeaponsRobotForm() && LeftGripAtBody()) {
+            g_in.equipHeld = true;
+            VRHaptic(0, 0.4f, 0.04f);
+            Log("vr: equipment taken (left hand)");
+        }
+        if (!gripDown && g_in.equipHeld) {
+            g_in.equipHeld = false;
+            if (LeftThrow()) {
+                g_in.equipPulse = 10;
+                g_in.meleeAt = now;   // (the throw is no punch)
+            } else Log("vr: equipment put back");
+        }
+        g_in.gripWas = gripDown;
+        if (g_in.equipPulse > 0) { p.wButtons |= XINPUT_GAMEPAD_DPAD_LEFT; g_in.equipPulse--; }
         // a punch forward with the left hand (it holds no gun) is the game's melee attack (RS); not in vehicle form
-        if (g_cfg.meleeGesture && !WheelIsOpen() && WeaponsRobotForm() && now - g_in.meleeAt > 600 && MeleePunch()) {
+        if (g_cfg.meleeGesture && !g_in.equipHeld && !WheelIsOpen() && WeaponsRobotForm() && now - g_in.meleeAt > 600 &&
+            MeleePunch()) {
             g_in.meleeAt = now;
             g_in.meleePulse = 10;
         }
@@ -1092,25 +1118,60 @@ static bool LocateSpace(XrSpace s, XrTime t, XrPosef& out)
     return true;
 }
 
-// The left hand moving fast (MeleeSpeed, m/s) mostly towards where the head looks: a punch.
-static bool MeleePunch()
+// The left hand now: its position and the head's (local space), its speed (m/s) and how much of its motion goes
+// where the head looks (-1..1).
+static bool LeftHandMotion(XrPosef& hand, XrPosef& head, float& speed, float& along)
 {
     XrTime t = g_lastDisplayTime.load();
-    XrPosef head;
     if (!t || !xr.gripSpace[0] || !LocateSpace(xr.viewSpace, t, head)) return false;
     XrSpaceVelocity vel = { XR_TYPE_SPACE_VELOCITY };
     XrSpaceLocation loc = { XR_TYPE_SPACE_LOCATION, &vel };
     if (XR_FAILED(xrLocateSpace(xr.gripSpace[0], xr.localSpace, t, &loc)) ||
-        !(vel.velocityFlags & XR_SPACE_VELOCITY_LINEAR_VALID_BIT))
+        !(loc.locationFlags & XR_SPACE_LOCATION_POSITION_VALID_BIT))
         return false;
+    hand = loc.pose;
+    speed = along = 0.0f;
+    if (!(vel.velocityFlags & XR_SPACE_VELOCITY_LINEAR_VALID_BIT)) return true;
     const XrVector3f& v = vel.linearVelocity;
-    float speed = sqrtf(v.x * v.x + v.y * v.y + v.z * v.z);
-    if (speed <= g_cfg.meleeSpeed) return false;
+    speed = sqrtf(v.x * v.x + v.y * v.y + v.z * v.z);
     const XrQuaternionf& o = head.orientation;   // forward = -Z of the head
     float fx = -2 * (o.x * o.z + o.y * o.w), fy = -2 * (o.y * o.z - o.x * o.w), fz = -(1 - 2 * (o.x * o.x + o.y * o.y));
-    if ((v.x * fx + v.y * fy + v.z * fz) / speed <= 0.5f) return false;
+    if (speed > 0.01f) along = (v.x * fx + v.y * fy + v.z * fz) / speed;
+    return true;
+}
+
+// The left hand moving fast (MeleeSpeed, m/s) mostly towards where the head looks: a punch.
+static bool MeleePunch()
+{
+    XrPosef hand, head;
+    float speed, along;
+    if (!LeftHandMotion(hand, head, speed, along) || speed <= g_cfg.meleeSpeed || along <= 0.5f) return false;
     VRHaptic(0, 1.0f, 0.08f);
     Log("vr: melee punch (left hand, %.1f m/s)", speed);
+    return true;
+}
+
+// The left hand at the body - chest to belt: 0.2 - 0.9 m below the eyes, within 0.4 m of them sideways (GrenadeGrab=0:
+// anywhere).
+static bool LeftGripAtBody()
+{
+    if (!g_cfg.grenadeGrab) return true;
+    XrPosef hand, head;
+    float speed, along;
+    if (!LeftHandMotion(hand, head, speed, along)) return false;
+    float dx = hand.position.x - head.position.x, dz = hand.position.z - head.position.z;
+    float below = head.position.y - hand.position.y;
+    return below > 0.2f && below < 0.9f && dx * dx + dz * dz < 0.4f * 0.4f;
+}
+
+// The left hand thrown forward (ThrowSpeed, m/s, mostly where the head looks).
+static bool LeftThrow()
+{
+    XrPosef hand, head;
+    float speed, along;
+    if (!LeftHandMotion(hand, head, speed, along) || speed <= g_cfg.throwSpeed || along <= 0.6f) return false;
+    VRHaptic(0, 0.7f, 0.06f);
+    Log("vr: equipment thrown (%.1f m/s)", speed);
     return true;
 }
 
