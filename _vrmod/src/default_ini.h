@@ -145,7 +145,7 @@ static const char kDefaultIni[] =
     "PullCone=15\n"
     "PullSpeed=0\n"
     "PullMark=1\n"
-    "; 1 = a free hand's grip squeezed away from the body is the game's use button (X): take a weapon, pull a lever,\n"
+    "; 1 = the left grip squeezed away from the body, or the right grip, is the game's use button (X): take a weapon, pull a lever,\n"
     ";     press a button, get in (held for as long as the grip is)\n"
     "GripUse=1\n"
     "; Left grip near the front of the weapon = hold it with both hands (metres in front of the right hand, radius)\n"

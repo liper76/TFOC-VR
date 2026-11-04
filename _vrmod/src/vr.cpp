@@ -675,6 +675,8 @@ static struct PadLogic {
     bool gripWas = false;    // the left grip squeezed
     bool equipHeld = false;  // ... at the body: the equipment is in the hand
     int equipPulse = 0;      // thrown: the game's offensive equipment (d-pad left) for a few updates
+    bool grip1Was = false;   // the right grip squeezed
+    bool use[2] = {};        // a grip squeeze that is the game's use button (X) while held
     WORD logged = 0;         // buttons last logged
 } g_in;
 
@@ -791,6 +793,8 @@ static void UpdateInput()
         g_in.stickDir = 0; g_in.weaponPulse = 0; g_in.meleePulse = 0;
         g_in.equipHeld = false; g_in.equipPulse = 0;
         g_in.gripWas = GetFloat(xr.grip[0]) > 0.6f;
+        g_in.grip1Was = GetFloat(xr.grip[1]) > 0.6f;
+        g_in.use[0] = g_in.use[1] = false;
         if (WheelIsOpen()) WheelCloseRight(false);
     } else {
         // B: a tap is the main ability, sent when it is let go; held 0.35 s it opens the right hand's weapon wheel,
@@ -825,6 +829,17 @@ static void UpdateInput()
             VRHaptic(0, 0.4f, 0.04f);
             Log("vr: equipment taken (left hand)");
         }
+        // the use button (X) on the grips: a new squeeze of the left grip away from the body (at the body it is the
+        // equipment) or of the right grip, held - takes a weapon lying there, pulls a lever, presses a button
+        float grip1 = GetFloat(xr.grip[1]);
+        bool grip1Down = g_in.grip1Was ? grip1 > 0.4f : grip1 > 0.6f;
+        bool useOk = g_cfg.gripUse && !WheelIsOpen() && WeaponsRobotForm();
+        if (useOk && gripDown && !g_in.gripWas && !g_in.equipHeld) { g_in.use[0] = true; VRHaptic(0, 0.2f, 0.02f); }
+        if (useOk && grip1Down && !g_in.grip1Was) { g_in.use[1] = true; VRHaptic(1, 0.2f, 0.02f); }
+        if (!gripDown || !useOk) g_in.use[0] = false;
+        if (!grip1Down || !useOk) g_in.use[1] = false;
+        g_in.grip1Was = grip1Down;
+        if (g_in.use[0] || g_in.use[1]) p.wButtons |= XINPUT_GAMEPAD_X;
         if (!gripDown && g_in.equipHeld) {
             g_in.equipHeld = false;
             if (LeftThrow()) {

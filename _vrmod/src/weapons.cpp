@@ -88,9 +88,26 @@ volatile long g_pressNext;         // a "next weapon" press wanted by the game t
 DWORD g_seenAt;
 volatile bool g_robot;             // the pawn is in robot form (TnPawn._CurrentForm is its _RobotForm)
 
+// The weapon in hand: Pawn.Weapon, or (it can stay empty in this game) the robot form's
+// TnRobotForm._ArmAttachmentManager._CurrentWeapon - the gun the body code sees in the hand.
+void* CurrentWeapon(uintptr_t pawn)
+{
+    if (uint32_t w = ReadU32(pawn + g_o.weapon)) return (void*)(uintptr_t)w;
+    static int robotForm = -2, aam, cur;
+    if (robotForm == -2) {
+        robotForm = PropOffset("TransGame.TnPawn._RobotForm");
+        aam = PropOffset("TransGame.TnRobotForm._ArmAttachmentManager");
+        cur = PropOffset("TransGame.TnArmAttachmentManager._CurrentWeapon");
+    }
+    if (robotForm <= 0 || aam <= 0 || cur <= 0) return nullptr;
+    uint32_t form = ReadU32(pawn + robotForm);
+    uint32_t m = form ? ReadU32(form + aam) : 0;
+    return m ? (void*)(uintptr_t)ReadU32(m + cur) : nullptr;
+}
+
 void UpdateList(uintptr_t pawn)
 {
-    void* cur = (void*)(uintptr_t)ReadU32(pawn + g_o.weapon);
+    void* cur = CurrentWeapon(pawn);
     uintptr_t inv = ReadU32(pawn + g_o.invManager);
     void* live[17] = {};
     int n = 0;
@@ -134,7 +151,7 @@ void UpdateSwitch(uintptr_t pawn, DWORD now)
     }
     void* want = g_want;
     if (!want) return;
-    void* cur = (void*)(uintptr_t)ReadU32(pawn + g_o.weapon);
+    void* cur = CurrentWeapon(pawn);
     if (cur == want) { g_want = nullptr; return; }
     // back where we started (a whole round of "next weapon") or out of tries: that weapon cannot be reached this
     // way - stop, and leave it out of the wheel from now on

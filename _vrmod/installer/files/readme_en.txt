@@ -35,13 +35,14 @@ CONTROLS (the buttons work like an Xbox gamepad)
   Menu: short press ....... pause;  hold 0.6 s - back
   Left grip at the body ... EQUIPMENT (the game's grenades, d-pad left): squeeze at the belly,
                             throw forward and let go; let go without a throw to put it back
-  Right grip .............. not used yet
+  Left grip elsewhere,
+  right grip .............. USE (X), held: take a weapon lying there, pull a lever, press a button
 
 SETTINGS
   BinariesVR\tfocvr.ini (made at the first start; comments inside explain every value).
 
 NOT DONE YET (compared with the War for Cybertron VR mod)
-  grabbing objects with the grips, the defensive equipment (d-pad right), the in-headset VR settings menu.
+  pulling objects to the hand from afar, the defensive equipment (d-pad right), the in-headset VR settings menu.
 
 PROBLEMS
   Send BinariesVR\tfocvr.log.

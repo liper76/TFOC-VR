@@ -60,14 +60,14 @@ static class ControlsImage
                 new L(T("Menu", "Меню"), T("pause; hold 0.6 s: back", "пауза; удерживать 0.6 с: назад"), M(208, 148)),
                 new L("X", T("use / reload / pick up", "использовать / перезарядка / подобрать"), M(233, 147)),
                 new L(T("Left trigger", "Левый курок"), T("fine aim; vehicle: boost", "точное прицеливание; в машине — ускорение"), M(240, 200)),
-                new L(T("Left grip", "Левый грип"), T("at the body: equipment, throw", "у тела: снаряжение, бросок"), M(212, 240)),
+                new L(T("Left grip", "Левый грип"), T("at the body: equipment, throw; elsewhere: use (X)", "у тела: снаряжение, бросок; в стороне: использовать (X)"), M(212, 240)),
             };
             var right = new[] {
                 new L("B", T("tap: main ability; hold: weapon wheel", "коротко: главная абилка; держать: колесо оружия"), M(361, 131), true),
                 new L(T("Right stick", "Правый стик"), T("turn; up / down: previous / next weapon; click: second ability", "поворот; вверх / вниз: пред. / след. оружие; нажатие: вторая абилка"), M(396, 124)),
                 new L("A", T("jump", "прыжок"), M(379, 147)),
                 new L(T("Right trigger", "Правый курок"), T("fire (the gun shoots where the controller points)", "огонь (пушка стреляет, куда смотрит контроллер)"), M(370, 200)),
-                new L(T("Right grip", "Правый грип"), T("not used yet", "пока не используется"), M(397, 240)),
+                new L(T("Right grip", "Правый грип"), T("use / pick up (X)", "использовать / подобрать (X)"), M(397, 240)),
             };
             Labels(g, left, LeftC, false);
             Labels(g, right, RightC, true);
