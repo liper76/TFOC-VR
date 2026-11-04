@@ -88,12 +88,6 @@ struct Config {
     float gunGrip[7] = { 0, 0, 0, 1, 0, 0, 0 };   // the gun in the right hand: turn (quaternion) and shift (m), aim axes
     float foregrip[3] = { 0, 0, 0 };     // two-handed: the left hand's place, relative to the right grip (m, aim axes)
     int   foregripSet = 0;               // 0 = taken from the gun's model
-    int   scope = 0;                // 1: sniper rifles raised to the eye / held two-handed show a magnifying lens (off: only the main crosshair)
-    float scopeFov = 8.0f;          // degrees of view shown in the scope
-    float scopeSize = 0.07f;        // lens diameter (metres)
-    float scopeForward = 0.10f;     // lens position: metres in front of the right controller
-    float scopeUp = 0.05f;          //   and above its aim ray
-    wchar_t scopeWeapons[128] = L"Sniper,NullRay,Eliminator";   // weapon name parts that get a scope ("*" = all)
     float abilityYield = 0.0f;     // seconds the arms play the animation after an ability button (0 = never)
     float noNearFade = 600.0f;      // first person: robots closer than this (Unreal units) are not faded out (0 = game fades)
     float nearClip = 30.0f;         // near clipping plane (Unreal units; game uses 100 = 0.5 m at VR scale)
@@ -279,7 +273,6 @@ void WeaponsSelect(int index);         // switch to a weapon of the list (the ga
 bool WeaponsWantPress();               // VR input: a "next weapon" press is wanted now (taken once)
 bool WeaponsVehicleForm();               // weapons.cpp: vehicle form in first person
 bool WeaponsRobotForm();               // first person in robot form (TnPawn._CurrentForm)
-bool WeaponsScoped();                   // weapons.cpp: the gun in hand is one of ScopeWeapons (first person)
 void VRDebugWheel(int hand, int hot);  // vr.cpp, debug "wheel <hand> <slot>" (hand -1 = choose and close)
 void VRDebugSettings(int open);
 // pull.cpp: pickups pulled from a distance with a free hand (point, squeeze the grip)

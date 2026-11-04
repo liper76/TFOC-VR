@@ -174,7 +174,6 @@ void UpdateSwitch(uintptr_t pawn, DWORD now)
 }  // namespace
 
 static bool g_formsKnown;   // TnPawn._CurrentForm / _RobotForm read
-static volatile bool g_scoped;   // the gun in hand is one of ScopeWeapons
 static std::mutex g_handMutex;
 static char g_handName[128];     // the class of the weapon in hand ("" none)
 static int g_handVersion;        // changes with it
@@ -197,32 +196,19 @@ void WeaponsUpdate(uintptr_t pawn)
     g_robot = robot;
     UpdateList(pawn);
     UpdateSwitch(pawn, now);
-    // the gun in hand gets the scope lens if its class has a part of ScopeWeapons ("*" = all)
-    static void* scopeOf = (void*)1;
+    // the class in hand (its grip section)
+    static void* handOf = (void*)1;
     void* cur = CurrentWeapon(pawn);
-    if (cur != scopeOf) {
-        scopeOf = cur;
+    if (cur != handOf) {
+        handOf = cur;
         char cls[128] = {};
-        bool scoped = false;
-        if (cur && ClassName((uintptr_t)cur, cls, sizeof cls)) {
-            wchar_t list[128];
-            wcscpy_s(list, g_cfg.scopeWeapons);
-            wchar_t* ctx = nullptr;
-            for (wchar_t* t = wcstok_s(list, L",; ", &ctx); t && !scoped; t = wcstok_s(nullptr, L",; ", &ctx)) {
-                char a[64];
-                size_t k = 0;
-                for (; t[k] && k < 63; k++) a[k] = (char)t[k];
-                a[k] = 0;
-                scoped = !strcmp(a, "*") || (a[0] && strstr(cls, a));
-            }
-        }
-        g_scoped = scoped;
+        if (cur) ClassName((uintptr_t)cur, cls, sizeof cls);
         {
             std::lock_guard<std::mutex> lock(g_handMutex);
             strcpy_s(g_handName, cls);
             g_handVersion++;
         }
-        Log("weapons: in hand %s%s", cls[0] ? cls : "nothing", scoped ? " - scope lens" : "");
+        Log("weapons: in hand %s", cls[0] ? cls : "nothing");
     }
 }
 
@@ -246,7 +232,5 @@ int WeaponsInHandName(char* out, int n)
     strcpy_s(out, n, g_handName);
     return g_handVersion;
 }
-
-bool WeaponsScoped() { return g_scoped && GetTickCount() - g_seenAt < 500; }
 
 bool WeaponsWantPress() { return InterlockedExchange(&g_pressNext, 0) != 0; }

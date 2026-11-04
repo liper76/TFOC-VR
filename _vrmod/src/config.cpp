@@ -125,16 +125,6 @@ void LoadConfig()
                             v[0] * v[0] + v[1] * v[1] + v[2] * v[2] > 0.05f * 0.05f;   // not on the right hand itself
         if (g_cfg.foregripSet) memcpy(g_cfg.foregrip, v, 3 * sizeof(float));
     }
-    g_cfg.scope = (int)IniFloat(ini, L"Input", L"Scope", (float)g_cfg.scope);
-    g_cfg.scopeFov = IniFloat(ini, L"Input", L"ScopeFov", g_cfg.scopeFov);
-    g_cfg.scopeSize = IniFloat(ini, L"Input", L"ScopeSize", g_cfg.scopeSize);
-    g_cfg.scopeForward = IniFloat(ini, L"Input", L"ScopeForward", g_cfg.scopeForward);
-    g_cfg.scopeUp = IniFloat(ini, L"Input", L"ScopeUp", g_cfg.scopeUp);
-    {
-        wchar_t def[128];
-        wcscpy_s(def, g_cfg.scopeWeapons);
-        GetPrivateProfileStringW(L"Input", L"ScopeWeapons", def, g_cfg.scopeWeapons, 128, ini.c_str());
-    }
     g_cfg.abilityYield = IniFloat(ini, L"VR", L"AbilityAnimation", g_cfg.abilityYield);
     g_cfg.noNearFade = IniFloat(ini, L"VR", L"NoNearFade", g_cfg.noNearFade);
     g_cfg.nearClip = IniFloat(ini, L"VR", L"NearClip", g_cfg.nearClip);

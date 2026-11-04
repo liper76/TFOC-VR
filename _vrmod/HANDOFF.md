@@ -251,13 +251,7 @@ USER32 via the Steam overlay). `engine.cpp` reads through ReadProcessMemory on i
   unknown - check the "grenades: new projectile <class>" log once equipment is bought at Teletraan. Not ported: the
   belt model (a grenade shown at the belt).
 
-## Scope lens (`vr.cpp` UpdateScope / BuildScope, TWFC's)
+## Scope lens: removed
 
-- Scope=1 and a gun in hand whose class has a part of ScopeWeapons (weapons.cpp logs "weapons: in hand <class>
-  [- scope lens]"), held two-handed or raised to the eye (aim within 0.45 m of the head, < 0.30 m below, along the
-  gaze): the right eye's image around the point 50 m along the aim (no aim trace yet) is cut into a 512x512 round
-  lens (ScopeFov degrees across, crosshair, dark rim) shown as a quad ScopeForward / ScopeUp from the aim pose.
-- MockXR (chapter II, ScopeWeapons=* with the heavy pistol): "vr: scope lens shown", the lens image is drawn. What it
-  shows is the game's own arm and gun, because the game's arm is not where the controller is (the IK bug) - recheck
-  after that is fixed. TFOC's sniper class names are not known yet (the log will tell). The game's own zoom (TWFC
-  CameraGameZoom) is not used.
+- The lens over a sniper gun (TWFC-VR's Scope / ScopeWeapons) was ported and then removed (2026-11-04): the user does
+  not want it (it was off in the old mod). Do not bring it back; the game's own scope HUD (scopeManager_mc) stays hidden.
