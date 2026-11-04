@@ -174,6 +174,7 @@ void UpdateSwitch(uintptr_t pawn, DWORD now)
 }  // namespace
 
 static bool g_formsKnown;   // TnPawn._CurrentForm / _RobotForm read
+static volatile bool g_scoped;   // the gun in hand is one of ScopeWeapons
 
 // Game thread, once per eye pair while first person runs.
 void WeaponsUpdate(uintptr_t pawn)
@@ -193,6 +194,28 @@ void WeaponsUpdate(uintptr_t pawn)
     g_robot = robot;
     UpdateList(pawn);
     UpdateSwitch(pawn, now);
+    // the gun in hand gets the scope lens if its class has a part of ScopeWeapons ("*" = all)
+    static void* scopeOf = (void*)1;
+    void* cur = CurrentWeapon(pawn);
+    if (cur != scopeOf) {
+        scopeOf = cur;
+        char cls[128] = {};
+        bool scoped = false;
+        if (cur && ClassName((uintptr_t)cur, cls, sizeof cls)) {
+            wchar_t list[128];
+            wcscpy_s(list, g_cfg.scopeWeapons);
+            wchar_t* ctx = nullptr;
+            for (wchar_t* t = wcstok_s(list, L",; ", &ctx); t && !scoped; t = wcstok_s(nullptr, L",; ", &ctx)) {
+                char a[64];
+                size_t k = 0;
+                for (; t[k] && k < 63; k++) a[k] = (char)t[k];
+                a[k] = 0;
+                scoped = !strcmp(a, "*") || (a[0] && strstr(cls, a));
+            }
+        }
+        g_scoped = scoped;
+        Log("weapons: in hand %s%s", cls[0] ? cls : "nothing", scoped ? " - scope lens" : "");
+    }
 }
 
 void WeaponsGetList(WeaponList& out)
@@ -207,5 +230,7 @@ void WeaponsSelect(int index) { g_wantIndex = index; }
 bool WeaponsRobotForm() { return g_robot && GetTickCount() - g_seenAt < 500; }
 // vehicle form in first person (the forms were told apart)
 bool WeaponsVehicleForm() { return g_formsKnown && !g_robot && GetTickCount() - g_seenAt < 500; }
+
+bool WeaponsScoped() { return g_scoped && GetTickCount() - g_seenAt < 500; }
 
 bool WeaponsWantPress() { return InterlockedExchange(&g_pressNext, 0) != 0; }

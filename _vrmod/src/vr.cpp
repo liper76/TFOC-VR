@@ -38,12 +38,22 @@ template <class T> static void SafeRelease(T*& p) { if (p) { p->Release(); p = n
 static const char* kBlitHLSL = R"(
 Texture2D src : register(t0);
 SamplerState smp : register(s0);
-cbuffer C : register(b0) { float linearize; float hud; float2 pad; };
+cbuffer C : register(b0) { float linearize; float hud; float pad; float scope; float4 uvRect; };
 void VS(uint id : SV_VertexID, out float4 pos : SV_Position, out float2 uv : TEXCOORD0) {
     uv = float2((id << 1) & 2, id & 2);
     pos = float4(uv * float2(2, -2) + float2(-1, 1), 0, 1);
 }
 float4 PS(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target {
+    if (scope > 0.5) {
+        // the scope lens: a round cut of the eye image (uvRect = offset, size), a thin crosshair and a dark rim
+        float r = length(uv - 0.5);
+        if (r > 0.5) return float4(0, 0, 0, 0);
+        float3 l = src.Sample(smp, uvRect.xy + uv * uvRect.zw).rgb;
+        float2 d = abs(uv - 0.5);
+        if ((min(d.x, d.y) < 0.004 && r > 0.03 && r < 0.42) || r > 0.47) l = 0;
+        if (linearize > 0.5) l = pow(abs(l), 2.2);
+        return float4(l, 1);
+    }
     float4 s = src.Sample(smp, uv);
     float3 c = s.rgb;
     float a = 1;
@@ -59,7 +69,7 @@ struct Blitter {
     ID3D11VertexShader* vs = nullptr;
     ID3D11PixelShader* ps = nullptr;
     ID3D11SamplerState* smp = nullptr;
-    ID3D11Buffer* cb = nullptr;   // {linearize, pad[3]}
+    ID3D11Buffer* cb = nullptr;   // {linearize, hud, pad, scope, uvRect}
 
     bool Init(ID3D11Device* dev)
     {
@@ -81,18 +91,19 @@ struct Blitter {
         sd.AddressU = sd.AddressV = sd.AddressW = D3D11_TEXTURE_ADDRESS_CLAMP;
         sd.MaxLOD = D3D11_FLOAT32_MAX;
         dev->CreateSamplerState(&sd, &smp);
-        D3D11_BUFFER_DESC bd = { 16, D3D11_USAGE_DEFAULT, D3D11_BIND_CONSTANT_BUFFER, 0, 0, 0 };
+        D3D11_BUFFER_DESC bd = { 32, D3D11_USAGE_DEFAULT, D3D11_BIND_CONSTANT_BUFFER, 0, 0, 0 };
         dev->CreateBuffer(&bd, nullptr, &cb);
         return vs && ps && smp && cb;
     }
 
     // Draws on a deferred context so the game's immediate-context state is untouched.
     void Draw(ID3D11Device* dev, ID3D11DeviceContext* imm, ID3D11ShaderResourceView* srv, ID3D11RenderTargetView* rtv,
-              UINT w, UINT h, bool linearize, bool hud = false)
+              UINT w, UINT h, bool linearize, bool hud = false, const float* scopeRect = nullptr)
     {
         ID3D11DeviceContext* dc = nullptr;
         if (FAILED(dev->CreateDeferredContext(0, &dc))) return;
-        float consts[4] = { linearize ? 1.0f : 0.0f, hud ? 1.0f : 0.0f, 0, 0 };
+        float consts[8] = { linearize ? 1.0f : 0.0f, hud ? 1.0f : 0.0f, 0, scopeRect ? 1.0f : 0.0f, 0, 0, 1, 1 };
+        if (scopeRect) for (int i = 0; i < 4; i++) consts[4 + i] = scopeRect[i];
         dc->UpdateSubresource(cb, 0, nullptr, consts, 0, 0);
         D3D11_VIEWPORT vp = { 0, 0, (float)w, (float)h, 0, 1 };
         dc->RSSetViewports(1, &vp);
@@ -575,13 +586,15 @@ static DXGI_FORMAT ReadFormat(DXGI_FORMAT f)
     }
 }
 
-// Copies the game's back buffer into the next image of a swapchain.
-static bool CopyToChain(Chain& c, ID3D11Texture2D* bb)
+// Copies the game's back buffer into the next image of a swapchain (or, with scopeRect, a part of it into a
+// size x size round scope image).
+static bool CopyToChain(Chain& c, ID3D11Texture2D* bb, const float* scopeRect = nullptr, UINT size = 0)
 {
     D3D11_TEXTURE2D_DESC bd;
     bb->GetDesc(&bd);
-    if (!c.sc || c.width != bd.Width || c.height != bd.Height)
-        if (!CreateChain(c, bd.Width, bd.Height)) return false;
+    UINT cw = scopeRect ? size : bd.Width, ch = scopeRect ? size : bd.Height;
+    if (!c.sc || c.width != cw || c.height != ch)
+        if (!CreateChain(c, cw, ch)) return false;
 
     uint32_t idx = 0;
     XrSwapchainImageAcquireInfo ai = { XR_TYPE_SWAPCHAIN_IMAGE_ACQUIRE_INFO };
@@ -622,7 +635,7 @@ static bool CopyToChain(Chain& c, ID3D11Texture2D* bb)
             xr.device->CreateShaderResourceView(copy, &sd, &srv);
         }
     }
-    if (srv) xr.blit.Draw(xr.device, imm, srv, c.rtvs[idx], c.width, c.height, xr.linearize);
+    if (srv) xr.blit.Draw(xr.device, imm, srv, c.rtvs[idx], c.width, c.height, xr.linearize, false, scopeRect);
     SafeRelease(srv); SafeRelease(copy); SafeRelease(resolved); SafeRelease(imm);
     XrSwapchainImageReleaseInfo ri = { XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO };
     xrReleaseSwapchainImage(c.sc, &ri);
@@ -1274,6 +1287,74 @@ bool VRBeginStereoPair(VREyeView& left, VREyeView& right)
     return true;
 }
 
+// ---------------------------------------------------------------------------------------------
+// The scope lens (TWFC-VR's): a ScopeWeapons gun brought up to the eye (or held with both hands) shows a round lens
+// above the barrel with the part of the right eye's image around where the shot goes, magnified (ScopeFov degrees
+// across). It is cut from the normal eye image - no extra rendering - so it is only as sharp as that region.
+static Chain g_scope;
+static bool g_scopeHasImage;
+static const float kScopeDist = 50.0f;   // metres to the point the lens shows (no aim trace here yet)
+
+static VRHandPose ScopeAim()
+{
+    std::lock_guard<std::mutex> lock(g_stereoMutex);
+    return g_reticleAim;
+}
+
+// Whether the lens is wanted: first person, a scoped gun in the right hand, held with both hands or raised in front
+// of the face along the gaze (the aim within 0.45 m of the eye, less than 0.30 m below it, pointing where you look).
+static bool ScopeWanted(const VRHandPose& a, const XrPosef& head)
+{
+    if (!g_cfg.scope || g_cfg.aimMode != 1 || !a.valid || WheelIsOpen() || !CameraOwnsTurning() || VRRightEmpty() ||
+        !WeaponsRobotForm() || !WeaponsScoped())
+        return false;
+    if (g_twoHand) return true;
+    XrVector3f hf = QRot(head.orientation, { 0, 0, -1 }), wf = QRot({ a.qx, a.qy, a.qz, a.qw }, { 0, 0, -1 });
+    float dx = a.px - head.position.x, dy = a.py - head.position.y, dz = a.pz - head.position.z;
+    float along = hf.x * wf.x + hf.y * wf.y + hf.z * wf.z;
+    return dx * dx + dy * dy + dz * dz < 0.45f * 0.45f && -dy < 0.30f && along > 0.8f;
+}
+
+// Right-eye image: cut the region around the aimed-at point out of it.
+static void UpdateScope(ID3D11Texture2D* bb, const XrPosef& eye, const XrFovf& fov)
+{
+    g_scopeHasImage = false;
+    VRHandPose a = ScopeAim();
+    if (!ScopeWanted(a, eye)) return;
+    XrVector3f fwd = QRot({ a.qx, a.qy, a.qz, a.qw }, { 0, 0, -1 });
+    const float d = kScopeDist;
+    XrVector3f dir = { a.px + fwd.x * d - eye.position.x, a.py + fwd.y * d - eye.position.y, a.pz + fwd.z * d - eye.position.z };
+    XrVector3f e = QRot(QConj(eye.orientation), dir);   // into eye space (forward = -Z)
+    if (e.z > -0.1f * sqrtf(e.x * e.x + e.y * e.y + e.z * e.z)) return;
+    float tl = tanf(fov.angleLeft), tr = tanf(fov.angleRight), tu = tanf(fov.angleUp), td = tanf(fov.angleDown);
+    float u = (e.x / -e.z - tl) / (tr - tl), v = (tu - e.y / -e.z) / (tu - td);
+    float s = 2.0f * tanf(g_cfg.scopeFov * 0.5f * 0.0174533f);
+    float rect[4] = { 0, 0, s / (tr - tl), s / (tu - td) };
+    rect[0] = u - rect[2] * 0.5f;
+    rect[1] = v - rect[3] * 0.5f;
+    g_scopeHasImage = CopyToChain(g_scope, bb, rect, 512);
+}
+
+// The lens quad: ScopeForward in front of the aim, ScopeUp above it, facing back along the barrel.
+static bool BuildScope(const XrPosef& head, XrCompositionLayerQuad& q)
+{
+    VRHandPose a = ScopeAim();
+    if (!g_scopeHasImage || !g_scope.sc || !ScopeWanted(a, head)) return false;
+    XrQuaternionf o = { a.qx, a.qy, a.qz, a.qw };
+    XrVector3f fwd = QRot(o, { 0, 0, -1 }), up = QRot(o, { 0, 1, 0 });
+    float f = g_cfg.scopeForward, u = g_cfg.scopeUp;
+    q = { XR_TYPE_COMPOSITION_LAYER_QUAD };
+    q.layerFlags = XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT;
+    q.space = xr.localSpace;
+    q.eyeVisibility = XR_EYE_VISIBILITY_BOTH;
+    q.subImage.swapchain = g_scope.sc;
+    q.subImage.imageRect = { { 0, 0 }, { (int32_t)g_scope.width, (int32_t)g_scope.height } };
+    q.pose.orientation = o;   // the quad's front (+Z) faces back along the barrel
+    q.pose.position = { a.px + fwd.x * f + up.x * u, a.py + fwd.y * f + up.y * u, a.pz + fwd.z * f + up.z * u };
+    q.size = { g_cfg.scopeSize, g_cfg.scopeSize };
+    return true;
+}
+
 // A present of a stereo pair's drawing: its image goes to that eye's swapchain.
 static void StorePairEye(ID3D11Texture2D* bb, int eye)
 {
@@ -1281,6 +1362,7 @@ static void StorePairEye(ID3D11Texture2D* bb, int eye)
     Chain& c = g_eyes[eye];
     g_lastStereoTick = GetTickCount();
     if (!CopyToChain(c, bb)) return;
+    if (eye == 1) UpdateScope(bb, f.pose, f.fov);
     XrCompositionLayerProjectionView& v = g_eyeViews[eye];
     v = { XR_TYPE_COMPOSITION_LAYER_PROJECTION_VIEW };
     v.pose = f.pose;
@@ -1302,6 +1384,7 @@ static void TakeEyeImage(ID3D11Texture2D* bb)
     }
     Chain& c = g_eyes[f.eye];
     if (!CopyToChain(c, bb)) return;
+    if (f.eye == 1) UpdateScope(bb, f.pose, f.fov);
     XrCompositionLayerProjectionView& v = g_eyeViews[f.eye];
     v = { XR_TYPE_COMPOSITION_LAYER_PROJECTION_VIEW };
     v.pose = f.pose;
@@ -2442,7 +2525,7 @@ static void PresentFrame(ID3D11Texture2D* bb)
         proj.space = xr.localSpace;
         proj.viewCount = 2;
         proj.views = g_eyeViews;
-        const XrCompositionLayerBaseHeader* layers[6] = { (const XrCompositionLayerBaseHeader*)&proj };
+        const XrCompositionLayerBaseHeader* layers[8] = { (const XrCompositionLayerBaseHeader*)&proj };
         uint32_t count = 1;
         XrCompositionLayerQuad hud;
         XrPosef head = g_eyeViews[0].pose;   // (between the eyes, the left eye's turn)
@@ -2455,6 +2538,11 @@ static void PresentFrame(ID3D11Texture2D* bb)
         XrCompositionLayerQuad wheel;
         XrCompositionLayerQuad reticle;
         if (BuildReticle(reticle)) layers[count++] = (const XrCompositionLayerBaseHeader*)&reticle;
+        XrCompositionLayerQuad scope;
+        bool haveScope = BuildScope(head, scope);
+        if (haveScope) layers[count++] = (const XrCompositionLayerBaseHeader*)&scope;
+        static bool scopeWas;
+        if (haveScope != scopeWas) { scopeWas = haveScope; Log("vr: scope lens %s", haveScope ? "shown" : "hidden"); }
         if (BuildWheel(wheel)) layers[count++] = (const XrCompositionLayerBaseHeader*)&wheel;
         XrCompositionLayerQuad settings;
         if (BuildSettings(settings)) layers[count++] = (const XrCompositionLayerBaseHeader*)&settings;

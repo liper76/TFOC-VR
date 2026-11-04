@@ -276,6 +276,7 @@ void WeaponsSelect(int index);         // switch to a weapon of the list (the ga
 bool WeaponsWantPress();               // VR input: a "next weapon" press is wanted now (taken once)
 bool WeaponsVehicleForm();               // weapons.cpp: vehicle form in first person
 bool WeaponsRobotForm();               // first person in robot form (TnPawn._CurrentForm)
+bool WeaponsScoped();                   // weapons.cpp: the gun in hand is one of ScopeWeapons (first person)
 void VRDebugWheel(int hand, int hot);  // vr.cpp, debug "wheel <hand> <slot>" (hand -1 = choose and close)
 void VRDebugSettings(int open);
 // pull.cpp: pickups pulled from a distance with a free hand (point, squeeze the grip)
