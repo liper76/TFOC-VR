@@ -207,3 +207,12 @@ game's read of it to a mod copy.
 dgVoodoo installs a vectored exception handler; an access violation in any thread (the engine scan probing bad
 pointers with __try) went to it first once the D3D device existed and hung the game (render thread spinning in
 USER32 via the Steam overlay). `engine.cpp` reads through ReadProcessMemory on its own process instead.
+
+## VR settings menu and pulling from afar (2026-11-04)
+- Menu + A in gameplay opens the settings panel (`SettingsOpen` .. `BuildSettings` in `vr.cpp`, a 5th quad layer).
+  Changes go to `tfocvr.ini` at once; `ConfigReloadIfChanged` (called from `UpdateInput` every 0.5 s) applies them,
+  keeping the startup-only values (render size, VR mode, threading). Debug: `settings 1|0`.
+- Pulling from afar (TWFC-VR's `pull.cpp`) is not ported. TFOC has no world pickups in the tested checkpoint: only
+  `TnDroppedPickupWeapon` (enemies' weapons) and `TnAmmoCratePickup(Factory)` exist as classes, with no instances
+  there. A port needs `UWorld::FarMoveActor` (or ProcessEvent + `Actor.SetLocation`) found in this exe and a
+  checkpoint with enemies or ammo crates to test it.
