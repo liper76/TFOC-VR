@@ -1,6 +1,6 @@
 #!/bin/bash
 # vraim.sh <actor> [fire ms]: MockXR aims the head and the right hand at an actor - the body faces it (face), the
-# pose file gets the pitch (head + right_aim_pose); then, with a time given, holds RT that long. vraim.sh --reset: level.
+# pose file gets the pitch (head + right_aim_pose); then, with a time given, taps RT for that long. vraim.sh --reset: level.
 T="$(dirname "$0")"
 P="/c/Games/Transformers - War for Cybertron/_vrmod/tools/mockxr/mockxr_pose.txt"
 if [ "$1" = "--reset" ]; then printf 'head 0 0 0 0 0\n' > "$P"; echo "pose level"; exit 0; fi
@@ -14,5 +14,7 @@ pitch=$(awk -v a="$me" -v b="$it" 'BEGIN { split(a, p); split(b, q); dx = q[1] -
     dz = q[3] - p[3] - 150; printf "%.1f", atan2(dz, sqrt(dx * dx + dy * dy)) * 57.29578 }')
 printf 'head 0 0 0 0 %s\nright_aim_pose 0.2 -0.3 -0.3 0 %s 0\n' "$pitch" "$pitch" > "$P"
 echo "aim at $1 ($it) from $me: pitch $pitch"
-if [ -n "$2" ]; then bash "$T/vrcmd.sh" "face $1; wait 300; press RT $2" 60 | grep -E "kismet|health|died|face"
+# fire: RT taps (press RT 150 = 150 ms down + 100 ms up), so semi-automatic guns (the heavy pistol) shoot each tap too
+if [ -n "$2" ]; then taps=$(( ($2 + 249) / 250 )); fire=$(for _ in $(seq 1 "$taps"); do printf 'press RT 150; '; done)
+    bash "$T/vrcmd.sh" "face $1; wait 300; $fire" 60 | grep -E "kismet|health|died|face"
 else bash "$T/vrcmd.sh" "face $1" 30 | grep -E "face|camera"; fi

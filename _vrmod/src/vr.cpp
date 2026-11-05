@@ -1222,7 +1222,8 @@ static void UpdateInput()
         if (GetFloat(xr.grip[1]) > 0.6f) p.wButtons |= XINPUT_GAMEPAD_RIGHT_SHOULDER;
         if (lClick) p.wButtons |= XINPUT_GAMEPAD_LEFT_THUMB;
         if (rClick) p.wButtons |= XINPUT_GAMEPAD_RIGHT_THUMB;
-        g_in.bAt = 0; g_in.bHeld = false; g_in.bPulse = 0;
+        // (a B still held when the menu goes - the store's close - counts as held: its release is no ability tap)
+        g_in.bAt = b ? now : 0; g_in.bHeld = b; g_in.bPulse = 0;
         g_in.stickDir = 0; g_in.weaponPulse = 0; g_in.meleePulse = 0;
         g_in.equipHeld = false; g_in.equipPulse = 0; g_in.defPulse = 0;
         g_in.gripWas = GetFloat(xr.grip[0]) > 0.6f;
