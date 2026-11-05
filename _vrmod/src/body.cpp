@@ -302,8 +302,10 @@ bool ResolveSkeleton(uintptr_t mesh)
         int p = g_sk.parent[i];
         g_sk.hideRoot[i] = i == head ? i : p >= 0 ? g_sk.hideRoot[p] : -1;
     }
-    // (the shoulders - clavicles, pads - stay: without them the arms grew out of nothing)
-    static const char* torso[] = { "C_Spine02", "C_Spine03", "Lumbar02Robo" };
+    // (the shoulders stay: without them the arms grew out of nothing). The shoulder pads on the clavicles go with
+    // the torso: they stand up beside the eyes and filled a quarter of the view (turning them with the arm, as
+    // TWFC-VR does, swung them further in front)
+    static const char* torso[] = { "C_Spine02", "C_Spine03", "Lumbar02Robo", "ClavRobo", "PadRobo" };
     static const char* waist[] = { "C_Spine01", "HipsRobo", "Lumbar01Robo" };
     int ng[3] = {};
     for (int i = 0; i < n; i++) {

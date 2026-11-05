@@ -162,8 +162,11 @@ The TWFC sources (`_vrmod\src\` there) are the reference for the OpenXR renderer
   goes on the controller, at WeaponScale / component scale about it (WeaponScale = the gun's size in the world, as in
   TWFC-VR); SizeLimbs skips them; the gun components' own Scale is left alone (it scaled about the component origin,
   moving the gun) except the put-away 0.001. The gun's back end reaches back along the forearm (TFOC's arm guns).
-  `gunskel <weapon>` logs the gun's components and skeleton. The left shoulder's L_Cloud*_Shoulder/Pad bones
-  (79-105) are the big red block at the left edge of the view.
+  `gunskel <weapon>` logs the gun's components and skeleton. The shoulder pads (`*ClavRobo*`, `*PadRobo*`: children
+  of the clavicle, 85-97 left / 163-175 right) were a big red block at the left edge of the view; they now hide with
+  the torso (ShowBody < 2). Turning them half as far as the upper arm (TWFC-VR's g_padFrame) was tried: they sit above
+  the shoulder joint, so the turn swung them further in front when the arm went down. The `*_Cloud*_ShoulderRobo`
+  shell (children of the upper arm) stays and follows the arm. `hidebones <lo> <hi>` finds such parts.
 - Chapter II with the pistol from the title: `vrstart.sh --no-load`, then `vrch2.sh` (twice if the first call times
   out). The chapter select ignores presses for a few seconds after it opens (an early RIGHT loads chapter I).
 
