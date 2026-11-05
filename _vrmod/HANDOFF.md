@@ -24,7 +24,7 @@ The TWFC sources (`_vrmod\src\` there) are the reference for the OpenXR renderer
 - The game checks its own code at startup: code changed then (hooks, patches) made it crash in its first 0.2 s now and
   then (an access violation in MSVCR100 memcpy, then exe+363ED2 - it looked like a Steam problem). main.cpp's
   InitThread therefore waits for the first Direct3DCreate9 before CameraStart / BodyStart / InputBlockInstall.
-- The exe on disk can't be disassembled as is: `python -I _vrmod	ools\codedump.py C:	mp	foc_mem.exe` (game running)
+- The exe on disk can't be disassembled as is: `python -I _vrmod/tools/codedump.py C:/tmp/tfoc_mem.exe` (game running)
   writes the image from memory as a PE file; then `dumpbin /disasm /range:<va>,<va>` on it.
 - Config is cooked into `TransGame\Config\PC\Cooked\Coalesced.ini` (no loose ini overrides like TWFC).
 - dgVoodoo: `BinariesVR\D3D9.dll` + `dgVoodoo.conf` are copied from TWFC's BinariesVR (not the user's dgVoodoo from `Binaries\`).
