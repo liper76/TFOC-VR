@@ -221,7 +221,7 @@ bool ObjName(uintptr_t o, char* out, int n)
     if (!NameStr(f >> 14, out, n)) return false;
     if (f & 0x3FFF) {
         size_t l = strlen(out);
-        sprintf_s(out + l, n - l, "_%u", (f & 0x3FFF) - 1);
+        _snprintf_s(out + l, n - l, _TRUNCATE, "_%u", (f & 0x3FFF) - 1);   // (truncated: sprintf_s would end the process)
     }
     return true;
 }
@@ -324,7 +324,7 @@ bool FNameStr(uint32_t f, char* out, int n)
     if (!NameStr(f >> 14, out, n)) return false;
     if (f & 0x3FFF) {
         size_t l = strlen(out);
-        sprintf_s(out + l, n - l, "_%u", (f & 0x3FFF) - 1);
+        _snprintf_s(out + l, n - l, _TRUNCATE, "_%u", (f & 0x3FFF) - 1);
     }
     return true;
 }

@@ -171,6 +171,37 @@ target, faces it) / `face <actor|x y|<deg>d>`, `kismet 1` (logs each Kismet op t
 and diffs them, clears the MockXR dumps). `goto` far away can find no floor (area not streamed in): go via a marker.
 In the game X = interact (the fuse into the fuse box). Coalesced.RUS is packed: objective texts are not readable.
 
+Kismet probing (2026-11-05): `triggers <m> [filter]` (events that can still fire - Touch volumes, WalkToLocation,
+checkpoints - by distance, with the ops they lead to: where to go next), `op <name|hex>` (an op's outputs, variables
+and the ops leading to it), `ops <text> [max]` (by name / class / comment / remote event name), `opsof <actor>` (the
+ops using an actor), `props <obj> [filter]` (all field values; `Location` finds Actor.Location for pawns too, the
+filter `Actor.Location` does not), `what <hex>`, `probe <hex> <nargs>`, `pos` (place, velocity, physics, what it
+stands on), `binds` (the game's pad bindings). Tools: `vraim.sh <actor> [fire ms]` (MockXR head + right hand pitch to
+an actor, faces it, holds RT; `--reset` levels the pose), `vrdrive.sh <x> <y> [near m] [steps]` (drives or walks
+there in short pushes, backs up and tries 45 deg aside when stuck).
+
+The game's pad bindings (`binds`): RB Ability0, LB Ability1, B ChangeHandedness/InteractCommand1/SkipMatinee, X
+interact/assassinate/pickup/reload, Y NextWeapon, RS Melee, LS Transform, DPad left/right = offensive/defensive
+equipment, RT Fire, LT FineAim/Boost, Back Focus. In VR: B tap = RB, the right stick click = LB, Y = the game's B,
+a hand swing = RS. Tutorial prompts (TnSeqAct_DisplayMessage, CaptureCommand) wait for that game command: "SprintMelee"
+wants Ability1 (LB = VR right stick click), "Nitro" Ability0 (RB = B tap), "VehicleJump" A. Teams: TnHtnAiPawn
+CachedTeamNum 1 = enemy, 0 = ally. Physics 1 walking, 2 falling, 7 interpolating (matinee), 10 rigid body (vehicle).
+
+Chapter I replay in MockXR (the checkpoint before the fuse box, about 35 s to the lift top): `wait 2000; goto
+TnInteractFuseBox_557 3; tp 2048 40780 6950; face TnInteractFuseBox_557; wait 1500; press X 1200; wait 13000; goto
+TnStaticDestructibleActor_2064 2; face TnStaticDestructibleActor_2064; press RS 200; wait 2500; goto
+TnStaticDestructibleActor_12041 2; face TnStaticDestructibleActor_12041; press RS 200; wait 400; tp 2160 44544 7100;
+wait 500; tp 2056 45150 7100; wait 26000`. Pitfall: never teleport past Touch volumes - TriggerVolume_5473 opens the
+lift's top hatch (StreamLift -> OpenElevatorTopHatch); skipped, the player falls down the shaft. Then: `face 2048
+48377; stick LY 1 5000` (WalkToLocation scene), enemies with vraim.sh, `goto TnWalkToLocationActor_14820 3`, `press LB
+200` / `press RS 200` (prompts), `press LS 200` (transform, OBJ06), `press A 200` (the ChangeSettingsTutorial dialog;
+the vehicle stays in cinematic mode until it is answered), drive `stick LY 1 3000`, boost `pad 0 1 0 0 1 0 2500`.
+In vehicle form the vehicle steers towards the right controller's aim: MockXR needs `right_aim_pose 0.2 -0.3 -0.3 0 0
+0` (straight ahead) or it veers into walls. Vehicle shots break the barriers (HmDestructibleSpawnedChunk appear).
+Reached in MockXR: the Bunker (OBJ07, about 1300 135000) - robot form there; a wall at y 135005 stops the player
+(allies pass; not one of the HmPlayerOnlyBlockingVolumes Kismet toggles) - the way on is still to be found.
+MockXR dumps pile up (about 9 GB per hour): delete all but the newest set during long runs.
+
 ## Window focus (`focus.cpp`, from TWFC)
 
 UE3 ignores pad input while its window is not focused (off-screen tests, VR). The game window (class

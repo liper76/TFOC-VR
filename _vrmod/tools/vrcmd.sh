@@ -18,5 +18,5 @@ for i in $(seq 1 $((TO * 4))); do
     tail -n +$((n + 1)) "$L" | grep -q "debug: script done" && break
 done
 if [ "$3" = "all" ]; then tail -n +$((n + 1)) "$L"
-else tail -n +$((n + 1)) "$L" | grep -vE "\] (frame: hitch|fps: |camera: pair |camera: aim hits)"; fi
+else tail -n +$((n + 1)) "$L" | grep -vE "\] (frame: hitch|fps: |camera: pair |camera: aim hits|watchdog: |camera: Get|  ret \+)"; fi
 tail -n +$((n + 1)) "$L" | grep -q "debug: script done" || echo "(timeout: the script is not done)"

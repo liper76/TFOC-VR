@@ -6,11 +6,17 @@
 //   watch <hex> | watchrw <hex> | watchseq <hex> <n> | watchseqw <hex> <n> | unwatch   (hardware data breakpoint)
 //   dump <hex> <bytes>                      objs <ClassName> [max]     find <name or Pkg.Outer.Name>
 //   countexec <hex> | countlog              members <Pkg.Class>   grep <text in object paths> [max]
+//   probe <hex> <nargs 0..4> [calls]   a thiscall function's calls: ecx, args, return (+ what they point to)   unprobe
 //   poke <hex> <hex dword>                  setbits <hex> <hex mask>      (a write: for experiments)
 //   state                                   the player: level, place, yaw, health, view, weapon, objective
+//   pos                                     one line: place, velocity, physics, the actor it stands on
 //   near <m> [filter|*filter|-] [max]       actors around the player, nearest first (* = static ones too)
 //   tp <x> <y> <z> | step <m> [m right] | goto <actor> [m short] | face <actor | x y | <deg>d>   (the player moves)
 //   markers                                 objective markers     kismet <0|1>   log the Kismet ops run
+//   op <name|hex>                           a Kismet op: its outputs (-> ops), variables, the ops that lead to it
+//   ops <text> [max]                        Kismet ops by name / class / comment / remote event name     opsof <actor>   the ops using it
+//   props <obj> [filter]                    an object's field values (all classes)    what <hex> [n]   the object(s) there
+//   triggers <m> [filter]                   Kismet events that can still fire, by their actor's distance (where to go)
 // The exe is ASLR-relocated: hex addresses are absolute; "exe+<hex>" is accepted too.
 #include "common.h"
 #include <stdio.h>
@@ -323,6 +329,22 @@ static void FStr(uintptr_t at, char* out, int n);
 static std::mutex g_kisMutex;
 static char g_lastObjective[512];   // the last string an objective-like Kismet action ran with
 
+// One line: the player's place, velocity, physics mode and what it stands on (rides: a lift...)
+static void Pos()
+{
+    static int oPhys = PropOffset("Engine.Actor.physics"), oBase = PropOffset("Engine.Actor.Base"),
+        oVel = PropOffset("Engine.Actor.Velocity");
+    uintptr_t pawn = CameraPlayerPawn();
+    float p[3] = {}, b[3] = {};
+    if (!pawn || !ActorXYZ(pawn, p)) { Log("pos: no player"); return; }
+    uintptr_t base = oBase >= 0 ? ReadU32(pawn + oBase) : 0;
+    char bn[96] = "none";
+    if (base) { ObjName(base, bn, sizeof bn); ActorXYZ(base, b); }
+    Log("pos: %.0f %.0f %.0f, velocity %.0f %.0f %.0f, physics %d, on %s (%.0f %.0f %.0f)", p[0], p[1], p[2],
+        oVel >= 0 ? RdF(pawn + oVel) : 0.0f, oVel >= 0 ? RdF(pawn + oVel + 4) : 0.0f, oVel >= 0 ? RdF(pawn + oVel + 8) : 0.0f,
+        oPhys >= 0 ? (int)(ReadU32(pawn + oPhys) & 0xFF) : -1, bn, b[0], b[1], b[2]);
+}
+
 static void State()
 {
     uintptr_t pawn = CameraPlayerPawn();
@@ -539,6 +561,423 @@ static DWORD WINAPI KismetThread(LPVOID)
     }
 }
 
+// ---- The Kismet graph: what a level script waits for ("op", "ops", "opsof")
+// A struct's size: UScriptStruct +0x34 (low word; found by the dump of SeqOpOutputLink = 0x30, SeqVarLink = 0x38).
+static int StructSize(const char* path) { uintptr_t s = FindObject(path); return s ? (int)(ReadU32(s + 0x34) & 0xFFFF) : 0; }
+
+static uintptr_t ClassNamed(const char* n) { return FindObject(n, FindObject("Class")); }
+
+// A class's parent: UStruct.SuperField, its offset found once from a known pair (SeqVar_Player -> SeqVar_Object).
+// (engine.cpp's IsA goes through the Default__ objects: a name lookup per step, far too slow for scans)
+static int SuperOff()
+{
+    static int superOff = -2;
+    if (superOff == -2) {
+        superOff = -1;
+        uintptr_t child = ClassNamed("SeqVar_Player"), parent = ClassNamed("SeqVar_Object");
+        for (int off = 0x20; child && parent && off <= 0x80; off += 4)
+            if (ReadU32(child + off) == parent) { superOff = off; break; }
+        Log("debug: class parent at +%X", superOff);
+    }
+    return superOff;
+}
+static bool ClassIsA(uintptr_t c, uintptr_t cls)
+{
+    int so = SuperOff();
+    for (int g = 0; c && g < 64; g++) {
+        if (c == cls) return true;
+        if (so < 0) return false;
+        c = ReadU32(c + so);
+    }
+    return false;
+}
+static bool ObjIsA(uintptr_t o, uintptr_t cls) { return o && ClassIsA(ObjClass(o), cls); }
+
+// "what <hex> [n]": the object at an address (or n pointers from there): class and path
+static void What(uintptr_t a, int n)
+{
+    for (int i = 0; i < std::max(n, 1) && i < 64; i++) {
+        uintptr_t o = n > 0 ? ReadU32(a + i * 4) : a;
+        char cn[96] = "?", path[256] = "?";
+        if (o) { ObjName(ObjClass(o), cn, sizeof cn); ObjPath(o, path, sizeof path); }
+        Log("what: %08X %s %s", (unsigned)o, cn, o ? path : "null");
+    }
+}
+
+// "props <obj> [filter]": an object's property values, its class's own first, then the parents'. The fields of a
+// UStruct: Children at SuperField + 8, each UField's Next at +0x2C (found by dumping SeqOpOutputLink).
+static void Props(uintptr_t o, const char* filter)
+{
+    int so = SuperOff();
+    if (!o || so < 0) { Log("props: no object %08X", (unsigned)o); return; }
+    int shown = 0;
+    char cn[96], pn[96], tn[64], val[300];
+    for (uintptr_t c = ObjClass(o); c && shown < 200; c = ReadU32(c + so)) {
+        ObjName(c, cn, sizeof cn);
+        int g = 0;
+        for (uintptr_t p = ReadU32(c + so + 8); p && g < 3000 && shown < 200; p = ReadU32(p + 0x2C), g++) {
+            tn[0] = 0;
+            ObjName(ObjClass(p), tn, sizeof tn);
+            if (!strstr(tn, "Property")) continue;
+            ObjName(p, pn, sizeof pn);
+            if (filter && filter[0] && !ContainsI(pn, filter)) continue;
+            uint32_t pk = ReadU32(p + 0x30);
+            int off = (int)(pk >> 20), size = (int)((pk >> 10) & 0x3FF);
+            uintptr_t at = o + off;
+            val[0] = 0;
+            if (!strcmp(tn, "BoolProperty")) sprintf_s(val, "%d", (ReadU32(at) & ReadU32(p + 0x40)) ? 1 : 0);
+            else if (!strcmp(tn, "IntProperty")) sprintf_s(val, "%d", (int)ReadU32(at));
+            else if (!strcmp(tn, "FloatProperty")) sprintf_s(val, "%g", RdF(at));
+            else if (!strcmp(tn, "ByteProperty")) sprintf_s(val, "%u", ReadU32(at) & 0xFF);
+            else if (!strcmp(tn, "NameProperty")) FNameStr(ReadU32(at), val, sizeof val);
+            else if (!strcmp(tn, "StrProperty")) { val[0] = '"'; FStr(at, val + 1, sizeof val - 2); strcat_s(val, "\""); }
+            else if (strstr(tn, "ObjectProperty") || !strcmp(tn, "ComponentProperty") || !strcmp(tn, "ClassProperty")) {
+                uintptr_t v = ReadU32(at);
+                char vn[128] = "none";
+                if (v) ObjName(v, vn, sizeof vn);
+                sprintf_s(val, "%08X %s", (unsigned)v, vn);
+            } else if (!strcmp(tn, "ArrayProperty")) sprintf_s(val, "data %08X num %d", ReadU32(at), (int)ReadU32(at + 4));
+            else if (!strcmp(tn, "StructProperty") && size == 12) sprintf_s(val, "(%g %g %g | %d %d %d)", RdF(at), RdF(at + 4),
+                RdF(at + 8), (int)ReadU32(at), (int)ReadU32(at + 4), (int)ReadU32(at + 8));
+            else sprintf_s(val, "size %d", size);
+            Log("props: +%03X %s.%s %s = %s", off, cn, pn, tn, val);
+            shown++;
+        }
+    }
+    Log("props: %d shown", shown);
+}
+
+// Calls fn for each object whose class is (a subclass of) cls; the class test is cached per class.
+template <class F> static void ForEachObjOf(uintptr_t cls, F fn)
+{
+    static std::unordered_map<uintptr_t, std::unordered_map<uintptr_t, bool>> cache;
+    auto& isA = cache[cls];
+    const uint32_t kRun = 4096;
+    static uintptr_t objs[kRun];
+    static uint16_t ids[kRun];
+    char on[16];
+    for (uint32_t first = 0, cnt = ObjCount(); first < cnt;) {
+        uint32_t got = ObjRun(first, kRun, objs, ids);
+        if (!got) break;
+        first += got;
+        for (uint32_t i = 0; i < got; i++) {
+            if (!objs[i] || ids[i] == 0xFFFF) continue;
+            uintptr_t c = ClassById(ids[i]);
+            if (!c) continue;
+            auto it = isA.find(c);
+            if (it == isA.end()) it = isA.emplace(c, ClassIsA(c, cls)).first;
+            if (!it->second) continue;
+            if (ObjName(objs[i], on, sizeof on) && !strncmp(on, "Default_", 8)) continue;
+            if (!fn(objs[i])) return;
+        }
+    }
+}
+
+
+
+static void VarText(uintptr_t v, char* out, int n)
+{
+    static int oObj = PropOffset("Engine.SeqVar_Object.ObjValue"), oInt = PropOffset("Engine.SeqVar_Int.IntValue"),
+        oFlt = PropOffset("Engine.SeqVar_Float.FloatValue"), oStr = PropOffset("Engine.SeqVar_String.StrValue"),
+        oBool = PropOffset("Engine.SeqVar_Bool.bValue"), oNamed = PropOffset("Engine.SeqVar_Named.FindVarName");
+    static uintptr_t cObj = ClassNamed("SeqVar_Object");
+    char cn[64] = "?", s[200] = "";
+    ObjName(ObjClass(v), cn, sizeof cn);
+    if (cObj && oObj >= 0 && ObjIsA(v, cObj)) {
+        uintptr_t o = ReadU32(v + oObj);
+        if (o) ObjName(o, s, sizeof s); else strcpy_s(s, "none");
+    } else if (!strcmp(cn, "SeqVar_Int") && oInt >= 0) sprintf_s(s, "%d", (int)ReadU32(v + oInt));
+    else if (!strcmp(cn, "SeqVar_Float") && oFlt >= 0) sprintf_s(s, "%.2f", RdF(v + oFlt));
+    else if (!strcmp(cn, "SeqVar_Bool") && oBool >= 0) sprintf_s(s, "%d", (int)ReadU32(v + oBool));
+    else if (!strcmp(cn, "SeqVar_String") && oStr >= 0) { s[0] = '"'; FStr(v + oStr, s + 1, sizeof s - 2); strcat_s(s, "\""); }
+    else if (!strcmp(cn, "SeqVar_Named") && oNamed >= 0) { s[0] = '@'; FNameStr(ReadU32(v + oNamed), s + 1, sizeof s - 1); }
+    sprintf_s(out, n, "%s=%s", cn + (strncmp(cn, "SeqVar_", 7) ? 0 : 7), s);
+}
+
+static void OpShort(uintptr_t op, char* out, int n)
+{
+    static int oAct = PropOffset("Engine.SequenceOp.ActivateCount"), oCom = PropOffset("Engine.SequenceObject.ObjComment");
+    char on[96] = "?", cn[64] = "?", com[160] = "";
+    ObjName(op, on, sizeof on);
+    ObjName(ObjClass(op), cn, sizeof cn);
+    if (oCom >= 0) FStr(op + oCom, com, sizeof com);
+    sprintf_s(out, n, "%08X %s (%s) ran %d%s%s", (unsigned)op, on, cn, oAct >= 0 ? (int)ReadU32(op + oAct) : -1,
+              com[0] ? " //" : "", com);
+}
+
+// Each link of an op's outputs -> fn(output index, the output link element, the linked op, its input index)
+template <class F> static void OutLinks(uintptr_t op, F fn)
+{
+    static int oOut = PropOffset("Engine.SequenceOp.OutputLinks"), sOut = StructSize("Engine.SequenceOp.SeqOpOutputLink"),
+        sOI = StructSize("Engine.SequenceOp.SeqOpOutputInputLink");
+    if (oOut < 0 || sOut <= 0 || sOI <= 0) return;
+    uintptr_t data = ReadU32(op + oOut);
+    int n = (int)ReadU32(op + oOut + 4);
+    for (int j = 0; data && j < n && j < 32; j++) {
+        uintptr_t el = data + j * sOut, ld = ReadU32(el);
+        int m = (int)ReadU32(el + 4);
+        for (int k = 0; ld && k < m && k < 64; k++) fn(j, el, ReadU32(ld + k * sOI), (int)ReadU32(ld + k * sOI + 4));
+    }
+}
+
+static void OpDump(uintptr_t op)
+{
+    static int oIn = PropOffset("Engine.SequenceOp.InputLinks"), sIn = StructSize("Engine.SequenceOp.SeqOpInputLink"),
+        oInDesc = PropOffset("Engine.SequenceOp.SeqOpInputLink.LinkDesc"),
+        oOutDesc = PropOffset("Engine.SequenceOp.SeqOpOutputLink.LinkDesc"),
+        oVar = PropOffset("Engine.SequenceOp.VariableLinks"), sVar = StructSize("Engine.SequenceOp.SeqVarLink"),
+        oVarDesc = PropOffset("Engine.SequenceOp.SeqVarLink.LinkDesc"), oVarList = PropOffset("Engine.SequenceOp.SeqVarLink.LinkedVariables"),
+        oOrig = PropOffset("Engine.SequenceEvent.Originator"), oTrig = PropOffset("Engine.SequenceEvent.TriggerCount"),
+        oMaxTrig = PropOffset("Engine.SequenceEvent.MaxTriggerCount");
+    static uint32_t enMask;
+    static int oEn = PropOffset("Engine.SequenceEvent.bEnabled", &enMask);
+    static uintptr_t cOp = ClassNamed("SequenceOp"), cEvent = ClassNamed("SequenceEvent");
+    if (!op || !cOp || !ObjIsA(op, cOp)) { Log("op: %08X is not a sequence op", (unsigned)op); return; }
+    char line[1024], s[256], outer[96] = "?";
+    OpShort(op, line, sizeof line);
+    ObjName(ObjOuter(op), outer, sizeof outer);
+    Log("op: %s in %s", line, outer);
+    if (cEvent && ObjIsA(op, cEvent)) {
+        uintptr_t org = oOrig >= 0 ? ReadU32(op + oOrig) : 0;
+        s[0] = 0;
+        if (org) ObjName(org, s, sizeof s);
+        Log("op:   event of %s, triggered %d of max %d, enabled %d", org ? s : "-", oTrig >= 0 ? (int)ReadU32(op + oTrig) : -1,
+            oMaxTrig >= 0 ? (int)ReadU32(op + oMaxTrig) : -1, oEn >= 0 ? (int)((ReadU32(op + oEn) & enMask) != 0) : -1);
+    }
+    uintptr_t d = oIn >= 0 ? ReadU32(op + oIn) : 0;
+    int n = oIn >= 0 ? (int)ReadU32(op + oIn + 4) : 0;
+    int len = sprintf_s(line, "op:   in:");
+    for (int j = 0; d && sIn > 0 && j < n && j < 16; j++) {
+        FStr(d + j * sIn + (oInDesc >= 0 ? oInDesc : 0), s, sizeof s);
+        len += sprintf_s(line + len, sizeof line - len, " [%d]\"%s\"", j, s);
+    }
+    Log("%s", line);
+    int outs = 0;
+    OutLinks(op, [&](int, uintptr_t el, uintptr_t to, int idx) {
+        char t[512];
+        FStr(el + (oOutDesc >= 0 ? oOutDesc : 0xC), s, sizeof s);
+        OpShort(to, t, sizeof t);
+        Log("op:   out \"%s\" -> [%d] %s", s, idx, t);
+        outs++;
+    });
+    if (!outs) Log("op:   no outputs linked");
+    d = oVar >= 0 ? ReadU32(op + oVar) : 0;
+    n = oVar >= 0 ? (int)ReadU32(op + oVar + 4) : 0;
+    for (int j = 0; d && sVar > 0 && oVarList >= 0 && j < n && j < 16; j++) {
+        uintptr_t el = d + j * sVar, lv = ReadU32(el + oVarList);
+        int m = (int)ReadU32(el + oVarList + 4);
+        FStr(el + (oVarDesc >= 0 ? oVarDesc : 0x10), s, sizeof s);
+        len = sprintf_s(line, "op:   var \"%s\":", s);
+        for (int k = 0; lv && k < m && k < 12 && len < (int)sizeof line - 220; k++) {
+            char vt[200];
+            VarText(ReadU32(lv + k * 4), vt, sizeof vt);
+            len += sprintf_s(line + len, sizeof line - len, " %s", vt);
+        }
+        Log("%s", line);
+    }
+    // the ops whose outputs lead here
+    int from = 0;
+    ForEachObjOf(cOp, [&](uintptr_t o) {
+        OutLinks(o, [&](int, uintptr_t el, uintptr_t to, int idx) {
+            if (to != op || from >= 24) return;
+            char t[512];
+            FStr(el + (oOutDesc >= 0 ? oOutDesc : 0xC), s, sizeof s);
+            OpShort(o, t, sizeof t);
+            Log("op:   from %s \"%s\" -> [%d]", t, s, idx);
+            from++;
+        });
+        return true;
+    });
+}
+
+// ops whose name, class or comment contain a text
+static void OpsFind(const char* text, int max)
+{
+    static uintptr_t cOp = ClassNamed("SequenceOp");
+    static int oCom = PropOffset("Engine.SequenceObject.ObjComment");
+    static int oSend = PropOffset("Engine.SeqAct_ActivateRemoteEvent.EventName"),
+        oRecv = PropOffset("Engine.SeqEvent_RemoteEvent.EventName");
+    int found = 0;
+    if (!cOp) return;
+    ForEachObjOf(cOp, [&](uintptr_t o) {
+        char on[96] = "", cn[64] = "", com[200] = "", ev[96] = "", line[512];
+        ObjName(o, on, sizeof on);
+        ObjName(ObjClass(o), cn, sizeof cn);
+        if (oCom >= 0) FStr(o + oCom, com, sizeof com);
+        // a remote event's name too (the sender and the receiver of "OpenElevatorTopHatch")
+        int oEv = !strcmp(cn, "SeqAct_ActivateRemoteEvent") ? oSend : !strcmp(cn, "SeqEvent_RemoteEvent") ? oRecv : -1;
+        if (oEv >= 0) FNameStr(ReadU32(o + oEv), ev, sizeof ev);
+        if (!ContainsI(on, text) && !ContainsI(cn, text) && !ContainsI(com, text) && !ContainsI(ev, text)) return true;
+        OpShort(o, line, sizeof line);
+        if (ev[0]) Log("ops: %s  event \"%s\"", line, ev);
+        else Log("ops: %s", line);
+        return ++found < max;
+    });
+    Log("ops: %d shown (%s)", found, text);
+}
+
+// ops that use an actor: an event it originates, or a variable holding it
+static void OpsOf(uintptr_t actor)
+{
+    static uintptr_t cOp = ClassNamed("SequenceOp"), cObj = ClassNamed("SeqVar_Object"), cEvent = ClassNamed("SequenceEvent");
+    static int oObj = PropOffset("Engine.SeqVar_Object.ObjValue"), oOrig = PropOffset("Engine.SequenceEvent.Originator"),
+        oVar = PropOffset("Engine.SequenceOp.VariableLinks"), sVar = StructSize("Engine.SequenceOp.SeqVarLink"),
+        oVarList = PropOffset("Engine.SequenceOp.SeqVarLink.LinkedVariables");
+    if (!actor || !cOp || !cObj || oObj < 0 || oVarList < 0) { Log("opsof: nothing (%08X)", (unsigned)actor); return; }
+    std::vector<uintptr_t> vars;
+    ForEachObjOf(cObj, [&](uintptr_t v) { if (ReadU32(v + oObj) == actor) vars.push_back(v); return true; });
+    int found = 0;
+    ForEachObjOf(cOp, [&](uintptr_t o) {
+        bool uses = cEvent && oOrig >= 0 && ReadU32(o + oOrig) == actor && ObjIsA(o, cEvent);
+        uintptr_t d = oVar >= 0 ? ReadU32(o + oVar) : 0;
+        int n = oVar >= 0 ? (int)ReadU32(o + oVar + 4) : 0;
+        for (int j = 0; !uses && d && sVar > 0 && j < n && j < 16; j++) {
+            uintptr_t lv = ReadU32(d + j * sVar + oVarList);
+            int m = (int)ReadU32(d + j * sVar + oVarList + 4);
+            for (int k = 0; lv && k < m && k < 32; k++)
+                if (std::find(vars.begin(), vars.end(), (uintptr_t)ReadU32(lv + k * 4)) != vars.end()) { uses = true; break; }
+        }
+        if (!uses) return true;
+        char line[512];
+        OpShort(o, line, sizeof line);
+        Log("opsof: %s", line);
+        return ++found < 40;
+    });
+    Log("opsof: %d ops use it (%d variables hold it)", found, (int)vars.size());
+}
+
+// Kismet events that can still fire (enabled, triggered below their max) whose originator is an actor within
+// <m> of the player, nearest first: where the level waits for the player (a touch volume, a use, a death...).
+// Each with the ops its outputs lead to.
+static void Triggers(float metres, const char* filter)
+{
+    static uintptr_t cEvent = ClassNamed("SequenceEvent");
+    static int oOrig = PropOffset("Engine.SequenceEvent.Originator"), oTrig = PropOffset("Engine.SequenceEvent.TriggerCount"),
+        oMaxTrig = PropOffset("Engine.SequenceEvent.MaxTriggerCount");
+    static uint32_t enMask;
+    static int oEn = PropOffset("Engine.SequenceEvent.bEnabled", &enMask);
+    uintptr_t pawn = CameraPlayerPawn();
+    float p[3];
+    if (!cEvent || oOrig < 0 || !pawn || !ActorXYZ(pawn, p)) { Log("triggers: no player or no events"); return; }
+    struct Hit { uintptr_t ev, org; float d; };
+    std::vector<Hit> hits;
+    float r = metres * g_cfg.worldScale;
+    ForEachObjOf(cEvent, [&](uintptr_t e) {
+        uintptr_t org = ReadU32(e + oOrig);
+        float q[3];
+        if (!org || org == pawn || !ActorXYZ(org, q)) return true;
+        if (oEn >= 0 && !(ReadU32(e + oEn) & enMask)) return true;
+        int t = oTrig >= 0 ? (int)ReadU32(e + oTrig) : 0, mx = oMaxTrig >= 0 ? (int)ReadU32(e + oMaxTrig) : 0;
+        if (mx > 0 && t >= mx) return true;
+        float d = sqrtf((q[0] - p[0]) * (q[0] - p[0]) + (q[1] - p[1]) * (q[1] - p[1]) + (q[2] - p[2]) * (q[2] - p[2]));
+        if (d > r) return true;
+        if (filter[0]) {
+            char en[96] = "", cn[64] = "", on[96] = "";
+            ObjName(e, en, sizeof en);
+            ObjName(ObjClass(org), cn, sizeof cn);
+            ObjName(org, on, sizeof on);
+            if (!ContainsI(en, filter) && !ContainsI(cn, filter) && !ContainsI(on, filter)) return true;
+        }
+        hits.push_back({ e, org, d });
+        return true;
+    });
+    std::sort(hits.begin(), hits.end(), [](const Hit& a, const Hit& b) { return a.d < b.d; });
+    float body = CameraBodyYawDeg();
+    for (int i = 0; i < (int)hits.size() && i < 16; i++) {
+        float q[3];
+        ActorXYZ(hits[i].org, q);
+        float bearing = atan2f(q[1] - p[1], q[0] - p[0]) * 57.29578f - body;
+        while (bearing > 180) bearing -= 360;
+        while (bearing < -180) bearing += 360;
+        char en[96] = "?", on[96] = "?", line[600];
+        ObjName(hits[i].ev, en, sizeof en);
+        ObjName(hits[i].org, on, sizeof on);
+        int len = _snprintf_s(line, _TRUNCATE, "triggers: %5.1f m %+4.0f deg %+5.1f up  %s of %s (%.0f %.0f %.0f) ->",
+                              hits[i].d / g_cfg.worldScale, bearing, (q[2] - p[2]) / g_cfg.worldScale, en, on, q[0], q[1], q[2]);
+        int outs = 0;
+        OutLinks(hits[i].ev, [&](int, uintptr_t, uintptr_t to, int) {
+            char tn[96] = "?";
+            if (outs++ >= 3 || len < 0 || len > (int)sizeof line - 100) return;
+            ObjName(to, tn, sizeof tn);
+            int k = _snprintf_s(line + len, sizeof line - len, _TRUNCATE, " %s", tn);
+            if (k > 0) len += k;
+        });
+        Log("%s", line);
+    }
+    Log("triggers: %d events can fire within %.0f m (%s)", (int)hits.size(), metres, filter[0] ? filter : "all");
+}
+
+// ---- probe: a thiscall function's calls - ecx, the arguments, the return value and the 3 dwords it points to ----
+struct Probe { void* at; void* orig; int nargs; volatile long left; };
+static Probe g_probe[4];
+
+static void ProbeLog(int s, uintptr_t ecx, const uintptr_t* a, int n, uintptr_t ret)
+{
+    if (InterlockedDecrement(&g_probe[s].left) < 0) { g_probe[s].left = 0; return; }
+    char line[400];
+    int l = _snprintf_s(line, sizeof line, _TRUNCATE, "probe: exe+%X ecx=%08X", (unsigned)((uintptr_t)g_probe[s].at - g_exeLo), (unsigned)ecx);
+    for (int i = 0; i < n && l > 0; i++) l += _snprintf_s(line + l, sizeof line - l, _TRUNCATE, " a%d=%08X", i + 1, (unsigned)a[i]);
+    uint32_t d[3];
+    SIZE_T got = 0;
+    if (l > 0) l += _snprintf_s(line + l, sizeof line - l, _TRUNCATE, " ret=%08X", (unsigned)ret);
+    if (l > 0 && ReadProcessMemory(GetCurrentProcess(), (LPCVOID)ret, d, 12, &got) && got == 12)
+        l += _snprintf_s(line + l, sizeof line - l, _TRUNCATE, " [ret] %g %g %g (%d %d %d)", *(float*)&d[0], *(float*)&d[1],
+                         *(float*)&d[2], (int)d[0], (int)d[1], (int)d[2]);
+    if (l > 0 && n > 0 && a[0] != ret && ReadProcessMemory(GetCurrentProcess(), (LPCVOID)a[0], d, 12, &got) && got == 12)
+        _snprintf_s(line + l, sizeof line - l, _TRUNCATE, " [a1] %g %g %g (%d %d %d)", *(float*)&d[0], *(float*)&d[1],
+                    *(float*)&d[2], (int)d[0], (int)d[1], (int)d[2]);
+    Log("%s", line);
+}
+
+typedef uintptr_t(__thiscall* Fn0)(uintptr_t);
+typedef uintptr_t(__thiscall* Fn1)(uintptr_t, uintptr_t);
+typedef uintptr_t(__thiscall* Fn2)(uintptr_t, uintptr_t, uintptr_t);
+typedef uintptr_t(__thiscall* Fn3)(uintptr_t, uintptr_t, uintptr_t, uintptr_t);
+typedef uintptr_t(__thiscall* Fn4)(uintptr_t, uintptr_t, uintptr_t, uintptr_t, uintptr_t);
+template <int S> uintptr_t __fastcall PH0(uintptr_t c, uintptr_t)
+{ uintptr_t r = ((Fn0)g_probe[S].orig)(c); ProbeLog(S, c, nullptr, 0, r); return r; }
+template <int S> uintptr_t __fastcall PH1(uintptr_t c, uintptr_t, uintptr_t a1)
+{ uintptr_t r = ((Fn1)g_probe[S].orig)(c, a1); uintptr_t a[] = { a1 }; ProbeLog(S, c, a, 1, r); return r; }
+template <int S> uintptr_t __fastcall PH2(uintptr_t c, uintptr_t, uintptr_t a1, uintptr_t a2)
+{ uintptr_t r = ((Fn2)g_probe[S].orig)(c, a1, a2); uintptr_t a[] = { a1, a2 }; ProbeLog(S, c, a, 2, r); return r; }
+template <int S> uintptr_t __fastcall PH3(uintptr_t c, uintptr_t, uintptr_t a1, uintptr_t a2, uintptr_t a3)
+{ uintptr_t r = ((Fn3)g_probe[S].orig)(c, a1, a2, a3); uintptr_t a[] = { a1, a2, a3 }; ProbeLog(S, c, a, 3, r); return r; }
+template <int S> uintptr_t __fastcall PH4(uintptr_t c, uintptr_t, uintptr_t a1, uintptr_t a2, uintptr_t a3, uintptr_t a4)
+{ uintptr_t r = ((Fn4)g_probe[S].orig)(c, a1, a2, a3, a4); uintptr_t a[] = { a1, a2, a3, a4 }; ProbeLog(S, c, a, 4, r); return r; }
+
+template <int S> static void* ProbeHook(int n)
+{
+    void* h[] = { (void*)PH0<S>, (void*)PH1<S>, (void*)PH2<S>, (void*)PH3<S>, (void*)PH4<S> };
+    return h[n];
+}
+
+// probe <hex> <nargs 0..4> [calls]: logs the next calls (default 10); the same address again re-arms it
+static void ProbeSet(uintptr_t at, int n, int calls)
+{
+    if (n < 0 || n > 4 || !InExe(at)) { Log("probe: %08X / %d args not usable (exe code, 0..4 args)", (unsigned)at, n); return; }
+    for (auto& p : g_probe) if (p.at == (void*)at) { p.left = calls; Log("probe: exe+%X re-armed (%d calls)", (unsigned)(at - g_exeLo), calls); return; }
+    for (int s = 0; s < 4; s++) {
+        if (g_probe[s].at) continue;
+        void* hook = s == 0 ? ProbeHook<0>(n) : s == 1 ? ProbeHook<1>(n) : s == 2 ? ProbeHook<2>(n) : ProbeHook<3>(n);
+        g_probe[s].nargs = n;
+        g_probe[s].left = calls;
+        if (MH_CreateHook((void*)at, hook, &g_probe[s].orig) != MH_OK || MH_EnableHook((void*)at) != MH_OK) {
+            Log("probe: hooking exe+%X failed", (unsigned)(at - g_exeLo));
+            return;
+        }
+        g_probe[s].at = (void*)at;
+        Log("probe: exe+%X hooked (%d args, %d calls)", (unsigned)(at - g_exeLo), n, calls);
+        return;
+    }
+    Log("probe: all 4 slots used (unprobe)");
+}
+
+static void ProbeOffAll()
+{
+    for (auto& p : g_probe) if (p.at) { p.left = 0; MH_DisableHook(p.at); MH_RemoveHook(p.at); p = {}; }
+    Log("probe: all removed");
+}
+
 static void RunLine(const char* line)
 {
     char cmd[32] = {}, a[256] = {};
@@ -582,6 +1021,10 @@ static void RunLine(const char* line)
     } else if (sscanf_s(line, "watch %31s", a, 32u) == 1) {
         g_watchSeq = 0;
         SetWatch(ParseAddr(a));
+    } else if (sscanf_s(line, "probe %31s %f %u", a, 32u, &v, &u) >= 2) {
+        ProbeSet(ParseAddr(a), (int)v, u ? (int)u : 10); v = 0; u = 0;
+    } else if (!strncmp(line, "unprobe", 7)) {
+        ProbeOffAll();
     } else if (!strncmp(line, "unwatch", 7)) {
         SetWatch(0);
     } else if (sscanf_s(line, "poke %31s %x", a, 32u, &u) == 2 || sscanf_s(line, "setbits %31s %x", a, 32u, &u) == 2) {
@@ -598,8 +1041,24 @@ static void RunLine(const char* line)
         ListObjects(a, v > 0 ? (int)v : 20);
     } else if (!strncmp(line, "markers", 7)) {
         ListMarkers();
+    } else if (sscanf_s(line, "props %255s %31s", a, 256u, cmd, 32u) >= 1) {   // props <obj> [filter]: its field values
+        Props(ActorArg(a), cmd);
+    } else if (sscanf_s(line, "what %255s %f", a, 256u, &v) >= 1) {   // what <hex> [n]: the object there / n pointers
+        What(ParseAddr(a), (int)v);
+        v = 0;
+    } else if (sscanf_s(line, "triggers %f %255s", &v, a, 256u) >= 1) {   // triggers <m> [filter]: events that can fire
+        Triggers(v, a);
+        v = 0;
+    } else if (sscanf_s(line, "opsof %255s", a, 256u) == 1) {   // opsof <actor>: the Kismet ops that use it
+        OpsOf(ActorArg(a));
+    } else if (sscanf_s(line, "ops %255s %f", a, 256u, &v) >= 1) {   // ops <text> [max]: by name / class / comment
+        OpsFind(a, v > 0 ? (int)v : 30);
+    } else if (sscanf_s(line, "op %255s", a, 256u) == 1) {   // op <name|hex>: its links, variables, where it is run from
+        OpDump(ActorArg(a));
     } else if (!strncmp(line, "state", 5)) {
         State();
+    } else if (!strncmp(line, "pos", 3)) {
+        Pos();
     } else if (sscanf_s(line, "near %f %255s %f", &v, a, 256u, &ms) >= 1) {   // near <m> [filter|*filter|-] [max]
         Near(v, a[0] == '-' ? "" : a, ms > 0 ? (int)ms : 30);
         ms = 0;
