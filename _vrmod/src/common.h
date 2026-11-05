@@ -267,6 +267,7 @@ bool VRSprinting();
 bool CameraSceneStick(float& x, float& y);   // camera.cpp: a scripted view that looks around - the right stick for the head                    // vr.cpp: run / dash held or just let go (the aim yields to the head)
 bool VRIsRunning();                    // vr.cpp: the OpenXR session is running
 void InputBlockInstall();              // inputblock.cpp: no DirectInput mouse/keyboard while it is
+bool GfxCloseStore();                  // gfx.cpp: the store menu's Close (game thread)
 DWORD VRMeleeAt();                      // vr.cpp: GetTickCount of the last melee punch (0: none yet)
 void WeaponsGetList(WeaponList& out);  // any thread (empty when first person is not running)
 void WeaponsSelect(int index);         // switch to a weapon of the list (the game's "next weapon" until it is in hand)

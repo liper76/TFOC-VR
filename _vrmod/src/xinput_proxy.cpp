@@ -88,6 +88,11 @@ static DWORD Merged(PFN_GetState fn, DWORD user, XINPUT_STATE* st)
     if (VRGetPad(v)) MergePad(st->Gamepad, v);
     if (DebugGetPad(v)) MergePad(st->Gamepad, v);
     RouteTurning(st->Gamepad);
+    // The store is a PC menu here (mouse-click hints, its keys blocked in VR): B presses its Close (gfx.cpp).
+    static bool storeB;
+    bool b = (st->Gamepad.wButtons & XINPUT_GAMEPAD_B) && VRIsRunning() && StoreInUse();
+    if (b && !storeB) GfxCloseStore();
+    storeB = b;
     st->dwPacketNumber += ++packet;   // the game may skip a state whose packet number did not change
     return r;
 }

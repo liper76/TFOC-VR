@@ -366,8 +366,23 @@ bool FindClips(void* view)
     return true;
 }
 
+// the views drawn lately (the store's movie player is not among ui.cpp's)
+struct { void* view; DWORD at; } g_drawn[8];
+
+void NoteDrawn(void* view)
+{
+    DWORD now = GetTickCount();
+    int slot = 0;
+    for (int i = 0; i < 8; i++) {
+        if (g_drawn[i].view == view) { g_drawn[i].at = now; return; }
+        if (now - g_drawn[i].at > now - g_drawn[slot].at) slot = i;
+    }
+    g_drawn[slot] = { view, now };
+}
+
 void __fastcall HookDisplay(void* view, void* edx)
 {
+    NoteDrawn(view);
     if (!HudSplitActive()) { g_origDisplay(view, edx); return; }
     void* hud = ViewOf(HudPlayer());
     if (view != hud || !FindClips(view)) {
@@ -433,6 +448,27 @@ void GfxInstall()
     bool ok = !memcmp(fn, sig, sizeof sig) && MH_CreateHook(fn, (void*)HookDisplay, (void**)&g_origDisplay) == MH_OK &&
               MH_EnableHook(fn) == MH_OK;
     Log("gfx: HUD movie layers %s", ok ? "installed" : "NOT FOUND - the whole HUD on the panel");
+}
+
+// The store's Close (its PC hint button, a mouse click otherwise): _global.buttonCloseStore in the Store_GFX movie,
+// found among the views drawn lately (its player is not among ui.cpp's). Game thread (the pad poll).
+bool GfxCloseStore()
+{
+    const char* fn = "_global.buttonCloseStore";
+    for (auto& d : g_drawn) {
+        if (!d.view || GetTickCount() - d.at > 500) continue;
+        GFxValue f = {};
+        bool has = CallGet(d.view, fn, &f) && (f.type & 0xF) >= 6;
+        Release(f);
+        if (!has) continue;
+        GFxValue r = {};
+        bool ok = CallInvoke(d.view, fn, &r, nullptr, 0);
+        Release(r);
+        Log("gfx: store close in view %p: %s", d.view, ok ? "called" : "FAILED");
+        return ok;
+    }
+    Log("gfx: store close: no drawn movie has %s", fn);
+    return false;
 }
 
 void GfxQueue(const char* line)
