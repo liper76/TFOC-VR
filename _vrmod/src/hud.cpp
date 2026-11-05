@@ -41,6 +41,7 @@ static Layer g_layer[2];               // the panel's, the reticle's
 static Layer& g_panel = g_layer[0];
 static ID3D11ShaderResourceView* g_reticleOut;   // the reticle layer of the pair just drawn (or null)
 volatile long g_hudSave;               // debug "hudsave": the next HUD layers saved as hud_panel.bmp, hud_reticle.bmp
+volatile long g_hudWatch;              // debug "hudwatch <n>": the panel saved every 100 pairs as hud_w<k>.bmp, n times
 
 static HRESULT STDMETHODCALLTYPE HCreateTex2D(ID3D11Device* d, const D3D11_TEXTURE2D_DESC* desc, const D3D11_SUBRESOURCE_DATA* init,
                                               ID3D11Texture2D** out)
@@ -129,7 +130,7 @@ static bool EnsureLayer(Layer& L, IDirect3DDevice9* dev, UINT w, UINT h)
 // ---- FD3D9DynamicRHI::SetRenderTarget (exe+0x619600, __thiscall: colour and depth surface refs; ret 8) ----
 // It unbinds the textures and binds a render target: the argument's or, with none, the default one (this+0x10: the
 // frame's target), then the full viewport. this+0xC is the D3D9 device. The whole frame's drawing goes through it;
-// only the HUD's bind of the frame's target (see above) is redirected to our layer.
+// only the HUD's and the subtitles' binds of the frame's target (see below) are redirected to our layer.
 static const uintptr_t kSetRTRva = 0x619600;
 typedef void(__fastcall* SetRTFn)(void* self, void* edx, void* rt, void* depth);
 static SetRTFn g_origSetRT;
@@ -198,9 +199,29 @@ static bool CalledFrom(const void* sp, uintptr_t rva)
 
 // the HUD's draw call (in the viewport client's drawing after the scene) - see the top of the file
 static const uintptr_t kHudBindCallerRva = 0x1FB674;
+// The canvas flush right after the HUD (exe+169E2A calls the canvas's render target set, exe+10B0E0): the engine's
+// canvas text - the subtitles, the chapter titles - is drawn there, into the eye image before; it goes to the panel
+// too. (The frame's other canvas flushes, before the HUD and at exe+405E29, stay in the eyes; no fade was seen in
+// this one.)
+static const uintptr_t kSubtitleBindCallerRva = 0x169E2F;
+
+volatile long g_rtTrace;   // debug "rttrace <n>": the next n SetRenderTarget calls logged with their callers
+
+static void TraceSetRT(void* self, void* rt, const void* sp)
+{
+    char b[256];
+    int len = sprintf_s(b, "hud: rt eye %d %s:", VRDrawEye(),
+                        !rt ? "default" : (uint8_t*)rt - 0xC == *(void**)((uint8_t*)self + 0x10) ? "frame" : "other");
+    uintptr_t lo = (uintptr_t)GetModuleHandleW(nullptr);
+    const uintptr_t* p = (const uintptr_t*)sp;
+    for (int k = 0, m = 0; k < 0x100 && m < 8 && len < 240; k++)
+        if (p[k] > lo + 0x1000 && p[k] < lo + 0xF61000) { len += sprintf_s(b + len, sizeof b - len, " %X", (unsigned)(p[k] - lo)); m++; }
+    Log("%s", b);
+}
 
 static void __fastcall HookSetRT(void* self, void* edx, void* rt, void* depth)
 {
+    if (g_rtTrace > 0) { g_rtTrace--; TraceSetRT(self, rt, _AddressOfReturnAddress()); }
     if (g_frameRT) { g_frameRT->Release(); g_frameRT = nullptr; }   // the HUD's drawing ended: the call binds another target
     g_origSetRT(self, edx, rt, depth);
     int eye = VRDrawEye();
@@ -208,7 +229,8 @@ static void __fastcall HookSetRT(void* self, void* edx, void* rt, void* depth)
     if (!g_cfg.vrHud || !g_dev || !dev || eye < 0) return;
     void* target = rt ? (uint8_t*)rt - 0xC : nullptr;
     if (target && target != *(void**)((uint8_t*)self + 0x10)) return;   // not the frame's target
-    if (!CalledFrom(_AddressOfReturnAddress(), kHudBindCallerRva)) return;   // not the HUD's bind
+    if (!CalledFrom(_AddressOfReturnAddress(), kHudBindCallerRva) &&
+        !CalledFrom(_AddressOfReturnAddress(), kSubtitleBindCallerRva)) return;   // not the HUD's or the subtitles' bind
     IDirect3DSurface9* cur = nullptr;
     if (FAILED(dev->GetRenderTarget(0, &cur)) || !cur) return;
     D3DSURFACE_DESC cd;
@@ -336,6 +358,14 @@ ID3D11ShaderResourceView* HudEndFrame(UINT, UINT)
         SaveLayer(g_panel.tex11, L"hud_panel.bmp");
         if (g_reticleOut) SaveLayer(g_layer[1].tex11, L"hud_reticle.bmp");
         Log("hud: saved hud_panel.bmp%s", g_reticleOut ? ", hud_reticle.bmp" : "");
+    }
+    static long watchPairs, watchK;
+    if (g_hudWatch > 0 && out && ++watchPairs % 100 == 0) {
+        g_hudWatch--;
+        wchar_t nm[32];
+        swprintf_s(nm, L"hud_w%03ld.bmp", watchK++);
+        SaveLayer(g_panel.tex11, nm);
+        Log("hud: saved %ls", nm);
     }
     g_layer[0].draws = g_layer[1].draws = 0;
     return out;

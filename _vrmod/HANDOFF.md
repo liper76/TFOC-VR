@@ -18,9 +18,14 @@ The TWFC sources (`_vrmod\src\` there) are the reference for the OpenXR renderer
 - `TFOC.exe`: 32-bit UE3 licensee build, PE timestamp 1347326875 (2012-09-11), md5 5c17d8024bc3f09b6f312088f9e7e133,
   already large-address-aware, no SteamStub. The mod logs a warning on any other build.
 - DYNAMIC_BASE is set (ASLR), so addresses must be relative to the exe base or found by scanning, unlike TWFC's fixed ones.
-  So far it has loaded at its preferred base 0x800000 every run.
+  So far it has loaded at its preferred base 0xBD0000 every run (VA = 0xBD0000 + rva).
 - Imports: XINPUT1_3 (ordinals 2, 3), d3d9 `Direct3DCreate9`, d3dx9_43, DINPUT8, steam_api, MSVCR100.
 - `BinariesVR\steam_appid.txt` (213120) stops `SteamAPI_RestartAppIfNecessary` from relaunching the original exe; Steam must run.
+- The game checks its own code at startup: code changed then (hooks, patches) made it crash in its first 0.2 s now and
+  then (an access violation in MSVCR100 memcpy, then exe+363ED2 - it looked like a Steam problem). main.cpp's
+  InitThread therefore waits for the first Direct3DCreate9 before CameraStart / BodyStart / InputBlockInstall.
+- The exe on disk can't be disassembled as is: `python -I _vrmod	ools\codedump.py C:	mp	foc_mem.exe` (game running)
+  writes the image from memory as a PE file; then `dumpbin /disasm /range:<va>,<va>` on it.
 - Config is cooked into `TransGame\Config\PC\Cooked\Coalesced.ini` (no loose ini overrides like TWFC).
 - dgVoodoo: `BinariesVR\D3D9.dll` + `dgVoodoo.conf` are copied from TWFC's BinariesVR (not the user's dgVoodoo from `Binaries\`).
 
@@ -352,3 +357,13 @@ USER32 via the Steam overlay). `engine.cpp` reads through ReadProcessMemory on i
 
 - The lens over a sniper gun (TWFC-VR's Scope / ScopeWeapons) was ported and then removed (2026-11-04): the user does
   not want it (it was off in the old mod). Do not bring it back; the game's own scope HUD (scopeManager_mc) stays hidden.
+
+## Subtitles on the HUD panel (2026-11-05)
+
+- The subtitles (and chapter titles) are not GFx: the engine canvas draws them into the eye image. Each eye's frame has
+  three canvas flushes (the canvas's render target set, exe+10B0E0, called from exe+3DC4BB before the HUD, exe+169E2A
+  right after it, exe+405E29 last). The one from exe+169E2A holds the subtitles; hud.cpp redirects its frame-target
+  bind to the panel layer like the HUD's (return address rva 0x169E2F). No fade was seen in it (chapter II load and
+  scenes, MockXR); fades and the letterbox stay in the eyes.
+- Debug: `rttrace <n>` logs the next n SetRenderTarget calls with their callers; `hudwatch <n>` saves the panel every
+  100 pairs as BinariesVR\hud_w<k>.bmp.

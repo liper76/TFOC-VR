@@ -58,8 +58,11 @@ bool GameSingleThreadRender()
 
 // Called on the game thread from Direct3DCreate9 (d3d9modes.cpp): the engine is running by then (code changed from
 // DllMain made the game end at once - its startup checks the exe), and its render thread is not started yet.
+static volatile long g_engineUp;   // Direct3DCreate9 was called: the startup check of the exe's code is over
+
 void SingleThreadPatch()
 {
+    g_engineUp = 1;
     static bool done;
     if (done) return;
     done = true;
@@ -83,6 +86,10 @@ static DWORD WINAPI InitThread(LPVOID)
 {
     EngineScanStart();
     VRStart();
+    // The hooks and patches below change the exe's code: done while the game's startup still checked it, they made it
+    // crash in its first 0.2 s now and then (an access violation in MSVCR100 memcpy, then at exe+363ED2)
+    for (int i = 0; i < 3000 && !g_engineUp; i++) Sleep(10);
+    if (!g_engineUp) Log("init: no Direct3DCreate9 after 30 s - patching the code anyway");
     CameraStart();
     BodyStart();
     InputBlockInstall();
