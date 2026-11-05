@@ -315,6 +315,7 @@ enum {
     cMarkers, cHud, cModal, cScope, cTopLeft, cBottomLeft, cTopRight, cBottomRight, cMidCenter,
     cCrossGroup, cDamageDir,
     cHint1, cRightBelow, cHint2, cCentre1, cLeftAbove, cRightAbove, cCentre2, cCross, cReloading,
+    cHudFirst, cTopCenter, cMidLeft, cMidRight, cBottomCenter, cGlowRight, cGlowLeft, cHudLast,
     kClips
 };
 const struct { int parent; const char* name; int depth; } kClipDef[kClips] = {
@@ -338,6 +339,15 @@ const struct { int parent; const char* name; int depth; } kClipDef[kClips] = {
     { cCrossGroup, nullptr, 13 },            // at the crosshair
     { cCrossGroup, "crosshairAnchor_mc", 0 },
     { cCrossGroup, "reloading_mc", 0 },
+    // (the rest of hud_mc: none of it belongs on the reticle)
+    { cHud, nullptr, 1 },                    // instance21 (centred, empty so far)
+    { cHud, "topCenter_mc", 0 },
+    { cHud, "midLeft_mc", 0 },
+    { cHud, "midRight_mc", 0 },
+    { cHud, "bottomCenter_mc", 0 },          // the pickup / tutorial hints ("Hold X to pick up ...")
+    { cHud, "lowGlowBottomRight_mc", 0 },
+    { cHud, "lowGlowBottomLeft_mc", 0 },
+    { cHud, nullptr, 125 },                  // instance22 (0, -70)
 };
 std::string g_visPath[kClips];   // "<clip>._visible"
 void* g_clipsView;               // the HUD view they were found in
@@ -430,7 +440,8 @@ void __fastcall HookDisplay(void* view, void* edx)
     pass(kHudPanel, panelHidden);
     if (g_cfg.reticleStyle == 1 && player)
         pass(kHudReticle, { cMarkers, cModal, cScope, cTopLeft, cBottomLeft, cTopRight, cBottomRight, cDamageDir,
-                            cHint1, cRightBelow, cHint2, cLeftAbove, cRightAbove });
+                            cHint1, cRightBelow, cHint2, cLeftAbove, cRightAbove, cHudFirst, cTopCenter, cMidLeft,
+                            cMidRight, cBottomCenter, cGlowRight, cGlowLeft, cHudLast });
     for (int i = 0; i < kClips; i++) setVisible(i, orig[i]);
     HudSetLayer(kHudPanel);
 }

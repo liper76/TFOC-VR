@@ -1202,7 +1202,7 @@ static void RunLine(const char* line)
     } else if (sscanf_s(line, "rttrace %f", &v) == 1) {   // rttrace <n>: the next n render target binds and their callers
         extern volatile long g_rtTrace;
         g_rtTrace = (long)v;
-    } else if (sscanf_s(line, "hudwatch %f", &v) == 1) {   // hudwatch <n>: the panel saved every 100 pairs, n times
+    } else if (sscanf_s(line, "hudwatch %f", &v) == 1) {   // hudwatch <n>: the panel (and the reticle layer) saved every 30 pairs, n times
         extern volatile long g_hudWatch;
         g_hudWatch = (long)v;
     } else if (!strncmp(line, "hudsave", 7)) {

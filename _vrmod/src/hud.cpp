@@ -41,7 +41,7 @@ static Layer g_layer[2];               // the panel's, the reticle's
 static Layer& g_panel = g_layer[0];
 static ID3D11ShaderResourceView* g_reticleOut;   // the reticle layer of the pair just drawn (or null)
 volatile long g_hudSave;               // debug "hudsave": the next HUD layers saved as hud_panel.bmp, hud_reticle.bmp
-volatile long g_hudWatch;              // debug "hudwatch <n>": the panel saved every 100 pairs as hud_w<k>.bmp, n times
+volatile long g_hudWatch;              // debug "hudwatch <n>": the panel (hud_w) and the reticle layer (hud_r) saved every 30 pairs as hud_w<k>.bmp, n times
 
 static HRESULT STDMETHODCALLTYPE HCreateTex2D(ID3D11Device* d, const D3D11_TEXTURE2D_DESC* desc, const D3D11_SUBRESOURCE_DATA* init,
                                               ID3D11Texture2D** out)
@@ -360,11 +360,15 @@ ID3D11ShaderResourceView* HudEndFrame(UINT, UINT)
         Log("hud: saved hud_panel.bmp%s", g_reticleOut ? ", hud_reticle.bmp" : "");
     }
     static long watchPairs, watchK;
-    if (g_hudWatch > 0 && out && ++watchPairs % 100 == 0) {
+    if (g_hudWatch > 0 && out && ++watchPairs % 30 == 0) {
         g_hudWatch--;
         wchar_t nm[32];
         swprintf_s(nm, L"hud_w%03ld.bmp", watchK++);
         SaveLayer(g_panel.tex11, nm);
+        if (g_reticleOut) {
+            swprintf_s(nm, L"hud_r%03ld.bmp", watchK - 1);
+            SaveLayer(g_layer[1].tex11, nm);
+        }
         Log("hud: saved %ls", nm);
     }
     g_layer[0].draws = g_layer[1].draws = 0;
