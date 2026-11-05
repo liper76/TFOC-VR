@@ -554,6 +554,10 @@ static void KismetWatch()
         int& mc = mutedClass[k.cls];
         if (mc >= 60) continue;
         char cn[96] = "?", on[96] = "?", outer[96] = "?", text[1024] = "", s[512];
+        // a level streamed out: its ops' memory is reused by objects of the same class before the list is rebuilt
+        // (a count like an address, an outer that is no Sequence)
+        ObjName(ObjClass(ObjOuter(k.op)), outer, sizeof outer);
+        if (c > 1000000 || !strstr(outer, "Sequence")) { k.logged = 99; continue; }
         ObjName(k.cls, cn, sizeof cn);
         ObjName(k.op, on, sizeof on);
         ObjName(ObjOuter(k.op), outer, sizeof outer);
