@@ -16,6 +16,8 @@ for i in $(seq 1 "$MAX"); do
     echo "$out" | grep -E "kismet:|died" | grep -v "ran ([0-9]*) \[muted" | cut -c1-200
     me=$(where "$out")
     [ -n "$me" ] || { echo "no place"; exit 1; }
+    # no pawn (dead: the "mission failed" menu has the pad - stick and A would pick its items)
+    [ "$me" = "0 0 0" ] && { echo "no player pawn (dead?): stopped"; exit 2; }
     d=$(awk -v a="$me" -v x="$X" -v y="$Y" 'BEGIN { split(a, p); printf "%d", sqrt((x - p[1]) ^ 2 + (y - p[2]) ^ 2) }')
     echo "step $i: at $me, $((d / 100)) m to go"
     [ "$d" -le "$NEAR" ] && { echo "arrived"; exit 0; }

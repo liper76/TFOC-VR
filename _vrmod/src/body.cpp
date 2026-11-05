@@ -171,6 +171,12 @@ static DWORD WINAPI SolidBodyThread(LPVOID)
             continue;
         }
         uintptr_t fp = CameraFirstPersonPawn();
+        {   // a frame hitch (a level streaming in) drops first person for a moment: keep it for 0.7 s, or the body flickers
+            static uintptr_t lastFp;
+            static DWORD fpAt;
+            if (fp) { lastFp = fp; fpAt = GetTickCount(); }
+            else if (lastFp && GetTickCount() - fpAt < 700) fp = lastFp;
+        }
         bool want = fp != 0;
         uintptr_t pp = fp ? fp : CameraPlayerPawn();   // (a scripted scene: its head is needed before first person)
         uintptr_t rc = pp ? FindRobotComp(pp) : 0;

@@ -361,14 +361,55 @@ static bool LosTarget(const TPOV& game, const TPOV& head, const Vec3& d, float o
     static int n;
     static DWORD scanAt;
     DWORD now = GetTickCount();
-    if (!cls) cls = FindObject("Trigger_LOS", FindObject("Class"));
+    static DWORD clsTriedAt;
+    if (!cls && (!clsTriedAt || now - clsTriedAt > 5000)) {   // (a by-name lookup: not every frame)
+        clsTriedAt = now;
+        cls = FindObject("Trigger_LOS", FindObject("Class"));
+    }
     if (!cls) return false;
-    if (now - scanAt > 3000) {   // (levels stream in and out)
-        scanAt = now;
-        n = 0;
-        for (uint32_t i = 0, c = ObjCount(); i < c && n < 16; i++) {
-            uintptr_t o = ObjAt(i);
-            if (o && ObjClass(o) == cls) list[n++] = o;
+    // Rescanned every 3 s (levels stream in and out), a slice per frame: a full GObjects pass at once took ~390 ms
+    // of the game thread (a hitch every 3 s). ObjRun reads the pointers in one go and one class id per object.
+    static uint32_t cursor;
+    static bool scanning;
+    static uintptr_t next[16];
+    static int nextN;
+    static uint16_t losId = 0xFFFF;   // Trigger_LOS's class id (checked each round: ids are reused after loads)
+    static uint8_t idChecked[0x2000];  // ids already compared with cls this round (while losId is unknown)
+    if (!scanning && now - scanAt > 3000) {
+        scanning = true;
+        cursor = 0;
+        nextN = 0;
+        if (losId < 0x2000 && ClassById(losId) != cls) losId = 0xFFFF;
+        memset(idChecked, 0, sizeof idChecked);
+    }
+    if (scanning) {
+        LARGE_INTEGER freq, start, t;
+        QueryPerformanceFrequency(&freq);
+        QueryPerformanceCounter(&start);
+        static uintptr_t objs[512];
+        static uint16_t ids[512];
+        uint32_t total = ObjCount();
+        for (;;) {
+            uint32_t got = cursor < total ? ObjRun(cursor, 512, objs, ids) : 0;
+            if (!got) {
+                scanning = false;
+                scanAt = now;
+                memcpy(list, next, sizeof list);
+                n = nextN;
+                break;
+            }
+            for (uint32_t k = 0; k < got && nextN < 16; k++) {
+                uint16_t id = ids[k];
+                if (id >= 0x2000) continue;
+                if (losId == 0xFFFF && !idChecked[id]) {
+                    idChecked[id] = 1;
+                    if (ClassById(id) == cls) losId = id;
+                }
+                if (id == losId) next[nextN++] = objs[k];
+            }
+            cursor += got;
+            QueryPerformanceCounter(&t);
+            if (t.QuadPart - start.QuadPart > freq.QuadPart / 1000) break;   // 1 ms per frame
         }
     }
     float best = kLosSnapDeg, nearA = 999.0f, nearLen = 0;
@@ -757,8 +798,24 @@ static bool FirstPerson(uintptr_t cam, TPOV* pov, const VREyeView& eye)
 static void UpdateNearClip();
 static long g_fillsInDraw[3];          // debug: camera updates outside a pair's drawing / in the left / in the right one
 static int g_drawingEye = -1;
+
+// Slow mod steps on the game thread (a step over 30 ms is logged by name, at most every 2 s): to find hitches.
+static LARGE_INTEGER g_stepFreq;
+static void StepTimed(const char* name, LARGE_INTEGER& from)
+{
+    LARGE_INTEGER t;
+    QueryPerformanceCounter(&t);
+    if (!g_stepFreq.QuadPart) QueryPerformanceFrequency(&g_stepFreq);
+    double ms = (t.QuadPart - from.QuadPart) * 1000.0 / g_stepFreq.QuadPart;
+    from = t;
+    static DWORD logAt;
+    if (ms > 30.0 && GetTickCount() - logAt > 2000) { logAt = GetTickCount(); Log("frame: slow mod step %s %.0f ms", name, ms); }
+}
+
 static void __fastcall HookFillCameraCache(void* self, void* edx, TPOV* pov)
 {
+    LARGE_INTEGER st;
+    QueryPerformanceCounter(&st);
     g_updates++;
     UpdateNearClip();   // (follows the settings)
     g_fillsInDraw[g_drawingEye + 1]++;
@@ -790,13 +847,19 @@ static void __fastcall HookFillCameraCache(void* self, void* edx, TPOV* pov)
     } else {
         g_aimValid = false;
     }
+    StepTimed("view", st);
     if (uintptr_t pawn = CameraFirstPersonPawn()) WeaponsUpdate(pawn);
+    StepTimed("weapons", st);
     PullUpdate(CameraFirstPersonPawn());
     GrenadesUpdate(CameraFirstPersonPawn());
     PullMarkToVR();
+    StepTimed("pull / grenades", st);
     UIScanStep();
+    StepTimed("ui scan", st);
     GfxTick();
+    StepTimed("gfx", st);
     g_origFill(self, edx, pov);
+    StepTimed("the game's camera update", st);
 }
 
 // PC.Location/Rotation from the camera's POV: the aim instead of the head view.

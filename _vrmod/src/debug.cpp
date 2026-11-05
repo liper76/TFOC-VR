@@ -12,11 +12,12 @@
 //   pos                                     one line: place, velocity, physics, the actor it stands on
 //   near <m> [filter|*filter|-] [max]       actors around the player, nearest first (* = static ones too)
 //   tp <x> <y> <z> | step <m> [m right] | goto <actor> [m short] | face <actor | x y | <deg>d>   (the player moves)
-//   markers                                 objective markers     kismet <0|1>   log the Kismet ops run
+//   markers                                 objective markers ("shown": the HUD's)     kismet <0|1>   log the Kismet ops run
 //   op <name|hex>                           a Kismet op: its outputs (-> ops), variables, the ops that lead to it
 //   ops <text> [max]                        Kismet ops by name / class / comment / remote event name     opsof <actor>   the ops using it
 //   props <obj> [filter]                    an object's field values (all classes)    what <hex> [n]   the object(s) there
 //   triggers <m> [filter]                   Kismet events that can still fire, by their actor's distance (where to go)
+//   god <0|1>                               test runs: keeps the player's health at its value when turned on
 // The exe is ASLR-relocated: hex addresses are absolute; "exe+<hex>" is accepted too.
 #include "common.h"
 #include <stdio.h>
@@ -218,7 +219,28 @@ static void ListMarkers()
             ObjName(a, an, sizeof an);
             float x = rd(a + loc), y = rd(a + loc + 4), z = rd(a + loc + 8);
             float d = sqrtf((x - p[0]) * (x - p[0]) + (y - p[1]) * (y - p[1]) + (z - p[2]) * (z - p[2]));
-            Log("markers:   %08X %s at %.0f %.0f %.0f, %.1f m", (unsigned)a, an, x, y, z, d / 200.0f);
+            Log("markers:   %08X %s at %.0f %.0f %.0f, %.1f m", (unsigned)a, an, x, y, z, d / 100.0f);
+        }
+    }
+    // The markers the HUD shows (ActivateCount above only counts Add and Remove runs): each level's objective
+    // manager keeps them in LocalObjectiveMarkers (ObjectiveMarkerData, 0x1C each: MarkerBase +0x0C, MarkerTypeClass +0x14).
+    uintptr_t mc = FindObject("TnObjectiveManager", FindObject("Class"));
+    int lom = PropOffset("TransGame.TnObjectiveManager.LocalObjectiveMarkers");
+    if (!mc || lom < 0) return;
+    char tn[96];
+    for (uint32_t i = 0, cnt = ObjCount(); i < cnt; i++) {
+        uintptr_t o = ObjAt(i);
+        if (!o || ObjClass(o) != mc) continue;
+        uintptr_t data = ReadU32(o + lom);
+        int n = (int)ReadU32(o + lom + 4);
+        for (int j = 0; data && j < n && j < 32; j++) {
+            uintptr_t e = data + 0x1C * j, a = ReadU32(e + 0x0C), t = ReadU32(e + 0x14);
+            if (!a) continue;
+            ObjName(a, an, sizeof an);
+            if (t) ObjName(t, tn, sizeof tn); else strcpy_s(tn, "-");
+            float x = rd(a + loc), y = rd(a + loc + 4), z = rd(a + loc + 8);
+            float d = sqrtf((x - p[0]) * (x - p[0]) + (y - p[1]) * (y - p[1]) + (z - p[2]) * (z - p[2]));
+            Log("markers: shown %s %s at %.0f %.0f %.0f, %.1f m", tn, an, x, y, z, d / 100.0f);
         }
     }
 }
@@ -443,6 +465,7 @@ static void Near(float metres, const char* filter, int max)
 struct KisOp { uintptr_t op, cls; int count, logged; };
 static std::vector<KisOp> g_kisOps;
 static volatile long g_kisOn;
+static volatile float g_godHp;   // god: the health kept (0 = off)
 
 static void FStr(uintptr_t at, char* out, int n)
 {
@@ -1101,6 +1124,11 @@ static void RunLine(const char* line)
         else if (ActorXYZ(ActorArg(a), q) && ActorXYZ(CameraPlayerPawn(), p))
             CameraFaceYaw((int)(atan2f(q[1] - p[1], q[0] - p[0]) * 32768.0f / 3.14159265f));
         else Log("face: no actor %s", a);
+    } else if (sscanf_s(line, "god %f", &v) == 1) {   // god <0|1>: the player's health is kept (test runs only)
+        uintptr_t pawn = CameraPlayerPawn();
+        float hp = pawn && OffHealth() >= 0 ? RdF(pawn + OffHealth()) : 0.0f;
+        g_godHp = v && hp > 0 ? hp : 0.0f;
+        Log("debug: god %s (health %.0f)", g_godHp > 0 ? "on" : "off", g_godHp);
     } else if (sscanf_s(line, "kismet %f", &v) == 1) {
         g_kisOn = (long)v;
         Log("kismet: watch %s", v ? "on" : "off");
@@ -1182,6 +1210,20 @@ static void RunLine(const char* line)
         Sleep((DWORD)ms);
     } else if (sscanf_s(line, "%31s", cmd, 32u) == 1 && !_stricmp(cmd, "release")) {
         SetPad({}, false);
+    }
+}
+
+// god: tops the living player pawn's health up to the value it had at "god 1", ten times a second.
+static DWORD WINAPI GodThread(LPVOID)
+{
+    for (;;) {
+        Sleep(100);
+        float keep = g_godHp;
+        uintptr_t pawn = keep > 0 ? CameraPlayerPawn() : 0;
+        if (!pawn || OffHealth() < 0) continue;
+        uintptr_t at = pawn + OffHealth();
+        float hp = RdF(at);
+        if (hp > 0 && hp < keep) WriteProcessMemory(GetCurrentProcess(), (LPVOID)at, &keep, 4, nullptr);
     }
 }
 
@@ -1300,4 +1342,5 @@ void DebugStart()
         Log("debug: exit hook failed");
     CloseHandle(CreateThread(nullptr, 0, DebugThread, nullptr, 0, nullptr));
     CloseHandle(CreateThread(nullptr, 0, KismetThread, nullptr, 0, nullptr));
+    CloseHandle(CreateThread(nullptr, 0, GodThread, nullptr, 0, nullptr));
 }
