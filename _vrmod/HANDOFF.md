@@ -85,8 +85,11 @@ The TWFC sources (`_vrmod\src\` there) are the reference for the OpenXR renderer
   Found via `TnDebugManager.ApplyControlScheme` (native thunk at exe+80CD10 -> exe+4A3F0 -> exe+241E10).
 - Verified on MockXR in L02a (Optimus): drive in vehicle form, turn, transform, fire (ammo 50 -> 46); B tap visibly
   changed the pose (ability effect not confirmed). Not tested on a real headset.
-- Testing: `pose.sh "<mockxr_pose lines>" <ms>` writes MockXR controller input (button_a/b/x/y, left/right_stick x y,
-  left/right_stick_click, left/right_trigger v, left/right_grip v, menu) for a moment, then `head 0 0 0 0 0` again.
+- Testing: `_vrmod\tools\vrpose.sh "<line>; <line>" <ms> [vrcmd cmds]` feeds the VR player's own controller input
+  through MockXR (adds lines like `button_x 1`, `right_grip 1`, `button_b 1`, `left_trigger 1`,
+  `right_stick_click 1`, `menu 1`, `left_stick 0 1`, `vel_right 0 0 -4` to the pose file for <ms>, then restores it).
+  Unlike `vrcmd.sh "press X"` it goes through vr.cpp's VR->pad mapping, so it shows what a headset player can really
+  do. Rule: test scenes (use prompts, stores, melee) with vrpose, not debug press.
 
 ## First person and controller aim (`camera.cpp`), stage 3
 
@@ -170,26 +173,42 @@ target, faces it) / `face <actor|x y|<deg>d>`, `kismet 1` (logs each Kismet op t
 [timeout] [all]` (runs and prints the new log lines), `vrstop.sh` (kills the test PID, restores the first run's saves
 and diffs them, clears the MockXR dumps). `goto` far away can find no floor (area not streamed in): go via a marker.
 In the game X = interact (the fuse into the fuse box). Coalesced.RUS is packed: objective texts are not readable.
+`snap.sh <out.png> [size]` (outside this repo, in the user's `C:\tmp_vr\`) waits for the next MockXR eye dump and
+converts it; the output path must be Windows-style, e.g. `C:/tmp_vr/x.png`.
+
+Interact prompts (e.g. the Teletraan store TnInteractStore) need the player in front of the object, facing it:
+conditions WithinDistance 500, WithinAngle 45, AngleToUser with AngleFromLocationOffset (500 0 0) and
+AcceptableAngle (-1, -0.5), DesiredLocationOffset (-700 0 0). Example: a store at 116864 -43520 2048 rotation 0 ->
+`tp 116464 -43520 2251` and face +X; then `right_grip 1` (vrpose) opens it. A `goto` that leaves you at the side
+won't open it.
 
 Kismet probing (2026-11-05): `triggers <m> [filter]` (events that can still fire - Touch volumes, WalkToLocation,
 checkpoints - by distance, with the ops they lead to: where to go next), `op <name|hex>` (an op's outputs, variables
 and the ops leading to it), `ops <text> [max]` (by name / class / comment / remote event name), `opsof <actor>` (the
-ops using an actor), `props <obj> [filter]` (all field values; `Location` finds Actor.Location for pawns too, the
+ops using an actor), `props <obj> [filter]` (all field values; takes an object name, e.g. TnPlayerPawn_10962, or a
+hex address, not a class name; `Location` finds Actor.Location for pawns too, the
 filter `Actor.Location` does not), `what <hex>`, `probe <hex> <nargs>`, `pos` (place, velocity, physics, what it
-stands on), `binds` (the game's pad bindings). Tools: `vraim.sh <actor> [fire ms]` (MockXR head + right hand pitch to
-an actor, faces it, holds RT; `--reset` levels the pose), `vrdrive.sh <x> <y> [near m] [steps]` (drives or walks
+stands on), `binds` (the game's pad bindings). Judge whether a Kismet event fired by "triggered N" in the log, not
+"ran" (an op's own activation count). Tools: `vraim.sh <actor> [fire ms]` (MockXR head + right hand pitch to
+an actor, faces it, fires with RT taps - semi-automatic guns fire each tap too; `--reset` levels the pose),
+`vrdrive.sh <x> <y> [near m] [steps]` (drives or walks
 there in short pushes; when stuck it first tries a running jump - low cover - then backs up and tries 45 deg aside),
 `vrfight.sh [m] [rounds] [fire ms]` (shoots the nearest living enemy - `near` filter "AiPawn", team 1 - round after
-round until none is left). `triggers` prints a volume's brush bounds centre (BrushComponent + Bounds), not its pivot:
+round until none is left; `CLOSE=<m>` walks closer first for a target farther than that). `triggers` prints a volume's brush bounds centre (BrushComponent + Bounds), not its pivot:
 pivots can sit tens of metres away. Over cover: `stick LY 1 300; press A 30; stick LY 1 1200`. In the game Y swaps
 the weapon (a close enemy can stand inside the rocket launcher's safety range). The "mission failed" menu: UP / DOWN
 pick, A confirms ("Начать с последнего сохранения" = restart at the checkpoint; never "delete checkpoint"; LEFT /
 RIGHT on the difficulty line change it). MockXR writes eye dumps only every ~900 frames: wait for a new file.
+Hitches of ~220 ms every ~7.7 s (~57 ms while a store is open) are MockXR writing those BMP eye dumps, a test
+artifact, not a mod bug.
 
 The game's pad bindings (`binds`): RB Ability0, LB Ability1, B ChangeHandedness/InteractCommand1/SkipMatinee, X
 interact/assassinate/pickup/reload, Y NextWeapon, RS Melee, LS Transform, DPad left/right = offensive/defensive
-equipment, RT Fire, LT FineAim/Boost, Back Focus. In VR: B tap = RB, the right stick click = LB, Y = the game's B,
-a hand swing = RS. Tutorial prompts (TnSeqAct_DisplayMessage, CaptureCommand) wait for that game command: "SprintMelee"
+equipment, RT Fire, LT FineAim/Boost, Back Focus. In VR: right grip (or left grip away from the body) = use (X) in
+robot form, and at a pickup pulls it; B tap = RB (main ability, sent on release), held 0.35 s = weapon wheel; Y =
+the game's B; right stick click = LB; right stick up/down = previous/next weapon; a hand swing (vel_right) = melee
+(RS); left grip at the body = grenade (d-pad left), at the head = defensive equipment. In menus/store the
+controllers are a plain pad (grips = bumpers); B in the Teletraan store closes it. Tutorial prompts (TnSeqAct_DisplayMessage, CaptureCommand) wait for that game command: "SprintMelee"
 wants Ability1 (LB = VR right stick click), "Nitro" Ability0 (RB = B tap), "VehicleJump" A. Teams: TnHtnAiPawn
 CachedTeamNum 1 = enemy, 0 = ally. Physics 1 walking, 2 falling, 7 interpolating (matinee), 10 rigid body (vehicle).
 
@@ -198,7 +217,8 @@ TnInteractFuseBox_557 3; tp 2048 40780 6950; face TnInteractFuseBox_557; wait 15
 TnStaticDestructibleActor_2064 2; face TnStaticDestructibleActor_2064; press RS 200; wait 2500; goto
 TnStaticDestructibleActor_12041 2; face TnStaticDestructibleActor_12041; press RS 200; wait 400; tp 2160 44544 7100;
 wait 500; tp 2056 45150 7100; wait 26000`. Pitfall: never teleport past Touch volumes - TriggerVolume_5473 opens the
-lift's top hatch (StreamLift -> OpenElevatorTopHatch); skipped, the player falls down the shaft. Then: `face 2048
+lift's top hatch (StreamLift -> OpenElevatorTopHatch); skipped, the player falls down the shaft. (tp *into* a touch
+volume fires it - useful to trigger one on purpose.) Then: `face 2048
 48377; stick LY 1 5000` (WalkToLocation scene), enemies with vraim.sh, `goto TnWalkToLocationActor_14820 3`, `press LB
 200` / `press RS 200` (prompts), `press LS 200` (transform, OBJ06), `press A 200` (the ChangeSettingsTutorial dialog;
 the vehicle stays in cinematic mode until it is answered), drive `stick LY 1 3000`, boost `pad 0 1 0 0 1 0 2500`.
@@ -211,6 +231,9 @@ Checkpoint_5499 (505 172202) and the bridge fights; at about 369 191325 the Bumb
 "L01_TutorialText_BumblebeeCrawl", stick forward) ends the chapter and chapter II (L02a_DefendTheArk) loads in first
 person.
 MockXR dumps pile up (about 9 GB per hour): delete all but the newest set during long runs.
+
+Chapter II route notes (2026-11-05, MockXR, loaded via chapter select): the gun courtyard objective is OBJ10 ->
+OBJ11 - the enemies there must be killed before it advances.
 
 ## Window focus (`focus.cpp`, from TWFC)
 
