@@ -29,6 +29,7 @@ struct Config {
     float hudWidth = 1.5f;          // metres
     float hudFollowSpeed = 3.0f;    // how fast the panel catches up with the gaze (1/s)
     int   hudMinimal = 1;           // HUD panel shows only health, abilities, weapon, ammo and grenades
+    float subtitleScale = 2.0f;     // subtitles (the engine's canvas text) on the panel: x their size, about the bottom centre
     int   hudPrompts = 1;           // ... and the button hints ("Hold X for ...") below the centre
     int   reticle = 1;              // VR crosshair along the controller ray
     float reticleDistance = 8.0f;   // metres
@@ -186,6 +187,7 @@ struct ID3D11Device;
 struct ID3D11ShaderResourceView;
 void HudInstall(ID3D11Device* dev);
 ID3D11ShaderResourceView* HudEndFrame(UINT bbW, UINT bbH);   // at each present: the frame's HUD layer (or null)
+ID3D11ShaderResourceView* HudSubtitleLayer();  // ... and its subtitles' layer, or null
 ID3D11ShaderResourceView* HudReticleLayer();   // ... and its reticle layer (the game's crosshair), or null
 enum { kHudEyes, kHudPanel, kHudReticle };
 bool HudSplitActive();                     // the HUD's drawing goes to our layers just now (game thread)

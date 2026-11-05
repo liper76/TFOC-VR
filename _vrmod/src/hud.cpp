@@ -37,9 +37,10 @@ struct Layer {
     long draws;                        // drawn into in the right eye's drawing
     int fails;
 };
-static Layer g_layer[2];               // the panel's, the reticle's
+static Layer g_layer[3];               // the panel's, the reticle's, the subtitles'
 static Layer& g_panel = g_layer[0];
 static ID3D11ShaderResourceView* g_reticleOut;   // the reticle layer of the pair just drawn (or null)
+static ID3D11ShaderResourceView* g_subtitleOut;  // the subtitles' layer of the pair just drawn (or null)
 volatile long g_hudSave;               // debug "hudsave": the next HUD layers saved as hud_panel.bmp, hud_reticle.bmp
 volatile long g_hudWatch;              // debug "hudwatch <n>": the panel (hud_w) and the reticle layer (hud_r) saved every 30 pairs as hud_w<k>.bmp, n times
 
@@ -63,7 +64,7 @@ static void FreeLayer(Layer& L)
     L.w = L.h = 0;
 }
 
-static bool IsOurs(IDirect3DSurface9* s) { return s && (s == g_layer[0].surf9 || s == g_layer[1].surf9); }
+static bool IsOurs(IDirect3DSurface9* s) { return s && (s == g_layer[0].surf9 || s == g_layer[1].surf9 || s == g_layer[2].surf9); }
 
 // Our D3D9 render target texture of the scene target's size, and the D3D11 texture behind it.
 static bool EnsureLayer(Layer& L, IDirect3DDevice9* dev, UINT w, UINT h)
@@ -171,6 +172,7 @@ static HRESULT STDMETHODCALLTYPE HReset9(IDirect3DDevice9* d, D3DPRESENT_PARAMET
     UnbindLayer(d);
     FreeLayer(g_layer[0]);
     FreeLayer(g_layer[1]);
+    FreeLayer(g_layer[2]);
     Log("hud: D3D9 reset, layers freed");
     return g_oReset9(d, pp);
 }
@@ -201,7 +203,7 @@ static bool CalledFrom(const void* sp, uintptr_t rva)
 static const uintptr_t kHudBindCallerRva = 0x1FB674;
 // The canvas flush right after the HUD (exe+169E2A calls the canvas's render target set, exe+10B0E0): the engine's
 // canvas text - the subtitles, the chapter titles - is drawn there, into the eye image before; it goes to the panel
-// too. (The frame's other canvas flushes, before the HUD and at exe+405E29, stay in the eyes; no fade was seen in
+// too, on a layer of their own (vr.cpp scales it up onto the panel: [HUD] SubtitleScale). (The frame's other canvas flushes, before the HUD and at exe+405E29, stay in the eyes; no fade was seen in
 // this one.)
 static const uintptr_t kSubtitleBindCallerRva = 0x169E2F;
 
@@ -229,26 +231,27 @@ static void __fastcall HookSetRT(void* self, void* edx, void* rt, void* depth)
     if (!g_cfg.vrHud || !g_dev || !dev || eye < 0) return;
     void* target = rt ? (uint8_t*)rt - 0xC : nullptr;
     if (target && target != *(void**)((uint8_t*)self + 0x10)) return;   // not the frame's target
-    if (!CalledFrom(_AddressOfReturnAddress(), kHudBindCallerRva) &&
-        !CalledFrom(_AddressOfReturnAddress(), kSubtitleBindCallerRva)) return;   // not the HUD's or the subtitles' bind
+    bool subs = CalledFrom(_AddressOfReturnAddress(), kSubtitleBindCallerRva);
+    if (!subs && !CalledFrom(_AddressOfReturnAddress(), kHudBindCallerRva)) return;   // not the HUD's or the subtitles' bind
+    Layer& L = subs ? g_layer[2] : g_panel;
     IDirect3DSurface9* cur = nullptr;
     if (FAILED(dev->GetRenderTarget(0, &cur)) || !cur) return;
     D3DSURFACE_DESC cd;
     cur->GetDesc(&cd);
     HookDevice9(dev);
-    if (IsOurs(cur) || !EnsureLayer(g_panel, dev, cd.Width, cd.Height)) { cur->Release(); return; }
+    if (IsOurs(cur) || !EnsureLayer(L, dev, cd.Width, cd.Height)) { cur->Release(); return; }
     g_frameRT = cur;   // (its reference kept)
     D3DVIEWPORT9 vp;
     dev->GetViewport(&vp);
-    dev->SetRenderTarget(0, g_panel.surf9);
-    if (!g_panel.cleared) {   // once in each eye's drawing: both eyes draw the HUD into it, the right eye's is shown
+    dev->SetRenderTarget(0, L.surf9);
+    if (!L.cleared) {   // once in each eye's drawing: both eyes draw the HUD into it, the right eye's is shown
         dev->Clear(0, nullptr, D3DCLEAR_TARGET, 0, 1.0f, 0);
-        g_panel.cleared = true;
+        L.cleared = true;
     }
     dev->SetViewport(&vp);
     static int dbg;
-    if (dbg < 3) { dbg++; Log("hud: eye %d: layer bound for the HUD (vp %lu %lu %lux%lu)", eye, vp.X, vp.Y, vp.Width, vp.Height); }
-    if (eye == 1) g_panel.draws++;
+    if (dbg < 3) { dbg++; Log("hud: eye %d: layer bound for the %s (vp %lu %lu %lux%lu)", eye, subs ? "subtitles" : "HUD", vp.X, vp.Y, vp.Width, vp.Height); }
+    if (eye == 1) L.draws++;
 }
 
 // gfx.cpp, in the HUD movie's drawing: the HUD's drawing goes to our layers just now
@@ -346,21 +349,23 @@ static void SaveLayer(ID3D11Texture2D* tex, const wchar_t* name)
 // gets null and leaves the state for the right eye's, which hands the layer out and starts the next pair.
 ID3D11ShaderResourceView* HudEndFrame(UINT, UINT)
 {
-    g_layer[0].cleared = g_layer[1].cleared = false;
+    g_layer[0].cleared = g_layer[1].cleared = g_layer[2].cleared = false;
     if (VRDrawEye() == 0) return nullptr;
     ID3D11ShaderResourceView* out = g_panel.draws ? g_panel.srv : nullptr;
     g_reticleOut = g_layer[1].draws ? g_layer[1].srv : nullptr;
+    g_subtitleOut = g_layer[2].draws ? g_layer[2].srv : nullptr;
     static long frames;
     if (g_panel.draws && (++frames == 1 || frames % 3000 == 0))
         Log("hud: pair %ld: HUD drawn into the layer (%ld binds, reticle %ld)", frames, g_panel.draws, g_layer[1].draws);
-    if (g_hudSave && out) {
+    if (g_hudSave && (out || g_subtitleOut)) {
         g_hudSave = 0;
         SaveLayer(g_panel.tex11, L"hud_panel.bmp");
         if (g_reticleOut) SaveLayer(g_layer[1].tex11, L"hud_reticle.bmp");
-        Log("hud: saved hud_panel.bmp%s", g_reticleOut ? ", hud_reticle.bmp" : "");
+        if (g_subtitleOut) SaveLayer(g_layer[2].tex11, L"hud_subs.bmp");
+        Log("hud: saved hud_panel.bmp%s%s", g_reticleOut ? ", hud_reticle.bmp" : "", g_subtitleOut ? ", hud_subs.bmp" : "");
     }
     static long watchPairs, watchK;
-    if (g_hudWatch > 0 && out && ++watchPairs % 30 == 0) {
+    if (g_hudWatch > 0 && (out || g_subtitleOut) && ++watchPairs % 30 == 0) {
         g_hudWatch--;
         wchar_t nm[32];
         swprintf_s(nm, L"hud_w%03ld.bmp", watchK++);
@@ -369,11 +374,17 @@ ID3D11ShaderResourceView* HudEndFrame(UINT, UINT)
             swprintf_s(nm, L"hud_r%03ld.bmp", watchK - 1);
             SaveLayer(g_layer[1].tex11, nm);
         }
+        if (g_subtitleOut) {
+            swprintf_s(nm, L"hud_s%03ld.bmp", watchK - 1);
+            SaveLayer(g_layer[2].tex11, nm);
+        }
         Log("hud: saved %ls", nm);
     }
-    g_layer[0].draws = g_layer[1].draws = 0;
+    g_layer[0].draws = g_layer[1].draws = g_layer[2].draws = 0;
     return out;
 }
 
 // vr.cpp, right after HudEndFrame: the reticle layer (the game's crosshair) of the pair just drawn, or null
 ID3D11ShaderResourceView* HudReticleLayer() { return g_reticleOut; }
+// ... and the subtitles' layer (the engine's canvas text), or null
+ID3D11ShaderResourceView* HudSubtitleLayer() { return g_subtitleOut; }

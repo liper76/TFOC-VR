@@ -53,25 +53,47 @@ float4 PS(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target {
     if (linearize > 0.5) c = pow(abs(c), 2.2);
     return float4(c, a);
 }
+// the subtitles' fit: into a 256x1 target, each pixel the coverage of its band of the source's columns
+float4 PSExtent(float4 pos : SV_Position) : SV_Target {
+    uint w, h;
+    src.GetDimensions(w, h);
+    uint x0 = (uint)pos.x * w / 256, x1 = ((uint)pos.x + 1) * w / 256;
+    float m = 0;
+    [loop] for (uint y = 1; y < h; y += 4)
+        [loop] for (uint x = x0; x < x1; x += 2) {
+            float4 s = src.Load(int3(x, y, 0));
+            m = max(m, max(s.a, max(s.r, max(s.g, s.b))));
+        }
+    return m.xxxx;
+}
 )";
 
 struct Blitter {
     ID3D11VertexShader* vs = nullptr;
     ID3D11PixelShader* ps = nullptr;
+    ID3D11PixelShader* psExtent = nullptr;   // the subtitles' fit (PSExtent)
     ID3D11SamplerState* smp = nullptr;
     ID3D11Buffer* cb = nullptr;   // {linearize, hud, pad, pad}
+    ID3D11BlendState* over = nullptr;   // premultiplied "over" (ONE, INV_SRC_ALPHA)
 
     bool Init(ID3D11Device* dev)
     {
         HMODULE dc = LoadLibraryW(L"d3dcompiler_47.dll");
         auto compile = dc ? (pD3DCompile)GetProcAddress(dc, "D3DCompile") : nullptr;
         if (!compile) { Log("vr: d3dcompiler_47.dll not available"); return false; }
-        ID3DBlob *vsb = nullptr, *psb = nullptr, *err = nullptr;
+        ID3DBlob *vsb = nullptr, *psb = nullptr, *peb = nullptr, *err = nullptr;
         if (FAILED(compile(kBlitHLSL, strlen(kBlitHLSL), "blit", nullptr, nullptr, "VS", "vs_4_0", 0, 0, &vsb, &err)) ||
             FAILED(compile(kBlitHLSL, strlen(kBlitHLSL), "blit", nullptr, nullptr, "PS", "ps_4_0", 0, 0, &psb, &err))) {
             Log("vr: shader compile failed: %s", err ? (const char*)err->GetBufferPointer() : "?");
             SafeRelease(err); SafeRelease(vsb); SafeRelease(psb);
             return false;
+        }
+        if (SUCCEEDED(compile(kBlitHLSL, strlen(kBlitHLSL), "blit", nullptr, nullptr, "PSExtent", "ps_4_0", 0, 0, &peb, &err))) {
+            dev->CreatePixelShader(peb->GetBufferPointer(), peb->GetBufferSize(), nullptr, &psExtent);
+            peb->Release();
+        } else {
+            Log("vr: subtitle fit shader: %s", err ? (const char*)err->GetBufferPointer() : "?");
+            SafeRelease(err);
         }
         dev->CreateVertexShader(vsb->GetBufferPointer(), vsb->GetBufferSize(), nullptr, &vs);
         dev->CreatePixelShader(psb->GetBufferPointer(), psb->GetBufferSize(), nullptr, &ps);
@@ -83,23 +105,34 @@ struct Blitter {
         dev->CreateSamplerState(&sd, &smp);
         D3D11_BUFFER_DESC bd = { 32, D3D11_USAGE_DEFAULT, D3D11_BIND_CONSTANT_BUFFER, 0, 0, 0 };
         dev->CreateBuffer(&bd, nullptr, &cb);
-        return vs && ps && smp && cb;
+        D3D11_BLEND_DESC bl = {};
+        D3D11_RENDER_TARGET_BLEND_DESC& rb = bl.RenderTarget[0];
+        rb.BlendEnable = TRUE;
+        rb.SrcBlend = rb.SrcBlendAlpha = D3D11_BLEND_ONE;
+        rb.DestBlend = rb.DestBlendAlpha = D3D11_BLEND_INV_SRC_ALPHA;
+        rb.BlendOp = rb.BlendOpAlpha = D3D11_BLEND_OP_ADD;
+        rb.RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_ALL;
+        dev->CreateBlendState(&bl, &over);
+        return vs && ps && smp && cb && over;
     }
 
     // Draws on a deferred context so the game's immediate-context state is untouched.
     void Draw(ID3D11Device* dev, ID3D11DeviceContext* imm, ID3D11ShaderResourceView* srv, ID3D11RenderTargetView* rtv,
-              UINT w, UINT h, bool linearize, bool hud = false)
+              UINT w, UINT h, bool linearize, bool hud = false, const D3D11_VIEWPORT* at = nullptr, bool blendOver = false,
+              bool clearFirst = false, ID3D11PixelShader* psOther = nullptr)
     {
         ID3D11DeviceContext* dc = nullptr;
         if (FAILED(dev->CreateDeferredContext(0, &dc))) return;
         float consts[8] = { linearize ? 1.0f : 0.0f, hud ? 1.0f : 0.0f, 0, 0, 0, 0, 1, 1 };
         dc->UpdateSubresource(cb, 0, nullptr, consts, 0, 0);
         D3D11_VIEWPORT vp = { 0, 0, (float)w, (float)h, 0, 1 };
-        dc->RSSetViewports(1, &vp);
+        dc->RSSetViewports(1, at ? at : &vp);
         dc->OMSetRenderTargets(1, &rtv, nullptr);
+        if (clearFirst) { const float z[4] = {}; dc->ClearRenderTargetView(rtv, z); }
+        if (blendOver) dc->OMSetBlendState(over, nullptr, 0xFFFFFFFF);
         dc->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
         dc->VSSetShader(vs, nullptr, 0);
-        dc->PSSetShader(ps, nullptr, 0);
+        dc->PSSetShader(psOther ? psOther : ps, nullptr, 0);
         dc->PSSetShaderResources(0, 1, &srv);
         dc->PSSetSamplers(0, 1, &smp);
         dc->PSSetConstantBuffers(0, 1, &cb);
@@ -1537,10 +1570,50 @@ static float g_hudYaw, g_hudPitch;             // smoothed panel direction (radi
 static bool g_hudPoseInit;
 static LARGE_INTEGER g_hudLastT;
 
-static bool CopyHud(ID3D11ShaderResourceView* srv)
+// Subtitle fit: the subtitles' horizontal extent (the widest line, 0..1 of the width about the centre), measured on the
+// GPU into 256 columns and read back two pairs later; CopyHud scales a long line down so that it stays on the panel.
+static ID3D11Texture2D* g_extTex;
+static ID3D11RenderTargetView* g_extRtv;
+static ID3D11Texture2D* g_extStage[3];
+static long g_extN;
+static float g_subExtent;
+
+static void MeasureSubtitles(ID3D11DeviceContext* imm, ID3D11ShaderResourceView* subs)
+{
+    if (!xr.blit.psExtent) return;
+    if (!g_extTex) {
+        D3D11_TEXTURE2D_DESC d = { 256, 1, 1, 1, DXGI_FORMAT_R8G8B8A8_UNORM, { 1, 0 }, D3D11_USAGE_DEFAULT, D3D11_BIND_RENDER_TARGET, 0, 0 };
+        if (FAILED(xr.device->CreateTexture2D(&d, nullptr, &g_extTex)) ||
+            FAILED(xr.device->CreateRenderTargetView(g_extTex, nullptr, &g_extRtv))) { xr.blit.psExtent = nullptr; return; }
+        d.Usage = D3D11_USAGE_STAGING;
+        d.BindFlags = 0;
+        d.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+        for (auto& t : g_extStage)
+            if (FAILED(xr.device->CreateTexture2D(&d, nullptr, &t))) { xr.blit.psExtent = nullptr; return; }
+    }
+    if (g_extN >= 2) {
+        ID3D11Texture2D* st = g_extStage[(g_extN - 2) % 3];
+        D3D11_MAPPED_SUBRESOURCE m;
+        if (SUCCEEDED(imm->Map(st, 0, D3D11_MAP_READ, D3D11_MAP_FLAG_DO_NOT_WAIT, &m))) {
+            const uint8_t* p = (const uint8_t*)m.pData;
+            int lo = -1, hi = -1;
+            for (int i = 0; i < 256; i++)
+                if (p[i * 4] > 24) { if (lo < 0) lo = i; hi = i; }
+            imm->Unmap(st, 0);
+            g_subExtent = lo < 0 ? 0.0f : 2 * std::max(fabsf(lo / 256.0f - 0.5f), fabsf((hi + 1) / 256.0f - 0.5f));
+        }
+    }
+    D3D11_VIEWPORT vp = { 0, 0, 256, 1, 0, 1 };
+    xr.blit.Draw(xr.device, imm, subs, g_extRtv, 256, 1, false, false, &vp, false, false, xr.blit.psExtent);
+    imm->CopyResource(g_extStage[g_extN % 3], g_extTex);
+    g_extN++;
+}
+
+// the panel layer (or null: only subtitles this pair) and the subtitles' layer over it, scaled up about the bottom centre
+static bool CopyHud(ID3D11ShaderResourceView* srv, ID3D11ShaderResourceView* subs)
 {
     ID3D11Resource* r = nullptr;
-    srv->GetResource(&r);
+    (srv ? srv : subs)->GetResource(&r);
     UINT w = 0, h = 0;
     ID3D11Texture2D* t = nullptr;
     if (r && SUCCEEDED(r->QueryInterface(__uuidof(ID3D11Texture2D), (void**)&t))) {
@@ -1562,7 +1635,16 @@ static bool CopyHud(ID3D11ShaderResourceView* srv)
     xrWaitSwapchainImage(g_hudChain.sc, &wi);
     ID3D11DeviceContext* imm = nullptr;
     xr.device->GetImmediateContext(&imm);
-    xr.blit.Draw(xr.device, imm, srv, g_hudChain.rtvs[idx], w, h, xr.linearize, true);
+    if (srv) xr.blit.Draw(xr.device, imm, srv, g_hudChain.rtvs[idx], w, h, xr.linearize, true);
+    if (subs) {
+        // the viewport may reach past the image: D3D11 clips to it. Anchor: the bottom centre, at the HUD bars' top - the
+        // subtitle line (at 0.895 of the height) rises to ~0.86 at x2, between the button hints (0.78) and the bars
+        MeasureSubtitles(imm, subs);
+        float k = std::max(0.5f, std::min(3.0f, g_cfg.subtitleScale)), ax = 0.5f * w, ay = 0.93f * h;
+        if (g_subExtent > 0.05f) k = std::min(k, std::max(1.0f, 0.97f / g_subExtent));   // a long line: as big as fits
+        D3D11_VIEWPORT vp = { ax - ax * k, ay - ay * k, w * k, h * k, 0, 1 };
+        xr.blit.Draw(xr.device, imm, subs, g_hudChain.rtvs[idx], w, h, xr.linearize, true, &vp, true, !srv);
+    }
     imm->Release();
     XrSwapchainImageReleaseInfo ri = { XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO };
     xrReleaseSwapchainImage(g_hudChain.sc, &ri);
@@ -2744,7 +2826,8 @@ static void VRFrame(IDXGISwapChain* sc)
     if (bd.Height) g_aspect = (float)bd.Width / (float)bd.Height;
     ID3D11ShaderResourceView* hud = HudEndFrame(bd.Width, bd.Height);
     if (g_drawEye != 0) {   // (drawn in the right eye's drawing of a pair)
-        g_hudHasImage = hud && CopyHud(hud);
+        ID3D11ShaderResourceView* subs = HudSubtitleLayer();
+        g_hudHasImage = (hud || subs) && CopyHud(hud, subs);
         UpdateGameReticle(HudReticleLayer());
     }
     PresentFrame(bb);

@@ -42,6 +42,7 @@ void LoadConfig()
     g_cfg.hudWidth = IniFloat(ini, L"HUD", L"Width", g_cfg.hudWidth);
     g_cfg.hudFollowSpeed = IniFloat(ini, L"HUD", L"FollowSpeed", g_cfg.hudFollowSpeed);
     g_cfg.hudMinimal = (int)IniFloat(ini, L"HUD", L"Minimal", (float)g_cfg.hudMinimal);
+    g_cfg.subtitleScale = IniFloat(ini, L"HUD", L"SubtitleScale", g_cfg.subtitleScale);
     g_cfg.hudPrompts = (int)IniFloat(ini, L"HUD", L"Prompts", (float)g_cfg.hudPrompts);
     g_cfg.reticle = (int)IniFloat(ini, L"VR", L"Reticle", (float)g_cfg.reticle);
     g_cfg.reticleDistance = IniFloat(ini, L"VR", L"ReticleDistance", g_cfg.reticleDistance);

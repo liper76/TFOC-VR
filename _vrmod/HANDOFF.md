@@ -363,7 +363,23 @@ USER32 via the Steam overlay). `engine.cpp` reads through ReadProcessMemory on i
 - The subtitles (and chapter titles) are not GFx: the engine canvas draws them into the eye image. Each eye's frame has
   three canvas flushes (the canvas's render target set, exe+10B0E0, called from exe+3DC4BB before the HUD, exe+169E2A
   right after it, exe+405E29 last). The one from exe+169E2A holds the subtitles; hud.cpp redirects its frame-target
-  bind to the panel layer like the HUD's (return address rva 0x169E2F). No fade was seen in it (chapter II load and
-  scenes, MockXR); fades and the letterbox stay in the eyes.
-- Debug: `rttrace <n>` logs the next n SetRenderTarget calls with their callers; `hudwatch <n>` saves the panel every
-  100 pairs as BinariesVR\hud_w<k>.bmp.
+  bind to a layer of its own (hud.cpp layer 2, return address rva 0x169E2F). No fade was seen in it (chapter II load
+  and scenes, MockXR); fades and the letterbox stay in the eyes.
+- They were tiny in the headset (one line ~8 px of the 2392 px layer, the user's video 2026-11-05). vr.cpp CopyHud
+  draws the subtitles' layer over the panel scaled by [HUD] SubtitleScale (default 2) about (0.5, 0.93) of the
+  panel: the line (0.895) rises to ~0.86, between the button hints (0.78) and the bars. A long line would leave the
+  panel, so its width is measured on the GPU (PSExtent: 256 columns, read back 2 pairs later) and the scale drops to
+  what fits (0.97 of the width). The game's own wrap width was not found: this engine has no GetSubtitleRegion event,
+  and the SubtitleManager (GEngine+0x564) is not read each frame with no subtitle showing.
+- Debug: `rttrace <n>` logs the next n SetRenderTarget calls with their callers; `hudwatch <n>` saves the panel, the
+  reticle and the subtitles' layers every 30 pairs as BinariesVR\hud_w<k>.bmp, hud_r<k>.bmp, hud_s<k>.bmp;
+  `hudsave` once as hud_panel.bmp, hud_reticle.bmp, hud_subs.bmp.
+
+## The reticle layer: only the crosshair (2026-11-05)
+
+- The button hints ("Hold X to pick up ...") showed twice in the headset, once tilted: the reticle pass (gfx.cpp
+  kHudReticle, drawn on a quad along the right controller's ray) hid only the first 64 depths of hud_mc. hud_mc's
+  children (`gfxkids _root.hud_mc 400`): instance21 (1), modalHudManager_mc (3), scopeManager_mc (5), topLeft_mc (7),
+  bottomLeft_mc (13), topRight_mc (27), bottomRight_mc (43), midCenter_mc (61), topCenter_mc (81), midLeft_mc (103),
+  midRight_mc (105), bottomCenter_mc (107: the hints), lowGlowBottomRight_mc (121), lowGlowBottomLeft_mc (123),
+  instance22 (125). The reticle pass now hides all but midCenter_mc's crosshair.
