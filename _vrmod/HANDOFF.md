@@ -173,7 +173,7 @@ target, faces it) / `face <actor|x y|<deg>d>`, `kismet 1` (logs each Kismet op t
 [timeout] [all]` (runs and prints the new log lines), `vrstop.sh` (kills the test PID, restores the first run's saves
 and diffs them, clears the MockXR dumps). `goto` far away can find no floor (area not streamed in): go via a marker.
 In the game X = interact (the fuse into the fuse box). Coalesced.RUS is packed: objective texts are not readable.
-`snap.sh <out.png> [size]` (outside this repo, in the user's `C:\tmp_vr\`) waits for the next MockXR eye dump and
+`_vrmod\tools\snap.sh <out.png> [size]` waits for the next MockXR eye dump and
 converts it; the output path must be Windows-style, e.g. `C:/tmp_vr/x.png`.
 
 Interact prompts (e.g. the Teletraan store TnInteractStore) need the player in front of the object, facing it:
