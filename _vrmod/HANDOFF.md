@@ -152,6 +152,21 @@ The TWFC sources (`_vrmod\src\` there) are the reference for the OpenXR renderer
   [depth]` (objects an object points to), `composelog` (components composed in 2 s). Also worth a look:
   `CAM_Strategies_p.FirstPerson_STRATEGY` (HmCameraStrategy) exists in the game.
 
+- The gun (2026-11-05): HmWeapon._WeaponMeshes (+2B4) -> TnWeaponMesh.AnimatedMesh (+74, an HmAnimatedMesh, a
+  wrapper) -> HmAnimatedMesh.Mesh (+30) = the SkeletalMeshComponent (e.g. WEP_HeavyPistol_p.SkelMesh.RB_HeavyPistolR_SKEL,
+  an R and an L one), UseParentAnimComponent -> the robot's component: the gun has the whole robot skeleton and is
+  skinned to the arm's cloud pieces, `<side>_CloudA/B_ElbowRobo01..19_XT` (R: bones 119-156, under the elbow 108) -
+  NOT to the weapon bone R_Weapon01_Wpn_XW (118). (`hidebones 118 118` leaves the pistol, `hidebones 119 156` makes
+  it vanish.) So ArmSize (the forearm) used to resize the gun and the solved forearm carried it. Now (ArmsIK:
+  TakeGunPieces / PlaceGunPieces) the gun side's cloud bones keep the game's pose relative to the weapon bone, which
+  goes on the controller, at WeaponScale / component scale about it (WeaponScale = the gun's size in the world, as in
+  TWFC-VR); SizeLimbs skips them; the gun components' own Scale is left alone (it scaled about the component origin,
+  moving the gun) except the put-away 0.001. The gun's back end reaches back along the forearm (TFOC's arm guns).
+  `gunskel <weapon>` logs the gun's components and skeleton. The left shoulder's L_Cloud*_Shoulder/Pad bones
+  (79-105) are the big red block at the left edge of the view.
+- Chapter II with the pistol from the title: `vrstart.sh --no-load`, then `vrch2.sh` (twice if the first call times
+  out). The chapter select ignores presses for a few seconds after it opens (an early RIGHT loads chapter I).
+
 ## Debug commands (`_vrmod\src\debug.cpp`)
 
 Write lines into `BinariesVR	focvr_cmd.txt` (read every 200 ms, `#` = comment): `press <A|B|X|Y|...> <ms>`,

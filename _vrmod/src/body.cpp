@@ -490,6 +490,29 @@ int g_shrunkN;
 uintptr_t g_gunActor[8];   // the gun's mesh actors (diagnostics)
 int g_gunActorN;
 
+// The held gun's mesh components: HmWeapon._WeaponMeshes holds TnWeaponMesh objects (not actors), each drawing its
+// HmAnimatedMesh (HmWeaponMesh.AnimatedMesh, skinned on the robot's own bones through UseParentAnimComponent)
+int GunMeshComps(uintptr_t weapon, uintptr_t* out, int max)
+{
+    static int meshesOff = -2, animOff, meshOff;
+    if (meshesOff == -2) {
+        meshesOff = PropOffset("HM_Engine.HmWeapon._WeaponMeshes");
+        animOff = PropOffset("HM_Engine.HmWeaponMesh.AnimatedMesh");
+        meshOff = PropOffset("HM_Engine.HmAnimatedMesh.Mesh");   // HmAnimatedMesh is a wrapper: its Mesh is the component
+        Log("body: HmWeapon._WeaponMeshes +%X, HmWeaponMesh.AnimatedMesh +%X, HmAnimatedMesh.Mesh +%X", meshesOff, animOff, meshOff);
+    }
+    if (!weapon || meshesOff <= 0 || animOff <= 0 || meshOff <= 0) return 0;
+    uint32_t arr = ReadU32(weapon + meshesOff), num = ReadU32(weapon + meshesOff + 4);
+    int n = 0;
+    for (uint32_t m = 0; m < num && m < 8 && n < max; m++) {
+        uintptr_t wm = ReadU32(arr + m * 4);
+        uintptr_t a = wm && IsObject(wm) ? ReadU32(wm + animOff) : 0;
+        uintptr_t c = a && IsObject(a) ? ReadU32(a + meshOff) : 0;
+        if (c && IsObject(c)) out[n++] = c;
+    }
+    return n;
+}
+
 void RestoreGun()
 {
     static int scaleOff = PropOffset("Engine.PrimitiveComponent.Scale");
@@ -519,21 +542,10 @@ void SizeGun(uintptr_t weapon, float k)
         RestoreGun();
         hidden = weapon;
         collectedAt = GetTickCount();
-        uint32_t arr = ReadU32(weapon + meshesOff), num = ReadU32(weapon + meshesOff + 4);
+        uintptr_t comps[16];
+        int nc = GunMeshComps(weapon, comps, 16);
         g_gunActorN = 0;
-        for (uint32_t m = 0; m < num && m < 8; m++) {
-            uintptr_t actor = ReadU32(arr + m * 4);
-            if (actor) g_gunActor[g_gunActorN++] = actor;
-            uint32_t carr = actor ? ReadU32(actor + compsOff) : 0, cnum = actor ? ReadU32(actor + compsOff + 4) : 0;
-            for (uint32_t c = 0; c < cnum && c < 32 && g_shrunkN < 16; c++) {
-                uintptr_t comp = ReadU32(carr + c * 4);
-                char cls[256];
-                uintptr_t k = comp ? ObjClass(comp) : 0;
-                size_t l = k && ObjName(k, cls, sizeof cls) ? strlen(cls) : 0;
-                if (l < 13 || strcmp(cls + l - 13, "MeshComponent")) continue;   // (meshes only: no light environments)
-                g_shrunk[g_shrunkN++] = { comp, ReadU32(comp + scaleOff) };
-            }
-        }
+        for (int c = 0; c < nc && g_shrunkN < 16; c++) g_shrunk[g_shrunkN++] = { comps[c], ReadU32(comps[c] + scaleOff) };
         if (g_shrunkN) Log("body: the gun's %d meshes resized (%d mesh actors)", g_shrunkN, g_gunActorN);
     }
     for (int i = 0; i < g_shrunkN; i++) {
@@ -541,6 +553,44 @@ void SizeGun(uintptr_t weapon, float k)
         memcpy(&f, &g_shrunk[i].scale, 4);
         f *= k;
         memcpy((void*)(g_shrunk[i].comp + scaleOff), &f, 4);
+    }
+}
+
+// debug `gunskel`: the held gun's mesh components - their skeleton's bones (names: which robot bones the gun takes
+// through UseParentAnimComponent), their own SpaceBases, scale and LocalToWorld origin
+void GunSkelLog(uintptr_t weapon)
+{
+    static int scaleOff = PropOffset("Engine.PrimitiveComponent.Scale");
+    uintptr_t comps[16];
+    int nc = GunMeshComps(weapon, comps, 16);
+    Log("gunskel: weapon %08X, %d gun meshes", (unsigned)weapon, nc);
+    for (int i = 0; i < nc; i++) {
+        uintptr_t c = comps[i];
+        char cn[128] = "?", mn[200] = "?";
+        ObjName(c, cn, sizeof cn);
+        uintptr_t mesh = g_off.skelMesh > 0 ? ReadU32(c + g_off.skelMesh) : 0;
+        if (mesh) ObjPath(mesh, mn, sizeof mn);
+        uintptr_t sb = g_off.spaceBases > 0 ? ReadU32(c + g_off.spaceBases) : 0;
+        int sn = g_off.spaceBases > 0 ? (int)ReadU32(c + g_off.spaceBases + 4) : 0;
+        float sc = 0, l2w[16];
+        if (scaleOff > 0) memcpy(&sc, (void*)(c + scaleOff), 4);
+        memcpy(l2w, (void*)(c + 0x50), sizeof l2w);
+        Log("gunskel: [%d] %s %08X mesh %s, Scale %.3f, SpaceBases %08X x%d, L2W row0 %.3f %.3f %.3f origin %.1f %.1f %.1f",
+            i, cn, (unsigned)c, mn, sc, (unsigned)sb, sn, l2w[0], l2w[1], l2w[2], l2w[12], l2w[13], l2w[14]);
+        if (!mesh) continue;
+        int idx = (int)ReadU32(mesh + kMeshRefIndex);
+        uintptr_t table = ReadU32((uintptr_t)g_exe + kRefTableRva);
+        if (idx < 0 || !table) continue;
+        uintptr_t bones = ReadU32(table + idx * 0x20 + 8);
+        int n = (int)ReadU32(table + idx * 0x20 + 12);
+        for (int b = 0; b < n && b < 200; b++) {
+            char s[64] = "?";
+            FNameStr(ReadU32(bones + b * kBoneSize + kBoneName), s, sizeof s);
+            int par = (int)ReadU32(bones + b * kBoneSize + kBoneParent);
+            float p[3] = {}, k = 0;
+            if (sb && b < sn) { memcpy(p, (void*)(sb + b * 0x20 + 16), 12); memcpy(&k, (void*)(sb + b * 0x20 + 28), 4); }
+            Log("gunskel:   bone %d %s, parent %d, space pos %.1f %.1f %.1f scale %.3f", b, s, par, p[0], p[1], p[2], k);
+        }
     }
 }
 
@@ -658,10 +708,52 @@ void SaveGunMap(const char* key, const Mat3& m)
 
 // the right hand holds a gun (as the arms last saw it): no gun given yet - a free hand (melee, pulling)
 volatile bool g_rightGun = true;
+
+// The gun's own bones: TFOC's arm guns are skinned (UseParentAnimComponent) to the arm's "cloud" pieces, the
+// <side>_Cloud*_ElbowRobo##_XT bones under the elbow, not to the weapon bone (the forearm pieces that fold out into the
+// gun). In the game's pose they sit round the weapon bone in the palm; here they keep that place on the weapon bone
+// (which goes on the controller) at the gun's own size, WeaponScale - not the forearm's (ArmSize) nor where the solved
+// forearm went. g_gunBone marks them for this frame (SizeLimbs leaves them alone).
+bool g_gunBone[kMaxBones];
+struct GunPiece { int bone; Mat3 rot; Vec3 pos; };
+GunPiece g_gunPiece[64];
+int g_gunPieceN;
+
+// the cloud pieces on arm A in the weapon bone's frame, from the game's pose
+void TakeGunPieces(const float* a, int n, int elbow, int hand, int weapon)
+{
+    g_gunPieceN = 0;
+    const float* w = a + weapon * 8;
+    Mat3 wr = BoneRot(w);
+    for (int i = elbow + 1; i < n && g_gunPieceN < 64; i++) {
+        if (!IsUnder(i, elbow) || IsUnder(i, hand) || !strstr(g_sk.name[i], "_Cloud")) continue;
+        const float* b = a + i * 8;
+        g_gunPiece[g_gunPieceN++] = { i, Mul(Tr(wr), BoneRot(b)), Mul(Tr(wr), Sub(V3(b + 4), V3(w + 4))) };
+        g_gunBone[i] = true;
+    }
+}
+
+// the pieces back on the weapon bone as it is now, k times their size about it
+void PlaceGunPieces(float* a, int weapon, float k)
+{
+    const float* w = a + weapon * 8;
+    Mat3 wr = BoneRot(w);
+    Vec3 wp = V3(w + 4);
+    for (int j = 0; j < g_gunPieceN; j++) {
+        const GunPiece& g = g_gunPiece[j];
+        float* b = a + g.bone * 8;
+        SetBoneRot(b, Mul(wr, g.rot));
+        Vec3 p = Add(wp, Scl(Mul(wr, g.pos), k));
+        b[4] = p.x; b[5] = p.y; b[6] = p.z;
+        b[7] *= k;
+    }
+}
 volatile DWORD g_rightGunAt;
 
 void ArmsIK(uintptr_t comp, float* a, int n)
 {
+    memset(g_gunBone, 0, sizeof g_gunBone);
+    g_gunPieceN = 0;
     static int locOff = -2, l2wOff = -2;
     if (locOff == -2) {
         locOff = PropOffset("Engine.Actor.Location");
@@ -696,7 +788,7 @@ void ArmsIK(uintptr_t comp, float* a, int n)
     uint32_t weapon = aam && curOff > 0 ? ReadU32(aam + curOff) : 0;
     int gunSide = weapon && handedOff > 0 && (ReadU32(aam + handedOff) & 0xFF) == 1 ? 0 : 1;
     bool putAway = weapon && gunSide == 1 && VRRightEmpty();   // the wheel's empty hand: no gun, a free hand
-    SizeGun(weapon, putAway ? 0.001f : g_cfg.weaponScale);
+    SizeGun(weapon, putAway ? 0.001f : 1.0f);   // (the gun's size is on its bones: PlaceGunPieces)
     g_rightGun = weapon && gunSide == 1;
     g_rightGunAt = GetTickCount();
     if (putAway) weapon = 0;
@@ -823,7 +915,9 @@ void ArmsIK(uintptr_t comp, float* a, int n)
             // holds it as the game's hip pose does
             gunRot = Mul(ctrl, g_weaponMap);
             handWant = Mul(gunRot, Tr(holdRot));
-            handPos = Sub(grip, Mul(handWant, holdPos));
+            // (the wrist that far from the grip that the hand, once SizeLimbs has shrunk it about the wrist, has the
+            // palm on the grip)
+            handPos = Sub(grip, Mul(handWant, Scl(holdPos, fminf(fmaxf(g_cfg.handScale, 0.1f), 2.0f))));
         } else if (A.finger >= 0 && A.thumb >= 0) {
             // a free hand: the fingers along the controller, the thumb up (a little inward)
             Vec3 fl = Mul(Tr(handNow), Sub(V3(a + A.finger * 8 + 4), V3(hb + 4)));
@@ -835,11 +929,20 @@ void ArmsIK(uintptr_t comp, float* a, int n)
         } else {
             continue;
         }
+        if (gunHand) TakeGunPieces(a, n, A.elbow, A.hand, A.weapon);
         SolveArm(a, n, s, handWant, handPos, ctrl.col(0), up, Scl(right, s ? 1.0f : -1.0f));
         // the gun exactly on the controller (whatever the game's aim pose did to the weapon bone, wherever the arm
         // reached), the hand as solved
         if (gunHand) {
             MoveSubtree(a, n, A.weapon, gunRot, grip);
+            // WeaponScale is the gun's size in the world (as in TWFC-VR); the bones are in the component's units
+            PlaceGunPieces(a, A.weapon, fminf(fmaxf(g_cfg.weaponScale, 0.1f), 2.0f) / fmaxf(cf.scale, 0.05f));
+            static uint32_t told;
+            if (told != weapon) {
+                told = weapon;
+                Log("body: the gun's %d cloud pieces on the weapon bone, %.2f of their size", g_gunPieceN,
+                    fminf(fmaxf(g_cfg.weaponScale, 0.1f), 2.0f) / fmaxf(cf.scale, 0.05f));
+            }
         }
         else if (g_cfg.fingerPoses) {   // (the gun hand keeps the game's fingers round the grip)
             float curl[4];
@@ -855,8 +958,8 @@ void ArmsIK(uintptr_t comp, float* a, int n)
 // A bone atom has one scale (no thinner-across as in TWFC), so each limb segment (a main _XB bone with all its armour
 // pieces, the _XT bones hanging on it) shrinks as one piece about the middle of the segment (to its main child):
 // the pieces stay on the segment, the joints in place. (Each piece about its own origin left them floating where
-// they were over the thinner arm.) The hands shrink whole about the wrist (the gun on the weapon bone keeps its place
-// and its own size, WeaponScale, on its meshes).
+// they were over the thinner arm.) The hands shrink whole about the wrist (the gun - the weapon bone and the gun side's
+// cloud pieces, g_gunBone - keeps its place and its own size, WeaponScale: PlaceGunPieces).
 int g_mainChild[kMaxBones];     // the child with the most bones under it (the limb goes on there), -1: none
 int g_segRoot[kMaxBones];       // the segment a bone belongs to: its nearest _XB bone (itself included), -1: none
 uintptr_t g_mainChildFor;
@@ -909,7 +1012,7 @@ void SizeLimbs(float* a, int n)
         if (A.shoulder < 0 || A.elbow < 0 || A.hand < 0) continue;
         Vec3 wrist = V3(a + A.hand * 8 + 4);
         for (int i = A.shoulder; i < n; i++) {
-            if (!IsUnder(i, A.shoulder) || (A.weapon >= 0 && IsUnder(i, A.weapon))) continue;
+            if (!IsUnder(i, A.shoulder) || (A.weapon >= 0 && IsUnder(i, A.weapon)) || g_gunBone[i]) continue;
             int r = g_segRoot[i];
             if (IsUnder(i, A.hand)) { if (fabsf(hand - 1) > 1e-3f) ShrinkBone(a, i, hand, wrist); }
             else if (IsUnder(i, A.elbow)) { if (fabsf(arm - 1) > 1e-3f && r >= 0) ShrinkBone(a, i, arm, g_segMid[r]); }
@@ -1121,6 +1224,8 @@ void __fastcall HookCompose(void* comp, void* edx, float arg)
     SizeLimbs(a, n);
 }
 }
+
+void BodyDebugGunSkel(uintptr_t weapon) { GunSkelLog(weapon); }
 
 void BodyDebugComposeLog()
 {

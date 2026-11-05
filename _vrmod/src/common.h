@@ -225,6 +225,7 @@ float CameraAimHitMeters();                      // how far the controller's ray
 void BodyInstallHooks();                 // after MH_Initialize, once the engine scan is done
 void BodyStart();                        // keeps the own body solid in first person
 void BodyDebugSkel();
+void BodyDebugGunSkel(uintptr_t weapon);
 void BodyDebugComposeLog();
 void BodyDebugRefs(uintptr_t obj, int bytes, int depth);   // obj 0: the first-person pawn
 void BodyDebugRefTable(int index, int count);

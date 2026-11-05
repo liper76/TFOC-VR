@@ -1182,6 +1182,8 @@ static void RunLine(const char* line)
         BodyDebugBones(u, (int)w, (int)v);
     } else if (sscanf_s(line, "reftable %f %x", &v, &u) == 2) {   // reftable <index> <bone count hex>
         BodyDebugRefTable((int)v, (int)u);
+    } else if (sscanf_s(line, "gunskel %x", &u) == 1) {   // gunskel <weapon>: the gun's meshes and their bones
+        BodyDebugGunSkel(u);
     } else if (!strncmp(line, "skel", 4)) {
         BodyDebugSkel();
     } else if (sscanf_s(line, "pairsame %f", &v) == 1) {
