@@ -849,6 +849,19 @@ static void OpsOf(uintptr_t actor)
 // Kismet events that can still fire (enabled, triggered below their max) whose originator is an actor within
 // <m> of the player, nearest first: where the level waits for the player (a touch volume, a use, a death...).
 // Each with the ops its outputs lead to.
+// A volume's place is its pivot, which can sit far from its brush: use the brush's bounds centre when it has one.
+static bool TriggerXYZ(uintptr_t org, float* q)
+{
+    static int oBrush = PropOffset("Engine.Brush.BrushComponent"), oBounds = PropOffset("Engine.PrimitiveComponent.Bounds");
+    static uintptr_t cBrush = ClassNamed("Brush");
+    if (!ActorXYZ(org, q)) return false;
+    if (oBrush < 0 || oBounds < 0 || !ObjIsA(org, cBrush)) return true;
+    uintptr_t c = ReadU32(org + oBrush);
+    float b[3] = { c ? RdF(c + oBounds) : 0, c ? RdF(c + oBounds + 4) : 0, c ? RdF(c + oBounds + 8) : 0 };
+    if (c && (b[0] || b[1] || b[2])) { q[0] = b[0]; q[1] = b[1]; q[2] = b[2]; }
+    return true;
+}
+
 static void Triggers(float metres, const char* filter)
 {
     static uintptr_t cEvent = ClassNamed("SequenceEvent");
@@ -865,7 +878,7 @@ static void Triggers(float metres, const char* filter)
     ForEachObjOf(cEvent, [&](uintptr_t e) {
         uintptr_t org = ReadU32(e + oOrig);
         float q[3];
-        if (!org || org == pawn || !ActorXYZ(org, q)) return true;
+        if (!org || org == pawn || !TriggerXYZ(org, q)) return true;
         if (oEn >= 0 && !(ReadU32(e + oEn) & enMask)) return true;
         int t = oTrig >= 0 ? (int)ReadU32(e + oTrig) : 0, mx = oMaxTrig >= 0 ? (int)ReadU32(e + oMaxTrig) : 0;
         if (mx > 0 && t >= mx) return true;
@@ -885,7 +898,7 @@ static void Triggers(float metres, const char* filter)
     float body = CameraBodyYawDeg();
     for (int i = 0; i < (int)hits.size() && i < 16; i++) {
         float q[3];
-        ActorXYZ(hits[i].org, q);
+        TriggerXYZ(hits[i].org, q);
         float bearing = atan2f(q[1] - p[1], q[0] - p[0]) * 57.29578f - body;
         while (bearing > 180) bearing -= 360;
         while (bearing < -180) bearing += 360;

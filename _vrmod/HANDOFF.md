@@ -178,7 +178,13 @@ ops using an actor), `props <obj> [filter]` (all field values; `Location` finds 
 filter `Actor.Location` does not), `what <hex>`, `probe <hex> <nargs>`, `pos` (place, velocity, physics, what it
 stands on), `binds` (the game's pad bindings). Tools: `vraim.sh <actor> [fire ms]` (MockXR head + right hand pitch to
 an actor, faces it, holds RT; `--reset` levels the pose), `vrdrive.sh <x> <y> [near m] [steps]` (drives or walks
-there in short pushes, backs up and tries 45 deg aside when stuck).
+there in short pushes; when stuck it first tries a running jump - low cover - then backs up and tries 45 deg aside),
+`vrfight.sh [m] [rounds] [fire ms]` (shoots the nearest living enemy - `near` filter "AiPawn", team 1 - round after
+round until none is left). `triggers` prints a volume's brush bounds centre (BrushComponent + Bounds), not its pivot:
+pivots can sit tens of metres away. Over cover: `stick LY 1 300; press A 30; stick LY 1 1200`. In the game Y swaps
+the weapon (a close enemy can stand inside the rocket launcher's safety range). The "mission failed" menu: UP / DOWN
+pick, A confirms ("Начать с последнего сохранения" = restart at the checkpoint; never "delete checkpoint"; LEFT /
+RIGHT on the difficulty line change it). MockXR writes eye dumps only every ~900 frames: wait for a new file.
 
 The game's pad bindings (`binds`): RB Ability0, LB Ability1, B ChangeHandedness/InteractCommand1/SkipMatinee, X
 interact/assassinate/pickup/reload, Y NextWeapon, RS Melee, LS Transform, DPad left/right = offensive/defensive
@@ -198,8 +204,12 @@ lift's top hatch (StreamLift -> OpenElevatorTopHatch); skipped, the player falls
 the vehicle stays in cinematic mode until it is answered), drive `stick LY 1 3000`, boost `pad 0 1 0 0 1 0 2500`.
 In vehicle form the vehicle steers towards the right controller's aim: MockXR needs `right_aim_pose 0.2 -0.3 -0.3 0 0
 0` (straight ahead) or it veers into walls. Vehicle shots break the barriers (HmDestructibleSpawnedChunk appear).
-Reached in MockXR: the Bunker (OBJ07, about 1300 135000) - robot form there; a wall at y 135005 stops the player
-(allies pass; not one of the HmPlayerOnlyBlockingVolumes Kismet toggles) - the way on is still to be found.
+Chapter I played to its end in MockXR (2026-11-05), no hang: the Bunker (OBJ07) - the way on is west to x -3300
+along the corridor, then north; the real TriggerVolume_763 (centre 479 141316) brings the allies; X at the weapon rack
+marker (510 144014) gives the rocket launcher and OBJ08 (after a reload press it again); north over cover to
+Checkpoint_5499 (505 172202) and the bridge fights; at about 369 191325 the Bumblebee crawl (the game's own camera,
+"L01_TutorialText_BumblebeeCrawl", stick forward) ends the chapter and chapter II (L02a_DefendTheArk) loads in first
+person.
 MockXR dumps pile up (about 9 GB per hour): delete all but the newest set during long runs.
 
 ## Window focus (`focus.cpp`, from TWFC)

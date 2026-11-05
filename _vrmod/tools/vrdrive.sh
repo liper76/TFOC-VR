@@ -1,7 +1,7 @@
 #!/bin/bash
 # vrdrive.sh <x> <y> [near m] [max steps]: drives (or walks) the player towards a map point in short pushes - faces it,
 # stick forward 700 ms, reads the place; when a push gains less than 1 m it backs up and tries 45 degrees to the left
-# or right (alternating) for one push. Stops within <near> m (default 4) or after <max steps> (default 25).
+# or right (alternating) for one push - after first trying a running jump (low cover). Stops within <near> m (default 4) or after <max steps> (default 25).
 # Prints the place after each push and any kismet lines. Vehicles need a forward right controller in MockXR (the
 # vehicle steers towards the right hand's aim): vraim.sh --reset then right_aim_pose straight ahead is written here.
 T="$(dirname "$0")"
@@ -21,7 +21,13 @@ for i in $(seq 1 "$MAX"); do
     [ "$d" -le "$NEAR" ] && { echo "arrived"; exit 0; }
     if [ -n "$last" ]; then
         moved=$(awk -v a="$me" -v b="$last" 'BEGIN { split(a, p); split(b, q); printf "%d", sqrt((p[1] - q[1]) ^ 2 + (p[2] - q[2]) ^ 2) }')
-        if [ "$moved" -lt 100 ]; then
+        if [ "$moved" -lt 100 ] && [ -z "$jumped" ]; then
+            echo "stuck: jump forward"
+            bash "$T/vrcmd.sh" "face $X $Y; stick LY 1 300; press A 30; stick LY 1 900" 20 | grep -E "kismet:" | cut -c1-200
+            jumped=1
+            out=$(bash "$T/vrcmd.sh" "state" 20); me=$(where "$out")
+        elif [ "$moved" -lt 100 ]; then
+            jumped=""
             yaw=$(echo "$out" | sed -n 's/.*body yaw \([-0-9.]*\),.*/\1/p' | tail -1)
             turn=$(awk -v y="$yaw" -v s="$side" 'BEGIN { printf "%.0f", y + s }')
             echo "stuck: back up, try ${turn}d"
