@@ -721,6 +721,64 @@ struct GunPiece { int bone; Mat3 rot; Vec3 pos; };
 GunPiece g_gunPiece[64];
 int g_gunPieceN;
 
+// angle of the rotation between two frames (degrees)
+static float MatAngleDeg(const Mat3& a, const Mat3& b)
+{
+    float t = 0;
+    for (int i = 0; i < 3; i++)
+        for (int j = 0; j < 3; j++) t += a.m[j][i] * b.m[j][i];   // trace(a^T b)
+    float c = fminf(fmaxf((t - 1.0f) * 0.5f, -1.0f), 1.0f);
+    return acosf(c) * 57.29578f;
+}
+
+// The gun's shape, frozen: the pieces as the game posed them once, while that pose held still and the gun was not
+// fine-aiming. The game animates the weapon mesh (FineAimPose on LT, idle, recoil); a gun rebuilt on the live pose every
+// frame tilted with it - that was the gun turning up ~20 degrees on LT. Frozen per weapon and hand.
+GunPiece g_gunShape[64];
+int g_gunShapeN;
+static uint32_t g_gunShapeWeapon;
+static int g_gunShapeSide = -1;
+static GunPiece g_gunShapePrev[64];
+static int g_gunShapePrevN;
+static int g_gunShapeHeld;
+
+// take the frozen shape once the game's pose has been still for 3 frames
+static void FreezeGunShape(bool fine, uint32_t weapon, int side)
+{
+    if (g_gunShapeWeapon != weapon || g_gunShapeSide != side) {
+        g_gunShapeWeapon = weapon;
+        g_gunShapeSide = side;
+        g_gunShapeN = g_gunShapePrevN = g_gunShapeHeld = 0;
+        return;
+    }
+    if (g_gunShapeN || fine || g_gunPieceN < 8) return;
+    float worst = 0;
+    if (g_gunShapePrevN == g_gunPieceN)
+        for (int j = 0; j < g_gunPieceN; j++) worst = fmaxf(worst, MatAngleDeg(g_gunShapePrev[j].rot, g_gunPiece[j].rot));
+    g_gunShapeHeld = (g_gunShapePrevN == g_gunPieceN && worst < 1.0f) ? g_gunShapeHeld + 1 : 0;
+    memcpy(g_gunShapePrev, g_gunPiece, sizeof(GunPiece) * g_gunPieceN);
+    g_gunShapePrevN = g_gunPieceN;
+    if (g_gunShapeHeld < 3) return;
+    memcpy(g_gunShape, g_gunPiece, sizeof(GunPiece) * g_gunPieceN);
+    g_gunShapeN = g_gunPieceN;
+    Log("gun: shape frozen from the game's still pose (%d pieces)", g_gunShapeN);
+}
+
+// how far the game's live animation of the gun is from the frozen shape (while fine-aiming, at most every 2 s)
+static void GunShapeDiag(bool fine)
+{
+    static DWORD told;
+    if (!g_gunShapeN || !fine || GetTickCount() - told < 2000) return;
+    told = GetTickCount();
+    float worst = 0, worstPos = 0;
+    for (int j = 0; j < g_gunShapeN && j < g_gunPieceN; j++) {
+        worst = fmaxf(worst, MatAngleDeg(g_gunShape[j].rot, g_gunPiece[j].rot));
+        worstPos = fmaxf(worstPos, Len(Sub(g_gunShape[j].pos, g_gunPiece[j].pos)));
+    }
+    Log("gun: the game's pose moved the gun's pieces %.1f deg / %.1f uu", worst, worstPos);
+}
+
+
 // the cloud pieces on arm A in the weapon bone's frame, from the game's pose
 void TakeGunPieces(const float* a, int n, int elbow, int hand, int weapon)
 {
@@ -741,8 +799,8 @@ void PlaceGunPieces(float* a, int weapon, float k)
     const float* w = a + weapon * 8;
     Mat3 wr = BoneRot(w);
     Vec3 wp = V3(w + 4);
-    for (int j = 0; j < g_gunPieceN; j++) {
-        const GunPiece& g = g_gunPiece[j];
+    for (int j = 0; j < g_gunShapeN; j++) {
+        const GunPiece& g = g_gunShape[j];
         float* b = a + g.bone * 8;
         SetBoneRot(b, Mul(wr, g.rot));
         Vec3 p = Add(wp, Scl(Mul(wr, g.pos), k));
@@ -931,7 +989,11 @@ void ArmsIK(uintptr_t comp, float* a, int n)
         } else {
             continue;
         }
-        if (gunHand) TakeGunPieces(a, n, A.elbow, A.hand, A.weapon);
+        if (gunHand) {
+            TakeGunPieces(a, n, A.elbow, A.hand, A.weapon);
+            FreezeGunShape(fine, weapon, gunSide);
+            GunShapeDiag(fine);
+        }
         SolveArm(a, n, s, handWant, handPos, ctrl.col(0), up, Scl(right, s ? 1.0f : -1.0f));
         // the gun exactly on the controller (whatever the game's aim pose did to the weapon bone, wherever the arm
         // reached), the hand as solved

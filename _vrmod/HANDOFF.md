@@ -1,5 +1,114 @@
 # TFOC-VR handoff notes
 
+## Development update (2026-11-08)
+
+- Baseline re-checked on MockXR with the current sources: isolated build OK, then a live run at the current
+  chapter II checkpoint (`L02a_DefendTheArk_OBJ06`): first person, stereo pairs drawn, HUD/subs/reticle layers
+  split, `TnWeaponBurstRifle` in the right hand, aim trace 68.8 m. Saves restored and hash-checked after the run.
+- **Fixed: the gun turned up when LT (fine aim) was pressed.** Root cause found: TFOC animates the weapon mesh in
+  the hand (`TnWeaponMesh.FineAimPose`), and `body.cpp` took the gun's cloud pieces from the game's live pose every
+  frame, so the rebuilt gun followed that animation - measured 9-11 deg and up to 12 uu of piece movement during
+  fine aim. Now `FreezeGunShape` takes the shape once per weapon and hand from a still, non-fine-aiming pose and
+  `PlaceGunPieces` rebuilds the gun from that frozen shape (log: `gun: shape frozen ...`, `gun: the game's pose
+  moved the gun's pieces ... deg`). MockXR eye dumps with LT held: the gun no longer moves.
+- Verified while doing it: `TnWeapon._IsFineAiming` is still +0x310 (bit 0x80), the map/hold logic is unchanged.
+- Still open from the older list: turret support (not ported at all - only `TurretEyeUp` is read), muzzle flash
+  scale (`MuzzleFlashScale` read, unused), the grenade belt model, `PhysicalAim`, `Gunstock=1`, installer rebuild.
+
+## Development update (2026-11-07)
+
+- Current native grenade lifetime fix: validate actors every frame before use, with direct
+  Rotation/RotationRate access guarded as well. A regression failed against the baseline;
+  all 11 grenade tests now pass. DLL rebuilt and deployed. Live grenade capture remains pending.
+- Current live session: PID 16632, backup `dev_20261107_161057`; testing is ongoing.
+  Saves have NOT yet been claimed restored for this session.
+- Corrected lever route, verified live: face the lever from the documented approach, use
+  `right_grip` for 600 ms, wait 1200 ms, then `left_stick 0 -1` for 4500 ms.
+  Actual completion is confirmed by `_Succeeded=1` and `_PercentComplete=1`.
+  `button_y` cancels the lever (`_Cancelled=1`); it is not a successful scripted-view skip.
+  Event `triggered 1` alone cannot distinguish Begin Use from Minigame Success.
+- After successful lever completion, turret `_Disabled` flips to 0. Stand at
+  `(105728,-81328,715)`, face the turret, and use `right_grip` for 1500 ms:
+  mounting `TnWeaponMountedHeavyIonBlaster` was verified. Earlier disabled-turret observations
+  below describe the incomplete lever state, not a permanent restriction.
+
+- Automation error handling follow-up: `vrcmd.sh` now exits 2 if no readable log or command
+  publication fails, and 124 on timeout. `vraim.sh` propagates query/fire failures and rejects pose
+  write failures. `vrdrive.sh` propagates failures including recovery commands and state reads,
+  validates recovery state before further input, and exits 4 on step exhaustion. `vrfight.sh` requires completed nearby responses, numeric teams and successful
+  command statuses; it stops on failed location, approach, aiming or post-fire state queries.
+  A bounded approach exhausting its steps is allowed to proceed to aiming; transport failures are not.
+- Isolated shell regression fixtures are under `tests/vrcmd_test.sh`, `tests/vraim_test.sh`,
+  `tests/vrfight_test.sh` (15 fight cases), and `tests/vrdrive_test.sh`. They use fake commands and temporary pose files,
+  never the game or real MockXR pose. These passed. No live game was launched in this batch;
+  open-store and live grenade verification remain pending. No DLL rebuild required for shell edits.
+
+- Follow-up test (backup `dev_20261107_023010`, log `test_after_fight.log`): the earlier claim of lever
+  Minigame Success from TnSeqEvent_Interact_11583 `triggered 1` was incorrect: Begin Use also triggers it. The turret
+  TnMountableTurretIonicDisplacer_12106 has `_Disabled=1` and MountedWeapon=none; do not diagnose failed
+  mounting here as a VR input bug. TacticalDefense nodes seen so far primarily assign AI behavior, rather
+  than directly describing enemy-wave completion.
+- Found a false-success condition in the battle helper: after loss of the player pawn it printed
+  `no enemy within ...` and returned success. `vrfight.sh` now exits 2 on missing pawn/nearby response,
+  exits 3 after two bursts with no health decrease for the same target, and exits 4 on round exhaustion.
+  It also preserves the approach's `arrived`/`not there` diagnostics. Temporary isolated fixtures verified
+  static health (two bursts), truly empty enemy list, no pawn and missing response. The missing-pawn
+  branch was also verified against the live death menu (exit 2, no combat inputs sent).
+- The twelve-round approach/fire run stopped early after player loss, so the old `no enemy` output is NOT
+  evidence of clearing the encounter. Damage and enemy changes were observed, but progression to Teletraan
+  and live grenade checks remain pending. Saves and runtime config restored and hash-checked again;
+  test PID 36452 stopped, session markers and generated images cleared. No native DLL change in this follow-up.
+
+- `gfx.cpp`: Store_GFX debug commands now fall back to a recently drawn store view, identified by
+  `_global.buttonCloseStore`, when its GFxMoviePlayer is absent from UIMoviePlayers. The lookup is shared with
+  GfxCloseStore and retains the original 500 ms freshness check and managed-value release. Built and deployed.
+  Live checks: Hud_GFX variable reads still work; querying Store_GFX while closed reports no movie without a crash.
+  An open store was not reached, so successful store introspection/purchase remains to be tested.
+- `tools/vrfight.sh`: replaced literal bytes 01/02 in the CLOSE branch's sed replacement with `\1 \2`.
+  Scanned the other shell scripts: no further unexpected control bytes. bash -n passed; a live CLOSE=20,
+  one-round run obtained enemy coordinates and invoked movement (two pushes, target not reached), then fired.
+- Rebuilt DLL; all nine grenade regressions passed again. Native grenade capture still unverified because
+  the current checkpoint has no offensive equipment and Teletraan is not loaded in its initial region.
+- Live route from chapter II OBJ06: lever TnInteractLever_4173 at (104512,-81376,512), rotation yaw49152.
+  Stand at (104512,-80976), face lever, right_grip 1600ms. This starts a scripted view and tactical defense.
+  Correction: VR button_y (game B) cancels the lever, rather than completing/skipping it successfully.
+  Use the verified lever-completion sequence above. Checkpoint_2966 near (105994,-75826,688)
+  is reachable, but Checkpoint_9823 near (110285,-63860,1456) has no streamed floor yet. Do not jump directly
+  to the later store coordinates: finish the intervening gameplay/streaming conditions first.
+- Test PID 9032 was stopped. Both saves restored to the SHA-256 baseline from dev_20261106_213645, plus
+  original INI, guns calibration, headset cache and MockXR pose. Session markers cleared. 791 accumulated
+  MockXR BMPs removed. Log: `_vrmod/backup/dev_20261106_213645/test_20261107_after_gfx.log`.
+- Still pending: open-store fallback validation, acquiring offensive equipment and live grenade checks,
+  then further campaign regression and headset validation. No installer rebuild, commit or push in this batch.
+
+## Current development update (2026-11-06, evening)
+
+- Fixed `grenades.cpp`: invalid/nonfinite hand poses cannot start a grab; losing tracking while waiting cancels
+  the pending equipment request. A held armed grenade drops from its actual actor position with zero throw
+  velocity; an unarmed one goes back to the pouch. Failed actor-position reads never move it to invented
+  coordinates. Tracking reacquisition and reset clear the previous throw velocity.
+- Nine native regression tests exercise the actual GrenadesUpdate with mocked engine/hand access, including
+  missing/NaN poses, armed/unarmed loss, failed ActorPos, waiting cancellation and release before arrival.
+  Run `_vrmod/tests/run_grenades_test.bat` (MSVC x86; output under TEMP). All passed.
+- Built and deployed the fix, then tested off screen in MockXR at the user's current chapter II checkpoint,
+  `L02a_DefendTheArk_OBJ06`. Movement and firing through VR actions, death/checkpoint reload, and robot/vehicle
+  transformations worked. No CRASH, VRFrame exception or xrEndFrame failure was found in this test log.
+- **Correction to the old pull notes below:** existing code recognizes real FOC pickups. This checkpoint had
+  19 pickups across 6 levels. A left-controller grip pulled TnHealthPickupFactory and TnAmmoCratePickupFactory.
+  Health was full, so the health factory returned untaken. The second ammo pull logged `landed, taken, factory
+  moved back`, bPickupHidden became 1, and total gun ammunition rose from 114 to 117 (clip/reserve 12/102 ->
+  15/102). Thus at least this ammo pickup's full VR-input path works; other pickup classes remain to be tested.
+- This checkpoint still had no offensive equipment: the body-grip action logged `the game threw none`.
+  Real equipment capture, fuse/damage and tracking loss with a live in-game grenade remain unverified.
+- Test window bounds were (-6000,100)-(-3602,2168), outside the virtual desktop, and it was not foreground.
+  Stopped only test PID 28180. Both save files restored and checked against their original SHA-256 hashes;
+  original INI and MockXR pose restored; test session markers and 163 generated BMPs removed.
+- Evidence: `_vrmod/backup/dev_20261106_212940/test_after_fix.log`, original DLL/INI/log and save hashes in the
+  same backup folder. Save backup: `_vrmod/backup/saves_20261106_212957`. Current working DLL contains the fix;
+  installer has not been rebuilt. No Git commit or push made for this development batch.
+
+The remaining sections are historical notes; use the update above when statements conflict.
+
 Port of TWFC-VR (`C:\Games\Transformers - War for Cybertron`, github.com/liper76/TWFC-VR) to Fall of Cybertron.
 The TWFC sources (`_vrmod\src\` there) are the reference for the OpenXR renderer, input and the dgVoodoo setup.
 
@@ -328,7 +437,7 @@ USER32 via the Steam overlay). `engine.cpp` reads through ReadProcessMemory on i
   are ~45 degrees off the barrel, so whole-axis snapping can pick the wrong axis; the first fine aim (LT) takes the
   exact map and writes it to `BinariesVR\tfocvr_guns.txt` per weapon class (later sessions start with it). A hip map
   from a poor pose is re-taken when a better pose comes. Seen: the gun drawn in the right hand, barrel forward, before
-  and after LT. During LT the gun turns up ~20 degrees (the game's own fine-aim pose? not fixed).
+  and after LT. During LT the gun turned up ~20 degrees (fixed 2026-11-08: the game animates the weapon mesh on LT and the gun was rebuilt on its live pose; the shape is frozen now - see the update at the top).
 - Sizes: every *_XB segment's pieces (the *_XT armour) shrink about the segment's middle - not seen in the headset yet.
 - Melee: the right hand swings too when it holds no gun (the wheel's empty hand, or a left-handed gun) - not tested.
 - Pulling: TFOC's pickups are not PickupFactory/DroppedPickup classes ("pull 1" found 0 in L02a) - to find.
