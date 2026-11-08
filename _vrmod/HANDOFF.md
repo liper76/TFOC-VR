@@ -64,6 +64,13 @@
   (the Steam exe already has the LAA flag, so no `.noLAA`), `/uninstall` removed everything and left `Binaries`
   untouched. Both exit 0; no shortcuts were created (no `/shortcut`).
 - The native grenade regressions still pass (`_vrmod/tests/run_grenades_test.bat`).
+### The settings menu writes and applies (2026-11-08, round 6)
+
+- Functional check of the menu plumbing (not just the picture): with the panel open, `button_a` through `vrpose.sh`
+  toggled the row under the pointing hand - `HUD.ButtonHints` went 1 -> 0 in `BinariesVR\tfocvr.ini`, and
+  `config reloaded: ...` followed on the next 0.5 s. So the new rows really write the ini and are applied live.
+  (The row is picked by the right hand's ray, not by the left stick; the panel opens scrolled to that row.)
+- The test's ini was backed up and restored afterwards (`ButtonHints=1` again).
 ### Chapter I on MockXR (2026-11-08, round 6)
 
 - Chapter I (`L01_TheExodus`) loads and runs with the mod: chapter select at the title menu (`press A` twice - I is
