@@ -2405,6 +2405,17 @@ static const SettingItem kSettings[] = {
     { L"Input", L"GrenadeGrab", L"\x041B\x0435\x0432\x044B\x0439 \x0433\x0440\x0438\x043F \x0443 \x0442\x0435\x043B\x0430 / \x0433\x043E\x043B\x043E\x0432\x044B", L"Left grip at the body / head", 1, 1, 0, 1 },
     { L"Input", L"GripUse", L"\x0413\x0440\x0438\x043F = \x0434\x0435\x0439\x0441\x0442\x0432\x0438\x0435 (\x0432\x0437\x044F\x0442\x044C, \x0440\x044B\x0447\x0430\x0433)", L"Grip = use (take, lever)", 1, 1, 0, 1 },
     { L"Input", L"WheelSize", L"\x0420\x0430\x0437\x043C\x0435\x0440 \x043A\x043E\x043B\x0435\x0441\x0430 \x043E\x0440\x0443\x0436\x0438\x044F", L"Weapon wheel size", 0.3f, 0.05f, 0.15f, 0.6f },
+
+    { L"Input", L"TwoHanded", L"\x0414\x0432\x0443\x0440\x0443\x0447\x043D\x044B\x0439 \x0445\x0432\x0430\x0442", L"Two-handed hold", 1, 1, 0, 1 },
+    { L"Input", L"Gunstock", L"\x041F\x0440\x0438\x043A\x043B\x0430\x0434: 0 \x043D\x0435\x0442, 1 \x043F\x043B\x0435\x0447\x043E, 2 \x0446\x0435\x0432\x044C\x0451", L"Virtual stock: 0 off, 1 shoulder, 2 front hand", 1, 1, 0, 2 },
+    { L"Input", L"WeaponSmoothing", L"\x0421\x0433\x043B\x0430\x0436\x0438\x0432\x0430\x043D\x0438\x0435 \x043E\x0440\x0443\x0436\x0438\x044F", L"Weapon smoothing", 3, 0.5, 0, 10 },
+    { L"Input", L"GrenadeThrowScale", L"\x0421\x0438\x043B\x0430 \x0431\x0440\x043E\x0441\x043A\x0430 \x0433\x0440\x0430\x043D\x0430\x0442\x044B", L"Grenade throw strength", 3, 0.25, 0.5, 6 },
+    { L"Input", L"GrenadeGravity", L"\x0413\x0440\x0430\x0432\x0438\x0442\x0430\x0446\x0438\x044F \x0433\x0440\x0430\x043D\x0430\x0442\x044B", L"Grenade gravity", 1, 0.1, 0, 3 },
+    { L"VR", L"MuzzleFlashScale", L"\x0420\x0430\x0437\x043C\x0435\x0440 \x0432\x0441\x043F\x044B\x0448\x043A\x0438 \x0432\x044B\x0441\x0442\x0440\x0435\x043B\x0430", L"Muzzle flash size", 0.35, 0.05, 0.05, 1.5 },
+    { L"VR", L"Cutscenes3D", L"\x041A\x0430\x0442\x0441\x0446\x0435\x043D\x044B \x0432 3D", L"Cutscenes in 3D", 1, 1, 0, 1 },
+    { L"HUD", L"Minimal", L"HUD: \x0442\x043E\x043B\x044C\x043A\x043E \x0433\x043B\x0430\x0432\x043D\x043E\x0435", L"HUD: minimal only", 1, 1, 0, 1 },
+    { L"HUD", L"MarkersInEyes", L"\x041C\x0435\x0442\x043A\x0438 \x0446\x0435\x043B\x0435\x0439 \x0432 \x0433\x043B\x0430\x0437\x0430\x0445", L"Objective markers in the eyes", 1, 1, 0, 1 },
+    { L"HUD", L"ButtonHints", L"\x041F\x043E\x0434\x0441\x043A\x0430\x0437\x043A\x0438 \x043A\x043D\x043E\x043F\x043E\x043A", L"Button hints", 1, 1, 0, 1 },
     { nullptr, L"@exit", L"\x0412\x044B\x0439\x0442\x0438", L"Exit", 0, 0, 0, 0 },
 };
 static const int kSettingCount = sizeof(kSettings) / sizeof(kSettings[0]);

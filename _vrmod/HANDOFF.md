@@ -64,6 +64,19 @@
   (the Steam exe already has the LAA flag, so no `.noLAA`), `/uninstall` removed everything and left `Binaries`
   untouched. Both exit 0; no shortcuts were created (no `/shortcut`).
 - The native grenade regressions still pass (`_vrmod/tests/run_grenades_test.bat`).
+### VR settings menu: the missing TWFC options (2026-11-08, round 4)
+
+- Ten settings that TWFC-VR's panel had and this port did not were added to `kSettings` (`vr.cpp`, before "Exit"):
+  `Input.TwoHanded`, `Input.Gunstock` (0..2), `Input.WeaponSmoothing` (0..10), `Input.GrenadeThrowScale`,
+  `Input.GrenadeGravity`, `VR.MuzzleFlashScale`, `VR.Cutscenes3D`, `HUD.Minimal`, `HUD.MarkersInEyes`,
+  `HUD.ButtonHints`. All ten keys are read by `config.cpp`, so a change applies on the next reload (the menu writes the
+  ini at once). The list is 44 items now and scrolls; nothing else changed.
+- MockXR-verified: `settings 1` opens the panel ("vr: settings menu open", swapchain 640x500), the right stick scrolls
+  it, and the last page shows the new rows with the values from `tfocvr.ini` (`Приклад ... 2`, `Сглаживание 3.00`,
+  `Размер вспышки 0.35`, ... ). The panel is the `_overlay3` MockXR dump (`_overlay1` is the HUD panel, `_overlay2` the
+  reticle); convert with `tools/topng.ps1`.
+- Still absent from the panel (TWFC has them, the ini keys work): `VR.SyncEyeTime`, `Input.MeleeContact`,
+  `Input.MeleeReach`, and the temporary `ElbowInGun*` calibration (TFOC does not have those keys at all).
 ## Development update (2026-11-07)
 
 - Current native grenade lifetime fix: validate actors every frame before use, with direct
