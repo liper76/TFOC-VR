@@ -105,6 +105,7 @@ void* CurrentWeapon(uintptr_t pawn)
     return m ? (void*)(uintptr_t)ReadU32(m + cur) : nullptr;
 }
 
+
 void UpdateList(uintptr_t pawn)
 {
     void* cur = CurrentWeapon(pawn);
@@ -222,6 +223,60 @@ void WeaponsSelect(int index) { g_wantIndex = index; }
 
 // robot form in first person (first person runs: the list is fresh)
 bool WeaponsRobotForm() { return g_robot && GetTickCount() - g_seenAt < 500; }
+
+// The gun in hand is a mounted turret's weapon (TnWeaponMountedHeavyIonBlaster...): such a turret turns with the
+// pawn's rotation (TnMountableTurretBase.DesiredAimRotation), not with the player controller's.
+bool WeaponsMountedTurret(uintptr_t pawn)
+{
+    char cls[128] = "";
+    if (!pawn || !ClassName((uintptr_t)CurrentWeapon(pawn), cls, sizeof cls)) return false;
+    return !strncmp(cls, "TnWeaponMounted", 15);
+}
+// ---- the fixed turret the player is mounted on (TnMountableTurretBase) ----
+void ForEachActor(bool (*fn)(uintptr_t actor, void* ctx), void* ctx);   // pull.cpp
+static int g_mountWeaponOff = -2, g_desiredAimOff;
+
+static void ResolveTurretOffsets()
+{
+    if (g_mountWeaponOff != -2) return;
+    g_mountWeaponOff = PropOffset("TransGame.TnMountableTurretBase.MountedWeapon");
+    g_desiredAimOff = PropOffset("TransGame.TnMountableTurretBase.DesiredAimRotation");
+    if (g_mountWeaponOff <= 0) g_mountWeaponOff = 0x384;
+    if (g_desiredAimOff <= 0) g_desiredAimOff = 0x394;
+    Log("weapons: turret MountedWeapon +%X, DesiredAimRotation +%X", g_mountWeaponOff, g_desiredAimOff);
+}
+
+// the turret whose MountedWeapon is the gun in hand (found by a scan; cached by the caller)
+static uintptr_t FindTurret(uintptr_t weapon)
+{
+    struct Ctx { uintptr_t weapon, found; } c = { weapon, 0 };
+    ForEachActor([](uintptr_t a, void* v) -> bool {
+        Ctx& c = *(Ctx*)v;
+        char cls[128];
+        if (!ClassName(a, cls, sizeof cls) || !strstr(cls, "TnMountable")) return true;
+        if (ReadU32(a + g_mountWeaponOff) == (uint32_t)c.weapon) { c.found = a; return false; }
+        return true;
+    }, &c);
+    return c.found;
+}
+
+// Where the mounted turret points (TnMountableTurretBase.DesiredAimRotation: pitch, yaw in UT rotator units).
+// false when the player is not on a turret.
+bool WeaponsTurretAim(uintptr_t pawn, int& pitch, int& yaw)
+{
+    ResolveTurretOffsets();
+    if (!WeaponsMountedTurret(pawn)) return false;
+    static uintptr_t turret;
+    static DWORD at;
+    if (!turret || GetTickCount() - at > 1000) {
+        turret = FindTurret((uintptr_t)CurrentWeapon(pawn));
+        at = GetTickCount();
+    }
+    if (!turret) return false;
+    pitch = (int)(short)(uint16_t)ReadU32(turret + g_desiredAimOff);
+    yaw = (int)(short)(uint16_t)ReadU32(turret + g_desiredAimOff + 4);
+    return true;
+}
 // vehicle form in first person (the forms were told apart)
 bool WeaponsVehicleForm() { return g_formsKnown && !g_robot && GetTickCount() - g_seenAt < 500; }
 

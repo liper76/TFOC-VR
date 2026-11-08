@@ -276,6 +276,10 @@ void WeaponsGetList(WeaponList& out);  // any thread (empty when first person is
 void WeaponsSelect(int index);         // switch to a weapon of the list (the game's "next weapon" until it is in hand)
 bool WeaponsWantPress();               // VR input: a "next weapon" press is wanted now (taken once)
 bool WeaponsVehicleForm();               // weapons.cpp: vehicle form in first person
+bool WeaponsMountedTurret(uintptr_t pawn); // weapons.cpp: the gun in hand is a fixed turret's (the turret turns with the pawn)
+bool WeaponsTurretAim(uintptr_t pawn, int& pitch, int& yaw); // weapons.cpp: where the mounted turret points
+// camera.cpp: the look input that turns a mounted turret towards the aim (xinput_proxy.cpp passes it on); 0 = not on one
+extern volatile float g_turretStickX, g_turretStickY;
 bool WeaponsRobotForm();               // first person in robot form (TnPawn._CurrentForm)
 void VRDebugWheel(int hand, int hot);  // vr.cpp, debug "wheel <hand> <slot>" (hand -1 = choose and close)
 void VRDebugSettings(int open);

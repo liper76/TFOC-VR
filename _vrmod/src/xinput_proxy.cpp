@@ -64,6 +64,11 @@ static void RouteTurning(XINPUT_GAMEPAD& g)
     CameraSetTurnInput(g.sThumbRX / 32767.0f);
     if (CameraOwnsTurning()) {
         g.sThumbRX = g.sThumbRY = 0;
+        // a mounted turret (camera.cpp): the game turns it with the look input, so the aim's error drives it
+        if (g_turretStickX != 0.0f || g_turretStickY != 0.0f) {
+            g.sThumbRX = (SHORT)(g_turretStickX * 32767.0f);
+            g.sThumbRY = (SHORT)(g_turretStickY * 32767.0f);
+        }
         // a boosting vehicle (left trigger) steers with the right stick only, not towards the aim: steer towards it
         if (g.bLeftTrigger > 30 && WeaponsVehicleForm()) g.sThumbRX = (SHORT)(CameraVehicleSteer() * 32767.0f);
         float sx, sy;

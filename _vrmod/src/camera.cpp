@@ -194,6 +194,7 @@ static LARGE_INTEGER g_lastFrame;
 static float g_headDrop;              // the head below its start height (Unreal units), first person
 static volatile DWORD g_fpTick;       // last first-person view
 static TPOV g_aimPov;                 // the aim for this frame (game thread)
+volatile float g_turretStickX, g_turretStickY;   // a mounted turret: the look stick computed from the aim (vr.cpp)
 static TPOV g_headPov;                // the view drawn this frame
 static TPOV g_pairPov[2];             // stereo pair: both eyes' views for this tick's double drawing
 static volatile bool g_pairReady;     // a pair was located this tick (the viewport draw takes it)
@@ -771,6 +772,24 @@ static bool FirstPerson(uintptr_t cam, TPOV* pov, const VREyeView& eye)
         g_aimPov = aim;
         g_aimPC = pc;
         g_aimValid = true;
+        // On a mounted turret (TnMountableTurretBase) the game turns the turret with its look input, not with the aim:
+        // the look stick is fed from the difference between the controller's aim and where the turret points, so the
+        // turret follows the controller (its YawRange / PitchRange still limit it). vr.cpp adds it to the pad.
+        int tp = 0, ty = 0;
+        if (WeaponsTurretAim(pawn, tp, ty)) {
+            float ey = (short)(uint16_t)((aim.yaw - ty) & 0xFFFF) * kUURotToRad;     // + = the aim is to the left
+            float ep = (short)(uint16_t)((aim.pitch - tp) & 0xFFFF) * kUURotToRad;
+            g_turretStickX = fminf(fmaxf(-ey / 8.0f, -1.0f), 1.0f);
+            g_turretStickY = fminf(fmaxf(ep / 8.0f, -1.0f), 1.0f);
+            static DWORD told;
+            if (GetTickCount() - told > 3000) {
+                told = GetTickCount();
+                Log("camera: turret aim %.1f %.1f deg off -> look stick %.2f %.2f (aim %d/%d, turret %d/%d)", ey, ep, g_turretStickX,
+                    g_turretStickY, aim.pitch, aim.yaw, tp, ty);
+            }
+        } else {
+            g_turretStickX = g_turretStickY = 0.0f;
+        }
         // the game moves the pawn relative to the view (the head; MockXR: head -49, aim -49 -> walked at -49; head 31,
         // aim -9 -> at 31): MoveByHead=1 needs nothing, MoveByHead=0 turns the stick by (aim - head) yaw
         g_moveYawDelta = g_cfg.moveByHead ? 0.0f : (short)(uint16_t)((aim.yaw - pov->yaw) & 0xFFFF) * kUURotToRad;

@@ -31,14 +31,25 @@
 - **The lever puzzle works through VR input** (chapter II OBJ06, the first end-to-end interaction test in this
   session): `goto TnInteractLever_4173 1.5` -> `right_grip 1` for 700 ms (the game logs `GrabLever`, the lever's
   `Users` becomes 1) -> `left_stick 0 -1` for 4.5 s -> `TnInteractActionInteractiveLeverPull._Succeeded = 1`.
-- **The turret mounts and works, but does not follow the controller.** After the lever the turret's `_Disabled`
+- **The turret mounts and follows the controller** (corrected 2026-11-08). After the lever the turret's `_Disabled`
   is 0; standing at the documented point (105728,-81328,715), facing it and squeezing the right grip mounts it:
-  `TnMountableTurretBase.MountedWeapon = TnWeaponMountedHeavyIonBlaster_8207`, the state shows it in hand and the
-  eye image is a proper over-the-turret view (MockXR dump `_vrmod/backup/.../eye.png`-style, not kept). **Gap:** turning
-  the right hand does not turn the turret - the mounted turret reads its aim from something other than the Pawn's /
-  PlayerController's rotation that the mod writes (TWFC-VR had a whole turret subsystem: `WeaponsTurretLimits`,
-  `WeaponsTurretShotStart`, the handle quads). That is the next turret job: find what the mounted turret aims with.
-  Note that the turret's own view is fine without `TurretEyeUp` (which is read but unused).
+  `TnMountableTurretBase.MountedWeapon = TnWeaponMountedHeavyIonBlaster_...`, the state shows it in hand and the eye
+  image is a proper over-the-turret view. The earlier note "does not follow the controller" was wrong: that test's
+  pose never reached MockXR (see the tools note below). `DesiredAimRotation` (+0x394) tracks the aim - both read as
+  the same angle, their values differing by 65536 (360 deg). The turret's own view is fine without `TurretEyeUp`
+  (read but unused).
+- **Turret aim servo** (new): `camera.cpp` compares the aim with `TnMountableTurretBase.DesiredAimRotation`
+  (`weapons.cpp` `WeaponsTurretAim`: the turret is found by `MountedWeapon` +0x384, read at +0x394) and feeds the
+  difference as the game's look stick (`g_turretStickX/Y`); `xinput_proxy.cpp` passes it through after zeroing the
+  stick (the mod owns turning). It acts only while a `TnWeaponMounted*` weapon is in hand and the error is non-zero,
+  so the turret converges even if the game's own follow lags or clamps at its `YawRange`/`PitchRange`. Log every 3 s:
+  `camera: turret aim <pitch> <yaw> deg off -> look stick <x> <y> (aim p/y, turret p/y)`.
+  MockXR check (2026-11-08): the aim turned 60 deg on the hand, the turret's DesiredAimRotation followed it
+  (aim yaw 49152, turret -16384 - the same angle), the servo read 0.0 deg off, and after dismounting (X) the right
+  stick turned the view normally, so the servo stays out of the way when not on a turret.
+- **Test-tool lesson:** `vrpose.sh` must be run in the foreground or as a background job. Launched with PowerShell's
+  `Start-Process -ArgumentList 'script','line with spaces',...` the quoted pose line is split, the script gets a
+  wrong argument and the pose never reaches MockXR - a whole round of "the turret ignores the hand" came from that.
 - **Muzzle flash**: no live component to scale. `HmWeaponMesh` has only `MuzzleFlashLight` (a `PointLightComponent`)
   and `Parameters`; the visual flash comes from the weapon mesh's effect templates (`TnWeaponMesh.FireModeEffects` /
   `GenericEffects` / `MuzzleSockets`) and is spawned through `HmParticleEffectManagerComponent` on the pawn. Scaling
