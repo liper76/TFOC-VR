@@ -26,6 +26,28 @@
   `GunPoseApply` now takes the eye pose for this. MockXR-verified with `Gunstock=1`: `vr: two-handed: stock 1,
   2.9 deg from the one-hand aim` (aim turned by the stock); the user's `tfocvr.ini` (`Gunstock=2`) was restored afterwards.
 
+### Turret, campaign and packaging (2026-11-08, later)
+
+- **The lever puzzle works through VR input** (chapter II OBJ06, the first end-to-end interaction test in this
+  session): `goto TnInteractLever_4173 1.5` -> `right_grip 1` for 700 ms (the game logs `GrabLever`, the lever's
+  `Users` becomes 1) -> `left_stick 0 -1` for 4.5 s -> `TnInteractActionInteractiveLeverPull._Succeeded = 1`.
+- **The turret mounts and works, but does not follow the controller.** After the lever the turret's `_Disabled`
+  is 0; standing at the documented point (105728,-81328,715), facing it and squeezing the right grip mounts it:
+  `TnMountableTurretBase.MountedWeapon = TnWeaponMountedHeavyIonBlaster_8207`, the state shows it in hand and the
+  eye image is a proper over-the-turret view (MockXR dump `_vrmod/backup/.../eye.png`-style, not kept). **Gap:** turning
+  the right hand does not turn the turret - the mounted turret reads its aim from something other than the Pawn's /
+  PlayerController's rotation that the mod writes (TWFC-VR had a whole turret subsystem: `WeaponsTurretLimits`,
+  `WeaponsTurretShotStart`, the handle quads). That is the next turret job: find what the mounted turret aims with.
+  Note that the turret's own view is fine without `TurretEyeUp` (which is read but unused).
+- **Muzzle flash**: no live component to scale. `HmWeaponMesh` has only `MuzzleFlashLight` (a `PointLightComponent`)
+  and `Parameters`; the visual flash comes from the weapon mesh's effect templates (`TnWeaponMesh.FireModeEffects` /
+  `GenericEffects` / `MuzzleSockets`) and is spawned through `HmParticleEffectManagerComponent` on the pawn. Scaling
+  it needs a hook on that spawn (or on the effect template), not a per-frame component walk.
+- **Installer rebuilt** (`_vrmod/dist/TFOC-VR-Setup.exe`, 2026-11-08 21:13, 4.16 MB, embeds the current DLL) and
+  smoke-tested on a full copy of the game in `%TEMP%`: `/install` created `BinariesVR` with the expected 12 files
+  (the Steam exe already has the LAA flag, so no `.noLAA`), `/uninstall` removed everything and left `Binaries`
+  untouched. Both exit 0; no shortcuts were created (no `/shortcut`).
+- The native grenade regressions still pass (`_vrmod/tests/run_grenades_test.bat`).
 ## Development update (2026-11-07)
 
 - Current native grenade lifetime fix: validate actors every frame before use, with direct
