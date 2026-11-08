@@ -179,6 +179,45 @@ static std::mutex g_handMutex;
 static char g_handName[128];     // the class of the weapon in hand ("" none)
 static int g_handVersion;        // changes with it
 
+// ---- the muzzle flash: a particle effect right at the gun's muzzle, in front of the eyes ----
+// The flash is a HmParticleSystemComponent spawned under the pawn by its HmParticleEffectManagerComponent (it is in
+// none of the actor's component arrays); its Template (+0x1E4) is named "...MuzzleFlash...". Found by a sliced scan of
+// the object list (a few objects per camera update) and scaled once - the component keeps the scale.
+static void FlashScan(uintptr_t pawn)
+{
+    if (g_cfg.muzzleFlashScale <= 0.0f || fabsf(g_cfg.muzzleFlashScale - 1.0f) < 0.01f) return;
+    static int tmplOff = -2, scaleOff = -2;
+    static uintptr_t cls;
+    static DWORD foundAt;
+    if (tmplOff == -2) {
+        tmplOff = PropOffset("Engine.ParticleSystemComponent.Template");
+        scaleOff = PropOffset("Engine.PrimitiveComponent.Scale");
+        if (tmplOff <= 0) tmplOff = 0x1E4;
+        if (scaleOff <= 0) scaleOff = 0x1A8;
+        Log("weapons: muzzle flash: Template +%X, Scale +%X", tmplOff, scaleOff);
+    }
+    if (GetTickCount() - foundAt < 30000) return;   // (one found: nothing new for a while)
+    if (!cls && !(cls = FindObject("HM_Engine.HmParticleSystemComponent"))) return;
+    static uint32_t cursor;
+    static uintptr_t lastPawn;
+    if (pawn != lastPawn) { lastPawn = pawn; cursor = 0; }   // (a new pawn or level: from the start)
+    uint32_t n = ObjCount();
+    for (int k = 0; k < 128 && cursor < n; k++, cursor++) {   // (a slice: the object list in ~15 s)
+        uintptr_t o = ObjAt(cursor);
+        if (!o || ObjClass(o) != cls || ObjOuter(o) != pawn) continue;
+        uintptr_t t = ReadU32(o + tmplOff);
+        char name[128] = "";
+        if (!t || !ObjName(t, name, sizeof name)) continue;
+        if (!strstr(name, "Muzzle") && !strstr(name, "Flash")) continue;
+        float was = *(float*)(o + scaleOff);
+        *(float*)(o + scaleOff) = fminf(fmaxf(g_cfg.muzzleFlashScale, 0.05f), 2.0f);
+        foundAt = GetTickCount();
+        Log("weapons: muzzle flash %s: scale %.2f -> %.2f", name, was, *(float*)(o + scaleOff));
+        return;
+    }
+    if (cursor >= n) cursor = 0;
+}
+
 // Game thread, once per eye pair while first person runs.
 void WeaponsUpdate(uintptr_t pawn)
 {
@@ -192,6 +231,7 @@ void WeaponsUpdate(uintptr_t pawn)
         Log("weapons: TnPawn._CurrentForm +%X, _RobotForm +%X", curForm, robotForm);
     }
     bool robot = curForm > 0 && robotForm > 0 && ReadU32(pawn + robotForm) && ReadU32(pawn + curForm) == ReadU32(pawn + robotForm);
+    if (robot) FlashScan(pawn);   // (the flash particles in front of the eyes: MuzzleFlashScale)
     g_formsKnown = curForm > 0 && robotForm > 0 && ReadU32(pawn + robotForm);
     if (robot != g_robot) Log("weapons: %s form", robot ? "robot" : "vehicle");
     g_robot = robot;

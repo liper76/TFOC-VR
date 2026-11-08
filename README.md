@@ -29,8 +29,9 @@ cutscenes in 3D around you), walking where the head looks (or where the right co
 The weapon in the hand is rigid: the gun's shape (its "cloud" bones) is taken once, so the game's weapon animations and
 fine aiming with LT no longer tilt the barrel.
 
-Not yet ported from TWFC-VR: the muzzle flash scale (`MuzzleFlashScale`) and the grenade shown on the belt.
+Not yet ported from TWFC-VR: the grenade shown on the belt.
 Fixed turrets work: mount one with the grip (after the level enables it) and it turns with the controller's aim.
+The muzzle flash (`MuzzleFlashScale`) is shrunk to the set size once it is found (a short scan while firing).
 
 Menu + A opens the in-headset VR settings.
 

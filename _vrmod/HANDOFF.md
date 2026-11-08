@@ -50,11 +50,16 @@
 - **Test-tool lesson:** `vrpose.sh` must be run in the foreground or as a background job. Launched with PowerShell's
   `Start-Process -ArgumentList 'script','line with spaces',...` the quoted pose line is split, the script gets a
   wrong argument and the pose never reaches MockXR - a whole round of "the turret ignores the hand" came from that.
-- **Muzzle flash**: no live component to scale. `HmWeaponMesh` has only `MuzzleFlashLight` (a `PointLightComponent`)
-  and `Parameters`; the visual flash comes from the weapon mesh's effect templates (`TnWeaponMesh.FireModeEffects` /
-  `GenericEffects` / `MuzzleSockets`) and is spawned through `HmParticleEffectManagerComponent` on the pawn. Scaling
-  it needs a hook on that spawn (or on the effect template), not a per-frame component walk.
-- **Installer rebuilt** (`_vrmod/dist/TFOC-VR-Setup.exe`, 2026-11-08 21:13, 4.16 MB, embeds the current DLL) and
+- **Muzzle flash scaling (`[VR] MuzzleFlashScale`) - implemented 2026-11-08.** The flash is a
+  `HmParticleSystemComponent` spawned under the pawn by its `HmParticleEffectManagerComponent` (it is in none of the
+  actor's component arrays); its `ParticleSystemComponent.Template` (+0x1E4) is named `Photon_<Weapon>_MuzzleFlash_Fx`.
+  `weapons.cpp` `FlashScan` walks the object list in slices (128 objects per camera update, ~15 s a round, only while
+  the scale is not 1 and in robot form), takes the components whose outer is the player's pawn and whose template name
+  contains "Muzzle"/"Flash", and sets `PrimitiveComponent.Scale` (+0x1A8) once - the component keeps the scale.
+  MockXR-verified: `weapons: muzzle flash Photon_BurstRifle_MuzzleFlash_Fx: scale 1.00 -> 0.35` 18 s after the first
+  shots; the scan then pauses for 30 s and finds a re-created flash again after that. A `Template`/`Scale` offset
+  line is logged when the scan starts. (An earlier note here said there was no component to scale - it was in the
+  object list, outered to the pawn, and `objs HmParticleSystemComponent` shows it while firing.)- **Installer rebuilt** (`_vrmod/dist/TFOC-VR-Setup.exe`, 2026-11-08 21:13, 4.16 MB, embeds the current DLL) and
   smoke-tested on a full copy of the game in `%TEMP%`: `/install` created `BinariesVR` with the expected 12 files
   (the Steam exe already has the LAA flag, so no `.noLAA`), `/uninstall` removed everything and left `Binaries`
   untouched. Both exit 0; no shortcuts were created (no `/shortcut`).
