@@ -1,5 +1,5 @@
-TRANSFORMERS: FALL OF CYBERTRON - VR MOD (early version)
-=======================================================
+TRANSFORMERS: FALL OF CYBERTRON - VR MOD
+========================================
 
 (Русская версия: "VR-мод — инструкция.txt")
 
@@ -26,12 +26,17 @@ CONTROLS (the buttons work like an Xbox gamepad)
   Right stick ............. turn; up / down: previous / next weapon; click: second ability (LB)
   Right trigger ........... fire
   Left trigger ............ precise aim; in vehicle form - boost
+                            (with PhysicalAim a gun raised to the face with both hands aims precisely
+                            by itself - no need to press LT)
   A ....................... jump
   X ....................... use / reload / pick up
   B: short press .......... main ability (RB)
   B: hold 0.35 s .......... WEAPON WHEEL at the right hand: point the hand at a weapon and release B
   Y ....................... the game's B button: interact, skip, descend
-  Left hand punch ......... MELEE: punch forward, where you look
+  Quick hand punch ........ MELEE: strike forward with the left hand (or the empty right one)
+  Left grip at the front .. TWO-HANDED HOLD: squeeze the grip near the front of the gun; let go to release
+  A free hand ............. PULLING: point the free hand at an item and squeeze its grip - the item flies
+                            to the hand and is taken
   Menu: short press ....... pause;  hold 0.6 s - back
   Menu + A ................ VR SETTINGS in the headset (gameplay): right hand ray + trigger or
                             the left stick and A change a value; Menu closes it
@@ -41,12 +46,16 @@ CONTROLS (the buttons work like an Xbox gamepad)
   Left grip elsewhere,
   right grip .............. USE (X), held: take a weapon lying there, pull a lever, press a button
 
+TURRET
+  Walk up to a fixed turret and squeeze the right grip to mount it. The turret turns with the right
+  controller's aim (within the turret's own limits). X gets off.
+
 SETTINGS
   Menu + A in the game, or BinariesVR\tfocvr.ini (made at the first start; comments inside explain
-  every value). Both apply at once.
-
-NOT DONE YET (compared with the War for Cybertron VR mod)
-  pulling objects to the hand from afar.
+  every value). Both apply at once. The in-headset menu has every working option: language, world
+  scale and eye height, body and arms, sizes of arms / hands / weapon, HUD and subtitles, turning,
+  melee and throws, the weapon wheel, the reticle and the resolution.
 
 PROBLEMS
-  Send BinariesVR\tfocvr.log.
+  Send BinariesVR\tfocvr.log. The mod writes its steps there; if VR failed to start, the game keeps
+  running on the monitor.
