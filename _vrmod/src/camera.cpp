@@ -198,6 +198,7 @@ volatile float g_turretStickX, g_turretStickY;   // a mounted turret: the look s
 static TPOV g_headPov;                // the view drawn this frame
 static TPOV g_pairPov[2];             // stereo pair: both eyes' views for this tick's double drawing
 static volatile bool g_pairReady;     // a pair was located this tick (the viewport draw takes it)
+static volatile int g_singleEye = -1;   // AFR: the eye of this frame (the viewport draw and the HUD split need it)
 static volatile bool g_drawPovOn;     // the viewport drawing under way: the render's view point is g_drawPov
 static TPOV g_drawPov;
 static int g_debugPairSame;           // debug "pairsame 1": both drawings get the left eye's view
@@ -860,11 +861,15 @@ static void __fastcall HookFillCameraCache(void* self, void* edx, TPOV* pov)
                 g_pairCam = self;
                 g_pairReady = true;
             }
-        } else if (VRBeginGameFrame(eye) && !FirstPerson(cam, pov, eye)) {
-            ApplyHead(pov, eye);
+        } else if (VRBeginGameFrame(eye)) {
+            g_singleEye = eye.eye;   // (StereoPerFrame=0: one eye this frame)
+            VRSetDrawEye(g_singleEye);   // kept for the whole frame: the HUD is drawn outside the viewport draw here
+            if (!FirstPerson(cam, pov, eye)) ApplyHead(pov, eye);
         }
     } else {
         g_aimValid = false;
+        g_singleEye = -1;
+        VRSetDrawEye(-1);   // (menus, cutscenes: no eye drawing)
     }
     StepTimed("view", st);
     if (uintptr_t pawn = CameraFirstPersonPawn()) WeaponsUpdate(pawn);
@@ -1078,7 +1083,10 @@ static void* RightViewState()
 
 static void __fastcall HookViewportDraw(void* viewport, void* edx)
 {
-    if (!g_pairReady || !CameraInGameplay()) { g_origViewportDraw(viewport, edx); return; }
+    if (!g_pairReady || !CameraInGameplay()) {
+        g_origViewportDraw(viewport, edx);   // AFR: the frame eye stays set for the HUD split (see the camera update)
+        return;
+    }
     g_pairReady = false;
     static long pairs;
     if (++pairs == 1) Log("camera: first stereo pair drawn (viewport %p)", viewport);

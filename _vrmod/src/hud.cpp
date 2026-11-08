@@ -350,7 +350,7 @@ static void SaveLayer(ID3D11Texture2D* tex, const wchar_t* name)
 ID3D11ShaderResourceView* HudEndFrame(UINT, UINT)
 {
     g_layer[0].cleared = g_layer[1].cleared = g_layer[2].cleared = false;
-    if (VRDrawEye() == 0) return nullptr;
+    if (g_cfg.stereoPerFrame && VRDrawEye() == 0) return nullptr;   // (AFR: one eye a frame, every present takes the layer)
     ID3D11ShaderResourceView* out = g_panel.draws ? g_panel.srv : nullptr;
     g_reticleOut = g_layer[1].draws ? g_layer[1].srv : nullptr;
     g_subtitleOut = g_layer[2].draws ? g_layer[2].srv : nullptr;

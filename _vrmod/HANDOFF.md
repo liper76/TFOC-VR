@@ -71,6 +71,19 @@
   `config reloaded: ...` followed on the next 0.5 s. So the new rows really write the ini and are applied live.
   (The row is picked by the right hand's ray, not by the left stick; the panel opens scrolled to that row.)
 - The test's ini was backed up and restored afterwards (`ButtonHints=1` again).
+### AFR fallback: the HUD stayed in the eyes (fixed 2026-11-08, round 8)
+
+- With `StereoPerFrame=0` (the alternate-eye fallback) the game's HUD was painted into the eye image - the panel and
+  the reticle layers were never made. Cause: the HUD split (`hud.cpp`) only redirects the HUD's target while
+  `VRDrawEye() >= 0`, and that was set only inside the stereo **pair** draw (`camera.cpp HookViewportDraw`); in AFR
+  there is no pair, so the eye stayed -1 (an `rttrace` run showed `hud: rt eye -1 frame: ... 1FB674 ...`).
+- Fix: the AFR camera update now keeps `VRSetDrawEye(<the frame's eye>)` for the whole frame (the HUD here is drawn
+  outside the viewport draw), the menu/cutscene path clears it again, and `HudEndFrame` hands its layer out on every
+  present in AFR instead of only on the right eye's (there is one eye a frame).
+- Verified both ways with MockXR on the cleaned build: AFR - `camera: one eye per frame`, then `hud: layer 0/2/1
+  2392x2392` and `hud: pair 1: HUD drawn into the layer`; the eye dump has no HUD in it any more. Stereo
+  (`StereoPerFrame=1`) unchanged: `camera: first stereo pair drawn`, the same layers, `2 binds, reticle 1`.
+- The temporary diagnostics used to find it were removed; the debug `rttrace <n>` command stays.
 ### Regression sweep (2026-11-08, round 7)
 
 - One MockXR run through the main paths: Continue -> gameplay -> fire (RT) -> transform to the vehicle form
