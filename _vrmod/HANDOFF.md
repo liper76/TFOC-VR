@@ -13,7 +13,13 @@
   moved the gun's pieces ... deg`). MockXR eye dumps with LT held: the gun no longer moves.
 - Verified while doing it: `TnWeapon._IsFineAiming` is still +0x310 (bit 0x80), the map/hold logic is unchanged.
 - Still open from the older list: turret support (not ported at all - only `TurretEyeUp` is read), muzzle flash
-  scale (`MuzzleFlashScale` read, unused), the grenade belt model, `PhysicalAim`, `Gunstock=1`, installer rebuild.
+  scale (`MuzzleFlashScale` read, unused), the grenade belt model, `Gunstock=1`, installer rebuild.
+- **Ported: PhysicalAim.** While the gun is held two-handed and raised to the ready position (the gun hand within
+  0.45 m of the eyes, at most 0.30 m below them, the barrel within ~37 deg of the gaze) the mod presses LT itself,
+  so fine aim needs no button (TWFC-VR's rule). `g_raised` is computed in `LocateEyes` from the eye pose and the
+  gun hand; a grenade in the hand and the weapon wheel do not count. MockXR-verified: `vr: two-handed hold` then
+  `vr: physical aim on (LT held by the mod)` and the game's own fine-aim pose on the gun's pieces; off again as soon
+  as the pose went back. The option stays 0 by default (the user's `tfocvr.ini` was restored after the test).
 
 ## Development update (2026-11-07)
 

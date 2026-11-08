@@ -861,6 +861,7 @@ static std::atomic<XrTime> g_lastDisplayTime{ 0 };
 // to the left one (Gunstock=2: the right hand's sideways shake damped). The left grip then is no equipment, use or
 // pull, the left hand no punch. WeaponSmoothing filters the gun's turn (a slow turn hard, a fast flick hardly).
 static volatile bool g_twoHand;
+static volatile bool g_raised;   // the gun held with both hands in front of the face, pointing where you look
 bool VRTwoHanded() { return g_twoHand; }
 
 static XrQuaternionf QMul(const XrQuaternionf& a, const XrQuaternionf& b)
@@ -1315,6 +1316,12 @@ static void UpdateInput()
             Log("vr: two-handed hold");
         }
         const bool twoHand = g_twoHand;
+        // PhysicalAim: a gun held with both hands and raised to the face gets fine aim without the left trigger
+        // (TWFC-VR's rule; a grenade in the hand and the wheel do not aim)
+        static bool aimWas;
+        bool aimNow = g_cfg.physicalAim && twoHand && g_raised && WeaponsRobotForm() && !WheelIsOpen() && !GrenadeHeld();
+        if (aimNow != aimWas) { aimWas = aimNow; Log("vr: physical aim %s", aimNow ? "on (LT held by the mod)" : "off"); }
+        if (aimNow) p.bLeftTrigger = 255;
         if (g_cfg.throwGesture && gripDown && !g_in.gripWas && !twoHand && !WheelIsOpen() && WeaponsRobotForm() && LeftGripAtBody()) {
             g_in.equipHeld = true;
             VRHaptic(0, 0.4f, 0.04f);
@@ -1473,6 +1480,17 @@ static bool LocateEyes(const int* eyes, int count, VREyeView* outs)
     GripRefresh();
     GripApply(aim[1], grip[1]);                                // (how the gun sits in the hand; frozen while adjusting)
     GunPoseApply(aim[1], grip[1], grip[0], li.displayTime);   // (two-handed, smoothed)
+    // PhysicalAim: the gun raised to the ready position - in front of the face and pointing where you look (TWFC-VR's
+    // rule: the gun hand within 0.45 m of the head, not below it, along the gaze) - aims finely without LT
+    g_raised = false;
+    if (aim[1].valid && g_twoHand) {
+        const XrPosef& h = views[0].pose;
+        XrVector3f hf = QRot(h.orientation, { 0, 0, -1 });
+        XrVector3f gf = QRot({ aim[1].qx, aim[1].qy, aim[1].qz, aim[1].qw }, { 0, 0, -1 });
+        float dx = aim[1].px - h.position.x, dy = aim[1].py - h.position.y, dz = aim[1].pz - h.position.z;
+        float along = gf.x * hf.x + gf.y * hf.y + gf.z * hf.z;
+        g_raised = sqrtf(dx * dx + dy * dy + dz * dz) < 0.45f && dy > -0.30f && along > 0.8f;
+    }
     // the right aim of the newest located frame: the VR reticle (the game shoots along this same ray)
     if (aim[1].valid) {
         std::lock_guard<std::mutex> lock(g_stereoMutex);
