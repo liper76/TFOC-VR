@@ -64,6 +64,20 @@
   (the Steam exe already has the LAA flag, so no `.noLAA`), `/uninstall` removed everything and left `Binaries`
   untouched. Both exit 0; no shortcuts were created (no `/shortcut`).
 - The native grenade regressions still pass (`_vrmod/tests/run_grenades_test.bat`).
+### Chapter I on MockXR (2026-11-08, round 6)
+
+- Chapter I (`L01_TheExodus`) loads and runs with the mod: chapter select at the title menu (`press A` twice - I is
+  highlighted - then the checkpoint warning), first person on, stereo pairs drawn, HUD layers made, objective
+  `L01_Exodus_OBJ01`. Started at the level's first checkpoint (8382 16301 6971).
+- **Equipment is not available at the start of chapter I either**: no `TnEquipmentPickup` instances, and the class is
+  not even loaded; the game has `TransGame.TnDebugManager.GiveEquipment` (a debug function; this build has no
+  ProcessEvent), `TnGrenadeBag` and `TnGrenadeAmmoPickupFactory` only as class defaults. So TWFC-VR's belt model
+  (which attaches one of the grenade weapon's own components to the hips bone, `grenades.cpp UpdateBelt`) still has
+  nothing to attach in the reachable content.
+- The chapter's opening shows a large allied robot right in front of the eyes (the head-first-person rule is doing
+  what `CutsceneFirstPerson=1` asks); not a rendering fault.
+- `exception: code 80000003` (`EXCEPTION_BREAKPOINT`, `TFOC.exe+98D71F`) appears exactly once at start in every log
+  since 2026-11-06 - a pre-existing game artefact, harmless; the game runs on.
 ### Equipment, the belt and the wheel (2026-11-08, round 5)
 
 - **The belt grenade is still not implemented, and it cannot be tested at the reachable checkpoints.** Fall of
