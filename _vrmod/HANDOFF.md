@@ -71,6 +71,19 @@
   `config reloaded: ...` followed on the next 0.5 s. So the new rows really write the ini and are applied live.
   (The row is picked by the right hand's ray, not by the left stick; the panel opens scrolled to that row.)
 - The test's ini was backed up and restored afterwards (`ButtonHints=1` again).
+### Regression sweep (2026-11-08, round 7)
+
+- One MockXR run through the main paths: Continue -> gameplay -> fire (RT) -> transform to the vehicle form
+  (`left_stick_click`, state then shows `TnWeaponRocketVehicle`) -> the vehicle died in the cramped checkpoint area
+  (the death menu appeared; restarting from it was not attempted - the run was restarted instead). No mod exceptions:
+  the only `exception:` line is the pre-existing `80000003` at start. No `xrEndFrame failed`, no `VR disabled`.
+- Frame hitches in the run: 52-117 ms and one 250 ms, all with the watchdog inside `mockxr.dll` - the known MockXR
+  BMP dump artefact, not the mod.
+- Regression tests all pass on the current sources: `_vrmod/tests/run_grenades_test.bat` ("grenades regression tests
+  passed"), and the shell fixtures `vrcmd_test.sh`, `vraim_test.sh`, `vrdrive_test.sh`, `vrfight_test.sh`
+  ("... tests passed", including the drive_failed / drive_exhausted cases).
+- The installer (`_vrmod/dist/TFOC-VR-Setup.exe`, 21:52) is newer than the built DLL (21:49), so it carries the current
+  code; no rebuild was needed this round.
 ### Chapter I on MockXR (2026-11-08, round 6)
 
 - Chapter I (`L01_TheExodus`) loads and runs with the mod: chapter select at the title menu (`press A` twice - I is
