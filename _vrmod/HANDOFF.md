@@ -64,6 +64,19 @@
   (the Steam exe already has the LAA flag, so no `.noLAA`), `/uninstall` removed everything and left `Binaries`
   untouched. Both exit 0; no shortcuts were created (no `/shortcut`).
 - The native grenade regressions still pass (`_vrmod/tests/run_grenades_test.bat`).
+### Equipment, the belt and the wheel (2026-11-08, round 5)
+
+- **The belt grenade is still not implemented, and it cannot be tested at the reachable checkpoints.** Fall of
+  Cybertron has the equipment classes (`TnEquipmentPickup*`, `TnGrenadeBag`, `TnGrenadeAmmoPickupFactory`), but at
+  chapter II OBJ06 only the class defaults exist - no instance of any of them, and no `TnInteractStore` class at all
+  in this build (the "Teletraan store" in the older notes and in `gfx.cpp` is a Scaleform movie, not this level's
+  actor). To test a grenade in the hand or on the belt, first find a level/checkpoint that actually gives equipment.
+- **The weapon wheel** opens from VR input (`button_b` held: `vr: weapon wheel open (2 slots)`), but the eye dump is
+  taken every ~7.5 s and the wheel closes when B is let go, so a picture of it needs a longer hold; the layer index
+  for the dump shifts with the number of submitted quads (`overlay1` HUD, `overlay2` the next one).
+- **The defense at OBJ06** starts when the player walks into the area (allies take damage: `near 80 AiPawn` showed
+  team-0 pawns at 45-139 HP). `vrfight.sh 60 3 500` found an enemy at 39.6 m (`TnHtnAiPawn_4941`, 150 HP) and two
+  bursts did no damage - cover or an empty magazine; the fight needs the approach (`CLOSE=`) or the turret.
 ### VR settings menu: the missing TWFC options (2026-11-08, round 4)
 
 - Ten settings that TWFC-VR's panel had and this port did not were added to `kSettings` (`vr.cpp`, before "Exit"):
