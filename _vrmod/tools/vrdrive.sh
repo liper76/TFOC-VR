@@ -8,11 +8,20 @@ T="$(dirname "$0")"
 P="/c/Games/Transformers - War for Cybertron/_vrmod/tools/mockxr/mockxr_pose.txt"
 [ -n "$2" ] || { echo "usage: vrdrive.sh <x> <y> [near m] [max steps]"; exit 1; }
 X=$1; Y=$2; NEAR=$(awk -v m="${3:-4}" 'BEGIN { print m * 100 }'); MAX=${4:-25}
-printf 'head 0 0 0 0 0\nright_aim_pose 0.2 -0.3 -0.3 0 0 0\n' > "$P"
+printf 'head 0 0 0 0 0\nright_aim_pose 0.2 -0.3 -0.3 0 0 0\n' > "$P" || exit $?
 where() { echo "$1" | sed -n 's/.*state: at \([-0-9.]*\) \([-0-9.]*\) \([-0-9.]*\),.*/\1 \2 \3/p' | tail -1; }
+validate_state() {
+    [ -n "$me" ] || { echo "no place"; exit 1; }
+    [ "$me" != "0 0 0" ] || { echo "no player pawn (dead?): stopped"; exit 2; }
+}
+run_command() {
+    out=$(bash "$T/vrcmd.sh" "$1" 20)
+    status=$?
+    if [ "$status" -ne 0 ]; then printf '%s\n' "$out"; exit "$status"; fi
+}
 last=""; side=45
 for i in $(seq 1 "$MAX"); do
-    out=$(bash "$T/vrcmd.sh" "face $X $Y; stick LY 1 700; state" 20)
+    run_command "face $X $Y; stick LY 1 700; state"
     echo "$out" | grep -E "kismet:|died" | grep -v "ran ([0-9]*) \[muted" | cut -c1-200
     me=$(where "$out")
     [ -n "$me" ] || { echo "no place"; exit 1; }
@@ -25,19 +34,23 @@ for i in $(seq 1 "$MAX"); do
         moved=$(awk -v a="$me" -v b="$last" 'BEGIN { split(a, p); split(b, q); printf "%d", sqrt((p[1] - q[1]) ^ 2 + (p[2] - q[2]) ^ 2) }')
         if [ "$moved" -lt 100 ] && [ -z "$jumped" ]; then
             echo "stuck: jump forward"
-            bash "$T/vrcmd.sh" "face $X $Y; stick LY 1 300; press A 30; stick LY 1 900" 20 | grep -E "kismet:" | cut -c1-200
+            run_command "face $X $Y; stick LY 1 300; press A 30; stick LY 1 900"
+            echo "$out" | grep -E "kismet:" | cut -c1-200
             jumped=1
-            out=$(bash "$T/vrcmd.sh" "state" 20); me=$(where "$out")
+            run_command "state"; me=$(where "$out"); validate_state
         elif [ "$moved" -lt 100 ]; then
             jumped=""
             yaw=$(echo "$out" | sed -n 's/.*body yaw \([-0-9.]*\),.*/\1/p' | tail -1)
             turn=$(awk -v y="$yaw" -v s="$side" 'BEGIN { printf "%.0f", y + s }')
             echo "stuck: back up, try ${turn}d"
-            bash "$T/vrcmd.sh" "stick LY -1 700; face ${turn}d; stick LY 1 700" 20 | grep -E "kismet:" | cut -c1-200
+            run_command "stick LY -1 700; face ${turn}d; stick LY 1 700"
+            echo "$out" | grep -E "kismet:" | cut -c1-200
             side=$((-side))
-            out=$(bash "$T/vrcmd.sh" "state" 20); me=$(where "$out")
+            run_command "state"; me=$(where "$out"); validate_state
         fi
     fi
     last="$me"
 done
 echo "not there after $MAX steps"
+
+exit 4

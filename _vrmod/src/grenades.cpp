@@ -94,7 +94,7 @@ void SetVelocity(uintptr_t a, const float v[3])
 
 void TurnWithHand(uintptr_t a, const float fwd[3])
 {
-    if (g_off.rotation < 0) return;
+    if (g_off.rotation < 0 || !ActorAlive(a)) return;
     int* rot = (int*)(a + g_off.rotation);
     rot[0] = (int)(asinf(fmaxf(-1.0f, fminf(1.0f, fwd[2]))) * 65536.0f / 6.2831853f);
     rot[1] = (int)(atan2f(fwd[1], fwd[0]) * 65536.0f / 6.2831853f);
@@ -104,7 +104,7 @@ void TurnWithHand(uintptr_t a, const float fwd[3])
 int g_savedRate[3];
 void Spin(uintptr_t a, bool on)
 {
-    if (g_off.rotationRate < 0) return;
+    if (g_off.rotationRate < 0 || !ActorAlive(a)) return;
     int* rate = (int*)(a + g_off.rotationRate);
     if (!on) { memcpy(g_savedRate, rate, sizeof g_savedRate); memset(rate, 0, sizeof g_savedRate); }
     else memcpy(rate, g_savedRate, sizeof g_savedRate);
@@ -133,7 +133,7 @@ void Shrink(uintptr_t a)
 
 enum State { Idle, Waiting, Holding };
 State g_state;
-DWORD g_stateAt, g_aliveAt;
+DWORD g_stateAt;
 uintptr_t g_grenade, g_spare;
 float g_sparePos[3];
 bool g_armed;
@@ -209,10 +209,18 @@ void GrenadesUpdate(uintptr_t pawn)
         g_state = Idle;
         g_grenade = g_spare = g_fly.actor = 0;
         g_prevValid = false;
+        memset(g_vel, 0, sizeof g_vel);
+        InterlockedExchange(&g_wantPress, 0);
         return;
     }
     float pos[3], fwd[3];
     bool hand = HandWorldPose(pawn, g_hand, pos, fwd);
+    if (hand) {
+        for (int k = 0; k < 3; k++)
+            if (!_finite(pos[k]) || !_finite(fwd[k])) { hand = false; break; }
+    }
+    // A tracking gap or reset must not retain a previous throw's speed.
+    if (!hand || !g_prevValid) memset(g_vel, 0, sizeof g_vel);
     if (hand && g_prevValid && dt > 0) {   // the hand's own motion in the world (walking adds to a throw)
         float a = fminf(dt / 0.03f, 1.0f);
         for (int k = 0; k < 3; k++) g_vel[k] += ((pos[k] - g_prevPos[k]) / dt - g_vel[k]) * a;
@@ -220,9 +228,17 @@ void GrenadesUpdate(uintptr_t pawn)
     if (hand) memcpy(g_prevPos, pos, sizeof pos);
     g_prevValid = hand;
     DWORD now = GetTickCount();
-    float held[3] = { pos[0] + fwd[0] * 10.0f, pos[1] + fwd[1] * 10.0f, pos[2] + fwd[2] * 10.0f };   // in the palm
+    float held[3];   // only valid while the hand is tracked
+    if (hand) for (int k = 0; k < 3; k++) held[k] = pos[k] + fwd[k] * 10.0f;
 
-    if (grab && g_state == Idle) {
+    // If tracking disappears before the projectile arrives, leave it to the game.
+    // Do not catch a new projectile using a missing hand pose.
+    if (!hand && g_state == Waiting) {
+        g_state = Idle;
+        InterlockedExchange(&g_wantPress, 0);
+    }
+
+    if (grab && hand && g_state == Idle) {
         if (g_spare && ActorAlive(g_spare)) {   // the one put back
             g_grenade = g_spare;
             g_spare = 0;
@@ -282,11 +298,33 @@ void GrenadesUpdate(uintptr_t pawn)
     }
     if (g_fly.actor) FlyStep(pawn, dt, now);
     if (g_state == Holding) {
-        if (now - g_aliveAt > 100) {   // (exploded, or the level changed)
-            g_aliveAt = now;
-            if (!ActorAlive(g_grenade)) { Log("grenades: gone from the hand"); g_state = Idle; g_grenade = 0; return; }
+        // The projectile can explode between consecutive updates. Validate every frame
+        // before moving it or writing Rotation/RotationRate, including the release path.
+        if (!ActorAlive(g_grenade)) {
+            Log("grenades: gone from the hand");
+            g_state = Idle;
+            g_grenade = 0;
+            return;
         }
-        if (release || !hand) { LetGo(held); return; }
+        if (!hand) {
+            // Drop an armed grenade where it actually is, without stale throw velocity;
+            // put an unarmed one back. ActorPos may fail after destruction/level changes.
+            float last[3];
+            bool valid = ActorAlive(g_grenade) && ActorPos(g_grenade, last);
+            if (valid) for (int k = 0; k < 3; k++) if (!_finite(last[k])) valid = false;
+            if (valid) LetGo(last);
+            else {
+                if (ActorAlive(g_grenade)) {
+                    SetVelocity(g_grenade, g_vel);   // zero after tracking loss
+                    Spin(g_grenade, true);
+                }
+                g_grenade = 0;
+                g_state = Idle;
+            }
+            Log("grenades: hand tracking lost - released without a throw");
+            return;
+        }
+        if (release) { LetGo(held); return; }
         float zero[3] = {};
         ActorMoveTo(g_grenade, held);
         TurnWithHand(g_grenade, fwd);

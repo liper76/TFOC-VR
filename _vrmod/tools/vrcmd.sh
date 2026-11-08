@@ -11,12 +11,20 @@ G="/c/Program Files (x86)/Steam/steamapps/common/Transformers Fall of Cybertron"
 L="$G/BinariesVR/tfocvr.log"
 C="$G/BinariesVR/tfocvr_cmd.txt"
 TO=${2:-60}
+[ -r "$L" ] || { echo "no readable game log; command not sent"; exit 2; }
 n=$(wc -l < "$L")
-printf '%s\n' "$1" | tr ';' '\n' | sed 's/^ *//' > "$C.tmp" && mv -f "$C.tmp" "$C"
+if ! { printf '%s\n' "$1" | tr ';' '\n' | sed 's/^ *//' > "$C.tmp" && mv -f "$C.tmp" "$C"; }; then
+    echo "could not write game command; stopped"
+    exit 2
+fi
 for i in $(seq 1 $((TO * 4))); do
     sleep 0.25
     tail -n +$((n + 1)) "$L" | grep -q "debug: script done" && break
 done
 if [ "$3" = "all" ]; then tail -n +$((n + 1)) "$L"
 else tail -n +$((n + 1)) "$L" | grep -vE "\] (frame: hitch|fps: |camera: pair |camera: aim hits|watchdog: |camera: Get|  ret \+)"; fi
-tail -n +$((n + 1)) "$L" | grep -q "debug: script done" || echo "(timeout: the script is not done)"
+if ! tail -n +$((n + 1)) "$L" | grep -q "debug: script done"; then
+    echo "(timeout: the script is not done)"
+    exit 124
+fi
+exit 0

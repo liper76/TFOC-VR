@@ -250,6 +250,8 @@ void LogMovies()
     }
 }
 
+void* FindDrawnStoreView();
+
 void Run(const std::string& line)
 {
     char cmd[16] = {}, target[256] = {};
@@ -266,6 +268,7 @@ void Run(const std::string& line)
     }
     uintptr_t player = FindPlayer(movie);
     void* view = ViewOf(player);
+    if (!view && !_stricmp(movie, "Store_GFX")) view = FindDrawnStoreView();
     Log("gfx: %s player %08X view %p", movie, (unsigned)player, view);
     if (!view) { Log("gfx: no movie %s (view at +%X)", movie, g_viewOff); return; }
     GFxValue v = {};
@@ -379,6 +382,18 @@ bool FindClips(void* view)
 // the views drawn lately (the store's movie player is not among ui.cpp's)
 struct { void* view; DWORD at; } g_drawn[8];
 
+void* FindDrawnStoreView()
+{
+    for (auto& d : g_drawn) {
+        if (!d.view || GetTickCount() - d.at > 500) continue;
+        GFxValue f = {};
+        bool has = CallGet(d.view, "_global.buttonCloseStore", &f) && (f.type & 0xF) >= 6;
+        Release(f);
+        if (has) return d.view;
+    }
+    return nullptr;
+}
+
 void NoteDrawn(void* view)
 {
     DWORD now = GetTickCount();
@@ -466,16 +481,11 @@ void GfxInstall()
 bool GfxCloseStore()
 {
     const char* fn = "_global.buttonCloseStore";
-    for (auto& d : g_drawn) {
-        if (!d.view || GetTickCount() - d.at > 500) continue;
-        GFxValue f = {};
-        bool has = CallGet(d.view, fn, &f) && (f.type & 0xF) >= 6;
-        Release(f);
-        if (!has) continue;
+    if (void* view = FindDrawnStoreView()) {
         GFxValue r = {};
-        bool ok = CallInvoke(d.view, fn, &r, nullptr, 0);
+        bool ok = CallInvoke(view, fn, &r, nullptr, 0);
         Release(r);
-        Log("gfx: store close in view %p: %s", d.view, ok ? "called" : "FAILED");
+        Log("gfx: store close in view %p: %s", view, ok ? "called" : "FAILED");
         return ok;
     }
     Log("gfx: store close: no drawn movie has %s", fn);
