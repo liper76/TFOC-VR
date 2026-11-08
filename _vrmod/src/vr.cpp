@@ -1132,7 +1132,7 @@ static struct GunPose {
 
 // The right hand's aim and grip poses (LOCAL) as the gun is held (LocateEyes, every located frame): the two-handed
 // hold's turn and the smoothing applied about the grip.
-static void GunPoseApply(VRHandPose& aim, VRHandPose& grip, const VRHandPose& left, XrTime t)
+static void GunPoseApply(VRHandPose& aim, VRHandPose& grip, const VRHandPose& left, const XrPosef& head, XrTime t)
 {
     bool gun = TwoHandGun();
     if (!gun) g_twoHand = false;
@@ -1162,6 +1162,36 @@ static void GunPoseApply(VRHandPose& aim, VRHandPose& grip, const VRHandPose& le
         XrVector3f to = { left.px - rear.x, left.py - rear.y, left.pz - rear.z };
         q = QMul(QFromTo(fwd, to), q0);
     }
+    int stock = two ? g_cfg.gunstock : 0;
+    if (two && stock == 1) {
+        // the virtual butt at the shoulder (TWFC-VR's Gunstock=1): the gun turns about its grip so that the butt meets
+        // the gun hand's shoulder, the barrel running from it through the front hand; blended in as the butt gets there
+        const XrQuaternionf& o = head.orientation;
+        float fx = -2.0f * (o.x * o.z + o.y * o.w), fz = -(1.0f - 2.0f * (o.x * o.x + o.y * o.y));
+        float fl = sqrtf(fx * fx + fz * fz);
+        if (fl < 1e-3f) { fx = 0; fz = -1; } else { fx /= fl; fz /= fl; }
+        const float* sh = g_cfg.stockShoulder;   // (aside, up, back from the eyes)
+        XrVector3f shoulder = { head.position.x - sh[0] * fz - sh[2] * fx, head.position.y + sh[1],
+                                head.position.z + sh[0] * fx - sh[2] * fz };
+        XrVector3f butt = { g_cfg.stockButt[0], g_cfg.stockButt[1], g_cfg.stockButt[2] };
+        XrVector3f b = QRot(q, butt);
+        float dx = rear.x + b.x - shoulder.x, dy = rear.y + b.y - shoulder.y, dz = rear.z + b.z - shoulder.z;
+        XrVector3f fwd = QRot(q, { 0, 0, -1 });
+        float look = fwd.x * fx + fwd.z * fz;   // (the gun along the gaze)
+        if (look > 1) look = 1; else if (look < 0) look = 0;
+        float w = 1.0f - sqrtf(dx * dx + dy * dy + dz * dz) / 0.28f;
+        if (w > 1) w = 1; else if (w < 0) w = 0;
+        w *= look;
+        w = w * w * (3.0f - 2.0f * w);
+        if (w > 0.02f) {
+            XrVector3f to = { left.px - shoulder.x, left.py - shoulder.y, left.pz - shoulder.z };
+            XrQuaternionf qa = QMul(QFromTo(fwd, to), q);
+            q = QSlerp(q, qa, w);
+            XrVector3f want = { shoulder.x - QRot(qa, butt).x, shoulder.y - QRot(qa, butt).y, shoulder.z - QRot(qa, butt).z };
+            rear = { rear.x + (want.x - rear.x) * w, rear.y + (want.y - rear.y) * w, rear.z + (want.z - rear.z) * w };
+            stock = 1;
+        } else stock = 0;
+    }
     float level = g_cfg.weaponSmoothing;
     if (level > 0.0f && g_gp.filtered) {
         if (dt > 0.0f) {
@@ -1185,7 +1215,7 @@ static void GunPoseApply(VRHandPose& aim, VRHandPose& grip, const VRHandPose& le
     if (g_cfg.logFps && two && now - g_gp.logAt > 1000) {
         g_gp.logAt = now;
         XrVector3f f = QRot(q, { 0, 0, -1 });
-        Log("vr: two-handed: %.1f deg from the one-hand aim, aim (%.3f %.3f %.3f)", QAngleDeg(q, q0), f.x, f.y, f.z);
+        Log("vr: two-handed: stock %d, %.1f deg from the one-hand aim, aim (%.3f %.3f %.3f)", stock, QAngleDeg(q, q0), f.x, f.y, f.z);
     }
 }
 
@@ -1479,7 +1509,7 @@ static bool LocateEyes(const int* eyes, int count, VREyeView* outs)
     }
     GripRefresh();
     GripApply(aim[1], grip[1]);                                // (how the gun sits in the hand; frozen while adjusting)
-    GunPoseApply(aim[1], grip[1], grip[0], li.displayTime);   // (two-handed, smoothed)
+    GunPoseApply(aim[1], grip[1], grip[0], views[0].pose, li.displayTime);   // (two-handed, smoothed)
     // PhysicalAim: the gun raised to the ready position - in front of the face and pointing where you look (TWFC-VR's
     // rule: the gun hand within 0.45 m of the head, not below it, along the gaze) - aims finely without LT
     g_raised = false;

@@ -13,13 +13,18 @@
   moved the gun's pieces ... deg`). MockXR eye dumps with LT held: the gun no longer moves.
 - Verified while doing it: `TnWeapon._IsFineAiming` is still +0x310 (bit 0x80), the map/hold logic is unchanged.
 - Still open from the older list: turret support (not ported at all - only `TurretEyeUp` is read), muzzle flash
-  scale (`MuzzleFlashScale` read, unused), the grenade belt model, `Gunstock=1`, installer rebuild.
+  scale (`MuzzleFlashScale` read, unused), the grenade belt model, installer rebuild.
 - **Ported: PhysicalAim.** While the gun is held two-handed and raised to the ready position (the gun hand within
   0.45 m of the eyes, at most 0.30 m below them, the barrel within ~37 deg of the gaze) the mod presses LT itself,
   so fine aim needs no button (TWFC-VR's rule). `g_raised` is computed in `LocateEyes` from the eye pose and the
   gun hand; a grenade in the hand and the weapon wheel do not count. MockXR-verified: `vr: two-handed hold` then
   `vr: physical aim on (LT held by the mod)` and the game's own fine-aim pose on the gun's pieces; off again as soon
   as the pose went back. The option stays 0 by default (the user's `tfocvr.ini` was restored after the test).
+- **Ported: `Gunstock=1` (the virtual stock at the shoulder).** Two-handed, the gun turns about its grip so that its
+  butt point (`StockButt`) meets the gun hand's shoulder (`StockShoulder`) and the barrel runs from the shoulder
+  through the front hand; the turn is blended in as the butt gets to the shoulder and dropped otherwise.
+  `GunPoseApply` now takes the eye pose for this. MockXR-verified with `Gunstock=1`: `vr: two-handed: stock 1,
+  2.9 deg from the one-hand aim` (aim turned by the stock); the user's `tfocvr.ini` (`Gunstock=2`) was restored afterwards.
 
 ## Development update (2026-11-07)
 
@@ -452,7 +457,7 @@ USER32 via the Steam overlay). `engine.cpp` reads through ReadProcessMemory on i
   aim and grip turn about the grip so the barrel points at the left hand (Gunstock=2: the right hand's sideways shake
   damped). The left grip then gives no equipment / use / pull, the left hand no punch. WeaponSmoothing filters the
   gun's turn always (robot form, gun in hand). MockXR chapter II: 25.9 deg turn toward the left hand, as computed;
-  released on let go. Not done from TWFC: the per-weapon foregrip point, Gunstock=1 (shoulder), the sight-at-eye pull.
+  released on let go. Not done from TWFC: the per-weapon foregrip point and the sight-at-eye pull (Gunstock=1 came later - see the 2026-11-08 update).
 
 ## Grenades in the hand (`grenades.cpp`, TWFC's GrenadeGrab, simplified)
 
