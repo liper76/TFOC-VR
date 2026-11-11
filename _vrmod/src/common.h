@@ -11,7 +11,8 @@
 // config.cpp: tfocvr.ini (the same options as TWFC-VR's twfcvr.ini)
 struct Config {
     float fpsLimit = 0.0f;          // 0 = leave game default
-    bool physicsVariableStep = true;   // the PhysX scene steps every frame (WorldInfo.PhysicsSceneTiming)
+    bool physicsVariableStep = true;
+    int shotFromHand = 1;                // the player's hitscan shots start at the gun hand (camera.cpp)   // the PhysX scene steps every frame (WorldInfo.PhysicsSceneTiming)
     float vrFpsLimit = 0.0f;        // cap while the headset session runs (the headset paces the game)
     float texturePoolMB = 0.0f;     // texture streaming budget written into the engine (game: 250 at most); 0 = leave it
     int   debugDumps = 0;           // write the name / object tables (tfocvr_names.txt, tfocvr_objects.txt) at start and after 60 s
@@ -225,6 +226,9 @@ void VRFingerCurls(int hand, float out[4]); // index, middle, ring, thumb bend (
 uintptr_t CameraPlayerController();      // the player's controller the aim was last set for (0: none yet)
 uintptr_t CameraPlayerPawn();            // the player's pawn while the game camera runs (any view)
 bool BodyHeadWorld(float out[3]);       // body.cpp: the robot's head bone in the world (fresh: true)
+void BodyWantPuppet();                   // body.cpp: a cinematic plays far from the pawn - track the player's puppet
+bool BodyPuppetHead(const float at[3], float maxDist, float head[3], float* meshYaw);   // its head (nearest to `at`)
+bool BodyRobotMeshYaw(float* yaw);       // the pawn's robot mesh yaw (Unreal units, fresh: true)
 float CameraVehicleSteer();              // vehicle form: right stick x (-1..1) that turns it towards the aim
 float CameraHeadDrop();                  // first person: how far (Unreal units) the head is below its start height
 bool CameraAimRotation(int& pitch, int& yaw);   // the controller aim (first person)

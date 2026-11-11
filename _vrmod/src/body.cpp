@@ -130,6 +130,40 @@ void BodyInstallHooks();
 // The robot form's own SkeletalMeshComponent (the shared robot skeleton, e.g. TR_Skeletons_p.RB_Iconic_SKEL): the
 // body parts (TnMeshPart: Head, Chest, arms, legs) are child components that take its pose.
 static volatile uintptr_t g_robotComp;
+// A cinematic plays its characters as puppets (TnMeshSetActorMAT: a skeletal mesh actor with a MeshSet, e.g.
+// TR_OptimusPrime_ROBO_p.CharSkel.RB_OptimusPrime_MESHSET) far from the hidden-away pawn. The player's own puppet is
+// the one whose MeshSet comes from the package of the pawn's body parts (the robot form's _MeshAttachments meshes).
+static volatile uintptr_t g_playerCharPkg;
+static uintptr_t Outermost(uintptr_t o)
+{
+    for (int k = 0; o && k < 16; k++) {
+        uintptr_t p = ObjOuter(o);
+        if (!p) return o;
+        o = p;
+    }
+    return o;
+}
+static uintptr_t PlayerCharPackage(uintptr_t rc)
+{
+    static int attOff = -2;
+    static uintptr_t smc;
+    if (attOff == -2) {
+        attOff = PropOffset("TransGame.TnTransformerForm._MeshAttachments");
+        smc = FindObject("Engine.SkeletalMeshComponent");
+        Log("body: TnTransformerForm._MeshAttachments +%X", attOff);
+    }
+    uintptr_t form = ObjOuter(rc);
+    if (attOff <= 0 || !smc || !form) return 0;
+    uintptr_t data = ReadU32(form + attOff);
+    uint32_t n = ReadU32(form + attOff + 4);
+    for (uint32_t i = 0; data && i < n && i < 64; i++) {
+        uintptr_t c = ReadU32(data + i * 4);
+        if (!IsObject(c) || !IsA(c, smc)) continue;
+        uintptr_t m = ReadU32(c + g_off.skelMesh);
+        if (IsObject(m)) return Outermost(m);
+    }
+    return 0;
+}
 
 static uintptr_t FindRobotComp(uintptr_t pawn)
 {
@@ -185,6 +219,12 @@ static DWORD WINAPI SolidBodyThread(LPVOID)
             if (rc) ObjPath(rc, nm, sizeof nm);
             Log("body: robot mesh %08X %s", (unsigned)rc, nm);
             g_robotComp = rc;
+            uintptr_t pkg = rc ? PlayerCharPackage(rc) : 0;
+            if (pkg && pkg != g_playerCharPkg) {
+                ObjName(pkg, nm, sizeof nm);
+                Log("body: the player's character package %s (its cinematic puppet gives the eyes)", nm);
+                g_playerCharPkg = pkg;
+            }
         }
         if (mgr && ObjClass(mgr) != cls) mgr = 0;   // the level changed: a new manager
         if (!mgr && want) {
@@ -1332,6 +1372,103 @@ void NoteHead(uintptr_t comp, const float* a, int n)
     g_headTick = GetTickCount();
 }
 
+// The robot mesh's yaw in the world (its LocalToWorld's X axis, Unreal rotation units): camera.cpp turns a puppet's
+// mesh yaw into a pawn-like yaw with the pawn's own mesh - pawn yaw difference.
+float g_robotMeshYaw;
+volatile DWORD g_robotMeshYawTick;
+static float MeshYaw(uintptr_t comp)
+{
+    static int l2wOff = -2;
+    if (l2wOff == -2) l2wOff = PropOffset("Engine.PrimitiveComponent.LocalToWorld");
+    if (l2wOff <= 0) return 0.0f;
+    uint32_t a = ReadU32(comp + l2wOff), b = ReadU32(comp + l2wOff + 4);
+    float x, y;
+    memcpy(&x, &a, 4); memcpy(&y, &b, 4);
+    float yaw = atan2f(y, x) * 65536.0f / 6.2831853f;
+    return yaw < 0.0f ? yaw + 65536.0f : yaw;
+}
+
+// The player's puppets in a cinematic (camera.cpp asks for them while a scripted view plays far from the pawn).
+volatile DWORD g_puppetWantTick;
+volatile uintptr_t g_puppetUsed;     // the puppet the eyes are in: its head is hidden (fresh: g_puppetUsedTick)
+volatile DWORD g_puppetUsedTick;
+struct Puppet { uintptr_t comp; float head[3]; float yaw; DWORD tick; };
+Puppet g_puppets[4];
+CRITICAL_SECTION g_puppetLock;
+bool g_puppetLockInit;
+
+static bool IsPlayerPuppet(uintptr_t comp)
+{
+    static struct { uintptr_t comp, actor; bool ok; } seen[32];
+    static int n, next;
+    static uintptr_t pkgAt;
+    static int setOff = -2, hidOff = -2;
+    static uint32_t hidMask;
+    static uintptr_t cls;
+    if (setOff == -2) {
+        setOff = PropOffset("TransGame.TnMeshSetActorMAT.MeshSet");
+        hidOff = PropOffset("Engine.Actor.bHidden", &hidMask);
+        cls = FindObject("TransGame.TnMeshSetActorMAT");
+        Log("body: TnMeshSetActorMAT %08X, .MeshSet +%X", (unsigned)cls, setOff);
+    }
+    if (setOff <= 0 || !cls || hidOff <= 0 || !hidMask) return false;
+    uintptr_t actor = ObjOuter(comp);
+    if (!actor) return false;
+    if (pkgAt != g_playerCharPkg) { n = 0; pkgAt = g_playerCharPkg; }
+    int i = 0;
+    for (; i < n; i++) if (seen[i].comp == comp && seen[i].actor == actor) break;
+    if (i == n) {
+        bool ok = false;
+        if (pkgAt && IsObject(actor) && IsA(actor, cls)) {
+            uintptr_t set = ReadU32(actor + setOff);
+            ok = IsObject(set) && Outermost(set) == pkgAt;
+            char an[120] = "?", sn[120] = "?";
+            ObjName(actor, an, sizeof an);
+            ObjName(set, sn, sizeof sn);
+            Log("body: cinematic puppet %s (%s)%s", an, sn, ok ? " - the player's" : "");
+        }
+        if (n < 32) i = n++;
+        else i = next++ % 32;
+        seen[i].comp = comp; seen[i].actor = actor; seen[i].ok = ok;
+    }
+    return seen[i].ok && !(ReadU32(actor + hidOff) & hidMask);
+}
+
+static void NotePuppet(uintptr_t comp, float* a, int n)
+{
+    static int l2wOff = -2;
+    if (l2wOff == -2) l2wOff = PropOffset("Engine.PrimitiveComponent.LocalToWorld");
+    int h = g_sk.head;
+    if (l2wOff <= 0 || h < 0 || h >= n || n != g_sk.n || !IsPlayerPuppet(comp)) return;
+    float m[16];
+    for (int i = 0; i < 16; i++) { uint32_t u = ReadU32(comp + l2wOff + i * 4); memcpy(&m[i], &u, 4); }
+    const float* p = a + h * 8 + 4;
+    Puppet q;
+    q.comp = comp;
+    for (int k = 0; k < 3; k++) q.head[k] = p[0] * m[k] + p[1] * m[4 + k] + p[2] * m[8 + k] + m[12 + k];
+    q.yaw = MeshYaw(comp);
+    q.tick = GetTickCount();
+    if (!g_puppetLockInit) return;
+    EnterCriticalSection(&g_puppetLock);
+    int slot = 0;
+    for (int i = 0; i < 4; i++) {
+        if (g_puppets[i].comp == comp) { slot = i; break; }
+        if (g_puppets[i].tick < g_puppets[slot].tick) slot = i;
+    }
+    g_puppets[slot] = q;
+    LeaveCriticalSection(&g_puppetLock);
+    // the eyes are in this head: it shrinks away (the pawn's own head does the same in first person)
+    if (g_puppetUsed == comp && GetTickCount() - g_puppetUsedTick < 300) {
+        for (int i = 0; i < n; i++) {
+            if (g_sk.hideRoot[i] != h) continue;
+            float* b = a + i * 8;
+            const float* t = a + h * 8;
+            if (i != h) for (int k = 4; k < 7; k++) b[k] = t[k] + (b[k] - t[k]) * 0.01f;
+            b[7] *= 0.01f;
+        }
+    }
+}
+
 void __fastcall HookCompose(void* comp, void* edx, float arg)
 {
     g_origCompose(comp, edx, arg);
@@ -1341,13 +1478,25 @@ void __fastcall HookCompose(void* comp, void* edx, float arg)
         if (i < n) g_composeSeenHits[i]++;
         else if (n < 48) { g_composeSeen[n] = (uintptr_t)comp; g_composeSeenHits[n] = 1; g_composeSeenN = n + 1; }
     }
+    static uintptr_t robotMesh;
+    if (g_robotComp && (uintptr_t)comp != g_robotComp && robotMesh && g_playerCharPkg &&
+        GetTickCount() - g_puppetWantTick < 500 && ReadU32((uintptr_t)comp + g_off.skelMesh) == robotMesh &&
+        g_sk.mesh == robotMesh) {
+        float* a = (float*)ReadU32((uintptr_t)comp + g_off.spaceBases);
+        int n = (int)ReadU32((uintptr_t)comp + g_off.spaceBases + 4);
+        if (a) NotePuppet((uintptr_t)comp, a, n);
+        return;
+    }
     if (!g_robotComp || (uintptr_t)comp != g_robotComp) return;
     uintptr_t mesh = ReadU32((uintptr_t)comp + g_off.skelMesh);
     if (!mesh || !ResolveSkeleton(mesh)) return;
+    robotMesh = mesh;
     float* a = (float*)ReadU32((uintptr_t)comp + g_off.spaceBases);
     int n = (int)ReadU32((uintptr_t)comp + g_off.spaceBases + 4);
     if (!a || n != g_sk.n) return;
     NoteHead((uintptr_t)comp, a, n);
+    g_robotMeshYaw = MeshYaw((uintptr_t)comp);
+    g_robotMeshYawTick = GetTickCount();
     if (!CameraFirstPersonPawn()) return;
     // the transform (weapons.cpp): the edits fade out while the robot folds into the vehicle and back in as it
     // unfolds, so the morph plays on the game's own pose instead of popping between the VR arms and the morph
@@ -1411,6 +1560,7 @@ void BodyDebugComposeLog()
 
 void BodyInstallHooks()
 {
+    if (!g_puppetLockInit) { InitializeCriticalSection(&g_puppetLock); g_puppetLockInit = true; }
     g_exe = (uint8_t*)GetModuleHandleW(nullptr);
     ResolveOffsets();
     // push -1; push <seh handler>; mov eax, fs:[0]; push eax; sub esp, 0x28
@@ -1421,6 +1571,46 @@ void BodyInstallHooks()
         Log("body: ComposeSpaceBases hooked");
     else
         Log("body: ComposeSpaceBases not found");
+}
+
+void BodyWantPuppet() { g_puppetWantTick = GetTickCount(); }
+
+bool BodyRobotMeshYaw(float* yaw)
+{
+    if (GetTickCount() - g_robotMeshYawTick > 250) return false;
+    *yaw = g_robotMeshYaw;
+    return true;
+}
+
+// the nearest of the player's puppets posed in the last 250 ms within maxDist of `at`: its head bone and mesh yaw;
+// the chosen one's head is hidden from then on (while asked for)
+bool BodyPuppetHead(const float at[3], float maxDist, float head[3], float* meshYaw)
+{
+    if (!g_puppetLockInit) return false;
+    DWORD now = GetTickCount();
+    float best = maxDist * maxDist;
+    int bi = -1;
+    EnterCriticalSection(&g_puppetLock);
+    for (int i = 0; i < 4; i++) {
+        const Puppet& q = g_puppets[i];
+        if (!q.comp || now - q.tick > 250) continue;
+        float d2 = 0;
+        for (int k = 0; k < 3; k++) d2 += (q.head[k] - at[k]) * (q.head[k] - at[k]);
+        if (d2 < best) { best = d2; bi = i; }
+    }
+    if (bi >= 0) {
+        memcpy(head, g_puppets[bi].head, 3 * sizeof(float));
+        *meshYaw = g_puppets[bi].yaw;
+        if (g_puppetUsed != g_puppets[bi].comp) {
+            char nm[120] = "?";
+            ObjName(ObjOuter(g_puppets[bi].comp), nm, sizeof nm);
+            Log("body: the eyes are in the cinematic puppet %s (%.0f from the game's camera)", nm, sqrtf(best));
+        }
+        g_puppetUsed = g_puppets[bi].comp;
+        g_puppetUsedTick = now;
+    }
+    LeaveCriticalSection(&g_puppetLock);
+    return bi >= 0;
 }
 
 bool BodyHeadWorld(float out[3])

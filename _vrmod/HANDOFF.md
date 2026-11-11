@@ -1,5 +1,40 @@
 # TFOC-VR handoff notes
 
+## Development update (2026-11-12)
+
+### Stage 1, part 1: shots from the gun hand, the Megatron cinematic in first person
+
+- **Shots (old open item "shots from the head"):** measured with the new debug `shotdbg 1` (MockXR, head yaw 0,
+  controller yaw 40, chapter II, HeavyPistol).
+  - The player's hitscan shot is a `UWorld::SingleLineCheck` (exe+5C7B0) by the pawn, flags 228bf, length 30000.
+    It already ran along the controller ray but started ~43 units behind the hand on that ray.
+  - The game's targeting (what is under the crosshair) reads `GetCameraViewPoint` from exe+2B4F30 (return
+    +2B4FC5) and traced from the head. On foot it now gets the gun hand's aim (`HookGetViewPoint`), so its 29900
+    trace runs along the aim (along 1.000).
+  - `HookLineCheck` (camera.cpp) moves a long player trace (> 5000, along the aim > 0.995, start < 400 from the
+    pawn) to the hand when its start is off the ray or behind the hand. The mod's own traces call the original
+    (pull.cpp `LineCheck()`).
+  - Result: 5 shots, all along 1.000, "moved to the hand", hit the same wall as the targeting (5.1-5.3k).
+  - `[VR] ShotFromHand=1` (0 = the game's own). Debug `shotmove 0|1|-1` overrides it.
+  - Open: two 15.5k traces (flags 28bf) start at the hand but run along the head (along 0.76 = cos 40); their
+    reader is unknown (aim assist?). Projectile weapons (bazooka) not checked.
+- **The Megatron cinematic (L02b, `L02b_MegatronDeath_CINE_m`) is first person** (user: the scene before the
+  switch to the giant must be first person).
+  - The cinematic plays the characters as puppets (`TnMeshSetActorMAT`, `MeshSet` = `RB_OptimusPrime_MESHSET`,
+    ...), ~100 m from the pawn. The old scene gate wanted the game camera within 2500 of the pawn, so it fell back
+    to the game camera.
+  - body.cpp: the player's character package is the outermost package of the robot form's `_MeshAttachments`
+    meshes (`TR_OptimusPrime_ROBO_p`). While camera.cpp asks (`BodyWantPuppet`), `HookCompose` notes every shown
+    puppet with the robot skeleton whose MeshSet comes from that package: head bone, mesh yaw.
+  - camera.cpp: a scripted view that fails the pawn gate takes the nearest such puppet's head within 2500 of the
+    game camera (`BodyPuppetHead`); its head bones shrink away. The yaw is the puppet's mesh yaw minus the pawn's
+    mesh - pawn yaw offset (seen in play; -90 deg until then).
+  - MockXR: "the eyes are in the cinematic puppet TnMeshSetActorMAT_3691", the view walks the corridor from
+    Optimus' head; the "command Metroplex" wait (`TnLookAroundCameraActor`) stays in his head; the B tap goes on to
+    Metroplex, which is the game camera + head again (as before).
+  - Check in the headset: the eye height in the puppet (no head calibration for puppets), the view in the pinned
+    moment (it looked down at his own chest).
+
 ## Development update (2026-11-11)
 
 ### Late night: VR mechanics plan (`VR_DESIGN.md`), stage 0 blockers fixed

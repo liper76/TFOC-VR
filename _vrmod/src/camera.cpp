@@ -24,6 +24,8 @@
 static const uint32_t kFillCameraCacheRva = 0x28CEA0;
 #define kWorldScale (g_cfg.worldScale)   // Unreal units per metre ([VR] WorldScale)
 static const uint32_t kSetFromPOVRva = 0x7E1530, kGetViewPointRva = 0x64F400, kPlayerViewPointRva = 0x3B04E0;
+static const uintptr_t kLineCheckRva = 0x5C7B0;      // UWorld::SingleLineCheck (pull.cpp calls it)
+static const uint32_t kTargetingViewPointRet = 0x2B4FC5;   // GetCameraViewPoint returning to the targeting (exe+2B4F30)
 #define g_eyeUp (g_cfg.eyeHeight)          // first-person eye base on the pawn ([VR] FirstPersonEyeHeight / Forward)
 #define g_eyeForward (g_cfg.eyeForward)
 #define kSmoothTurnDegPerSec (g_cfg.smoothTurnDegPerSec)
@@ -388,6 +390,75 @@ static void UpdateAimHit(uintptr_t pawn, const Vec3& o, const Vec3& dir)
 }
 float CameraAimHitMeters() { return GetTickCount() - g_aimHitTick < 250 ? g_aimHitMeters : 0.0f; }
 
+// The player's shots (debug "shotdbg 1" logs them): the game traces a hitscan shot with the world's line check
+// (UWorld::SingleLineCheck, what Actor.Trace calls) by the pawn. A long trace of the player's pawn that starts near
+// the pawn and runs along the aim starts at the gun hand's aim origin instead (TWFC-VR's turret shot start, for every
+// hand weapon), so the shot leaves the controller, not the head. The mod's own traces call the original (pull.cpp).
+typedef int(__fastcall* PFN_LineCheck)(void* world, void* edx, uint8_t* hit, void* source, void* unused, const float* end,
+                                       const float* start, unsigned flags, const float* extent, void* a, void* b);
+static PFN_LineCheck g_origLineCheck;
+void* CameraLineCheckOrig() { return (void*)g_origLineCheck; }
+static volatile DWORD g_gameTid;
+static volatile DWORD g_shotAimTick;     // on foot: g_aimPov is the gun hand's aim (game thread)
+int g_shotDbg;                           // debug "shotdbg <0|1>"
+int g_shotMove = -1;                     // debug "shotmove <0|1>" (-1: ShotFromHand)
+static int __fastcall HookLineCheck(void* world, void* edx, uint8_t* hit, void* source, void* unused, const float* end,
+                                    const float* start, unsigned flags, const float* extent, void* a, void* b)
+{
+    uintptr_t pawn = g_playerPawn;
+    if (!pawn || (uintptr_t)source != pawn || GetCurrentThreadId() != g_gameTid || g_fp.location <= 0)
+        return g_origLineCheck(world, edx, hit, source, unused, end, start, flags, extent, a, b);
+    float s2[3], e2[3], l[3], len = 0.0f, along = 0.0f, fromPawn = 1e9f;
+    bool moved = false, fresh = GetTickCount() - g_shotAimTick < 250;
+    __try {
+        const float* p = (const float*)(pawn + g_fp.location);
+        float d[3] = { start[0] - p[0], start[1] - p[1], start[2] - p[2] };
+        fromPawn = sqrtf(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]);
+        for (int k = 0; k < 3; k++) l[k] = end[k] - start[k];
+        len = sqrtf(l[0] * l[0] + l[1] * l[1] + l[2] * l[2]);
+        Vec3 ad = RotatorToMat(g_aimPov.pitch, g_aimPov.yaw, 0).col(0);
+        along = len > 0.0f ? (l[0] * ad.x + l[1] * ad.y + l[2] * ad.z) / len : 0.0f;
+        float o[3] = { start[0] - g_aimPov.x, start[1] - g_aimPov.y, start[2] - g_aimPov.z };
+        float t = o[0] * ad.x + o[1] * ad.y + o[2] * ad.z;
+        float q[3] = { o[0] - ad.x * t, o[1] - ad.y * t, o[2] - ad.z * t };
+        bool offRay = q[0] * q[0] + q[1] * q[1] + q[2] * q[2] > 25.0f || t < -1.0f;
+        int on = g_shotMove >= 0 ? g_shotMove : g_cfg.shotFromHand;
+        if (on && fresh && len > 5000.0f && along > 0.995f && fromPawn < 400.0f && offRay) {
+            s2[0] = g_aimPov.x; s2[1] = g_aimPov.y; s2[2] = g_aimPov.z;
+            for (int k = 0; k < 3; k++) e2[k] = s2[k] + l[k];
+            moved = true;
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) { moved = false; }
+    const float* s0 = start;
+    if (moved) { start = s2; end = e2; }
+    int r = g_origLineCheck(world, edx, hit, source, unused, end, start, flags, extent, a, b);
+    if (!g_shotDbg || len < 1000.0f) return r;
+    static struct { unsigned flags; DWORD at; int n; } kinds[8];
+    DWORD now = GetTickCount();
+    int ki = 0;
+    while (ki < 7 && kinds[ki].flags && kinds[ki].flags != flags) ki++;
+    kinds[ki].flags = flags;
+    if (now - kinds[ki].at > 1000) { kinds[ki].at = now; kinds[ki].n = 0; }
+    if (++kinds[ki].n > 3) return r;
+    __try {
+        char what[160] = "clear";
+        if (!r && hit) {
+            uint8_t* ha = *(uint8_t**)(hit + 4);
+            const float* hl = (const float*)(hit + 8);
+            char hn[80] = "-";
+            if (ha) ObjName((uintptr_t)ha, hn, sizeof hn);
+            float hd[3] = { hl[0] - start[0], hl[1] - start[1], hl[2] - start[2] };
+            sprintf_s(what, "hit %s at %.0f", hn, sqrtf(hd[0] * hd[0] + hd[1] * hd[1] + hd[2] * hd[2]));
+        } else if (!r) {
+            strcpy_s(what, "hit");
+        }
+        Log("shotdbg: flags %x len %.0f from %.0f %.0f %.0f (%.0f from the pawn) along aim %.3f%s: %s | aim %.0f %.0f %.0f "
+            "head %.0f %.0f %.0f%s", flags, len, s0[0], s0[1], s0[2], fromPawn, along, moved ? " -> moved to the hand" : "",
+            what, g_aimPov.x, g_aimPov.y, g_aimPov.z, g_headPov.x, g_headPov.y, g_headPov.z, fresh ? "" : " (no aim)");
+    } __except (EXCEPTION_EXECUTE_HANDLER) {}
+    return r;
+}
+
 // A world point in the headset's LOCAL space (the inverse of the eyes' world = base + body x (XrToUE(local) x scale))
 static void WorldToVR(const Vec3& w, float out[3])
 {
@@ -625,10 +696,16 @@ static void SceneLook(uintptr_t cam, const TPOV& game, const TPOV& head)
 }
 
 // The head bone of a scripted view: a frame without it (it drops out now and then) keeps the last for half a second.
+// A cinematic far from the pawn: the head of the player's puppet (g_scenePuppet, body.cpp BodyPuppetHead).
+static bool g_scenePuppet;
+static float g_puppetHead[3], g_puppetYaw;   // the puppet's head, its pawn-like yaw (Unreal units)
+static float g_meshYawOff;                   // the pawn's mesh yaw - its yaw, as last seen in play
+static bool g_meshYawKnown;
 static bool SceneHeadWorld(float h[3])
 {
     static float last[3];
     static DWORD at;
+    if (g_scenePuppet) { memcpy(h, g_puppetHead, sizeof g_puppetHead); return true; }
     if (BodyHeadWorld(h)) { memcpy(last, h, sizeof last); at = GetTickCount(); return true; }
     if (!at || GetTickCount() - at > 500) return false;
     memcpy(h, last, sizeof last);
@@ -659,7 +736,17 @@ static bool FirstPerson(uintptr_t cam, TPOV* pov, const VREyeView& eye)
         float head[3];
         bool nearCam = fake || dx * dx + dy * dy + dz * dz < 2500.0f * 2500.0f;
         bool shown = hidOff > 0 && hidMask && !(ReadU32(pawn + hidOff) & hidMask);
+        g_scenePuppet = false;
         bool ok = g_cfg.cutsceneFirstPerson && nearCam && shown && SceneHeadWorld(head) && !WeaponsVehicleForm();
+        // a cinematic with the player's character as a puppet (the pawn far away or hidden): from the puppet's head
+        if (!ok && g_cfg.cutsceneFirstPerson && !fake) {
+            BodyWantPuppet();
+            float at[3] = { pov->x, pov->y, pov->z }, my;
+            if (BodyPuppetHead(at, 2500.0f, g_puppetHead, &my)) {
+                g_puppetYaw = fmodf(my - (g_meshYawKnown ? g_meshYawOff : -16384.0f) + 131072.0f, 65536.0f);
+                g_scenePuppet = ok = true;
+            }
+        }
         if (eye.eye == 0) g_sceneFrames = ok ? g_sceneFrames + 1 : 0;
         bool was = g_scene;
         g_scene = ok && (g_scene || g_sceneFrames >= 3);
@@ -703,6 +790,16 @@ static bool FirstPerson(uintptr_t cam, TPOV* pov, const VREyeView& eye)
     if (rotOff == -2) { rotOff = PropOffset("Engine.Actor.Rotation"); Log("camera: Actor.Rotation +%X", rotOff); }
     bool pawnYawOk = rotOff > 0;
     int pawnYaw = pawnYawOk ? (int)(ReadU32(pawn + rotOff + 4, &pawnYawOk) & 0xFFFF) : 0;
+    if (!scene && pawnYawOk) {
+        float my;
+        if (BodyRobotMeshYaw(&my)) {
+            float o = fmodf(my - (float)pawnYaw + 131072.0f, 65536.0f);
+            if (!g_meshYawKnown) Log("camera: the robot mesh is turned %.0f deg from the pawn", o * 360.0f / 65536.0f);
+            g_meshYawOff = o;
+            g_meshYawKnown = true;
+        }
+    }
+    if (scene && g_scenePuppet) { pawnYaw = (int)g_puppetYaw & 0xFFFF; pawnYawOk = true; }
     if (scene && pawnYawOk) {
         if (g_sceneAlign && eye.eye == 0) {
             int hp, hy, hr;
@@ -955,6 +1052,7 @@ static bool FirstPerson(uintptr_t cam, TPOV* pov, const VREyeView& eye)
         g_aimPov = aim;
         g_aimPC = pc;
         g_aimValid = true;
+        g_shotAimTick = GetTickCount();
         // On a mounted turret (TnMountableTurretBase) the game turns the turret with its look input, not with the aim:
         // the look stick is fed from the difference between the controller's aim and where the turret points, so the
         // turret follows the controller (its YawRange / PitchRange still limit it). vr.cpp adds it to the pad.
@@ -1046,6 +1144,7 @@ static void __fastcall HookFillCameraCache(void* self, void* edx, TPOV* pov)
     LARGE_INTEGER st;
     QueryPerformanceCounter(&st);
     g_updates++;
+    g_gameTid = GetCurrentThreadId();
     UpdateNearClip();   // (follows the settings)
     g_fillsInDraw[g_drawingEye + 1]++;
     {
@@ -1168,7 +1267,10 @@ static void __fastcall HookGetViewPoint(void* self, void* edx, float* loc, int* 
 {
     g_origGetViewPoint(self, edx, loc, rot);
     if (g_drawPovOn) NoteCaller(g_cvpDraw, (const uint32_t*)_AddressOfReturnAddress());
-    if (g_vpSub && g_aimValid && (uint32_t)(uintptr_t)_ReturnAddress() - (uint32_t)g_exeLo == g_vpSub && loc && rot) {
+    uint32_t from = (uint32_t)(uintptr_t)_ReturnAddress() - (uint32_t)g_exeLo;
+    bool targeting = from == kTargetingViewPointRet && (g_shotMove >= 0 ? g_shotMove : g_cfg.shotFromHand) &&
+                     GetTickCount() - g_shotAimTick < 250 && !g_scene;
+    if (((g_vpSub && from == g_vpSub) || targeting) && g_aimValid && loc && rot) {
         loc[0] = g_aimPov.x; loc[1] = g_aimPov.y; loc[2] = g_aimPov.z;
         rot[0] = g_aimPov.pitch; rot[1] = g_aimPov.yaw; rot[2] = 0;
     }
@@ -1458,6 +1560,11 @@ void CameraStart()
             Log("camera: GetCameraViewPoint hooked (callers logged)");
             CloseHandle(CreateThread(nullptr, 0, LogViewPointCallers, nullptr, 0, nullptr));
         }
+        void* lc = exe + kLineCheckRva;
+        if (MH_CreateHook(lc, (void*)HookLineCheck, (void**)&g_origLineCheck) == MH_OK && MH_EnableHook(lc) == MH_OK)
+            Log("camera: world line check hooked (the player's shots start at the gun hand: ShotFromHand %d)", g_cfg.shotFromHand);
+        else
+            g_origLineCheck = nullptr;
     }
     // the binding routines must be those of this build (their first bytes; the push imm of the second is relocated)
     uint8_t* exe = (uint8_t*)GetModuleHandleW(nullptr);

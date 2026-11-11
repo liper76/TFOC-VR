@@ -1189,6 +1189,14 @@ static void RunLine(const char* line)
         BodyDebugGunSkel(u);
     } else if (!strncmp(line, "skel", 4)) {
         BodyDebugSkel();
+    } else if (sscanf_s(line, "shotdbg %f", &v) == 1) {   // shotdbg <0|1>: log the player's long traces (its shots)
+        extern int g_shotDbg;
+        g_shotDbg = (int)v;
+        Log("debug: shotdbg %d", g_shotDbg);
+    } else if (sscanf_s(line, "shotmove %f", &v) == 1) {   // shotmove <0|1|-1>: shots from the hand off / on / ini
+        extern int g_shotMove;
+        g_shotMove = (int)v;
+        Log("debug: shotmove %d", g_shotMove);
     } else if (sscanf_s(line, "pairsame %f", &v) == 1) {
         CameraDebugPairSame((int)v);
     } else if (sscanf_s(line, "hidebones %f %f", &v, &ms) == 2) {

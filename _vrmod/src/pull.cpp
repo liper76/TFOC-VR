@@ -14,7 +14,8 @@
 #include <unordered_map>
 
 void VRBuzz(int hand, float amplitude, float seconds);   // vr.cpp
-bool VRHandFree(int hand);                               // vr.cpp: the hand holds nothing (robot form)
+bool VRHandFree(int hand);
+void* CameraLineCheckOrig();                              // camera.cpp: the unhooked line check                               // vr.cpp: the hand holds nothing (robot form)
 
 namespace {
 
@@ -37,6 +38,12 @@ struct {
     uint32_t deleteMeMask, hiddenMask, pickupHiddenMask;
     int worldLevels = -1, levelActors = -1;   // found at run time
 } g_off;
+// the line check itself: camera.cpp hooks it for the player's shots; the mod's traces go round that hook
+LineCheckFn LineCheck()
+{
+    void* o = CameraLineCheckOrig();
+    return o ? (LineCheckFn)o : (LineCheckFn)(g_exe + kRvaLineCheck);
+}
 
 bool Read(uintptr_t a, void* out, size_t n)
 {
@@ -212,7 +219,7 @@ bool LineClear(uintptr_t source, const Vec3f& from, const Vec3f& to)
     uintptr_t world = World();
     if (!world || !g_cfg.pullTrace) return true;
     Vec3f extent = { 0, 0, 0 };
-    return ((LineCheckFn)(g_exe + kRvaLineCheck))((void*)world, nullptr, nullptr, (void*)source, nullptr, &to, &from, 0x2286,
+    return LineCheck()((void*)world, nullptr, nullptr, (void*)source, nullptr, &to, &from, 0x2286,
                                                    &extent, nullptr, nullptr) != 0;
 }
 
@@ -639,7 +646,7 @@ bool WorldLineClear(uintptr_t source, const float a[3], const float b[3], bool p
     uintptr_t world = World();
     if (!world) return true;
     Vec3f from = { a[0], a[1], a[2] }, to = { b[0], b[1], b[2] }, extent = { 0, 0, 0 };
-    return ((LineCheckFn)(g_exe + kRvaLineCheck))((void*)world, nullptr, nullptr, (void*)source, nullptr, &to, &from,
+    return LineCheck()((void*)world, nullptr, nullptr, (void*)source, nullptr, &to, &from,
                                                    pawns ? 0x2287u : 0x2286u, &extent, nullptr, nullptr) != 0;
 }
 // the first thing on the line from a to b (the world and pawns, not source): its point and actor. false = nothing.
@@ -650,7 +657,7 @@ bool WorldLineHit(uintptr_t source, const float a[3], const float b[3], float hi
     if (!world) return false;
     alignas(16) uint8_t res[512] = {};
     Vec3f from = { a[0], a[1], a[2] }, to = { b[0], b[1], b[2] }, extent = { 0, 0, 0 };
-    if (((LineCheckFn)(g_exe + kRvaLineCheck))((void*)world, nullptr, res, (void*)source, nullptr, &to, &from, 0x2287u,
+    if (LineCheck()((void*)world, nullptr, res, (void*)source, nullptr, &to, &from, 0x2287u,
                                                 &extent, nullptr, nullptr) != 0)
         return false;
     memcpy(hit, res + 8, 12);

@@ -46,6 +46,8 @@ static const char kDefaultIni[] =
     "SingleThreadRender=1\n"
     "; First person: the robot's arms and weapon follow your controllers\n"
     "HandIK=1\n"
+    "; 1 = hitscan shots start at the gun hand's controller (the game traces them from the head otherwise).\n"
+    "ShotFromHand=1\n"
     "; Seconds the arms play the game's animation after an ability button (spins, special attacks)\n"
     "AbilityAnimation=0\n"
     "; First person: robots closer than this are kept solid (the game fades them out near the camera)\n"
