@@ -11,6 +11,7 @@
 // config.cpp: tfocvr.ini (the same options as TWFC-VR's twfcvr.ini)
 struct Config {
     float fpsLimit = 0.0f;          // 0 = leave game default
+    bool physicsVariableStep = true;   // the PhysX scene steps every frame (WorldInfo.PhysicsSceneTiming)
     float vrFpsLimit = 0.0f;        // cap while the headset session runs (the headset paces the game)
     float texturePoolMB = 0.0f;     // texture streaming budget written into the engine (game: 250 at most); 0 = leave it
     int   debugDumps = 0;           // write the name / object tables (tfocvr_names.txt, tfocvr_objects.txt) at start and after 60 s
@@ -85,6 +86,7 @@ struct Config {
     int   physicalAim = 0;          // weapon held two-handed and raised to the eyes = aiming (the game's FineAim)
     int   gripAbilities = 0;        // 1 = old layout: grips are the ability buttons (LB/RB), Y = next weapon
     float wheelSize = 0.30f;        // weapon wheel diameter (metres)
+    int   leftWheel = 1;            // Y held opens the weapon wheel on the left hand (a Y tap = the game's B)
     float handOffset[3] = { 0, 0, 0 };   // robot hands moved by this (cm, body frame: forward, right, up)
     float gunGrip[7] = { 0, 0, 0, 1, 0, 0, 0 };   // the gun in the right hand: turn (quaternion) and shift (m), aim axes
     float foregrip[3] = { 0, 0, 0 };     // two-handed: the left hand's place, relative to the right grip (m, aim axes)
@@ -218,7 +220,7 @@ void CameraDebugPairSame(int on);        // debug: both drawings of a stereo pai
 void CameraSetEyes(float up, float forward);   // debug: first-person eye base above / ahead of the pawn
 uintptr_t CameraFirstPersonPawn();       // the pawn first person is drawn for (0: none just now)
 bool CameraHandPose(int hand, float rel[3], float axes[3][3]);   // grip: world offset from the pawn, axes[0..2] = fwd/right/up
-void CameraDumpBindings();               // debug "binds": the active gamepad bindings to the log
+void CameraDumpBindings(bool all = false);               // debug "binds": the active gamepad bindings to the log
 void VRFingerCurls(int hand, float out[4]); // index, middle, ring, thumb bend (0..1) from the controller
 uintptr_t CameraPlayerController();      // the player's controller the aim was last set for (0: none yet)
 uintptr_t CameraPlayerPawn();            // the player's pawn while the game camera runs (any view)
@@ -226,7 +228,8 @@ bool BodyHeadWorld(float out[3]);       // body.cpp: the robot's head bone in th
 float CameraVehicleSteer();              // vehicle form: right stick x (-1..1) that turns it towards the aim
 float CameraHeadDrop();                  // first person: how far (Unreal units) the head is below its start height
 bool CameraAimRotation(int& pitch, int& yaw);   // the controller aim (first person)
-float CameraAimHitMeters();                      // how far the controller's ray hits something (metres; 0 = unknown)
+bool CameraReticlePoint(float local[3]);          // vehicle / turret: where the shots go, headset LOCAL space (m)
+float CameraAimHitMeters();                     // how far the controller's ray hits something (metres; 0 = unknown)
 
 // body.cpp
 void BodyInstallHooks();                 // after MH_Initialize, once the engine scan is done
@@ -283,6 +286,8 @@ DWORD VRMeleeAt();                      // vr.cpp: GetTickCount of the last mele
 void WeaponsGetList(WeaponList& out);  // any thread (empty when first person is not running)
 void WeaponsSelect(int index);         // switch to a weapon of the list (the game's "next weapon" until it is in hand)
 bool WeaponsWantPress();               // VR input: a "next weapon" press is wanted now (taken once)
+float WeaponsBodyWeight();               // weapons.cpp: how much of the first-person body edits apply (0 vehicle .. 1 robot; fades in a transformation)
+bool WeaponsTransforming();              // weapons.cpp: a transformation is playing
 bool WeaponsVehicleForm();               // weapons.cpp: vehicle form in first person
 bool WeaponsMountedTurret(uintptr_t pawn); // weapons.cpp: the gun in hand is a fixed turret's (the turret turns with the pawn)
 bool WeaponsTurretAim(uintptr_t pawn, int& pitch, int& yaw); // weapons.cpp: where the mounted turret points

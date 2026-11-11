@@ -868,11 +868,17 @@ static struct PadLogic {
     DWORD bAt = 0;           // B held since (gameplay)
     bool bHeld = false;      // ... long enough: not a tap
     int bPulse = 0;          // a tap of B: the main ability (RB) for a few updates
+    DWORD yAt = 0;           // Y held since (gameplay, [Input] LeftWheel)
+    bool yHeld = false;      // ... long enough: the left hand's wheel, not a tap
+    int yPulse = 0;          // a tap of Y: the game's B for a few updates
+    int lxDir = 0;           // Menu + the left stick pushed left (-1) / right (1)
+    bool rClickWas = false;
     int stickDir = 0;        // the right stick held up (1) or down (-1)
     int weaponPulse = 0;     // a flick of it: the game's next weapon (Y) for a few updates
     DWORD meleeAt = 0;       // last punch
     DWORD punchAt = 0;       // last punch that went to the game (meleeAt: a throw too)
     int meleePulse = 0;      // a punch: the game's melee (RS) for a few updates
+    int scenePunch = 0;      // the same outside gameplay (a scene's RS prompt)
     bool gripWas = false;    // the left grip squeezed
     bool equipHeld = false;  // ... at the body: the equipment is in the hand
     float equipAt[3] = {};   // where it was taken, from the head (tracking space, m)
@@ -996,7 +1002,8 @@ static void SettingsUpdate(DWORD now);
 static volatile long g_dbgSettings = -1;   // debug "settings <0|1>"
 void VRDebugSettings(int open) { g_dbgSettings = open; }
 static bool WheelIsOpen();
-static void WheelOpenRight();
+static void WheelOpenHand(int hand);
+static int WheelHand();
 static void WheelCloseRight(bool choose);
 static void WheelTrack();
 static void WheelStepWeapon(int dir);
@@ -1007,6 +1014,82 @@ static bool LeftThrow();
 static bool LeftFromHead(float out[3]);
 static bool LocateSpace(XrSpace s, XrTime t, XrPosef& out);
 static std::atomic<XrTime> g_lastDisplayTime{ 0 };
+static std::atomic<XrDuration> g_displayPeriod{ 0 };   // (xrWaitFrame's: the headset's refresh)
+
+// The engine's frame cap: the game's UGameEngine::GetMaxTickRate (vtable +0x148, RVA 0x845B50) ignores
+// MaxSmoothedFrameRate and returns a constant 60 (.rdata RVA 0x1111ED0, read by other code too: not patched). Each
+// game frame is one stereo pair, so at 60 a 72 / 90 / 120 Hz headset reprojected or judders. The function is hooked:
+// with the headset the cap is VRFpsLimit, 0 = the headset's refresh rate (a cap stays: uncapped, vehicles misbehave);
+// without it FpsLimit (0 = the game's own 60). PhysX keeps its fixed 1/60 s substeps (WorldInfo MaxPhysicsDeltaTime),
+// so vehicle physics does not change with the cap (TWFC-VR's fly-off came from a held frame's ~0 delta time).
+typedef float(__fastcall* PFN_MaxTickRate)(void* self, void* edx, float dt, int allowSmoothing);
+static PFN_MaxTickRate g_origMaxTickRate;
+static volatile float g_tickCap;   // 0 = the game's own
+static float __fastcall HookMaxTickRate(void* self, void* edx, float dt, int allowSmoothing)
+{
+    float cap = g_tickCap;
+    return cap > 0.0f ? cap : g_origMaxTickRate(self, edx, dt, allowSmoothing);
+}
+// The PhysX scene's timing (WorldInfo.PhysicsSceneTiming, PhysXTiming: bFixedTimeStep, TimeStep 1/60, MaxSubSteps 5).
+// Fixed, the scene steps 1/60 s whenever that much time has gathered: at 90 frames/s some frames get no step, so a
+// vehicle (its place comes from the physics) moves in a choppy 60 against the smooth view (MockXR, L02a: the place
+// repeated every 3rd-4th frame), and a car held against a wall shook up to 11 units a frame and climbed ~80 (the
+// vehicle code's per-frame forces of a frame without a step add up into the next one). Variable (the engine's other
+// mode): each frame is stepped by its own time, in substeps of TimeStep at most. Set on the level's WorldInfo, found
+// through the player's pawn.
+static void ApplyPhysicsStep()
+{
+    static int offWI = -2, offTiming, tries;
+    uintptr_t pawn = CameraPlayerPawn();
+    if (!pawn) return;
+    if (offWI < 0 && tries < 20) {   // (looked up with a pawn: at the title menu the lookup is not ready yet)
+        tries++;
+        offWI = PropOffset("Engine.Actor.WorldInfo");
+        offTiming = PropOffset("Engine.WorldInfo.PhysicsSceneTiming");
+        if ((offWI >= 0 && offTiming >= 0) || tries == 20)
+            Log("vr: Actor.WorldInfo +%X, WorldInfo.PhysicsSceneTiming +%X", offWI, offTiming);
+    }
+    if (offWI < 0 || offTiming < 0) return;
+    uintptr_t wi = ReadU32(pawn + offWI);
+    if (!wi) return;
+    bool ok;
+    uint32_t flags = ReadU32(wi + offTiming, &ok);
+    uint32_t stepBits = ReadU32(wi + offTiming + 4);
+    float step;
+    memcpy(&step, &stepBits, 4);
+    if (!ok || !(step > 0.001f && step < 0.1f)) return;   // (not the struct as known)
+    uint32_t want = g_cfg.physicsVariableStep ? (flags & ~1u) : (flags | 1u);
+    if (want != flags) *(volatile uint32_t*)(wi + offTiming) = want;
+    static uintptr_t toldWi;
+    static uint32_t toldFlags = ~0u;
+    if (wi != toldWi || want != toldFlags) {
+        toldWi = wi; toldFlags = want;
+        Log("vr: physics %s step (%.4f s)", want & 1 ? "fixed" : "variable", step);
+    }
+}
+
+static void ApplyFpsCap()
+{
+    static int hooked;   // 0 not yet, 1 hooked, -1 not this build
+    if (!hooked) {
+        uint8_t* t = (uint8_t*)GetModuleHandleW(nullptr) + 0x845B50;
+        static const uint8_t ex[] = { 0xD9, 0x05 }, ex2[] = { 0xC2, 0x08, 0x00 };   // fld dword [abs]; ret 8
+        hooked = !memcmp(t, ex, sizeof ex) && !memcmp(t + 6, ex2, sizeof ex2) &&
+                 MH_CreateHook(t, (void*)HookMaxTickRate, (void**)&g_origMaxTickRate) == MH_OK &&
+                 MH_EnableHook(t) == MH_OK ? 1 : -1;
+        Log(hooked > 0 ? "vr: GetMaxTickRate hooked (frame cap)" : "vr: GetMaxTickRate not found - the game's 60 fps cap stays");
+    }
+    if (hooked < 0) return;
+    float want = g_cfg.fpsLimit;
+    if (VRIsRunning()) {
+        XrDuration p = g_displayPeriod.load();
+        want = g_cfg.vrFpsLimit > 0.0f ? g_cfg.vrFpsLimit : p > 0 ? floorf(1e9f / (float)p + 0.5f) : 0.0f;
+    }
+    if (want < 20.0f || want > 400.0f) want = 0.0f;   // (0 or out of range: the game's own)
+    static float told = -1.0f;
+    g_tickCap = want;
+    if (want != told) { told = want; Log("vr: engine frame cap %.1f", want > 0.0f ? want : 60.0f); }
+}
 
 // ---------------------------------------------------------------------------------------------
 // Two-handed hold (TWFC-VR's): the left grip squeezed at the held gun's front - TwoHandReach in front of the right
@@ -1084,8 +1167,9 @@ static struct WeaponGrip {
 static struct GripCalib {
     bool active = false;
     VRHandPose aim = {}, grip = {};   // the adjusted right-hand poses when it started: the gun stays there
-    bool triggerWas = false;
+    bool triggerWas = false, aWas = false, bWas = false;
 } g_calib;
+static void HintPanelPlace();   // (the instructions panel while adjusting: the settings menu's quad)
 
 static int ReadIniFloats(const wchar_t* sec, const wchar_t* key, float* out, int n)
 {
@@ -1200,20 +1284,32 @@ static bool LocateHandPose(XrSpace s, XrTime t, VRHandPose& out)
     return true;
 }
 
-static void GripCalibToggle()
+// on / cancel; true: it is on now (false with no gun in the hand: nothing to adjust)
+static bool GripCalibToggle()
 {
     XrTime t = g_lastDisplayTime.load();
-    if (g_calib.active) { g_calib.active = false; Log("vr: grip adjustment cancelled"); return; }
+    if (g_calib.active) {
+        g_calib.active = false;
+        VRHaptic(1, 0.3f, 0.08f);
+        Log("vr: grip adjustment cancelled");
+        return false;
+    }
     VRHandPose aim, grip;
-    if (!t || !GunInRightHand() || !LocateHandPose(xr.aimSpace[1], t, aim) || !LocateHandPose(xr.gripSpace[1], t, grip)) return;
+    if (!t || !GunInRightHand() || !LocateHandPose(xr.aimSpace[1], t, aim) || !LocateHandPose(xr.gripSpace[1], t, grip)) {
+        VRHaptic(1, 0.2f, 0.25f);
+        Log("vr: grip adjustment not started (no gun in the hand)");
+        return false;
+    }
     GripAdjust(aim, grip);
     g_calib.aim = aim;
     g_calib.grip = grip;
-    g_calib.triggerWas = true;   // a trigger already held does not confirm
+    g_calib.triggerWas = g_calib.aWas = g_calib.bWas = true;   // buttons already held do nothing
     g_calib.active = true;
+    HintPanelPlace();
     VRHaptic(0, 0.5f, 0.1f);
     VRHaptic(1, 0.5f, 0.1f);
-    Log("vr: grip adjustment - move the hand to the gun's grip and pull the trigger");
+    Log("vr: grip adjustment - move the hand to the gun's grip and pull the trigger (A: the place only, B: cancel)");
+    return true;
 }
 
 static void WriteIniFloats(const wchar_t* sec, const wchar_t* key, const float* v, int n)
@@ -1223,7 +1319,8 @@ static void WriteIniFloats(const wchar_t* sec, const wchar_t* key, const float* 
     WritePrivateProfileStringW(sec, key, buf, (ModDir() + L"tfocvr.ini").c_str());
 }
 
-static void GripCalibConfirm(bool leftOnGun)
+// posOnly: the gun's turn kept as it was, only where the hand holds it saved (the frozen gun's grip point)
+static void GripCalibConfirm(bool leftOnGun, bool posOnly = false)
 {
     XrTime t = g_lastDisplayTime.load();
     VRHandPose aim, grip, left;
@@ -1233,6 +1330,12 @@ static void GripCalibConfirm(bool leftOnGun)
     XrQuaternionf cq = { g_calib.aim.qx, g_calib.aim.qy, g_calib.aim.qz, g_calib.aim.qw };
     XrVector3f dt = QRot(inv, { g_calib.grip.px - grip.px, g_calib.grip.py - grip.py, g_calib.grip.pz - grip.pz });
     XrQuaternionf r = QMul(inv, cq);
+    if (posOnly) {   // (the turn as GripAdjust applies it to this hand)
+        float o[7];
+        GripFor(o);
+        if (g_handsSwapped) { o[1] = -o[1]; o[2] = -o[2]; }
+        r = { o[0], o[1], o[2], o[3] };
+    }
     float g[7] = { r.x, r.y, r.z, r.w, dt.x, dt.y, dt.z };
     if (g_handsSwapped) { g[1] = -g[1]; g[2] = -g[2]; g[4] = -g[4]; }   // (kept as the right hand's: GripAdjust mirrors it back)
     char cls[128];
@@ -1248,13 +1351,27 @@ static void GripCalibConfirm(bool leftOnGun)
     { std::lock_guard<std::mutex> lock(g_wgMutex); g_wg.version = -1; }   // read again
     g_calib.active = false;
     VRHaptic(1, 0.8f, 0.15f);
-    Log("vr: grip saved in [%ls]%s", sec.c_str(), leftOnGun ? " with the front grip" : "");
+    Log("vr: grip saved in [%ls]%s%s", sec.c_str(), posOnly ? " (the place only)" : "", leftOnGun ? " with the front grip" : "");
 }
 
-// debug: "calib" = Menu + B, "calibok <left>" = the trigger (left: the left grip squeezed)
+// the settings menu: this weapon's own grip removed (the global one again)
+static bool GripReset()
+{
+    char cls[128];
+    { std::lock_guard<std::mutex> lock(g_wgMutex); strcpy_s(cls, g_wg.cls); }
+    if (!cls[0]) { Log("vr: grip reset - no weapon in the hand"); return false; }
+    std::wstring sec = WeaponSection(cls), ini = ModDir() + L"tfocvr.ini";
+    WritePrivateProfileStringW(sec.c_str(), L"GunGrip", nullptr, ini.c_str());
+    WritePrivateProfileStringW(sec.c_str(), L"Foregrip", nullptr, ini.c_str());
+    { std::lock_guard<std::mutex> lock(g_wgMutex); g_wg.version = -1; }
+    Log("vr: grip reset for [%ls]", sec.c_str());
+    return true;
+}
+
+// debug: "calib" = Menu + B, "calibok <left>" = the trigger (1: the left grip squeezed; 2: A, the place only)
 void VRDebugCalib(int confirm, int left)
 {
-    if (confirm) { if (g_calib.active) GripCalibConfirm(left != 0); }
+    if (confirm) { if (g_calib.active) GripCalibConfirm(left == 1, left == 2); }
     else GripCalibToggle();
 }
 
@@ -1426,7 +1543,7 @@ static void UpdateInput()
     if (gameplay && (UIMenuCapturesInput() || StoreInUse())) gameplay = false;
     ApplyHandSwap(g_cfg.swapHands && gameplay && WeaponsRobotForm() && BodyGunSide() == 0);
     static DWORD cfgAt;   // tfocvr.ini edited (the settings menu, or by hand): applied live
-    if (now - cfgAt > 500) { cfgAt = now; ConfigReloadIfChanged(); }
+    if (now - cfgAt > 500) { cfgAt = now; ConfigReloadIfChanged(); ApplyFpsCap(); ApplyPhysicsStep(); }
 
     // the VR settings menu: Menu + A opens it (gameplay); Menu again, a cutscene or the pause menu closes it.
     // While it is open the game gets an empty pad.
@@ -1445,6 +1562,7 @@ static void UpdateInput()
         g_in.startPulse = 0;
         g_in.afterMenu = true;
         g_in.bAt = 0; g_in.bHeld = false; g_in.bPulse = 0;
+        g_in.yAt = 0; g_in.yHeld = false; g_in.yPulse = 0;
         g_in.stickDir = 0; g_in.weaponPulse = 0; g_in.meleePulse = 0;
         g_in.equipHeld = false; g_in.equipPulse = 0; g_in.defPulse = 0;
         g_in.gripWas = GetFloat(xr.grip[0]) > 0.6f;
@@ -1477,8 +1595,17 @@ static void UpdateInput()
         if (GetFloat(xr.grip[1]) > 0.6f) p.wButtons |= XINPUT_GAMEPAD_RIGHT_SHOULDER;
         if (lClick) p.wButtons |= XINPUT_GAMEPAD_LEFT_THUMB;
         if (rClick) p.wButtons |= XINPUT_GAMEPAD_RIGHT_THUMB;
+        // a scene's "press RS" prompt (Megatron's end...): the gun hand's swing, as in gameplay. Not over a menu or
+        // the store (their RS is no melee).
+        bool menuUp = UIMenuCapturesInput() || StoreInUse();
+        if (g_cfg.meleeGesture && !menuUp && now - g_in.meleeAt > 600 && MeleePunch()) {
+            g_in.meleeAt = g_in.punchAt = now;
+            g_in.scenePunch = 10;
+        }
+        if (g_in.scenePunch > 0) { p.wButtons |= XINPUT_GAMEPAD_RIGHT_THUMB; g_in.scenePunch--; }
         // (a B still held when the menu goes - the store's close - counts as held: its release is no ability tap)
         g_in.bAt = b ? now : 0; g_in.bHeld = b; g_in.bPulse = 0;
+        g_in.yAt = y ? now : 0; g_in.yHeld = y; g_in.yPulse = 0;
         g_in.stickDir = 0; g_in.weaponPulse = 0; g_in.meleePulse = 0;
         g_in.equipHeld = false; g_in.equipPulse = 0; g_in.defPulse = 0;
         g_in.gripWas = GetFloat(xr.grip[0]) > 0.6f;
@@ -1493,24 +1620,45 @@ static void UpdateInput()
             g_in.bAt = now; g_in.bHeld = true;   // (this B is no ability, no wheel)
         }
         if (g_calib.active) {
+            // the trigger saves (the left grip squeezed: the front grip too), A saves only the place, B cancels;
+            // none of them reaches the game meanwhile
             if (!GunInRightHand()) { g_calib.active = false; Log("vr: grip adjustment ended (no gun in hand)"); }
-            bool trig = GetFloat(xr.trigger[1]) > 0.8f;
-            if (trig && !g_calib.triggerWas) GripCalibConfirm(GetFloat(xr.grip[0]) > 0.6f);
-            g_calib.triggerWas = trig;
+            bool trig = GetFloat(xr.trigger[1]) > 0.8f, a = GetBool(xr.btn[kA]);
+            if (g_calib.active && trig && !g_calib.triggerWas) GripCalibConfirm(GetFloat(xr.grip[0]) > 0.6f);
+            else if (g_calib.active && a && !g_calib.aWas) GripCalibConfirm(false, true);
+            else if (g_calib.active && b && !g_calib.bWas && !menuBtn) GripCalibToggle();
+            g_calib.triggerWas = trig; g_calib.aWas = a; g_calib.bWas = b;
             p.bRightTrigger = 0;
-            if (!g_calib.active) g_in.afterMenu = true;   // (the confirming pull is no shot)
+            p.wButtons &= ~XINPUT_GAMEPAD_A;
+            if (b) { g_in.bAt = now; g_in.bHeld = true; }   // (no ability, no wheel)
+            if (!g_calib.active) g_in.afterMenu = true;   // (the confirming pull / A is no shot or jump)
         }
         // B: a tap is the main ability, sent when it is let go; held 0.35 s it opens the right hand's weapon wheel,
         // let go to take the slot under the hand
         if (b) {
             if (!g_in.bAt) g_in.bAt = now;
-            if (!g_in.bHeld && now - g_in.bAt > 350) { g_in.bHeld = true; WheelOpenRight(); }
+            if (!g_in.bHeld && now - g_in.bAt > 350) { g_in.bHeld = true; WheelOpenHand(1); }
         } else if (g_in.bAt) {
-            if (WheelIsOpen()) WheelCloseRight(true);
+            if (WheelIsOpen() && WheelHand() == 1) WheelCloseRight(true);
             else if (!g_in.bHeld) g_in.bPulse = 8;
             g_in.bAt = 0;
             g_in.bHeld = false;
         }
+        // Y: the game's B (cancel / the gun to the other hand). [Input] LeftWheel=1: a tap is that B (sent when let
+        // go), held 0.35 s it opens the same weapon wheel on the left hand
+        if (!g_cfg.leftWheel) {
+            if (y) p.wButtons |= XINPUT_GAMEPAD_B;
+            g_in.yAt = 0; g_in.yHeld = false;
+        } else if (y && !menuBtn) {
+            if (!g_in.yAt) g_in.yAt = now;
+            if (!g_in.yHeld && now - g_in.yAt > 350) { g_in.yHeld = true; WheelOpenHand(0); }
+        } else if (g_in.yAt) {
+            if (WheelIsOpen() && WheelHand() == 0) WheelCloseRight(true);
+            else if (!g_in.yHeld) g_in.yPulse = 8;
+            g_in.yAt = 0;
+            g_in.yHeld = false;
+        }
+        if (g_in.yPulse > 0) { p.wButtons |= XINPUT_GAMEPAD_B; g_in.yPulse--; }
         WheelTrack();
         // the right stick flicked up / down: the previous / next weapon, once per flick (not while the wheel is open)
         int dir = StickVertical(rs, g_in.stickDir);
@@ -1560,6 +1708,29 @@ static void UpdateInput()
             VRHaptic(0, 0.6f, 0.06f);
             Log("vr: defensive equipment (left hand at the head)");
         }
+        // Button doubles of the gestures (every game bind has a button): Menu + the left stick left / right = the
+        // offensive / defensive equipment (d-pad left / right), Menu + the right stick click = melee (RS). The menu
+        // button then is no Start / Back.
+        if (menuBtn && !g_in.menuCombo) {
+            int lx = ls.x < -0.7f ? -1 : ls.x > 0.7f ? 1 : 0;
+            if (lx && lx != g_in.lxDir) {
+                if (lx < 0) { g_in.equipPulse = 10; Log("vr: Menu + left stick left -> offensive equipment"); }
+                else { g_in.defPulse = 10; Log("vr: Menu + left stick right -> defensive equipment"); }
+                VRHaptic(0, 0.5f, 0.05f);
+                g_in.menuCombo = true;
+            }
+            g_in.lxDir = lx;
+            if (rClick && !g_in.rClickWas) {
+                g_in.meleePulse = 10;
+                g_in.meleeAt = g_in.punchAt = now;
+                VRHaptic(1, 0.5f, 0.05f);
+                Log("vr: Menu + right stick click -> melee");
+                g_in.menuCombo = true;
+            }
+        } else {
+            g_in.lxDir = 0;
+        }
+        if (menuBtn) { p.sThumbLX = 0; p.sThumbLY = 0; }   // (the stick of a combo is no walking)
         if (g_in.defPulse > 0) { p.wButtons |= XINPUT_GAMEPAD_DPAD_RIGHT; g_in.defPulse--; }
         // the use button (X) on the grips: a new squeeze of the left grip away from the body (at the body it is the
         // equipment) or of the right grip, held - takes a weapon lying there, pulls a lever, presses a button
@@ -1594,15 +1765,17 @@ static void UpdateInput()
         }
         g_in.gripWas = gripDown;
         if (g_in.equipPulse > 0) { p.wButtons |= XINPUT_GAMEPAD_DPAD_LEFT; g_in.equipPulse--; }
-        // a punch forward with the left hand (it holds no gun) is the game's melee attack (RS); not in vehicle form
-        if (g_cfg.meleeGesture && !g_in.equipHeld && !WheelIsOpen() && WeaponsRobotForm() && now - g_in.meleeAt > 600 &&
+        // a swing of the gun hand is the game's melee attack (RS); not in vehicle form. A scripted third-person
+        // moment (Megatron's end: "press RS") has no form known (first person is off): the swing counts there too.
+        bool meleeForm = WeaponsRobotForm() || !CameraFirstPersonPawn();
+        if (g_cfg.meleeGesture && !g_in.equipHeld && !WheelIsOpen() && meleeForm && now - g_in.meleeAt > 600 &&
             MeleePunch()) {
             g_in.meleeAt = g_in.punchAt = now;
             g_in.meleePulse = 10;
         }
         if (g_in.meleePulse > 0) { p.wButtons |= XINPUT_GAMEPAD_RIGHT_THUMB; g_in.meleePulse--; }
-        if (y) p.wButtons |= XINPUT_GAMEPAD_B;
-        if (rClick) p.wButtons |= XINPUT_GAMEPAD_LEFT_SHOULDER;
+        if (rClick && !menuBtn) p.wButtons |= XINPUT_GAMEPAD_LEFT_SHOULDER;
+        g_in.rClickWas = rClick;
         if (lClick) p.wButtons |= XINPUT_GAMEPAD_LEFT_THUMB;
         if (lClick) g_sprintAt = now;   // (the run / dash goes where the head looks: camera.cpp)
     }
@@ -1613,7 +1786,8 @@ static void UpdateInput()
         g_in.startPulse = 0;
     } else {
         if (menu && !g_in.menuWas) g_in.menuDownAt = now;
-        if (menu && now - g_in.menuDownAt > 600) p.wButtons |= XINPUT_GAMEPAD_BACK;
+        // (a face button down with it is a combo being pressed: no Back)
+        if (menu && now - g_in.menuDownAt > 600 && !b && !y && !GetBool(xr.btn[kA]) && !GetBool(xr.btn[kX])) p.wButtons |= XINPUT_GAMEPAD_BACK;
         if (!menu && g_in.menuWas && now - g_in.menuDownAt <= 600) g_in.startPulse = 8;
     }
     g_in.menuWas = menu;
@@ -1973,20 +2147,17 @@ static bool LeftHandMotion(XrPosef& hand, XrPosef& head, float& speed, float& al
     return HandMotion(0, hand, head, speed, along);
 }
 
-// A free hand (the left one; the right one too with no gun in it, the wheel's empty hand) swung fast (MeleeSpeed,
-// m/s), not backwards (a punch or a swing at what is in front): melee.
+// The gun hand (the right role; with the hands swapped the left controller) swung fast (MeleeSpeed, m/s), not
+// backwards: melee - a gun bash, or a punch with an empty hand. The other hand's swing is nothing (it throws,
+// holds the gun's front, draws from the belt).
 static bool MeleePunch()
 {
     XrPosef hand, head;
     float speed, along;
-    for (int h = g_twoHand ? 1 : 0; h < 2; h++) {   // (the left hand on the gun's front moves with it)
-        if (h == 1 && !VRRightEmpty() && !(WeaponsRobotForm() && BodyRightHandFree())) break;
-        if (!HandMotion(h, hand, head, speed, along) || speed <= g_cfg.meleeSpeed || along <= 0.3f) continue;
-        VRHaptic(h, 1.0f, 0.08f);
-        Log("vr: melee swing (%s hand, %.1f m/s)", h ? "right" : "left", speed);
-        return true;
-    }
-    return false;
+    if (!HandMotion(1, hand, head, speed, along) || speed <= g_cfg.meleeSpeed || along <= 0.3f) return false;
+    VRHaptic(1, 1.0f, 0.08f);
+    Log("vr: melee swing (gun hand, %.1f m/s)", speed);
+    return true;
 }
 
 // The left hand from the head (tracking space, m)
@@ -2146,7 +2317,8 @@ static void WheelChoose()
     VRHaptic(w.hand, 0.6f, 0.05f);
 }
 
-static void WheelOpenRight() { if (!g_wheel.open && g_dbgWheelHand == -2) WheelOpen(1); }
+static void WheelOpenHand(int hand) { if (!g_wheel.open && g_dbgWheelHand == -2) WheelOpen(hand); }
+static int WheelHand() { return g_wheel.hand; }
 
 static void WheelCloseRight(bool choose)
 {
@@ -2527,7 +2699,11 @@ static bool BuildPullMark(const XrPosef& head, XrCompositionLayerQuad& q)
 
 static bool BuildReticle(XrCompositionLayerQuad& q)
 {
-    if (!g_cfg.reticle || g_cfg.aimMode != 1 || g_wheel.open || !CameraOwnsTurning() || VRRightEmpty()) return false;   // first person, a gun in hand
+    // a vehicle's or a turret's shots: the reticle on the point they go to (camera.cpp), the gun hand empty or not
+    float pt[3];
+    XrPosef head;
+    bool point = CameraReticlePoint(pt) && LocateSpace(xr.viewSpace, g_lastDisplayTime.load(), head);
+    if (!g_cfg.reticle || g_cfg.aimMode != 1 || g_wheel.open || !CameraOwnsTurning() || (!point && VRRightEmpty())) return false;   // first person, a gun in hand
     int pitch, yaw;
     if (!CameraAimRotation(pitch, yaw)) return false;   // (the game aims with the controller just now)
     VRHandPose a;
@@ -2535,14 +2711,33 @@ static bool BuildReticle(XrCompositionLayerQuad& q)
         std::lock_guard<std::mutex> lock(g_stereoMutex);
         a = g_reticleAim;
     }
+    if (point) {   // (as if aimed from the head at that point: placed and sized by its distance from the eyes)
+        float dx = pt[0] - head.position.x, dy = pt[1] - head.position.y, dz = pt[2] - head.position.z;
+        float dist = sqrtf(dx * dx + dy * dy + dz * dz);
+        if (dist < 0.3f) point = false;
+        else {
+            a = { true, head.position.x, head.position.y, head.position.z, head.orientation.x, head.orientation.y, head.orientation.z, head.orientation.w };
+            // the orientation whose -Z points from the head to the point (the quad faces the player)
+            XrVector3f f = { dx / dist, dy / dist, dz / dist }, back = { -f.x, -f.y, -f.z };
+            XrVector3f up0 = fabsf(f.y) > 0.95f ? XrVector3f{ 0, 0, -1 } : XrVector3f{ 0, 1, 0 };
+            XrVector3f right = { up0.y * back.z - up0.z * back.y, up0.z * back.x - up0.x * back.z, up0.x * back.y - up0.y * back.x };
+            float rl = sqrtf(right.x * right.x + right.y * right.y + right.z * right.z);
+            right = { right.x / rl, right.y / rl, right.z / rl };
+            XrVector3f up = { back.y * right.z - back.z * right.y, back.z * right.x - back.x * right.z, back.x * right.y - back.y * right.x };
+            XrQuaternionf bq = BasisToQuat(right, up, back);
+            a.qx = bq.x; a.qy = bq.y; a.qz = bq.z; a.qw = bq.w;
+            point = true;
+            pt[0] = dist;   // (the distance along that ray)
+        }
+    }
     if (!a.valid) return false;
     if (!g_reticle.sc && !CreateReticle()) { g_cfg.reticle = 0; return false; }
     XrQuaternionf o = { a.qx, a.qy, a.qz, a.qw };
     // forward = -Z of the aim pose
     float fx = -2 * (o.x * o.z + o.y * o.w), fy = -2 * (o.y * o.z - o.x * o.w), fz = -(1 - 2 * (o.x * o.x + o.y * o.y));
     // on what the gun points at, near or far (ReticleDistance only while that is unknown)
-    float hit = CameraAimHitMeters();
-    float d = std::min(std::max(hit > 0.0f ? hit : g_cfg.reticleDistance, 0.4f), 75.0f);
+    float hit = point ? pt[0] : CameraAimHitMeters();
+    float d = std::min(std::max(hit > 0.0f ? hit : g_cfg.reticleDistance, 0.4f), 300.0f);
     q = { XR_TYPE_COMPOSITION_LAYER_QUAD };
     q.layerFlags = XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT;
     q.space = xr.localSpace;
@@ -2574,6 +2769,8 @@ static XrVector3f QRotate(XrQuaternionf q, XrVector3f v)
 struct SettingItem { const wchar_t* sec; const wchar_t* key; const wchar_t* label; const wchar_t* en; float def, step, lo, hi; };   // sec null: an action
 static const SettingItem kSettings[] = {
     { nullptr, L"@lang", L"Language / \x042F\x0437\x044B\x043A", L"Language / \x042F\x0437\x044B\x043A", 0, 0, 0, 0 },
+    { nullptr, L"@weapon", L"\x041D\x0430\x0441\x0442\x0440\x043E\x0438\x0442\x044C \x0445\x0432\x0430\x0442 \x043E\x0440\x0443\x0436\x0438\x044F", L"Adjust the weapon's grip", 0, 0, 0, 0 },
+    { nullptr, L"@weaponreset", L"\x0421\x0431\x0440\x043E\x0441\x0438\x0442\x044C \x0445\x0432\x0430\x0442 \x044D\x0442\x043E\x0433\x043E \x043E\x0440\x0443\x0436\x0438\x044F", L"Reset this weapon's grip", 0, 0, 0, 0 },
     { L"VR", L"WorldScale", L"\x041C\x0430\x0441\x0448\x0442\x0430\x0431 \x043C\x0438\x0440\x0430", L"World scale", 200, 10, 100, 400 },
     { L"VR", L"FirstPersonEyeHeight", L"\x0412\x044B\x0441\x043E\x0442\x0430 \x0433\x043B\x0430\x0437", L"Eye height", 190, 5, 50, 300 },
     { L"VR", L"FirstPersonEyeForward", L"\x0413\x043B\x0430\x0437\x0430: \x0432\x043F\x0435\x0440\x0451\x0434", L"Eyes: forward", 30, 5, -100, 150 },
@@ -2608,6 +2805,7 @@ static const SettingItem kSettings[] = {
     { L"Input", L"GrenadeGrab", L"\x041B\x0435\x0432\x044B\x0439 \x0433\x0440\x0438\x043F \x0443 \x0442\x0435\x043B\x0430 / \x0433\x043E\x043B\x043E\x0432\x044B", L"Left grip at the body / head", 1, 1, 0, 1 },
     { L"Input", L"GripUse", L"\x0413\x0440\x0438\x043F = \x0434\x0435\x0439\x0441\x0442\x0432\x0438\x0435 (\x0432\x0437\x044F\x0442\x044C, \x0440\x044B\x0447\x0430\x0433)", L"Grip = use (take, lever)", 1, 1, 0, 1 },
     { L"Input", L"WheelSize", L"\x0420\x0430\x0437\x043C\x0435\x0440 \x043A\x043E\x043B\x0435\x0441\x0430 \x043E\x0440\x0443\x0436\x0438\x044F", L"Weapon wheel size", 0.3f, 0.05f, 0.15f, 0.6f },
+    { L"Input", L"LeftWheel", L"\x041A\x043E\x043B\x0435\x0441\x043E \x043D\x0430 \x043B\x0435\x0432\x043E\x0439 \x0440\x0443\x043A\x0435 (Y)", L"Wheel on the left hand (Y)", 1, 1, 0, 1 },
 
     { L"Input", L"TwoHanded", L"\x0414\x0432\x0443\x0440\x0443\x0447\x043D\x044B\x0439 \x0445\x0432\x0430\x0442", L"Two-handed hold", 1, 1, 0, 1 },
     { L"Input", L"Gunstock", L"\x041F\x0440\x0438\x043A\x043B\x0430\x0434: 0 \x043D\x0435\x0442, 1 \x043F\x043B\x0435\x0447\x043E, 2 \x0446\x0435\x0432\x044C\x0451", L"Virtual stock: 0 off, 1 shoulder, 2 front hand", 1, 1, 0, 2 },
@@ -2629,6 +2827,11 @@ static struct SettingsMenu {
     bool ptr = false;          // the right hand's ray is on the panel
     float u = 0, v = 0;        // ... there (0..1)
     bool trigWas = true, aWas = true;
+    const wchar_t* note = nullptr;   // a line shown in the footer for a while (an action's result)
+    const wchar_t* noteEn = nullptr;
+    DWORD noteAt = 0;
+    bool hint = false;               // the panel shows the grip adjustment's instructions (the menu closed)
+    int drawn = -1;                  // what the picture holds: 0 the menu, 1 the instructions
 } g_set;
 static Chain g_setChain;
 
@@ -2648,18 +2851,31 @@ static void SettingsLoad()
     }
 }
 
-static void SettingsOpen()
+// the panel in front of the head (dist m), dy m up, facing it, upright
+static bool PanelPlace(float dist, float dy)
 {
     XrTime t = g_lastDisplayTime.load();
     XrPosef head;
-    if (!LocateSpace(xr.viewSpace, t, head)) return;
-    // in front, a little low, facing the head, upright
+    if (!LocateSpace(xr.viewSpace, t, head)) return false;
     XrVector3f f = QRotate(head.orientation, { 0, 0, -1 });
     float l = sqrtf(f.x * f.x + f.z * f.z);
     f = l > 1e-3f ? XrVector3f{ f.x / l, 0, f.z / l } : XrVector3f{ 0, 0, -1 };
-    g_set.panel.position = { head.position.x + f.x * 0.9f, head.position.y - 0.12f, head.position.z + f.z * 0.9f };
+    g_set.panel.position = { head.position.x + f.x * dist, head.position.y + dy, head.position.z + f.z * dist };
     XrVector3f back = { -f.x, 0, -f.z }, right = { back.z, 0, -back.x }, up = { 0, 1, 0 };
     g_set.panel.orientation = BasisToQuat(right, up, back);
+    return true;
+}
+
+// the grip adjustment's instructions: above the hands, out of the way
+static void HintPanelPlace()
+{
+    g_set.hint = PanelPlace(1.1f, 0.22f);
+    g_set.dirty = true;
+}
+
+static void SettingsOpen()
+{
+    if (!PanelPlace(0.9f, -0.12f)) return;
     SettingsLoad();
     g_set.open = true;
     g_set.openedAt = GetTickCount();
@@ -2695,6 +2911,24 @@ static void SettingChange(int i, int dir)
         } else if (!wcscmp(it.key, L"@exit")) {
             SettingsClose();
             return;
+        } else if (!wcscmp(it.key, L"@weapon")) {   // the grip adjustment (Menu + B), with its instructions
+            if (!GunInRightHand()) {
+                g_set.note = L"\x0412\x043E\x0437\x044C\x043C\x0438\x0442\x0435 \x043E\x0440\x0443\x0436\x0438\x0435 \x0432 \x0440\x0443\x043A\x0443 (\x043D\x0435 \x043F\x0443\x0441\x0442\x0443\x044E \x0440\x0443\x043A\x0443)";
+                g_set.noteEn = L"Take a weapon in the hand (not the empty hand)";
+                g_set.noteAt = GetTickCount();
+                VRHaptic(1, 0.2f, 0.25f);
+                Log("vr: menu: grip adjustment - no gun in the hand");
+                return;
+            }
+            SettingsClose();
+            g_in.afterMenu = true;
+            GripCalibToggle();
+            return;
+        } else if (!wcscmp(it.key, L"@weaponreset")) {
+            bool ok = GripReset();
+            g_set.note = ok ? L"\x0425\x0432\x0430\x0442 \x0441\x0431\x0440\x043E\x0448\x0435\x043D" : L"\x041D\x0435\x0442 \x043E\x0440\x0443\x0436\x0438\x044F \x0432 \x0440\x0443\x043A\x0435";
+            g_set.noteEn = ok ? L"Grip reset" : L"No weapon in the hand";
+            g_set.noteAt = GetTickCount();
         }
         VRHaptic(1, 0.4f, 0.04f);
         return;
@@ -2713,6 +2947,7 @@ static void SettingsUpdate(DWORD now)
 {
     SettingsMenu& m = g_set;
     if (now - m.openedAt > 180000) { SettingsClose(); return; }   // (left open: back to the game after 3 min)
+    if (m.note && now - m.noteAt > 4000) { m.note = m.noteEn = nullptr; m.dirty = true; }
     XrTime t = g_lastDisplayTime.load();
     // the right hand's ray onto the panel (its front, +Z, faces the player)
     XrPosef aim;
@@ -2777,6 +3012,8 @@ static bool DrawSettings()
     SettingsMenu& m = g_set;
     if (!g_setChain.sc && !CreateChain(g_setChain, kSetW, kSetH)) return false;
     static std::vector<uint32_t> px;
+    int mode = m.open ? 0 : 1;
+    if (mode != m.drawn) m.dirty = true;
     if (m.dirty || px.empty()) {
         BITMAPINFO bi = {};
         bi.bmiHeader = { sizeof(BITMAPINFOHEADER), (LONG)kSetW, -(LONG)kSetH, 1, 32, BI_RGB };
@@ -2799,10 +3036,33 @@ static bool DrawSettings()
         SetBkMode(dc, TRANSPARENT);
         SetTextColor(dc, RGB(255, 147, 51));
         RECT rt = { 18, 12, (LONG)kSetW - 18, 50 };
-        DrawTextW(dc, Tr(L"\x041D\x0410\x0421\x0422\x0420\x041E\x0419\x041A\x0418 VR", L"VR SETTINGS"), -1, &rt, DT_LEFT | DT_SINGLELINE);
+        DrawTextW(dc, mode ? Tr(L"\x041D\x0410\x0421\x0422\x0420\x041E\x0419\x041A\x0410 \x0425\x0412\x0410\x0422\x0410", L"GRIP ADJUSTMENT")
+                           : Tr(L"\x041D\x0410\x0421\x0422\x0420\x041E\x0419\x041A\x0418 VR", L"VR SETTINGS"), -1, &rt, DT_LEFT | DT_SINGLELINE);
         SelectObject(dc, body);
         int y = kMenuTop;
-        for (int i = m.first; i < m.first + kMenuRows && i < kSettingCount; i++) {
+        if (mode) {   // the instructions (the top kHintH pixels are shown)
+            static const wchar_t* const ru[] = {
+                L"\x041E\x0440\x0443\x0436\x0438\x0435 \x0437\x0430\x043C\x0435\x0440\x043B\x043E: \x043F\x043E\x0441\x0442\x0430\x0432\x044C\x0442\x0435 \x0440\x0443\x043A\x0443 \x0442\x0430\x043A, \x043A\x0430\x043A \x043E\x043D\x0430 \x0434\x043E\x043B\x0436\x043D\x0430 \x0434\x0435\x0440\x0436\x0430\x0442\x044C \x0440\x0443\x043A\x043E\x044F\x0442\x044C",
+                L"\x041A\x0443\x0440\x043E\x043A \x2014 \x0441\x043E\x0445\x0440\x0430\x043D\x0438\x0442\x044C \x043F\x043E\x043B\x043E\x0436\x0435\x043D\x0438\x0435 \x0438 \x043F\x043E\x0432\x043E\x0440\x043E\x0442",
+                L"A \x2014 \x0441\x043E\x0445\x0440\x0430\x043D\x0438\x0442\x044C \x0442\x043E\x043B\x044C\x043A\x043E \x043F\x043E\x043B\x043E\x0436\x0435\x043D\x0438\x0435",
+                L"\x041B\x0435\x0432\x044B\x0439 \x0433\x0440\x0438\x043F \x043D\x0430 \x0446\x0435\x0432\x044C\x0435 + \x043A\x0443\x0440\x043E\x043A \x2014 \x0438 \x043F\x0435\x0440\x0435\x0434\x043D\x0438\x0439 \x0445\x0432\x0430\x0442",
+                L"B \x2014 \x043E\x0442\x043C\x0435\x043D\x0430",
+            };
+            static const wchar_t* const en[] = {
+                L"The gun is frozen: put the hand where it should hold the grip",
+                L"Trigger \x2014 save the place and the turn",
+                L"A \x2014 save the place only",
+                L"Left grip on the front + trigger \x2014 the front grip too",
+                L"B \x2014 cancel",
+            };
+            for (int i = 0; i < 5; i++) {
+                SetTextColor(dc, i ? RGB(150, 222, 245) : RGB(255, 214, 150));
+                RECT rl = { 22, y, (LONG)kSetW - 22, y + 26 };
+                DrawTextW(dc, Tr(ru[i], en[i]), -1, &rl, DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS);
+                y += kMenuRowH;
+            }
+        }
+        for (int i = m.first; !mode && i < m.first + kMenuRows && i < kSettingCount; i++) {
             const SettingItem& it = kSettings[i];
             RECT rr = { 12, y - 2, (LONG)kSetW - 14, y + kMenuRowH - 3 };
             bool sel = i == m.sel, hot = i == m.hover;
@@ -2822,7 +3082,7 @@ static bool DrawSettings()
             DrawTextW(dc, v, -1, &rv, DT_CENTER | DT_SINGLELINE);
             y += kMenuRowH;
         }
-        if (kSettingCount > kMenuRows) {   // scroll bar
+        if (!mode && kSettingCount > kMenuRows) {   // scroll bar
             int h = kMenuRows * kMenuRowH, top = kMenuTop + h * m.first / kSettingCount, len = h * kMenuRows / kSettingCount;
             RECT sb = { (LONG)kSetW - 11, top, (LONG)kSetW - 6, top + len };
             HBRUSH hb = CreateSolidBrush(RGB(64, 186, 222));
@@ -2832,10 +3092,14 @@ static bool DrawSettings()
         y = kMenuTop + kMenuRows * kMenuRowH + 12;
         SetTextColor(dc, RGB(110, 170, 190));
         RECT rh = { 18, y, (LONG)kSetW - 18, y + 28 };
-        DrawTextW(dc, Tr(L"\x041B\x0443\x0447 \x043F\x0440\x0430\x0432\x043E\x0439 \x0440\x0443\x043A\x0438 + \x043A\x0443\x0440\x043E\x043A, \x0438\x043B\x0438 \x043B\x0435\x0432\x044B\x0439 \x0441\x0442\x0438\x043A \x0438 A; \x043F\x0440\x0430\x0432\x044B\x0439 \x0441\x0442\x0438\x043A \x2014 \x043F\x0440\x043E\x043A\x0440\x0443\x0442\x043A\x0430", L"Right hand ray + trigger, or left stick and A; right stick \x2014 scroll"), -1, &rh, DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS);
+        if (!mode && m.note) {   // an action's result, over the first help line
+            SetTextColor(dc, RGB(255, 214, 150));
+            DrawTextW(dc, Tr(m.note, m.noteEn), -1, &rh, DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS);
+            SetTextColor(dc, RGB(110, 170, 190));
+        } else if (!mode) DrawTextW(dc, Tr(L"\x041B\x0443\x0447 \x043F\x0440\x0430\x0432\x043E\x0439 \x0440\x0443\x043A\x0438 + \x043A\x0443\x0440\x043E\x043A, \x0438\x043B\x0438 \x043B\x0435\x0432\x044B\x0439 \x0441\x0442\x0438\x043A \x0438 A; \x043F\x0440\x0430\x0432\x044B\x0439 \x0441\x0442\x0438\x043A \x2014 \x043F\x0440\x043E\x043A\x0440\x0443\x0442\x043A\x0430", L"Right hand ray + trigger, or left stick and A; right stick \x2014 scroll"), -1, &rh, DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS);
         rh.top += 30; rh.bottom += 30;
-        DrawTextW(dc, Tr(L"\x041C\x0435\x043D\x044E \x2014 \x0437\x0430\x043A\x0440\x044B\x0442\x044C. \x0421\x043E\x0445\x0440\x0430\x043D\x044F\x0435\x0442\x0441\x044F \x0432 tfocvr.ini \x0441\x0440\x0430\x0437\x0443", L"Menu \x2014 close. Saved to tfocvr.ini at once"), -1, &rh, DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS);
-        if (m.ptr) {   // the ray's dot
+        if (!mode) DrawTextW(dc, Tr(L"\x041C\x0435\x043D\x044E \x2014 \x0437\x0430\x043A\x0440\x044B\x0442\x044C. \x0421\x043E\x0445\x0440\x0430\x043D\x044F\x0435\x0442\x0441\x044F \x0432 tfocvr.ini \x0441\x0440\x0430\x0437\x0443", L"Menu \x2014 close. Saved to tfocvr.ini at once"), -1, &rh, DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS);
+        if (!mode && m.ptr) {   // the ray's dot
             int cx = (int)(m.u * kSetW), cy = (int)(m.v * kSetH);
             HBRUSH hb = CreateSolidBrush(RGB(255, 255, 255));
             HGDIOBJ ob = SelectObject(dc, hb);
@@ -2857,6 +3121,7 @@ static bool DrawSettings()
         SelectObject(dc, oldFont); DeleteObject(title); DeleteObject(body);
         SelectObject(dc, oldBmp); DeleteObject(bmp); DeleteDC(dc);
         m.dirty = false;
+        m.drawn = mode;
     }
     uint32_t idx = 0;
     XrSwapchainImageAcquireInfo ai = { XR_TYPE_SWAPCHAIN_IMAGE_ACQUIRE_INFO };
@@ -2875,15 +3140,18 @@ static bool DrawSettings()
 
 static bool BuildSettings(XrCompositionLayerQuad& q)
 {
-    if (!g_set.open || !DrawSettings()) return false;
+    if (!g_calib.active) g_set.hint = false;
+    bool hint = !g_set.open && g_set.hint;
+    if ((!g_set.open && !hint) || !DrawSettings()) return false;
+    const int h = hint ? kMenuTop + 5 * kMenuRowH + 8 : (int)kSetH;   // (the instructions: only the top of the picture)
     q = { XR_TYPE_COMPOSITION_LAYER_QUAD };
     q.layerFlags = XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT;
     q.space = xr.localSpace;
     q.eyeVisibility = XR_EYE_VISIBILITY_BOTH;
     q.subImage.swapchain = g_setChain.sc;
-    q.subImage.imageRect = { { 0, 0 }, { (int32_t)kSetW, (int32_t)kSetH } };
+    q.subImage.imageRect = { { 0, 0 }, { (int32_t)kSetW, h } };
     q.pose = g_set.panel;
-    q.size = { kSetW / 1000.0f, kSetH / 1000.0f };
+    q.size = { kSetW / 1000.0f, h / 1000.0f };
     return true;
 }
 
@@ -2972,6 +3240,7 @@ static void PresentFrame(ID3D11Texture2D* bb)
     XrFrameState fs = { XR_TYPE_FRAME_STATE };
     if (XR_FAILED(xrWaitFrame(xr.session, &wi, &fs))) return;
     g_lastDisplayTime = fs.predictedDisplayTime;
+    g_displayPeriod = fs.predictedDisplayPeriod;
     {   // hitch log: a frame far longer than the usual ones
         static LARGE_INTEGER last, freq;
         static double avg = 11.0;
@@ -3121,12 +3390,16 @@ static void OnPresent(IDXGISwapChain* sc, UINT flags)
     }
     {   // frame rate, to check the pacing (the game's cap must stay; the headset only paces downwards)
         static DWORD t0 = GetTickCount();
-        static long n0 = 0;
+        static long n0 = 0, d0 = 0;
+        extern volatile long g_viewportDraws;
         DWORD now = GetTickCount();
         if (now - t0 >= 10000) {
-            Log("fps: %.1f (xr running %d)", (n - n0) * 1000.0f / (now - t0), xr.running);
+            long d = g_viewportDraws;
+            Log("fps: %.1f presents, %.1f game frames (xr running %d)", (n - n0) * 1000.0f / (now - t0),
+                (d - d0) * 1000.0f / (now - t0), xr.running);
             t0 = now;
             n0 = n;
+            d0 = d;
         }
     }
     static void* s_faultAt;

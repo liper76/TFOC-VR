@@ -1147,6 +1147,9 @@ static void RunLine(const char* line)
     } else if (sscanf_s(line, "fakescene %f", &v) == 1) {
         extern volatile DWORD g_fakeSceneUntil;
         g_fakeSceneUntil = GetTickCount() + (DWORD)(v * 1000.0f);
+    } else if (sscanf_s(line, "framelog %f", &v) == 1) {   // framelog <s>: the pawn and the view every frame
+        extern volatile DWORD g_frameLogUntil;
+        g_frameLogUntil = GetTickCount() + (DWORD)(v * 1000.0f);
     } else if (sscanf_s(line, "poslog %f", &v) == 1) {
         extern volatile DWORD g_posLogUntil;
         g_posLogUntil = GetTickCount() + (DWORD)(v * 1000.0f);
@@ -1198,7 +1201,7 @@ static void RunLine(const char* line)
     } else if (!strncmp(line, "calib", 5)) {   // the grip adjustment: Menu + B
         VRDebugCalib(0, 0);
     } else if (!strncmp(line, "binds", 5)) {
-        CameraDumpBindings();
+        CameraDumpBindings(strstr(line, "all") != nullptr);   // binds [all]: also the keyboard / mouse ones
     } else if (sscanf_s(line, "rttrace %f", &v) == 1) {   // rttrace <n>: the next n render target binds and their callers
         extern volatile long g_rtTrace;
         g_rtTrace = (long)v;

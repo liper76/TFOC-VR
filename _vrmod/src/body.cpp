@@ -1349,6 +1349,13 @@ void __fastcall HookCompose(void* comp, void* edx, float arg)
     if (!a || n != g_sk.n) return;
     NoteHead((uintptr_t)comp, a, n);
     if (!CameraFirstPersonPawn()) return;
+    // the transform (weapons.cpp): the edits fade out while the robot folds into the vehicle and back in as it
+    // unfolds, so the morph plays on the game's own pose instead of popping between the VR arms and the morph
+    const float bw = WeaponsBodyWeight();
+    if (bw <= 0.0f) return;
+    static float s_orig[8 * 512];
+    const bool blend = bw < 0.999f && n <= 512;
+    if (blend) memcpy(s_orig, a, n * 8 * sizeof(float));
     MeleeHold((uintptr_t)comp, a, n);
     // FBoneAtom (8 floats): quat xyzw, pos xyz, scale. Hidden parts shrink onto their top bone.
     int show = g_cfg.showBody;
@@ -1369,6 +1376,18 @@ void __fastcall HookCompose(void* comp, void* edx, float arg)
     Crouch((uintptr_t)comp, a, n);
     ArmsIK((uintptr_t)comp, a, n);
     SizeLimbs(a, n);
+    if (!blend) return;
+    const float u = 1.0f - bw;   // back toward the game's pose; the head stays hidden (it is at the eyes)
+    for (int i = 0; i < n; i++) {
+        if (g_sk.head >= 0 && g_sk.hideRoot[i] == g_sk.head) continue;
+        float* b = a + i * 8;
+        const float* h = s_orig + i * 8;
+        float d = b[0] * h[0] + b[1] * h[1] + b[2] * h[2] + b[3] * h[3], sg = d < 0 ? -1.0f : 1.0f, q2 = 0;
+        for (int k = 0; k < 4; k++) { b[k] += (h[k] * sg - b[k]) * u; q2 += b[k] * b[k]; }
+        float inv = q2 > 1e-12f ? 1.0f / sqrtf(q2) : 1.0f;
+        for (int k = 0; k < 4; k++) b[k] *= inv;
+        for (int k = 4; k < 8; k++) b[k] += (h[k] - b[k]) * u;
+    }
 }
 }
 

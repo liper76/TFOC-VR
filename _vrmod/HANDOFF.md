@@ -2,6 +2,64 @@
 
 ## Development update (2026-11-11)
 
+### Late night: VR mechanics plan (`VR_DESIGN.md`), stage 0 blockers fixed
+
+- **The plan:** `_vrmod/VR_DESIGN.md` (the user's interview answers). It covers the gesture for every mechanic, body
+  slots, the laser pointer, wheel and yoke, and turrets, and sets the stage order. Stage 0 (the blockers) is done
+  here; stage 1 is next.
+- **Melee is the gun hand's swing** (`MeleePunch`, vr.cpp): hand index 1, the right role, so with the hands swapped
+  it is the left controller. The free hand's swing does nothing. Speed > `MeleeSpeed`, along the view > 0.3.
+- **The chapter II end (L02b, Megatron) soft-lock is fixed.**
+  - Scene flow: Optimus is pinned ("UseInteract" struggle, runs by itself), then "Press RB to command Metroplex"
+    (the B tap, works), then "Press RS to destroy Megatron" (`DisplayMessage_7992` "Melee").
+  - That moment is third person (`CameraFirstPersonPawn()` 0). `WeaponsRobotForm()` is only updated in first
+    person, so the swing was gated off. Now `meleeForm = WeaponsRobotForm() || !CameraFirstPersonPawn()`.
+  - The `!gameplay` pad branch (scenes, not over a menu or the store) also turns the swing into RS (`scenePunch`).
+  - MockXR: 3 swings gave 3 Metroplex punches (`SeqAct_Switch_1445` ran 1-3), then `TnSeqAct_MissionComplete`.
+  - After the mission end the swing still sends RS (the end screen is not seen as a menu); harmless so far.
+- **The vehicle "choppy 60" is fixed.**
+  - Cause: `WorldInfo.PhysicsSceneTiming` (PhysXTiming at +50C: bFixedTimeStep 1, TimeStep 1/60, MaxSubSteps 5,
+    RemainingTime) is a fixed step. Above 60 frames/s some frames get no step.
+  - New debug `framelog <s>` logs the pawn and the view every frame. At ~80 frames/s the vehicle's place repeated
+    every 3rd-4th frame while the view moved every frame.
+  - Fix: `ApplyPhysicsStep()` (vr.cpp, every 500 ms, through the pawn's `Actor.WorldInfo` +A4) clears
+    bFixedTimeStep. The engine then steps each frame by its own time, in substeps of TimeStep at most.
+  - `[General] PhysicsVariableStep=1` (0 = the game's fixed step).
+  - The lookup waits for a pawn: at the title menu `PropOffset` still returns -1.
+  - MockXR: 16.1 units every frame at 90 frames/s, no repeats, the same top speed (~1450 u/s).
+- **Wall knock-backs** (user: hits threw the car back hard, sometimes up): partly the same cause.
+  - Held against a wall with the fixed step, the car shook up to 11 units a frame and climbed ~80. With the
+    variable step it rested (max 1.8 units a frame).
+  - One ram at speed gave a 118-unit jump with +47 up in both modes, at the same spot (y ~-75190, L02a start road):
+    likely a ledge there. Check in the headset.
+
+### Night: headset feedback round (13 items) and the real frame cap
+
+Built, MockXR only, not seen in the headset, not committed. Game stopped, saves restored, guns/headset txt put back.
+
+- **The 60 fps lock is gone (item 7).** `UGameEngine::GetMaxTickRate` (GameEngine vtable RVA 0x13532A8, slot +0x148,
+  code RVA 0x845B50: `fld dword [.rdata 0x1111ED0]; ret 8`) returns a constant 60 and ignores
+  `MaxSmoothedFrameRate` / `bSmoothFrameRate` (writing 90 or 40 there changed nothing). The end-of-frame wait
+  (RVA ~0x2C8700) sleeps to 1/that rate with `appSleep(0.0005)` spins. The constant is shared .rdata (also read by
+  other code with `subss`): not patched. `vr.cpp` `ApplyFpsCap` hooks the function (only one vtable points at it):
+  `VRFpsLimit` with the headset (0 = the headset's refresh), `FpsLimit` without it (0 = the game's 60). Live from the
+  ini. MockXR at 90 Hz: 58 -> 81-89 game frames/s (the rest is MockXR's BMP dump hitches).
+- **Vehicle physics at 90 vs 60 (MockXR, L02a start, the same drive): the same.** Top speed 1500 u/s
+  (velocity -618 1367 at both), the wall at ~(129950, -9240) stops it dead (velocity ~0) at both; past the wall the
+  route drops ~20 m to the ground (z 2250 -> 300) for the robot form too, so that is the level, not a fly-off.
+  TWFC-VR's fly-off came from its held right-eye frame (dt 1e-5, 1/dt in the vehicle code, fixed there by
+  `HeldFrameTime=0.001`); TFOC has no held frames (one game frame = one stereo pair) and PhysX keeps fixed 1/60 s
+  substeps (WorldInfo MaxPhysicsDeltaTime +508). Not tested above 90 (MockXR paces at 90 Hz) - check 120 Hz in the
+  headset; if vehicles misbehave there, cap the vehicle form or clamp MaxPhysicsDeltaTime.
+- Other items done this round: the transform eye glide 0.3 s (0.12 s otherwise, `camera.cpp`); the body mesh blended
+  back toward the game's pose by `WeaponsBodyWeight()` (`body.cpp` HookCompose, the head stays hidden); the weapon
+  wheel on the left hand (`[Input] LeftWheel=1`: Y held 350 ms opens it, a Y tap = the game's B; B keeps the right
+  hand's wheel); Menu + left stick left/right = equipment / defensive, Menu + right stick click = melee; the
+  `fps:` log line counts presents and game frames (`g_viewportDraws`).
+- Still open from the list: shots from the head (port TWFC's after-draw aim write), the empty hand hiding the arm,
+  the low-HP HUD/crosshair (`gfx.cpp` whitelist), physical levers/doors, the body following the head (TWFC
+  `ik.cpp`), IK.
+
 ### Evening: pad glyphs in the UI hints (`[HUD] ButtonHints`)
 
 Built, MockXR only, not seen in the headset, not committed. Game stopped, saves restored, guns/headset txt put back.

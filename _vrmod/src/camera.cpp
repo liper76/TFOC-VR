@@ -19,6 +19,7 @@
 #include "MinHook.h"
 #include <string.h>
 #include <intrin.h>
+#include <mutex>
 
 static const uint32_t kFillCameraCacheRva = 0x28CEA0;
 #define kWorldScale (g_cfg.worldScale)   // Unreal units per metre ([VR] WorldScale)
@@ -135,7 +136,7 @@ static volatile uintptr_t g_playerInput;   // the local player's TnPlayerInput (
 
 // debug "binds": the gamepad keys of the active bindings (Engine.Input.Bindings +6C: KeyBind {FName Name,
 // FString Command, bits}, 0x14 bytes)
-void CameraDumpBindings()
+void CameraDumpBindings(bool all)
 {
     uintptr_t pi = g_playerInput;
     if (!pi) { Log("binds: no player input yet"); return; }
@@ -145,7 +146,7 @@ void CameraDumpBindings()
     for (int i = 0; data && i < num && i < 2000; i++) {
         uintptr_t e = data + i * 0x14;
         char name[128] = "";
-        if (!FNameStr(ReadU32(e), name, sizeof name) || _strnicmp(name, "XboxTypeS", 9)) continue;
+        if (!FNameStr(ReadU32(e), name, sizeof name) || (!all && _strnicmp(name, "XboxTypeS", 9))) continue;
         const wchar_t* cmd = (const wchar_t*)(uintptr_t)ReadU32(e + 4);
         char text[256] = "";
         if (cmd && ReadU32(e + 8) > 0) WideCharToMultiByte(CP_UTF8, 0, cmd, -1, text, sizeof text, nullptr, nullptr);
@@ -164,13 +165,19 @@ static long g_readBoolForced;
 
 static bool MarkupIsPreferGamepad(void* result)
 {
-    __try {
-        const uint32_t* s = (const uint32_t*)((char*)result - 0x0C);
-        const wchar_t* data = (const wchar_t*)s[0];
-        int num = (int)s[1], max = (int)s[2];
-        if (!data || num < 14 || num > 128 || max < num) return false;
-        return data[num - 1] == 0 && wcsstr(data, L"ProfileData.PreferGamepad") != nullptr;
-    } __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
+    // (safe reads, no __try: dgVoodoo's vectored handler sees an access violation first - HANDOFF "Pitfall")
+    uintptr_t s = (uintptr_t)result - 0x0C;
+    bool ok = true;
+    uintptr_t data = ReadU32(s, &ok);
+    int num = ok ? (int)ReadU32(s + 4, &ok) : 0;
+    int max = ok ? (int)ReadU32(s + 8, &ok) : 0;
+    if (!ok || !data || num < 26 || num > 128 || max < num) return false;
+    wchar_t buf[128];
+    SIZE_T got = 0;
+    if (!ReadProcessMemory(GetCurrentProcess(), (void*)data, buf, num * sizeof(wchar_t), &got) || got != num * sizeof(wchar_t))
+        return false;
+    if (buf[num - 1] != 0) return false;
+    return wcsstr(buf, L"ProfileData.PreferGamepad") != nullptr;
 }
 
 static void __fastcall ReadBoolHook(void* self, void* edx, void* stack, void* result)
@@ -269,6 +276,7 @@ static bool g_sceneAlign;              // just entered: line the head's forward 
 static int g_sceneYawOff;              // the scene's body yaw - the pawn's (a lying robot's yaw means nothing)
 static int g_sceneFrames;
 volatile DWORD g_fakeSceneUntil;       // debug `fakescene <s>`: treat the player's own view as a scripted one
+volatile DWORD g_frameLogUntil;         // debug `framelog <s>`: the pawn and the view every frame
 volatile DWORD g_posLogUntil;          // debug `poslog <s>`: log the pawn, body, head and aim yaw
 static volatile LONG g_faceYaw = -1;   // debug `face`: the body turns to this yaw (rotator units) on the next frame
 void CameraFaceYaw(int yaw) { g_faceYaw = yaw & 0xFFFF; }
@@ -357,7 +365,7 @@ bool WorldLineHit(uintptr_t source, const float a[3], const float b[3], float hi
 
 // What the gun points at (TWFC-VR's aim hit): a trace along the controller's ray from the hand, ~30 times a second.
 // The VR reticle is drawn at that distance, so it sits on the aimed-at thing near or far (nothing hit: kAimTraceDist).
-static const float kAimTraceDist = 15000.0f;
+static const float kAimTraceDist = 60000.0f;   // (300 m: a vehicle's or turret's target far off)
 static volatile float g_aimHitMeters;
 static volatile DWORD g_aimHitTick;
 static void UpdateAimHit(uintptr_t pawn, const Vec3& o, const Vec3& dir)
@@ -379,6 +387,41 @@ static void UpdateAimHit(uintptr_t pawn, const Vec3& o, const Vec3& dir)
     g_aimHitTick = now;
 }
 float CameraAimHitMeters() { return GetTickCount() - g_aimHitTick < 250 ? g_aimHitMeters : 0.0f; }
+
+// A world point in the headset's LOCAL space (the inverse of the eyes' world = base + body x (XrToUE(local) x scale))
+static void WorldToVR(const Vec3& w, float out[3])
+{
+    Mat3 body = RotatorToMat(0, (int)g_bodyYaw & 0xFFFF, 0);
+    Vec3 d = CSub(w, g_base), u;
+    u.x = body.m[0][0] * d.x + body.m[1][0] * d.y + body.m[2][0] * d.z;   // (body transposed: world -> body axes)
+    u.y = body.m[0][1] * d.x + body.m[1][1] * d.y + body.m[2][1] * d.z;
+    u.z = body.m[0][2] * d.x + body.m[1][2] * d.y + body.m[2][2] * d.z;
+    float s = 1.0f / kWorldScale;
+    out[0] = u.y * s; out[1] = u.z * s; out[2] = -u.x * s;   // (UE x fwd, y right, z up -> OpenXR)
+}
+
+// Where the shots really go in a vehicle (its aim ray, the gaze's with VehicleHeadAim) or on a turret (the barrels'
+// line, not the controller's): the VR reticle sits on that point, at its depth (vr.cpp)
+static std::mutex g_retMutex;
+static float g_retLocal[3];
+static DWORD g_retTick;
+static void SetReticlePoint(const Vec3& o, const Vec3& dir)
+{
+    float hm = CameraAimHitMeters();
+    float d = hm > 0.0f ? hm * kWorldScale : kAimTraceDist;
+    float l[3];
+    WorldToVR(CAdd(o, CScl(dir, d)), l);
+    std::lock_guard<std::mutex> lock(g_retMutex);
+    memcpy(g_retLocal, l, sizeof l);
+    g_retTick = GetTickCount();
+}
+bool CameraReticlePoint(float local[3])
+{
+    std::lock_guard<std::mutex> lock(g_retMutex);
+    if (GetTickCount() - g_retTick > 200) return false;
+    memcpy(local, g_retLocal, sizeof g_retLocal);
+    return true;
+}
 static uintptr_t g_sceneLookPawn;
 static struct { bool on; bool dead[2]; int last[2]; float pushed[2], moved[2]; DWORD at[2]; } g_sceneLook;
 
@@ -725,7 +768,8 @@ static bool FirstPerson(uintptr_t cam, TPOV* pov, const VREyeView& eye)
         float forward = chase ? -g_cfg.chaseDistance : vehicle ? g_cfg.vehicleEyeForward : g_eyeForward;
         float pdt = g_pairDraw ? dt : dt * 2.0f;
         if (!g_baseInit) { g_baseFwd = forward; g_baseUp = height; }
-        float kb = 1.0f - expf(-pdt / 0.12f);
+        // (slower while the transform plays: a 0.12 s glide was a jump in the headset)
+        float kb = 1.0f - expf(-pdt / (WeaponsTransforming() ? 0.3f : 0.12f));
         g_baseFwd += (forward - g_baseFwd) * kb;
         g_baseUp += (height - g_baseUp) * kb;
         if (fabsf(forward - g_baseFwd) < 0.5f) g_baseFwd = forward;
@@ -828,7 +872,15 @@ static bool FirstPerson(uintptr_t cam, TPOV* pov, const VREyeView& eye)
             dir = Mul(body, XrRotToUE(QuatToMat(a.qx, a.qy, a.qz, a.qw))).col(0);
         }
         Vec3 o = chase ? Vec3{ loc[0], loc[1], loc[2] + g_cfg.vehicleEyeHeight } : rayO;
-        Vec3 t = CSub(CAdd(rayO, CScl(dir, 5000.0f)), o);
+        // the shots go to what the ray hits, near or far (TWFC-VR's), and the reticle sits there (50 m: nothing hit yet)
+        if (eye.eye == 0) {
+            UpdateAimHit(pawn, rayO, dir);
+            SetReticlePoint(rayO, dir);
+        }
+        float hm = CameraAimHitMeters(), dd = hm > 0.0f ? hm * kWorldScale : 5000.0f;
+        Vec3 ro = CSub(o, rayO);
+        if (dd < sqrtf(ro.x * ro.x + ro.y * ro.y + ro.z * ro.z) + 200.0f) dd = 5000.0f;   // (a hit behind the vehicle: no aim back)
+        Vec3 t = CSub(CAdd(rayO, CScl(dir, dd)), o);
         TPOV aim = *pov;
         aim.pitch = (int)(atan2f(t.z, sqrtf(t.x * t.x + t.y * t.y)) / kUURotToRad) & 0xFFFF;   // (the game limits it)
         aim.yaw = (int)(atan2f(t.y, t.x) / kUURotToRad) & 0xFFFF;
@@ -892,7 +944,8 @@ static bool FirstPerson(uintptr_t cam, TPOV* pov, const VREyeView& eye)
                 aim.x += d.x * clear; aim.y += d.y * clear; aim.z += d.z * clear;
             }
         }
-        if (eye.eye == 0) UpdateAimHit(pawn, Vec3{ aim.x, aim.y, aim.z }, RotatorToMat(aim.pitch, aim.yaw, 0).col(0));
+        const bool onTurretAim = WeaponsMountedTurret(pawn);
+        if (eye.eye == 0 && !onTurretAim) UpdateAimHit(pawn, Vec3{ aim.x, aim.y, aim.z }, RotatorToMat(aim.pitch, aim.yaw, 0).col(0));
         // running / dashing: the game turns the robot to the controller's rotation and runs that way - it goes where
         // the head looks instead
         bool sprint = VRSprinting();
@@ -931,11 +984,27 @@ static bool FirstPerson(uintptr_t cam, TPOV* pov, const VREyeView& eye)
         } else {
             g_turretStickX = g_turretStickY = 0.0f;
         }
+        // on a turret the trace and the reticle follow where the shots go (the barrels' line), not the controller
+        if (onTurretAim && eye.eye == 0) {
+            Vec3 so = { g_aimPov.x, g_aimPov.y, g_aimPov.z }, sd = RotatorToMat(g_aimPov.pitch, g_aimPov.yaw, 0).col(0);
+            UpdateAimHit(pawn, so, sd);
+            SetReticlePoint(so, sd);
+        }
         // the game moves the pawn relative to the view (the head; MockXR: head -49, aim -49 -> walked at -49; head 31,
         // aim -9 -> at 31): MoveByHead=1 needs nothing, MoveByHead=0 turns the stick by (aim - head) yaw
         g_moveYawDelta = g_cfg.moveByHead ? 0.0f : (short)(uint16_t)((aim.yaw - pov->yaw) & 0xFFFF) * kUURotToRad;
     } else {
         g_moveYawDelta = 0.0f;
+    }
+    if (eye.eye == 0 && g_frameLogUntil && GetTickCount() < g_frameLogUntil) {   // debug `framelog <s>`: every frame
+        static LARGE_INTEGER f, last;
+        LARGE_INTEGER t;
+        QueryPerformanceCounter(&t);
+        if (!f.QuadPart) QueryPerformanceFrequency(&f);
+        double ms = last.QuadPart ? (t.QuadPart - last.QuadPart) * 1000.0 / f.QuadPart : 0.0;
+        last = t;
+        Log("framelog: %.2f ms pawn %.1f %.1f %.1f view %.1f %.1f %.1f yaw %d", ms, loc[0], loc[1], loc[2], pov->x, pov->y,
+            pov->z, pov->yaw & 0xFFFF);
     }
     if (eye.eye == 0 && g_posLogUntil && GetTickCount() < g_posLogUntil) {
         static DWORD at;
@@ -1221,8 +1290,10 @@ static void* RightViewState()
     return g_rightViewState;
 }
 
+volatile long g_viewportDraws;   // the game's frames (one Draw of the viewport per tick): vr.cpp's fps log
 static void __fastcall HookViewportDraw(void* viewport, void* edx)
 {
+    InterlockedIncrement(&g_viewportDraws);
     if (!g_pairReady || !CameraInGameplay()) {
         g_origViewportDraw(viewport, edx);   // AFR: the frame eye stays set for the HUD split (see the camera update)
         return;

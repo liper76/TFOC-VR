@@ -24,6 +24,7 @@ void LoadConfig()
     }
     g_cfg.fpsLimit = IniFloat(ini, L"General", L"FpsLimit", g_cfg.fpsLimit);
     g_cfg.vrFpsLimit = IniFloat(ini, L"General", L"VRFpsLimit", g_cfg.vrFpsLimit);
+    g_cfg.physicsVariableStep = IniFloat(ini, L"General", L"PhysicsVariableStep", g_cfg.physicsVariableStep ? 1.0f : 0.0f) != 0.0f;
     g_cfg.texturePoolMB = IniFloat(ini, L"General", L"TexturePoolMB", g_cfg.texturePoolMB);
     g_cfg.debugDumps = (int)IniFloat(ini, L"Debug", L"Dumps", 0.0f);
     g_cfg.vrEnabled = (int)IniFloat(ini, L"VR", L"Enabled", (float)g_cfg.vrEnabled);
@@ -109,6 +110,7 @@ void LoadConfig()
     g_cfg.physicalAim = (int)IniFloat(ini, L"Input", L"PhysicalAim", (float)g_cfg.physicalAim);
     g_cfg.gripAbilities = (int)IniFloat(ini, L"Input", L"GripAbilities", (float)g_cfg.gripAbilities);
     g_cfg.wheelSize = IniFloat(ini, L"Input", L"WheelSize", g_cfg.wheelSize);
+    g_cfg.leftWheel = (int)IniFloat(ini, L"Input", L"LeftWheel", (float)g_cfg.leftWheel);
     g_cfg.handOffset[0] = IniFloat(ini, L"VR", L"HandOffsetForward", 0.0f);
     g_cfg.handOffset[1] = IniFloat(ini, L"VR", L"HandOffsetRight", 0.0f);
     g_cfg.handOffset[2] = IniFloat(ini, L"VR", L"HandOffsetUp", 0.0f);

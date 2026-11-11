@@ -6,6 +6,8 @@
 #include "common.h"
 #include <mutex>
 #include <wctype.h>
+#include <algorithm>
+#include <math.h>
 
 namespace {
 
@@ -218,6 +220,58 @@ static void FlashScan(uintptr_t pawn)
     if (cursor >= n) cursor = 0;
 }
 
+// The transformation (TnPawn._CurrentTransformation, a TnTransformation): FoC plays the morph on the robot's mesh, so
+// the first-person edits (the head and torso shrunk away, the arms on the controllers, the gun's size) made the car
+// come out with parts missing and the arms hang in the air till the end. g_bodyWeight says how much of them to apply:
+// 1 in robot form, 0 in vehicle form; robot -> vehicle it fades out over the first 0.25 s of the morph, vehicle ->
+// robot it fades in over its last 0.35 s.
+static volatile float g_bodyWeight = 1.0f;
+static volatile bool g_transforming;
+static void TransformUpdate(uintptr_t pawn, bool robot, uint32_t robotFormObj, DWORD now)
+{
+    static int curT = -2, activeOff, durOff, remOff, targetOff;
+    static uint32_t activeMask;
+    if (curT == -2) {
+        curT = PropOffset("TransGame.TnPawn._CurrentTransformation");
+        activeOff = PropOffset("TransGame.TnTransformation._IsActive", &activeMask);
+        durOff = PropOffset("TransGame.TnTransformation._Duration");
+        remOff = PropOffset("TransGame.TnTransformation._RemainingTime");
+        targetOff = PropOffset("TransGame.TnTransformation._TargetForm");
+        Log("weapons: TnPawn._CurrentTransformation +%X; TnTransformation _IsActive +%X/%X _Duration +%X _RemainingTime +%X _TargetForm +%X",
+            curT, activeOff, activeMask, durOff, remOff, targetOff);
+    }
+    float want = robot ? 1.0f : 0.0f;
+    bool active = false;
+    uint32_t t = curT > 0 ? ReadU32(pawn + curT) : 0;
+    if (t && activeOff > 0 && durOff > 0 && remOff > 0 && targetOff > 0) {
+        bool ok1 = false, ok2 = false, ok3 = false;
+        uint32_t act = ReadU32(t + activeOff, &ok1), db = ReadU32(t + durOff, &ok2), rb = ReadU32(t + remOff, &ok3);
+        uint32_t target = ReadU32(t + targetOff);
+        active = ok1 && ok2 && ok3 && (act & (activeMask ? activeMask : 1)) != 0;
+        if (active) {
+            float dur, rem;
+            memcpy(&dur, &db, 4); memcpy(&rem, &rb, 4);
+            if (!(dur > 0.0f && dur < 30.0f) || !(rem >= 0.0f && rem <= dur + 0.01f)) active = false;
+            else if (robotFormObj && target == robotFormObj) want = std::min(std::max((0.35f - rem) / 0.35f, 0.0f), 1.0f);   // -> robot
+            else want = 1.0f - std::min(std::max((dur - rem) / 0.25f, 0.0f), 1.0f);                                         // -> vehicle
+            static DWORD told;
+            if (now - told > 400) { told = now; Log("weapons: transforming to %s, %.2f of %.2f s left, body edits x%.2f", target == robotFormObj ? "robot" : "vehicle", rem, dur, want); }
+        }
+    }
+    if (active != g_transforming) Log("weapons: transformation %s", active ? "started" : "over");
+    g_transforming = active;
+    // (smoothed: no pop at either end)
+    static DWORD at;
+    float dt = at ? std::min((now - at) / 1000.0f, 0.1f) : 0.1f;
+    at = now;
+    float w = g_bodyWeight;
+    w += (want - w) * std::min(dt / 0.06f, 1.0f);
+    if (fabsf(w - want) < 0.01f) w = want;
+    g_bodyWeight = w;
+}
+float WeaponsBodyWeight() { return GetTickCount() - g_seenAt < 500 ? g_bodyWeight : 1.0f; }
+bool WeaponsTransforming() { return g_transforming && GetTickCount() - g_seenAt < 500; }
+
 // Game thread, once per eye pair while first person runs.
 void WeaponsUpdate(uintptr_t pawn)
 {
@@ -235,6 +289,7 @@ void WeaponsUpdate(uintptr_t pawn)
     g_formsKnown = curForm > 0 && robotForm > 0 && ReadU32(pawn + robotForm);
     if (robot != g_robot) Log("weapons: %s form", robot ? "robot" : "vehicle");
     g_robot = robot;
+    TransformUpdate(pawn, robot, robotForm > 0 ? ReadU32(pawn + robotForm) : 0, now);
     UpdateList(pawn);
     UpdateSwitch(pawn, now);
     // the class in hand (its grip section)
