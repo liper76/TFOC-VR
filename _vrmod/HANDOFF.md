@@ -35,6 +35,35 @@
   - Check in the headset: the eye height in the puppet (no head calibration for puppets), the view in the pinned
     moment (it looked down at his own chest).
 
+### Stage 1, part 2: the empty hand keeps its arm, hands and gun stop at walls
+
+- **The wheel's empty hand hid the whole arm.** Debug `armparts` lists the robot form's `_MeshAttachments`:
+  Chest, Head, Legs, CapR, CapL and 6 wheels, with no arm parts. The arms are in the gun meshes
+  (`WEP_HeavyPistol_p.SkelMesh.RB_HeavyPistolR_SKEL` / `...L_SKEL`), which are skinned on the whole robot
+  skeleton. `SizeGun` scaled those components to 0.001, so the arm went with the gun.
+  - Now `HideGunPieces` (body.cpp) shrinks only the gun's bones to nothing at the wrist: the weapon bone
+    (`R/L_Weapon01_Wpn_XW`) with everything under it, plus the gun side's `_Cloud` pieces.
+  - The components keep their size (`SizeGun(weapon, 1)`). The empty hand gets the finger poses.
+  - MockXR (chapter II, `wheel 1 1`): the open hand is seen without the gun; `wheel 1 0` brings the gun back.
+- **Hands and the gun stop at walls (`WallStop`, camera.cpp).** Per hand, every frame on foot (not in a scene, a
+  vehicle or on a turret):
+  - a trace from the eyes to the hand; a hit puts the hand 4 uu short of the wall;
+  - then a trace along the aim for the barrel (`WallGunLength=45` cm; a free hand `WallHandLength=12`). A hit backs
+    the hand off along the aim, then it is checked against the eyes line again.
+  - The push moves `g_hand` (the arms' IK reaches the stopped hand) and the gun hand's aim origin (the shots).
+  - Traces: `WorldWallHit` (pull.cpp), the world only (flags 0x2286, no pawns).
+  - `HookLineCheck`: the game starts its targeting trace ~100 uu ahead along the ray. When a wall is between the
+    aim origin and that start, the trace starts at the hand, so the barrel at a wall shoots the wall.
+  - The reticle's trace (`UpdateAimHit`) starts 2 uu ahead of the hand, not 40.
+  - MockXR (chapter II courtyard, the arm 1 m forward into a machine box): the hand is moved 106-108 uu and the gun
+    stays in front of the box. The targeting hits the box at 94 uu; two shots (228bf) hit it at 103-104 uu. Walking
+    in the open with the arm out gave no stops.
+  - `[VR] HandsStopAtWalls=1`; debug `walldbg 1` logs each stop with the wall's actor.
+  - Not done: the arm's elbow can still pass through a wall (only the hand and barrel are checked); no smoothing,
+    so a hand at a wall's edge may flicker.
+- **Not done in stage 1:** the body turning after the head. `BodyFollowHead` is read in config.cpp but used
+  nowhere; TWFC-VR's ik.cpp has the pelvis and chest yaw to port.
+
 ## Development update (2026-11-11)
 
 ### Late night: VR mechanics plan (`VR_DESIGN.md`), stage 0 blockers fixed

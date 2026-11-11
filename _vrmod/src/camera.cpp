@@ -324,6 +324,53 @@ static bool ReadVec(uintptr_t a, float v[3])
 }
 
 static volatile uintptr_t g_fpPawn;
+
+// Hands and the gun stop at walls (Titanfall 2 VR's): the hand is where the line from the head to it first meets the
+// world, and the hand goes back along its aim until the gun's barrel (WallGunLength; a free hand WallHandLength) is
+// out of the wall too. The body's arms reach the stopped hand, and the gun hand's aim (the shots' start) moves with it:
+// a barrel at a wall shoots the wall.
+bool WorldWallHit(uintptr_t source, const float a[3], const float b[3], float* t, uintptr_t* actor = nullptr);   // pull.cpp
+static Vec3 g_wallPush[2];        // how far the hand was moved out of the world (uu, world)
+static int g_wallDbg;             // debug "walldbg 1"
+void CameraWallDebug(int on) { g_wallDbg = on; Log("debug: walldbg %d", on); }
+static Vec3 WallStop(uintptr_t pawn, int h, const Vec3& head, const Vec3& hand, const Vec3& dir, float reach)
+{
+    const float kMargin = 4.0f;
+    Vec3 p = hand;
+    float a[3] = { head.x, head.y, head.z }, b[3] = { p.x, p.y, p.z }, t;
+    Vec3 hd = CSub(p, head);
+    float hl = sqrtf(hd.x * hd.x + hd.y * hd.y + hd.z * hd.z);
+    bool inWall = false, tipWall = false;
+    uintptr_t what = 0, what2 = 0;
+    if (hl > 1.0f && WorldWallHit(pawn, a, b, &t, &what)) {
+        p = CAdd(head, CScl(hd, fmaxf(t - kMargin / hl, 0.0f)));
+        inWall = true;
+    }
+    // the barrel: from the hand along the aim
+    float c[3] = { p.x, p.y, p.z }, e[3] = { p.x + dir.x * reach, p.y + dir.y * reach, p.z + dir.z * reach };
+    if (reach > 1.0f && WorldWallHit(pawn, c, e, &t, &what2)) {
+        p = CSub(p, CScl(dir, reach * (1.0f - t) + kMargin));
+        tipWall = true;
+        // backing off along the aim must not put the hand into another wall (behind it, a corner)
+        float f[3] = { p.x, p.y, p.z };
+        Vec3 bd = CSub(p, head);
+        float bl = sqrtf(bd.x * bd.x + bd.y * bd.y + bd.z * bd.z);
+        if (bl > 1.0f && WorldWallHit(pawn, a, f, &t)) p = CAdd(head, CScl(bd, fmaxf(t - kMargin / bl, 0.0f)));
+    }
+    if (g_wallDbg) {
+        static DWORD told[2];
+        if ((inWall || tipWall) && GetTickCount() - told[h] > 500) {
+            told[h] = GetTickCount();
+            Vec3 m = CSub(p, hand);
+            char n1[96] = "-", n2[96] = "-";
+            if (what) ObjName(what, n1, sizeof n1);
+            if (what2) ObjName(what2, n2, sizeof n2);
+            Log("walls: hand %d%s%s, moved %.0f uu (head %.0f uu from it; %s / %s)", h, inWall ? " in the wall" : "",
+                tipWall ? " barrel in the wall" : "", sqrtf(m.x * m.x + m.y * m.y + m.z * m.z), hl, n1, n2);
+        }
+    }
+    return CSub(p, hand);
+}
 static struct { bool valid; Vec3 rel; Mat3 rot; } g_hand[2];   // grip poses: world offset from the pawn, axes
 static volatile DWORD g_handTick;
 
@@ -376,7 +423,7 @@ static void UpdateAimHit(uintptr_t pawn, const Vec3& o, const Vec3& dir)
     DWORD now = GetTickCount();
     if (now - at < 33) return;
     at = now;
-    float a[3] = { o.x + dir.x * 40.0f, o.y + dir.y * 40.0f, o.z + dir.z * 40.0f };
+    float a[3] = { o.x + dir.x * 2.0f, o.y + dir.y * 2.0f, o.z + dir.z * 2.0f };
     float b[3] = { o.x + dir.x * kAimTraceDist, o.y + dir.y * kAimTraceDist, o.z + dir.z * kAimTraceDist }, h[3];
     float d = kAimTraceDist;
     if (WorldLineHit(pawn, a, b, h, nullptr)) {
@@ -423,7 +470,12 @@ static int __fastcall HookLineCheck(void* world, void* edx, uint8_t* hit, void* 
         float q[3] = { o[0] - ad.x * t, o[1] - ad.y * t, o[2] - ad.z * t };
         bool offRay = q[0] * q[0] + q[1] * q[1] + q[2] * q[2] > 25.0f || t < -1.0f;
         int on = g_shotMove >= 0 ? g_shotMove : g_cfg.shotFromHand;
-        if (on && fresh && len > 5000.0f && along > 0.995f && fromPawn < 400.0f && offRay) {
+        bool aimed = on && fresh && len > 5000.0f && along > 0.995f && fromPawn < 400.0f;
+        // the game's own start a step ahead along the ray stays - unless a wall is in that step (the barrel at a
+        // wall: the trace jumped past it and the shot went through)
+        float ao[3] = { g_aimPov.x, g_aimPov.y, g_aimPov.z }, wt;
+        if (aimed && !offRay && t > 1.0f && WorldWallHit(pawn, ao, start, &wt)) offRay = true;
+        if (aimed && offRay) {
             s2[0] = g_aimPov.x; s2[1] = g_aimPov.y; s2[2] = g_aimPov.z;
             for (int k = 0; k < 3; k++) e2[k] = s2[k] + l[k];
             moved = true;
@@ -945,6 +997,14 @@ static bool FirstPerson(uintptr_t cam, TPOV* pov, const VREyeView& eye)
             // the same orientation, so tests never showed it.)
             const VRHandPose& r = eye.aim[h].valid ? eye.aim[h] : g;
             g_hand[h].rot = Mul(body, XrRotToUE(QuatToMat(r.qx, r.qy, r.qz, r.qw)));
+            g_wallPush[h] = {};
+            if (g_cfg.handsStopAtWalls && !scene && !vehicle && !WeaponsMountedTurret(pawn)) {
+                Vec3 at = { loc[0] + g_hand[h].rel.x, loc[1] + g_hand[h].rel.y, loc[2] + g_hand[h].rel.z };
+                bool gun = h == 1 && !VRRightEmpty();   // (the aiming hand: pose 1, the gun's with SwapHands too)
+                float reach = (gun ? g_cfg.wallGunLength : g_cfg.wallHandLength) * cm;
+                g_wallPush[h] = WallStop(pawn, h, Vec3{ pov->x, pov->y, pov->z }, at, g_hand[h].rot.col(0), reach);
+                g_hand[h].rel = CAdd(g_hand[h].rel, g_wallPush[h]);
+            }
         }
         g_handTick = GetTickCount();
     }
@@ -1005,7 +1065,7 @@ static bool FirstPerson(uintptr_t cam, TPOV* pov, const VREyeView& eye)
         aim.roll = 0;
         Vec3 h = XrToUE({ a.px, a.py, a.pz });
         Vec3 hw = Mul(body, Vec3{ h.x * kWorldScale, h.y * kWorldScale, h.z * kWorldScale });
-        aim.x = base.x + hw.x; aim.y = base.y + hw.y; aim.z = base.z + hw.z;
+        aim.x = base.x + hw.x + g_wallPush[1].x; aim.y = base.y + hw.y + g_wallPush[1].y; aim.z = base.z + hw.z + g_wallPush[1].z;
         // On a mounted turret the hand is behind the turret, and the game traces its shots from the aim's start: they
         // met the turret itself and burst on it ("the turret shoots itself"). The aim starts past the turret instead:
         // the ray is walked through whatever of the turret it meets (the turret, its gun), up to 10 m.

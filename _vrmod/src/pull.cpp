@@ -664,6 +664,22 @@ bool WorldLineHit(uintptr_t source, const float a[3], const float b[3], float hi
     if (actor) memcpy(actor, res + 4, 4);
     return true;
 }
+// the first piece of the world on the line from a to b (not pawns): how far along it (0..1). false = nothing.
+bool WorldWallHit(uintptr_t source, const float a[3], const float b[3], float* t, uintptr_t* actor)
+{
+    uintptr_t world = World();
+    if (!world) return false;
+    alignas(16) uint8_t res[512] = {};
+    Vec3f from = { a[0], a[1], a[2] }, to = { b[0], b[1], b[2] }, extent = { 0, 0, 0 };
+    if (LineCheck()((void*)world, nullptr, res, (void*)source, nullptr, &to, &from, 0x2286u, &extent, nullptr, nullptr) != 0)
+        return false;
+    float h[3], d2 = 0, l2 = 0;
+    memcpy(h, res + 8, 12);
+    for (int k = 0; k < 3; k++) { d2 += (h[k] - a[k]) * (h[k] - a[k]); l2 += (b[k] - a[k]) * (b[k] - a[k]); }
+    *t = l2 > 0 ? sqrtf(d2 / l2) : 0.0f;
+    if (actor) memcpy(actor, res + 4, 4);
+    return true;
+}
 bool HandWorldPose(uintptr_t pawn, int h, float pos[3], float fwd[3])
 {
     float rel[3];

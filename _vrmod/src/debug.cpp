@@ -1191,6 +1191,9 @@ static void RunLine(const char* line)
         BodyDebugGunSkel(u);
     } else if (!strncmp(line, "skel", 4)) {
         BodyDebugSkel();
+    } else if (sscanf_s(line, "walldbg %f", &v) == 1) {   // walldbg <0|1>: log the hands stopped at walls
+        extern void CameraWallDebug(int on);
+        CameraWallDebug((int)v);
     } else if (sscanf_s(line, "shotdbg %f", &v) == 1) {   // shotdbg <0|1>: log the player's long traces (its shots)
         extern int g_shotDbg;
         g_shotDbg = (int)v;

@@ -12,7 +12,10 @@
 struct Config {
     float fpsLimit = 0.0f;          // 0 = leave game default
     bool physicsVariableStep = true;
-    int shotFromHand = 1;                // the player's hitscan shots start at the gun hand (camera.cpp)   // the PhysX scene steps every frame (WorldInfo.PhysicsSceneTiming)
+    int shotFromHand = 1;
+    int handsStopAtWalls = 1;            // hands and the gun stop at walls (camera.cpp WallStop)
+    float wallGunLength = 45.0f;         // cm from the gun hand's grip to the barrel's end, for the walls
+    float wallHandLength = 12.0f;        // cm from a free hand's grip to the fingertips                // the player's hitscan shots start at the gun hand (camera.cpp)   // the PhysX scene steps every frame (WorldInfo.PhysicsSceneTiming)
     float vrFpsLimit = 0.0f;        // cap while the headset session runs (the headset paces the game)
     float texturePoolMB = 0.0f;     // texture streaming budget written into the engine (game: 250 at most); 0 = leave it
     int   debugDumps = 0;           // write the name / object tables (tfocvr_names.txt, tfocvr_objects.txt) at start and after 60 s
