@@ -56,6 +56,7 @@ struct Config {
     float grenadeThrowScale = 3.0f; // thrown grenade speed = hand speed x this
     float grenadeGravity = 1.0f;    // a thrown grenade falls (x 9.8 m/s²; the game's own fly almost straight)
     int   hudMarkersInEyes = 1;     // the HUD's markers (waypoints, names, lock-on marks) drawn into the eyes
+    float cutsceneTurnTime = 0.5f;  // ... the view turns to the scene's direction over this long (seconds; 0 = at once)
     int   cutsceneFirstPerson = 1;  // scripted views with the player's robot near: from its head
     int   cutscenes3D = 1;          // 1 = in-engine cutscenes in 3D around you (0 = on the virtual screen)
     int   grenadeBelt = 1;          // a grenade is seen on the belt (where they are taken from) while there are any
@@ -70,6 +71,8 @@ struct Config {
     int   pullTrace = 1;            // only pickups in sight (not through walls)
     int   pullMark = 1;             // a ring around the pickup a squeeze of the grip would pull
     int   twoHanded = 1;            // left grip near the weapon's front = hold it with both hands
+    int   swapHands = 1;            // the gun in the left hand (the game's ChangeHandedness): the controllers swap roles -
+                                    // the gun hand's trigger fires and aims, the other hand's trigger is the fine aim
     float twoHandReach = 0.25f;     // metres in front of the right controller where the left hand grabs
     float twoHandRadius = 0.15f;    // how close the left hand must be to that point
     int   gunstock = 2;             // held two-handed, a virtual stock: 0 none, 1 at the shoulder, 2 about the front hand
@@ -91,6 +94,8 @@ struct Config {
     float nearClip = 30.0f;         // near clipping plane (Unreal units; game uses 100 = 0.5 m at VR scale)
     int   showBody = 1;             // first person: 0 = arms only, 1 = arms + legs (torso hidden), 2 = whole body
     float limbThickness = 0.65f;     // first person: upper arms drawn thinner (1 = original), on top of armSize
+    int   armJoin = 2;               // thinner arms: 2 = full length, each piece drawn in towards the arm's line; 1 = the arm
+                                     // shorter as a whole, joined at elbow and wrist (it comes off at the shoulder)
     float armSize = 0.65f;           // first person: thickness of the whole arms - forearms, armour, arm shell (1 = original)
     float legThickness = 0.65f;     // first person: legs drawn thinner (1 = original)
     float handScale = 0.65f;         // first person: size of the robot's hands
@@ -122,7 +127,7 @@ struct Config {
     float stickDeadzone = 0.15f;
     int   alwaysFocused = 1;        // game keeps input/rendering when its window is not in front
     int   blockMouseKeyboard = 1;   // headset on: the game gets no mouse/keyboard
-    int   buttonHints = 1;          // hints name the VR controller buttons instead of keyboard keys (hints.cpp)
+    int   buttonHints = 1;          // UI hints show pad glyphs (camera.cpp ReadBoolHook)
     int   debugAutomation = 0;      // twfcvr_cmd.txt drives a virtual pad
     int   logFps = 0;
     int   probeCamera = 0;
@@ -256,6 +261,8 @@ struct WeaponList {
     wchar_t name[8][40] = {};
 };
 void WeaponsUpdate(uintptr_t pawn);    // game thread, first person
+int  BodyGunSide();                    // body.cpp: the hand the game holds the gun in (0 left, 1 right; 1 when unknown)
+bool VRHandsSwapped();                 // vr.cpp: the controllers' roles are swapped (index 1 = the left controller, the gun hand)
 bool BodyRightHandFree();              // body.cpp: no gun in the right hand (none given yet)
 void GrenadesUpdate(uintptr_t pawn);   // grenades.cpp: game thread, first person
 void GrenadeGrab();                    // ... the left hand took one at the body
@@ -270,6 +277,7 @@ bool VRSprinting();
 bool CameraSceneStick(float& x, float& y);   // camera.cpp: a scripted view that looks around - the right stick for the head                    // vr.cpp: run / dash held or just let go (the aim yields to the head)
 bool VRIsRunning();                    // vr.cpp: the OpenXR session is running
 void InputBlockInstall();              // inputblock.cpp: no DirectInput mouse/keyboard while it is
+bool GfxStoreCall(const char* fn);    // gfx.cpp: a button function of the store movie (game thread)
 bool GfxCloseStore();                  // gfx.cpp: the store menu's Close (game thread)
 DWORD VRMeleeAt();                      // vr.cpp: GetTickCount of the last melee punch (0: none yet)
 void WeaponsGetList(WeaponList& out);  // any thread (empty when first person is not running)
@@ -278,6 +286,7 @@ bool WeaponsWantPress();               // VR input: a "next weapon" press is wan
 bool WeaponsVehicleForm();               // weapons.cpp: vehicle form in first person
 bool WeaponsMountedTurret(uintptr_t pawn); // weapons.cpp: the gun in hand is a fixed turret's (the turret turns with the pawn)
 bool WeaponsTurretAim(uintptr_t pawn, int& pitch, int& yaw); // weapons.cpp: where the mounted turret points
+bool WeaponsIsTurretPart(uintptr_t pawn, uintptr_t actor);   // weapons.cpp: the actor is the mounted turret or its gun
 // camera.cpp: the look input that turns a mounted turret towards the aim (xinput_proxy.cpp passes it on); 0 = not on one
 extern volatile float g_turretStickX, g_turretStickY;
 bool WeaponsRobotForm();               // first person in robot form (TnPawn._CurrentForm)

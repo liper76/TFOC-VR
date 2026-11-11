@@ -67,6 +67,7 @@ void LoadConfig()
     g_cfg.grenadeScale = IniFloat(ini, L"Input", L"GrenadeScale", g_cfg.grenadeScale);
     g_cfg.cutscenes3D = (int)IniFloat(ini, L"VR", L"Cutscenes3D", (float)g_cfg.cutscenes3D);
     g_cfg.cutsceneFirstPerson = (int)IniFloat(ini, L"VR", L"CutsceneFirstPerson", (float)g_cfg.cutsceneFirstPerson);
+    g_cfg.cutsceneTurnTime = IniFloat(ini, L"VR", L"CutsceneTurnTime", g_cfg.cutsceneTurnTime);
     g_cfg.reticleSize = IniFloat(ini, L"VR", L"ReticleSize", g_cfg.reticleSize);
     g_cfg.reticleStyle = (int)IniFloat(ini, L"VR", L"ReticleStyle", (float)g_cfg.reticleStyle);
     g_cfg.hudMarkersInEyes = (int)IniFloat(ini, L"HUD", L"MarkersInEyes", (float)g_cfg.hudMarkersInEyes);
@@ -87,6 +88,7 @@ void LoadConfig()
     g_cfg.pullMark = (int)IniFloat(ini, L"Input", L"PullMark", (float)g_cfg.pullMark);
     g_cfg.gripUse = (int)IniFloat(ini, L"Input", L"GripUse", (float)g_cfg.gripUse);
     g_cfg.twoHanded = (int)IniFloat(ini, L"Input", L"TwoHanded", (float)g_cfg.twoHanded);
+    g_cfg.swapHands = (int)IniFloat(ini, L"Input", L"SwapHands", (float)g_cfg.swapHands);
     g_cfg.twoHandReach = IniFloat(ini, L"Input", L"TwoHandReach", g_cfg.twoHandReach);
     g_cfg.twoHandRadius = IniFloat(ini, L"Input", L"TwoHandRadius", g_cfg.twoHandRadius);
     g_cfg.gunstock = (int)IniFloat(ini, L"Input", L"Gunstock", (float)g_cfg.gunstock);
@@ -130,6 +132,7 @@ void LoadConfig()
     g_cfg.limbThickness = IniFloat(ini, L"VR", L"LimbThickness", g_cfg.limbThickness);
     g_cfg.legThickness = IniFloat(ini, L"VR", L"LegThickness", g_cfg.legThickness);
     g_cfg.armSize = IniFloat(ini, L"VR", L"ArmSize", g_cfg.armSize);
+    g_cfg.armJoin = (int)IniFloat(ini, L"VR", L"ArmJoin", (float)g_cfg.armJoin);
     g_cfg.handScale = IniFloat(ini, L"VR", L"HandScale", g_cfg.handScale);
     g_cfg.weaponScale = IniFloat(ini, L"VR", L"WeaponScale", g_cfg.weaponScale);
     g_cfg.crouchLegs = (int)IniFloat(ini, L"VR", L"CrouchLegs", (float)g_cfg.crouchLegs);

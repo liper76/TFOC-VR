@@ -153,10 +153,61 @@ void CameraDumpBindings()
     }
 }
 
+// The Scaleform UI (store, HUD hints, menus) picks pad or keyboard glyphs by asking
+// HmDataStoreActionScriptBinding.ReadBoolValue("<OnlinePlayerData:ProfileData.PreferGamepad>"), i.e. the saved profile,
+// not TnPlayerInput. The profile stays untouched: the native's Func pointer (UFunction +0x68) is wrapped so it answers
+// true for that markup while VR runs. Called through ProcessEvent the parms are { FString markup; UBOOL ret; }, so the
+// markup sits 0x0C before the result; anything else (a script call) is left alone.
+typedef void(__fastcall* NativeFn)(void* self, void* edx, void* stack, void* result);
+static NativeFn g_readBoolOrig;
+static long g_readBoolForced;
+
+static bool MarkupIsPreferGamepad(void* result)
+{
+    __try {
+        const uint32_t* s = (const uint32_t*)((char*)result - 0x0C);
+        const wchar_t* data = (const wchar_t*)s[0];
+        int num = (int)s[1], max = (int)s[2];
+        if (!data || num < 14 || num > 128 || max < num) return false;
+        return data[num - 1] == 0 && wcsstr(data, L"ProfileData.PreferGamepad") != nullptr;
+    } __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
+}
+
+static void __fastcall ReadBoolHook(void* self, void* edx, void* stack, void* result)
+{
+    g_readBoolOrig(self, edx, stack, result);
+    if (result && g_cfg.buttonHints && VRIsRunning() && MarkupIsPreferGamepad(result) && !*(uint32_t*)result) {
+        *(uint32_t*)result = 1;
+        if (InterlockedIncrement(&g_readBoolForced) <= 3) Log("hints: UI asked PreferGamepad -> pad glyphs");
+    }
+}
+
+static void HookPreferGamepadRead()
+{
+    static int tries;
+    if (g_readBoolOrig || tries >= 3) return;
+    tries++;
+    uintptr_t f = FindObject("HM_Engine.HmDataStoreActionScriptBinding.ReadBoolValue");
+    if (!f) { Log("hints: ReadBoolValue not found"); return; }
+    NativeFn* slot = (NativeFn*)(f + 0x68);
+    uintptr_t fn = (uintptr_t)*slot;
+    HMODULE exe = GetModuleHandleA(nullptr);
+    MEMORY_BASIC_INFORMATION mbi;
+    if (!fn || !VirtualQuery((void*)fn, &mbi, sizeof mbi) || mbi.AllocationBase != (void*)exe) {
+        Log("hints: ReadBoolValue +0x68 = %08X is not game code, not hooked", (unsigned)fn);
+        tries = 3;
+        return;
+    }
+    g_readBoolOrig = (NativeFn)fn;
+    *slot = ReadBoolHook;
+    Log("hints: ReadBoolValue (%08X) hooked, native %08X", (unsigned)f, (unsigned)fn);
+}
+
 static void PreferGamepad(uintptr_t cam)
 {
     auto& p = g_pad;
     if (!p.ready) return;
+    HookPreferGamepadRead();
     uintptr_t pc = ReadU32(cam + p.pcOwner);
     uintptr_t pi = pc ? ReadU32(pc + p.playerInput) : 0;
     if (!pi || ObjClass(pi) != p.tnPlayerInput) return;
@@ -596,8 +647,11 @@ static bool FirstPerson(uintptr_t cam, TPOV* pov, const VREyeView& eye)
     if (dt > 0.1f) dt = 0.1f;
     g_turnDt += dt;
     // the body turns once per eye pair (on the left eye), so both eyes of a pair share it
+    // (the body's yaw as first person last had it: a scripted view starting within 1.5 s goes on from there)
+    static float keptYaw;
+    static DWORD keptYawAt;
     if (!g_bodyInit) {
-        g_bodyYaw = (float)pov->yaw;
+        g_bodyYaw = scene && keptYawAt && GetTickCount() - keptYawAt < 1500 ? keptYaw : (float)pov->yaw;
         g_bodyInit = true;
         g_turnDt = 0.0f;
         Log("camera: first person on, body yaw %.1f deg", g_bodyYaw * 360.0f / 65536.0f);
@@ -614,8 +668,18 @@ static bool FirstPerson(uintptr_t cam, TPOV* pov, const VREyeView& eye)
             g_sceneAlign = false;
             Log("camera: scripted view lined up with the game's camera (pawn yaw + %.0f deg)", (short)(uint16_t)g_sceneYawOff * kUURotToRad * 57.2958f);
         }
-        g_bodyYaw = (float)((pawnYaw + g_sceneYawOff) & 0xFFFF);
-        g_turnDt = 0.0f;
+        // The scene's yaw is glided to ([VR] CutsceneTurnTime, seconds; 0 = at once): entering a scripted view used to
+        // turn the world to the game's camera in one frame - a sudden turn in the headset.
+        float target = (float)((pawnYaw + g_sceneYawOff) & 0xFFFF);
+        if (g_cfg.cutsceneTurnTime <= 0.01f) {
+            g_bodyYaw = target;
+            g_turnDt = 0.0f;
+        } else if (eye.eye == 0) {
+            float diff = (float)(short)(uint16_t)(((int)target - (int)g_bodyYaw) & 0xFFFF);
+            float k = 1.0f - expf(-g_turnDt / (g_cfg.cutsceneTurnTime / 3.0f));
+            g_bodyYaw = fabsf(diff) < 40.0f ? target : fmodf(g_bodyYaw + diff * k + 65536.0f, 65536.0f);
+            g_turnDt = 0.0f;
+        }
     } else if (eye.eye == 0) {
         // SnapTurnDegrees > 0: a flick of the right stick past 0.7 turns by that much at once (again after it is back
         // under 0.3); else the smooth turn
@@ -636,6 +700,8 @@ static bool FirstPerson(uintptr_t cam, TPOV* pov, const VREyeView& eye)
         g_bodyYaw = fmodf(g_bodyYaw + turn + 65536.0f, 65536.0f);
         g_turnDt = 0.0f;
     }
+    keptYaw = g_bodyYaw;
+    keptYawAt = GetTickCount();
     float yr = g_bodyYaw * kUURotToRad;
     // The eye base: the robot's eyes; in vehicle form the driver's seat (VehicleEyeHeight/Forward) or the chase camera
     // (VehicleCamera=1: ChaseDistance behind, ChaseHeight up, along the body's yaw - it never turns with the vehicle,
@@ -653,6 +719,9 @@ static bool FirstPerson(uintptr_t cam, TPOV* pov, const VREyeView& eye)
         g_chaseValid = false;
     } else if (eye.eye == 0 || !g_baseInit) {
         float height = chase ? g_cfg.chaseHeight : vehicle ? g_cfg.vehicleEyeHeight : g_eyeUp;
+        // on a mounted turret the eyes go up ([VR] TurretEyeUp, metres) to see over it: at the robot's eye height the
+        // turret's body filled the view (the game's own turret camera sits above and behind)
+        if (!vehicle && !scene && WeaponsMountedTurret(pawn)) height += g_cfg.turretEyeUp * kWorldScale;
         float forward = chase ? -g_cfg.chaseDistance : vehicle ? g_cfg.vehicleEyeForward : g_eyeForward;
         float pdt = g_pairDraw ? dt : dt * 2.0f;
         if (!g_baseInit) { g_baseFwd = forward; g_baseUp = height; }
@@ -661,7 +730,25 @@ static bool FirstPerson(uintptr_t cam, TPOV* pov, const VREyeView& eye)
         g_baseUp += (height - g_baseUp) * kb;
         if (fabsf(forward - g_baseFwd) < 0.5f) g_baseFwd = forward;
         if (fabsf(height - g_baseUp) < 0.5f) g_baseUp = height;
-        Vec3 want = { loc[0] + cosf(yr) * g_baseFwd, loc[1] + sinf(yr) * g_baseFwd, loc[2] + g_baseUp };
+        // On a mounted turret the robot sits on the gun's back end and turns with it (the pawn's yaw is the gun's):
+        // the eyes' forward offset turns with the pawn, or the turned robot's shoulder came into the eyes.
+        static float seat;   // 0..1, glides in and out
+        bool seated = !vehicle && !scene && pawnYawOk && WeaponsMountedTurret(pawn);
+        seat += ((seated ? 1.0f : 0.0f) - seat) * (1.0f - expf(-pdt / 0.25f));
+        if (seat < 0.002f) seat = 0.0f;
+        float oy = yr, of = g_baseFwd, ou = g_baseUp;
+        if (seat > 0.0f && pawnYawOk) {
+            oy = yr + remainderf(pawnYaw * kUURotToRad - yr, 6.2831853f) * seat;
+            // ... and pitches with it (the pawn's pitch is the gun's too): the robot leans over the gun as it aims
+            // down, the eyes go with its head
+            bool ok = true;
+            float pp = (float)(short)(uint16_t)(ReadU32(pawn + rotOff, &ok) & 0xFFFF) * kUURotToRad * seat;
+            if (ok && fabsf(pp) < 1.2f) {
+                of = g_baseFwd * cosf(pp) - g_baseUp * sinf(pp);
+                ou = g_baseFwd * sinf(pp) + g_baseUp * cosf(pp);
+            }
+        }
+        Vec3 want = { loc[0] + cosf(oy) * of, loc[1] + sinf(oy) * of, loc[2] + ou };
         if (chase && g_chaseValid && g_baseInit) {
             float k = 1.0f - expf(-pdt / 0.15f);
             g_base = CAdd(g_base, CScl(CSub(want, g_base), k));
@@ -707,9 +794,16 @@ static bool FirstPerson(uintptr_t cam, TPOV* pov, const VREyeView& eye)
             if (!g.valid) continue;
             Vec3 o = XrToUE({ g.px, g.py, g.pz });
             const float* ho = g_cfg.handOffset;   // (cm, body frame)
-            Vec3 hw = Mul(body, Vec3{ o.x * kWorldScale + ho[0], o.y * kWorldScale + ho[1], o.z * kWorldScale + ho[2] });
+            const float cm = 0.01f * kWorldScale;
+            Vec3 hw = Mul(body, Vec3{ o.x * kWorldScale + ho[0] * cm, o.y * kWorldScale + ho[1] * cm, o.z * kWorldScale + ho[2] * cm });
             g_hand[h].rel = { base.x + hw.x - loc[0], base.y + hw.y - loc[1], base.z + hw.z - loc[2] };
-            g_hand[h].rot = Mul(body, XrRotToUE(QuatToMat(g.qx, g.qy, g.qz, g.qw)));
+            // The hand sits where the real hand holds the controller (the grip pose's place) and points along the aim
+            // ray (the aim pose's orientation), as in TWFC-VR. It used the grip pose's orientation: on real
+            // controllers that is the handle's axis, tens of degrees off the aim - the robot's hands and the gun were
+            // tilted against the real controller and the gun did not point where it shot. (MockXR gives both poses
+            // the same orientation, so tests never showed it.)
+            const VRHandPose& r = eye.aim[h].valid ? eye.aim[h] : g;
+            g_hand[h].rot = Mul(body, XrRotToUE(QuatToMat(r.qx, r.qy, r.qz, r.qw)));
         }
         g_handTick = GetTickCount();
     }
@@ -763,6 +857,41 @@ static bool FirstPerson(uintptr_t cam, TPOV* pov, const VREyeView& eye)
         Vec3 h = XrToUE({ a.px, a.py, a.pz });
         Vec3 hw = Mul(body, Vec3{ h.x * kWorldScale, h.y * kWorldScale, h.z * kWorldScale });
         aim.x = base.x + hw.x; aim.y = base.y + hw.y; aim.z = base.z + hw.z;
+        // On a mounted turret the hand is behind the turret, and the game traces its shots from the aim's start: they
+        // met the turret itself and burst on it ("the turret shoots itself"). The aim starts past the turret instead:
+        // the ray is walked through whatever of the turret it meets (the turret, its gun), up to 10 m.
+        {
+            static float clear;       // how far along the ray the aim starts (uu)
+            static DWORD clearAt;
+            bool onTurret = WeaponsMountedTurret(pawn);
+            if (!onTurret) clear = 0.0f;
+            else if (eye.eye == 0 && GetTickCount() - clearAt > 50) {
+                clearAt = GetTickCount();
+                Vec3 d = RotatorToMat(aim.pitch, aim.yaw, 0).col(0);
+                float at = 0.0f, found = 0.0f;
+                for (int i = 0; i < 8 && at < 2000.0f; i++) {
+                    float a[3] = { aim.x + d.x * at, aim.y + d.y * at, aim.z + d.z * at };
+                    float b[3] = { aim.x + d.x * 2000.0f, aim.y + d.y * 2000.0f, aim.z + d.z * 2000.0f }, h[3];
+                    uintptr_t who = 0;
+                    if (!WorldLineHit(pawn, a, b, h, &who) || !WeaponsIsTurretPart(pawn, who)) break;
+                    float t = (h[0] - aim.x) * d.x + (h[1] - aim.y) * d.y + (h[2] - aim.z) * d.z;
+                    at = fmaxf(t, at) + 30.0f;
+                    found = at;
+                }
+                // (it grows at once and comes back slowly: no flicker as the ray grazes the turret's edge)
+                float was = clear;
+                clear = found > clear ? found : fmaxf(found, clear - 40.0f);
+                static DWORD told;
+                if (fabsf(clear - was) > 60.0f && GetTickCount() - told > 2000) {
+                    told = GetTickCount();
+                    Log("camera: turret: the aim starts %.0f uu along the ray (past the turret)", clear);
+                }
+            }
+            if (onTurret && clear > 0.0f) {
+                Vec3 d = RotatorToMat(aim.pitch, aim.yaw, 0).col(0);
+                aim.x += d.x * clear; aim.y += d.y * clear; aim.z += d.z * clear;
+            }
+        }
         if (eye.eye == 0) UpdateAimHit(pawn, Vec3{ aim.x, aim.y, aim.z }, RotatorToMat(aim.pitch, aim.yaw, 0).col(0));
         // running / dashing: the game turns the robot to the controller's rotation and runs that way - it goes where
         // the head looks instead
@@ -785,9 +914,20 @@ static bool FirstPerson(uintptr_t cam, TPOV* pov, const VREyeView& eye)
             static DWORD told;
             if (GetTickCount() - told > 3000) {
                 told = GetTickCount();
-                Log("camera: turret aim %.1f %.1f deg off -> look stick %.2f %.2f (aim %d/%d, turret %d/%d)", ey, ep, g_turretStickX,
-                    g_turretStickY, aim.pitch, aim.yaw, tp, ty);
+                Log("camera: turret aim %.1f %.1f deg off -> look stick %.2f %.2f (aim %d/%d, turret %d/%d)", ey * 57.29578f,
+                    ep * 57.29578f, g_turretStickX, g_turretStickY, aim.pitch, aim.yaw, tp, ty);
             }
+            // The shots go where the barrels point, not where the controller does: the turret only turns so far (the
+            // ion turret: 90 degrees to each side, 20 down), but the game fires at the aim's target - a controller
+            // aimed past the turret's reach (or just resting, pointed at the floor) sent the shots sideways or back
+            // out of the barrels, through the turret itself. The turret follows the game's aim (given its own
+            // direction as the aim, it stood still), so the aim leads the turret by at most 3 degrees towards the
+            // controller: within its reach the turret comes round to the controller, at its stops the aim stays on
+            // the barrels.
+            const int lead = 546;   // 3 degrees
+            int dy = (short)(uint16_t)((aim.yaw - ty) & 0xFFFF), dp = (short)(uint16_t)((aim.pitch - tp) & 0xFFFF);
+            g_aimPov.yaw = ty + (dy > lead ? lead : dy < -lead ? -lead : dy);
+            g_aimPov.pitch = tp + (dp > lead ? lead : dp < -lead ? -lead : dp);
         } else {
             g_turretStickX = g_turretStickY = 0.0f;
         }

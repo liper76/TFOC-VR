@@ -449,16 +449,24 @@ Vec3 ToComp(const CompFrame& c, Vec3 w) { return Scl(Mul(Tr(c.rot), Sub(w, c.pos
 Vec3 DirToComp(const CompFrame& c, Vec3 d) { return Mul(Tr(c.rot), d); }
 
 // Two-bone solve of arm `s` to the hand pose (handRot at T), component space. `fwd`: the controller's forward,
-// `up`: world up, `out`: away from the body on this side.
-void SolveArm(float* a, int n, int s, const Mat3& handRot, Vec3 T, Vec3 fwd, Vec3 up, Vec3 out)
+// `up`: world up, `out`: away from the body on this side. k1 / k2: the sizes SizeLimbs gives the upper arm and the
+// forearm afterwards (about the shoulder and the elbow): the arm is solved with those shorter lengths, so the thinner
+// arm still joins at the elbow and the wrist. (Solved at full length and shrunk about each segment's middle, it left
+// a gap at every joint.) A reach longer than the arm takes the whole arm along, off the shoulder - the one joint out
+// of sight in first person - instead of leaving the hand behind.
+bool g_armSolved[2];
+void SolveArm(float* a, int n, int s, const Mat3& handRot, Vec3 T, Vec3 fwd, Vec3 up, Vec3 out, float k1, float k2)
 {
     const Arm& A = g_arm[s];
     Vec3 S = V3(a + A.shoulder * 8 + 4), E0 = V3(a + A.elbow * 8 + 4), W0 = V3(a + A.hand * 8 + 4);
-    float l1 = Len(Sub(E0, S)), l2 = Len(Sub(W0, E0));
+    float l1 = Len(Sub(E0, S)) * k1, l2 = Len(Sub(W0, E0)) * k2;
     if (l1 < 1e-3f || l2 < 1e-3f) return;
     Vec3 toT = Sub(T, S);
     Vec3 dir = Nrm(toT);
-    float dist = fminf(fmaxf(Len(toT), fabsf(l1 - l2) + 0.5f), (l1 + l2) * 0.999f);
+    const float reach = (l1 + l2) * 0.999f;
+    Vec3 S2 = S;
+    if (Len(toT) > reach) S2 = Add(S, Scl(dir, Len(toT) - reach));
+    float dist = fminf(fmaxf(Len(Sub(T, S2)), fabsf(l1 - l2) + 0.5f), reach);
     // pole: like a human elbow - behind the hand along the forearm, down, and out to the side
     Vec3 pole = Nrm(Add(Add(Scl(fwd, -0.6f), Scl(up, -0.8f)), Scl(out, 0.5f)));
     Vec3 perp = Sub(pole, Scl(dir, Dot(pole, dir)));
@@ -466,13 +474,14 @@ void SolveArm(float* a, int n, int s, const Mat3& handRot, Vec3 T, Vec3 fwd, Vec
     perp = Nrm(perp);
     float cosA = fminf(fmaxf((l1 * l1 + dist * dist - l2 * l2) / (2.0f * l1 * dist), -1.0f), 1.0f);
     float sinA = sqrtf(1.0f - cosA * cosA);
-    Vec3 E = Add(S, Scl(Add(Scl(dir, cosA), Scl(perp, sinA)), l1));
+    Vec3 E = Add(S2, Scl(Add(Scl(dir, cosA), Scl(perp, sinA)), l1));
     // the upper arm turned onto the shoulder-elbow line, the forearm from the elbow onto the hand
-    MoveSubtree(a, n, A.shoulder, Mul(RotFromTo(Sub(E0, S), Sub(E, S)), BoneRot(a + A.shoulder * 8)), S);
-    Vec3 W1 = V3(a + A.hand * 8 + 4);
-    MoveSubtree(a, n, A.elbow, Mul(RotFromTo(Sub(W1, E), Sub(T, E)), BoneRot(a + A.elbow * 8)), E);
-    // the hand: the controller's orientation, at the target (out of reach it leaves the forearm a little behind)
+    MoveSubtree(a, n, A.shoulder, Mul(RotFromTo(Sub(E0, S), Sub(E, S2)), BoneRot(a + A.shoulder * 8)), S2);
+    Vec3 E1 = V3(a + A.elbow * 8 + 4), W1 = V3(a + A.hand * 8 + 4);   // (as the upper arm's turn left them)
+    MoveSubtree(a, n, A.elbow, Mul(RotFromTo(Sub(W1, E1), Sub(T, E)), BoneRot(a + A.elbow * 8)), E);
+    // the hand: the controller's orientation, at the target
     MoveSubtree(a, n, A.hand, handRot, T);
+    g_armSolved[s] = true;
 }
 
 static void SafeNames(uint32_t obj, uint32_t fname, char* nm, int nn, char* b, int bnn)
@@ -809,11 +818,25 @@ void PlaceGunPieces(float* a, int weapon, float k)
     }
 }
 volatile DWORD g_rightGunAt;
+// the hand the game holds the gun in (TnArmAttachmentManager._CurrentHandedness), as the arms last saw it
+volatile int g_gunSideSeen = 1;
+volatile DWORD g_gunSideAt;
+
+// the right weapon bone's aim map turned into the left one's: the left arm's bones are the right arm's mirrored with
+// every local axis reversed (the weapon bone sits at -x -y -z of where the right one does in its hand), so the same
+// gun pose has the left weapon bone half a turn about the gun's sideways axis from the right one
+static Mat3 MirrorGunMap(const Mat3& m)
+{
+    Mat3 r = m;
+    for (int c = 0; c < 3; c++) { r.m[0][c] = -m.m[0][c]; r.m[2][c] = -m.m[2][c]; }
+    return r;
+}
 
 void ArmsIK(uintptr_t comp, float* a, int n)
 {
     memset(g_gunBone, 0, sizeof g_gunBone);
     g_gunPieceN = 0;
+    g_armSolved[0] = g_armSolved[1] = false;
     static int locOff = -2, l2wOff = -2;
     if (locOff == -2) {
         locOff = PropOffset("Engine.Actor.Location");
@@ -846,10 +869,16 @@ void ArmsIK(uintptr_t comp, float* a, int n)
     uintptr_t form = ObjOuter(comp);
     uint32_t aam = aamOff > 0 && form ? ReadU32(form + aamOff) : 0;
     uint32_t weapon = aam && curOff > 0 ? ReadU32(aam + curOff) : 0;
-    int gunSide = weapon && handedOff > 0 && (ReadU32(aam + handedOff) & 0xFF) == 1 ? 0 : 1;
-    bool putAway = weapon && gunSide == 1 && VRRightEmpty();   // the wheel's empty hand: no gun, a free hand
+    int gunSide = aam && handedOff > 0 && (ReadU32(aam + handedOff) & 0xFF) == 1 ? 0 : 1;
+    g_gunSideSeen = gunSide;
+    g_gunSideAt = GetTickCount();
+    // [Input] SwapHands: with the gun in the left hand the controllers swap roles in vr.cpp - hand pose 1 is then the
+    // left controller (the gun hand), pose 0 the right one; each arm still follows its own controller
+    const bool swapped = VRHandsSwapped();
+    const int gunCtl = swapped ? 1 - gunSide : gunSide;   // the gun hand's controller role (1: the aiming one)
+    bool putAway = weapon && gunCtl == 1 && VRRightEmpty();   // the wheel's empty hand: no gun, a free hand
     SizeGun(weapon, putAway ? 0.001f : 1.0f);   // (the gun's size is on its bones: PlaceGunPieces)
-    g_rightGun = weapon && gunSide == 1;
+    g_rightGun = weapon && gunCtl == 1;
     g_rightGunAt = GetTickCount();
     if (putAway) weapon = 0;
     static uint32_t loggedWeapon = ~0u;
@@ -884,10 +913,21 @@ void ArmsIK(uintptr_t comp, float* a, int n)
         g_weaponMapOk = holdOk = false;
         mapWorst = 0;
         GunKey(weapon, gunKey, sizeof gunKey);
+        // (a map is the weapon bone's axes for one hand: the left hand's are kept as <class>@L. Before, the right
+        // hand's map was used for the left weapon bone too - the gun sat in the left hand turned half round.)
+        char rightKey[200];
+        strcpy_s(rightKey, gunKey);
+        if (gunSide == 0) strcat_s(gunKey, "@L");
         if (LoadGunMap(gunKey, g_weaponMap)) {
             g_weaponMapOk = mapFromAim = true;
             mapWorst = 1.0f;
             Log("body: the gun's aim map (%s) from tfocvr_guns.txt", gunKey);
+        } else if (gunSide == 0 && LoadGunMap(rightKey, g_weaponMap)) {
+            g_weaponMap = MirrorGunMap(g_weaponMap);
+            g_weaponMapOk = true;
+            mapFromAim = false;   // (the first fine aim in this hand takes the exact one and saves it as @L)
+            mapWorst = 1.0f;
+            Log("body: the gun's aim map (%s) mirrored from the right hand's", gunKey);
         }
     }
     if (weapon && G.weapon >= 0 && G.hand >= 0) {
@@ -950,7 +990,8 @@ void ArmsIK(uintptr_t comp, float* a, int n)
         const Arm& A = g_arm[s];
         if (A.shoulder < 0 || A.elbow < 0 || A.hand < 0) continue;
         float rel[3], ax[3][3];
-        if (!CameraHandPose(s, rel, ax)) {
+        const int ctl = swapped ? 1 - s : s;   // this arm's controller, by role
+        if (!CameraHandPose(ctl, rel, ax)) {
             static DWORD told;
             if (GetTickCount() - told > 5000) { told = GetTickCount(); Log("body: no controller pose for hand %d", s); }
             continue;
@@ -985,7 +1026,8 @@ void ArmsIK(uintptr_t comp, float* a, int n)
             Mat3 local = Frame(fl, tl);                                  // finger/thumb frame in the hand's frame
             Vec3 inward = Scl(ctrl.col(1), s ? -0.3f : 0.3f);
             handWant = Mul(Frame(ctrl.col(0), Add(ctrl.col(2), inward)), Tr(local));
-            handPos = Sub(grip, Scl(Mul(handWant, fl), 0.5f));           // the palm on the grip
+            // the palm on the grip - the palm as SizeLimbs leaves it (the hand shrinks about the wrist by HandScale)
+            handPos = Sub(grip, Scl(Mul(handWant, fl), 0.5f * fminf(fmaxf(g_cfg.handScale, 0.1f), 2.0f)));
         } else {
             continue;
         }
@@ -994,7 +1036,11 @@ void ArmsIK(uintptr_t comp, float* a, int n)
             FreezeGunShape(fine, weapon, gunSide);
             GunShapeDiag(fine);
         }
-        SolveArm(a, n, s, handWant, handPos, ctrl.col(0), up, Scl(right, s ? 1.0f : -1.0f));
+        {
+            float k2 = fminf(fmaxf(g_cfg.armSize, 0.1f), 2.0f), k1 = k2 * fminf(fmaxf(g_cfg.limbThickness, 0.1f), 2.0f);
+            if (g_cfg.armJoin != 1) k1 = k2 = 1.0f;   // (ArmJoin=2: the arm keeps its length)
+            SolveArm(a, n, s, handWant, handPos, ctrl.col(0), up, Scl(right, s ? 1.0f : -1.0f), k1, k2);
+        }
         // the gun exactly on the controller (whatever the game's aim pose did to the weapon bone, wherever the arm
         // reached), the hand as solved
         if (gunHand) {
@@ -1010,7 +1056,7 @@ void ArmsIK(uintptr_t comp, float* a, int n)
         }
         else if (g_cfg.fingerPoses) {   // (the gun hand keeps the game's fingers round the grip)
             float curl[4];
-            VRFingerCurls(s, curl);
+            VRFingerCurls(ctl, curl);
             PoseFingers(a, n, s, curl);
         }
     }
@@ -1074,13 +1120,50 @@ void SizeLimbs(float* a, int n)
     for (int s = 0; s < 2; s++) {
         const Arm& A = g_arm[s];
         if (A.shoulder < 0 || A.elbow < 0 || A.hand < 0) continue;
-        Vec3 wrist = V3(a + A.hand * 8 + 4);
+        const float k1 = arm * upper, k2 = arm;
+        Vec3 S = V3(a + A.shoulder * 8 + 4), E = V3(a + A.elbow * 8 + 4), wrist = V3(a + A.hand * 8 + 4);
+        if (g_cfg.armJoin != 1) {
+            // ArmJoin=2: the arm keeps its length. Every bone of a segment keeps its place along the segment's line
+            // (shoulder - elbow, elbow - wrist), comes in towards that line by the segment's size and shrinks there:
+            // a thinner arm with its joints where they were, no gap at the elbow or the wrist. (Shrinking a segment
+            // whole, about its middle, made it shorter too - the gaps at every joint.)
+            Vec3 ax1 = Nrm(Sub(E, S)), ax2 = Nrm(Sub(wrist, E));
+            for (int i = A.shoulder; i < n; i++) {
+                if (!IsUnder(i, A.shoulder) || (A.weapon >= 0 && IsUnder(i, A.weapon)) || g_gunBone[i]) continue;
+                if (IsUnder(i, A.hand)) { if (fabsf(hand - 1) > 1e-3f) ShrinkBone(a, i, hand, wrist); continue; }
+                bool fore = IsUnder(i, A.elbow);
+                float k = fore ? k2 : k1;
+                if (fabsf(k - 1) <= 1e-3f) continue;
+                Vec3 o = fore ? E : S, ax = fore ? ax2 : ax1;
+                float* b = a + i * 8;
+                Vec3 d = Sub(V3(b + 4), o);
+                float t = Dot(d, ax);
+                Vec3 p = Add(o, Add(Scl(ax, t), Scl(Sub(d, Scl(ax, t)), k)));
+                b[4] = p.x; b[5] = p.y; b[6] = p.z;
+                b[7] *= k;
+            }
+            continue;
+        }
+        // ArmJoin=1: the arm's segments shrink whole towards the body's end of each (the upper arm about the shoulder,
+        // the forearm about the elbow), and the chain stays joined: an arm the controllers placed was solved with these
+        // shorter lengths already (SolveArm); an arm in the game's own pose has its forearm and hand brought in to meet.
+        if (!g_armSolved[s]) {
+            Vec3 dE = Scl(Sub(E, S), k1 - 1.0f);
+            Vec3 dW = Add(dE, Scl(Sub(wrist, E), k2 - 1.0f));
+            for (int i = A.elbow; i < n; i++) {
+                if (!IsUnder(i, A.elbow)) continue;
+                Vec3 d = IsUnder(i, A.hand) ? dW : dE;
+                float* b = a + i * 8;
+                b[4] += d.x; b[5] += d.y; b[6] += d.z;
+            }
+            E = Add(E, dE);
+            wrist = Add(wrist, dW);
+        }
         for (int i = A.shoulder; i < n; i++) {
             if (!IsUnder(i, A.shoulder) || (A.weapon >= 0 && IsUnder(i, A.weapon)) || g_gunBone[i]) continue;
-            int r = g_segRoot[i];
             if (IsUnder(i, A.hand)) { if (fabsf(hand - 1) > 1e-3f) ShrinkBone(a, i, hand, wrist); }
-            else if (IsUnder(i, A.elbow)) { if (fabsf(arm - 1) > 1e-3f && r >= 0) ShrinkBone(a, i, arm, g_segMid[r]); }
-            else if (fabsf(arm * upper - 1) > 1e-3f && r >= 0) ShrinkBone(a, i, arm * upper, g_segMid[r]);
+            else if (IsUnder(i, A.elbow)) { if (fabsf(k2 - 1) > 1e-3f) ShrinkBone(a, i, k2, E); }
+            else if (fabsf(k1 - 1) > 1e-3f) ShrinkBone(a, i, k1, S);
         }
     }
     if (g_cfg.showBody > 0 && fabsf(leg - 1) > 1e-3f)
@@ -1329,3 +1412,5 @@ bool BodyHeadWorld(float out[3])
 }
 
 bool BodyRightHandFree() { return !g_rightGun && GetTickCount() - g_rightGunAt < 1000; }
+// (not posed for half a second - vehicle form, a scene, no body: the right hand)
+int BodyGunSide() { return GetTickCount() - g_gunSideAt < 500 ? g_gunSideSeen : 1; }

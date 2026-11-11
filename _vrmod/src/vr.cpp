@@ -456,13 +456,164 @@ static bool SaveHeadsetFov(XrTime time)
     return true;
 }
 
+// ---- A 32-bit OpenXR runtime ----
+#pragma comment(lib, "advapi32.lib")   // (the registry: RegOpenKeyExW ...)
+// The game is 32-bit, so the loader reads the 32-bit registry view's ActiveRuntime (WOW6432Node). SteamVR (and other
+// runtimes) set only the 64-bit one when made the active runtime, though SteamVR ships a 32-bit build next to it
+// (steamxr_win32.json -> bin\vrclient.dll): the loader then finds no runtime (XR_ERROR_RUNTIME_UNAVAILABLE, the game
+// stayed flat - PSVR2 through SteamVR). Then a 32-bit manifest is looked for - next to the 64-bit active one, among
+// the 32-bit view's AvailableRuntimes, SteamVR's own - and given to the loader by XR_RUNTIME_JSON.
+
+static std::wstring RegString(HKEY root, const wchar_t* key, const wchar_t* value, REGSAM view)
+{
+    HKEY k;
+    if (RegOpenKeyExW(root, key, 0, KEY_READ | view, &k) != ERROR_SUCCESS) return L"";
+    wchar_t buf[MAX_PATH * 2] = {};
+    DWORD type = 0, size = sizeof(buf) - sizeof(wchar_t);
+    LSTATUS s = RegQueryValueExW(k, value, nullptr, &type, (BYTE*)buf, &size);
+    RegCloseKey(k);
+    return s == ERROR_SUCCESS && (type == REG_SZ || type == REG_EXPAND_SZ) ? buf : L"";
+}
+
+static std::wstring DirOf(const std::wstring& path)
+{
+    size_t s = path.find_last_of(L"\\/");
+    return s == std::wstring::npos ? L"" : path.substr(0, s + 1);
+}
+
+// The manifest's runtime library, if it is a 32-bit (x86) DLL that exists.
+static bool Is32BitRuntimeManifest(const std::wstring& json)
+{
+    FILE* f = _wfopen(json.c_str(), L"rb");
+    if (!f) return false;
+    std::string text;
+    char buf[4096];
+    size_t n;
+    while ((n = fread(buf, 1, sizeof(buf), f)) > 0 && text.size() < 65536) text.append(buf, n);
+    fclose(f);
+    size_t p = text.find("\"library_path\"");
+    if (p == std::string::npos || (p = text.find(':', p)) == std::string::npos || (p = text.find('"', p)) == std::string::npos)
+        return false;
+    std::string lib;
+    for (p++; p < text.size() && text[p] != '"'; p++) {
+        if (text[p] == '\\' && p + 1 < text.size()) p++;   // \\ and \/
+        lib += text[p];
+    }
+    if (lib.empty()) return false;
+    std::wstring path(lib.begin(), lib.end());
+    bool absolute = path.size() > 1 && (path[1] == L':' || (path[0] == L'\\' && path[1] == L'\\'));
+    if (!absolute) path = DirOf(json) + path;
+    HANDLE h = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, 0, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return false;
+    IMAGE_DOS_HEADER dos = {};
+    IMAGE_FILE_HEADER fh = {};
+    DWORD got = 0, sig = 0;
+    bool ok = ReadFile(h, &dos, sizeof(dos), &got, nullptr) && got == sizeof(dos) && dos.e_magic == IMAGE_DOS_SIGNATURE &&
+              SetFilePointer(h, dos.e_lfanew, nullptr, FILE_BEGIN) != INVALID_SET_FILE_POINTER &&
+              ReadFile(h, &sig, sizeof(sig), &got, nullptr) && sig == IMAGE_NT_SIGNATURE &&
+              ReadFile(h, &fh, sizeof(fh), &got, nullptr) && got == sizeof(fh) && fh.Machine == IMAGE_FILE_MACHINE_I386;
+    CloseHandle(h);
+    return ok;
+}
+
+// SteamVR's folder (openvrpaths.vrpath, written by SteamVR: "runtime" : [ "<folder>" ]).
+static std::wstring SteamVRFolder()
+{
+    wchar_t la[MAX_PATH];
+    if (!GetEnvironmentVariableW(L"LOCALAPPDATA", la, MAX_PATH)) return L"";
+    FILE* f = _wfopen((std::wstring(la) + L"\\openvr\\openvrpaths.vrpath").c_str(), L"rb");
+    if (!f) return L"";
+    std::string text;
+    char buf[4096];
+    size_t n;
+    while ((n = fread(buf, 1, sizeof(buf), f)) > 0 && text.size() < 65536) text.append(buf, n);
+    fclose(f);
+    size_t p = text.find("\"runtime\"");
+    if (p == std::string::npos || (p = text.find('[', p)) == std::string::npos || (p = text.find('"', p)) == std::string::npos)
+        return L"";
+    std::string dir;
+    for (p++; p < text.size() && text[p] != '"'; p++) {
+        if (text[p] == '\\' && p + 1 < text.size()) p++;
+        dir += text[p];
+    }
+    if (dir.empty()) return L"";
+    int wn = MultiByteToWideChar(CP_UTF8, 0, dir.c_str(), -1, nullptr, 0);
+    std::wstring w(wn, L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, dir.c_str(), -1, &w[0], wn);
+    w.resize(wcslen(w.c_str()));
+    if (!w.empty() && w.back() != L'\\' && w.back() != L'/') w += L'\\';
+    return w;
+}
+
+static std::wstring Find32BitRuntime(const std::wstring& active64);
+
+// Once: a 32-bit runtime manifest set as XR_RUNTIME_JSON, if none is registered for 32-bit apps. True if one was set.
+static bool UseA32BitRuntime()
+{
+    static bool tried;
+    if (tried) return false;
+    tried = true;
+    wchar_t env[8];
+    if (GetEnvironmentVariableW(L"XR_RUNTIME_JSON", env, 8)) return false;   // the user's own choice
+    const wchar_t* kKey = L"SOFTWARE\\Khronos\\OpenXR\\1";
+    std::wstring active64 = RegString(HKEY_LOCAL_MACHINE, kKey, L"ActiveRuntime", KEY_WOW64_64KEY);
+    std::wstring active32 = RegString(HKEY_LOCAL_MACHINE, kKey, L"ActiveRuntime", KEY_WOW64_32KEY);
+    if (!active32.empty() && Is32BitRuntimeManifest(active32)) return false;   // registered - just not running yet
+    Log("vr: no OpenXR runtime for 32-bit apps (32-bit ActiveRuntime '%ls', 64-bit '%ls') - looking for a 32-bit one",
+        active32.c_str(), active64.c_str());
+    std::wstring use = Find32BitRuntime(active64);
+    if (use.empty()) {
+        Log("vr: no 32-bit OpenXR runtime found - the game is 32-bit and needs one (SteamVR, Virtual Desktop)");
+        return false;
+    }
+    SetEnvironmentVariableW(L"XR_RUNTIME_JSON", use.c_str());
+    Log("vr: using the 32-bit runtime %ls", use.c_str());
+    return true;
+}
+
+// A 32-bit runtime manifest: the 64-bit active runtime's own 32-bit build, one registered for 32-bit apps but not
+// active, SteamVR's. Empty if none.
+static std::wstring Find32BitRuntime(const std::wstring& active64)
+{
+    std::vector<std::wstring> cand;
+    // the active runtime's own 32-bit build, next to it (SteamVR: steamxr_win32.json, Virtual Desktop: *-32.json)
+    std::wstring dir = DirOf(active64);
+    if (!dir.empty()) {
+        WIN32_FIND_DATAW fd;
+        HANDLE h = FindFirstFileW((dir + L"*.json").c_str(), &fd);
+        if (h != INVALID_HANDLE_VALUE) {
+            do cand.push_back(dir + fd.cFileName); while (FindNextFileW(h, &fd));
+            FindClose(h);
+        }
+    }
+    // runtimes registered for 32-bit apps but not active
+    HKEY k;
+    if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, L"SOFTWARE\\Khronos\\OpenXR\\1\\AvailableRuntimes", 0, KEY_READ | KEY_WOW64_32KEY, &k) ==
+        ERROR_SUCCESS) {
+        wchar_t name[MAX_PATH * 2];
+        for (DWORD i = 0;; i++) {
+            DWORD nlen = MAX_PATH * 2, type = 0, val = 1, vlen = sizeof(val);
+            if (RegEnumValueW(k, i, name, &nlen, nullptr, &type, (BYTE*)&val, &vlen) != ERROR_SUCCESS) break;
+            if (type == REG_DWORD && val == 0) cand.push_back(name);
+        }
+        RegCloseKey(k);
+    }
+    std::wstring svr = SteamVRFolder();
+    if (!svr.empty()) cand.push_back(svr + L"steamxr_win32.json");
+    for (const std::wstring& c : cand)
+        if (Is32BitRuntimeManifest(c)) return c;
+    return L"";
+}
+
 // Called on the first Present with the game's D3D11 device (never from DllMain or at startup).
 static bool InitXR(ID3D11Device* dev)
 {
     g_retryLater = false;
     if (!xr.instance) {
         XrResult r = CreateXrInstance();
+        if (r == XR_ERROR_RUNTIME_UNAVAILABLE && UseA32BitRuntime()) r = CreateXrInstance();
         if (XR_FAILED(r)) {
+            // no runtime running (e.g. the Virtual Desktop streamer closed) - keep polling
             Log("vr: xrCreateInstance failed: %d (will retry)", (int)r);
             g_retryLater = true;
             return false;
@@ -724,6 +875,7 @@ static struct PadLogic {
     int meleePulse = 0;      // a punch: the game's melee (RS) for a few updates
     bool gripWas = false;    // the left grip squeezed
     bool equipHeld = false;  // ... at the body: the equipment is in the hand
+    float equipAt[3] = {};   // where it was taken, from the head (tracking space, m)
     int equipPulse = 0;      // thrown: the game's offensive equipment (d-pad left) for a few updates
     int defPulse = 0;        // the left grip at the head: the game's defensive equipment (d-pad right) for a few updates
     bool grip1Was = false;   // the right grip squeezed
@@ -852,6 +1004,7 @@ static bool MeleePunch();
 static bool LeftGripAtBody();
 static bool LeftGripAtHead();
 static bool LeftThrow();
+static bool LeftFromHead(float out[3]);
 static bool LocateSpace(XrSpace s, XrTime t, XrPosef& out);
 static std::atomic<XrTime> g_lastDisplayTime{ 0 };
 
@@ -861,6 +1014,8 @@ static std::atomic<XrTime> g_lastDisplayTime{ 0 };
 // to the left one (Gunstock=2: the right hand's sideways shake damped). The left grip then is no equipment, use or
 // pull, the left hand no punch. WeaponSmoothing filters the gun's turn (a slow turn hard, a fast flick hardly).
 static volatile bool g_twoHand;
+static volatile bool g_handsSwapped;   // the controllers' roles are swapped: the gun is in the left hand (ApplyHandSwap)
+bool VRHandsSwapped() { return g_handsSwapped; }
 static volatile bool g_raised;   // the gun held with both hands in front of the face, pointing where you look
 bool VRTwoHanded() { return g_twoHand; }
 
@@ -986,6 +1141,7 @@ static bool ForegripFor(float f[3])
     std::lock_guard<std::mutex> lock(g_wgMutex);
     const float* s = g_wg.fore ? g_wg.foregrip : g_cfg.foregripSet ? g_cfg.foregrip : nullptr;
     if (s) memcpy(f, s, 3 * sizeof(float));
+    if (s && g_handsSwapped) f[0] = -f[0];   // (the gun in the left hand: mirrored)
     return s != nullptr;
 }
 
@@ -999,6 +1155,7 @@ static void GripAdjust(VRHandPose& aim, VRHandPose& grip)
     if (!aim.valid) return;
     float g[7];
     GripFor(g);
+    if (g_handsSwapped) { g[1] = -g[1]; g[2] = -g[2]; g[4] = -g[4]; }   // (the left hand: the right hand's grip mirrored)
     XrQuaternionf q = { aim.qx, aim.qy, aim.qz, aim.qw };
     XrQuaternionf r = QMul(q, { g[0], g[1], g[2], g[3] });
     XrQuaternionf turn = QMul(r, QConj(q));   // (the turn in LOCAL space)
@@ -1077,6 +1234,7 @@ static void GripCalibConfirm(bool leftOnGun)
     XrVector3f dt = QRot(inv, { g_calib.grip.px - grip.px, g_calib.grip.py - grip.py, g_calib.grip.pz - grip.pz });
     XrQuaternionf r = QMul(inv, cq);
     float g[7] = { r.x, r.y, r.z, r.w, dt.x, dt.y, dt.z };
+    if (g_handsSwapped) { g[1] = -g[1]; g[2] = -g[2]; g[4] = -g[4]; }   // (kept as the right hand's: GripAdjust mirrors it back)
     char cls[128];
     { std::lock_guard<std::mutex> lock(g_wgMutex); strcpy_s(cls, g_wg.cls); }
     std::wstring sec = cls[0] ? WeaponSection(cls) : L"VR";
@@ -1084,7 +1242,7 @@ static void GripCalibConfirm(bool leftOnGun)
     if (leftOnGun && LocateHandPose(xr.gripSpace[0], t, left)) {
         // the left hand's place on the gun, relative to the right hand's grip in the gun's aim axes
         XrVector3f f = QRot(QConj(cq), { left.px - g_calib.grip.px, left.py - g_calib.grip.py, left.pz - g_calib.grip.pz });
-        float fv[3] = { f.x, f.y, f.z };
+        float fv[3] = { g_handsSwapped ? -f.x : f.x, f.y, f.z };
         WriteIniFloats(sec.c_str(), L"Foregrip", fv, 3);
     }
     { std::lock_guard<std::mutex> lock(g_wgMutex); g_wg.version = -1; }   // read again
@@ -1171,9 +1329,10 @@ static void GunPoseApply(VRHandPose& aim, VRHandPose& grip, const VRHandPose& le
         float fl = sqrtf(fx * fx + fz * fz);
         if (fl < 1e-3f) { fx = 0; fz = -1; } else { fx /= fl; fz /= fl; }
         const float* sh = g_cfg.stockShoulder;   // (aside, up, back from the eyes)
-        XrVector3f shoulder = { head.position.x - sh[0] * fz - sh[2] * fx, head.position.y + sh[1],
-                                head.position.z + sh[0] * fx - sh[2] * fz };
-        XrVector3f butt = { g_cfg.stockButt[0], g_cfg.stockButt[1], g_cfg.stockButt[2] };
+        const float aside = g_handsSwapped ? -sh[0] : sh[0];   // (the gun in the left hand: the left shoulder)
+        XrVector3f shoulder = { head.position.x - aside * fz - sh[2] * fx, head.position.y + sh[1],
+                                head.position.z + aside * fx - sh[2] * fz };
+        XrVector3f butt = { g_handsSwapped ? -g_cfg.stockButt[0] : g_cfg.stockButt[0], g_cfg.stockButt[1], g_cfg.stockButt[2] };
         XrVector3f b = QRot(q, butt);
         float dx = rear.x + b.x - shoulder.x, dy = rear.y + b.y - shoulder.y, dz = rear.z + b.z - shoulder.z;
         XrVector3f fwd = QRot(q, { 0, 0, -1 });
@@ -1220,6 +1379,37 @@ static void GunPoseApply(VRHandPose& aim, VRHandPose& grip, const VRHandPose& le
 }
 
 // Render thread, once per presented frame.
+// The gun in the left hand (the game's ChangeHandedness; body.cpp reads TnArmAttachmentManager._CurrentHandedness):
+// the two controllers swap roles. Everything hand-specific in this file reads its actions and spaces by index - 1 the
+// gun hand (aim, fire, the wheel, the grip adjustment), 0 the free hand (fine aim trigger, equipment, two-handed hold,
+// pulling, melee) - so the handles themselves change places; the sticks and the face buttons stay where they are.
+// body.cpp puts each arm on its own controller (VRHandsSwapped).
+static void ApplyHandSwap(bool want)
+{
+    if (want == g_handsSwapped) return;
+    std::swap(xr.trigger[0], xr.trigger[1]);
+    std::swap(xr.grip[0], xr.grip[1]);
+    std::swap(xr.aimPose[0], xr.aimPose[1]);
+    std::swap(xr.gripPose[0], xr.gripPose[1]);
+    std::swap(xr.aimSpace[0], xr.aimSpace[1]);
+    std::swap(xr.gripSpace[0], xr.gripSpace[1]);
+    std::swap(xr.triggerTouch[0], xr.triggerTouch[1]);
+    std::swap(xr.thumbTouch[0], xr.thumbTouch[1]);
+    std::swap(xr.hand[0], xr.hand[1]);                 // (haptics go to the hand they are meant for)
+    for (int k = 0; k < 4; k++) std::swap(g_fingers[0][k], g_fingers[1][k]);
+    g_handsSwapped = want;
+    // nothing held over from the other hand: a grip still squeezed is no new squeeze, the two-handed hold and the
+    // gun's smoothing start again, a trigger still pulled is no shot until it is let go
+    g_twoHand = false;
+    g_gp.filtered = g_gp.damped = false;
+    g_in.gripWas = g_in.grip1Was = true;
+    g_in.use[0] = g_in.use[1] = false;
+    g_in.afterMenu = true;
+    if (g_calib.active) { g_calib.active = false; Log("vr: grip adjustment ended (the gun changed hands)"); }
+    Log("vr: the gun is in the %s hand: %s", want ? "left" : "right",
+        want ? "the controllers swap roles (left trigger fires, right trigger aims)" : "the controllers are back to their own roles");
+}
+
 static void UpdateInput()
 {
     if (!xr.running || !xr.actionSet) return;
@@ -1234,6 +1424,7 @@ static void UpdateInput()
     bool gameplay = CameraInGameplay();
     // a game menu over gameplay (the Teletraan-1 store...) takes the pad: the plain pad layout (B = back)
     if (gameplay && (UIMenuCapturesInput() || StoreInUse())) gameplay = false;
+    ApplyHandSwap(g_cfg.swapHands && gameplay && WeaponsRobotForm() && BodyGunSide() == 0);
     static DWORD cfgAt;   // tfocvr.ini edited (the settings menu, or by hand): applied live
     if (now - cfgAt > 500) { cfgAt = now; ConfigReloadIfChanged(); }
 
@@ -1333,8 +1524,10 @@ static void UpdateInput()
         p.sThumbRY = 0;
         if (g_in.bPulse > 0) { p.wButtons |= XINPUT_GAMEPAD_RIGHT_SHOULDER; g_in.bPulse--; }
         if (g_in.weaponPulse > 0) { p.wButtons |= XINPUT_GAMEPAD_Y; g_in.weaponPulse--; }
-        // the game's equipment (offensive: d-pad left - this game's grenades): the left grip squeezed at the body
-        // takes it (GrenadeGrab=0: anywhere), let go while throwing forward uses it; let go without a throw puts it back
+        // the game's equipment (offensive: d-pad left). This game has no grenades: its T.E.C.H. items (the attack
+        // drone, the mine layer, ...) are one-use abilities that start at once, nothing is thrown. The left grip
+        // squeezed at the body takes it (GrenadeGrab=0: anywhere), let go with the hand brought away from there (or
+        // thrown forward) uses it; let go where it was taken puts it back - a one-use item is not spent by accident
         float grip0 = GetFloat(xr.grip[0]);
         bool gripDown = g_in.gripWas ? grip0 > 0.4f : grip0 > 0.6f;
         // the two-handed hold: a new squeeze at the gun's front, kept while the grip stays squeezed
@@ -1356,7 +1549,7 @@ static void UpdateInput()
             g_in.equipHeld = true;
             VRHaptic(0, 0.4f, 0.04f);
             Log("vr: equipment taken (left hand)");
-            if (g_cfg.grenadeGrab) GrenadeGrab();   // (grenades.cpp: caught from the game's throw, held in the hand)
+            LeftFromHead(g_in.equipAt);
         }
         // the defensive equipment (d-pad right): a new squeeze of the left grip at the head / shoulder
         bool defense = false;
@@ -1382,22 +1575,22 @@ static void UpdateInput()
         if (!grip1Down || !useOk) g_in.use[1] = false;
         g_in.grip1Was = grip1Down;
         if (g_in.use[0] || g_in.use[1] || PullWantInteract()) p.wButtons |= XINPUT_GAMEPAD_X;
-        // GrenadeGrab: the left trigger arms the grenade in the hand (no fine aim meanwhile)
-        if (g_in.equipHeld && g_cfg.grenadeGrab) {
-            if (p.bLeftTrigger > 150) GrenadeArm();
-            p.bLeftTrigger = 0;
-        }
-        if (GrenadeWantPress()) g_in.equipPulse = 10;
-        if (!gripDown && g_in.equipHeld && g_cfg.grenadeGrab) {
+        if (g_in.equipHeld) p.bLeftTrigger = 0;   // (no fine aim with the equipment in the hand)
+        if (!gripDown && g_in.equipHeld) {
             g_in.equipHeld = false;
-            GrenadeRelease();
-            g_in.meleeAt = now;   // (the throw is no punch)
-        } else if (!gripDown && g_in.equipHeld) {
-            g_in.equipHeld = false;
-            if (LeftThrow()) {
+            float at[3], moved = 0.0f;
+            if (g_cfg.grenadeGrab && LeftFromHead(at))
+                moved = sqrtf((at[0] - g_in.equipAt[0]) * (at[0] - g_in.equipAt[0]) + (at[1] - g_in.equipAt[1]) * (at[1] - g_in.equipAt[1]) +
+                              (at[2] - g_in.equipAt[2]) * (at[2] - g_in.equipAt[2]));
+            if (moved > 0.25f || LeftThrow()) {
                 g_in.equipPulse = 10;
                 g_in.meleeAt = now;   // (the throw is no punch)
-            } else Log("vr: equipment put back");
+                VRHaptic(0, 0.7f, 0.06f);
+                Log("vr: offensive equipment used (hand moved %.2f m)", moved);
+            } else {
+                VRHaptic(0, 0.2f, 0.03f);
+                Log("vr: equipment put back");
+            }
         }
         g_in.gripWas = gripDown;
         if (g_in.equipPulse > 0) { p.wButtons |= XINPUT_GAMEPAD_DPAD_LEFT; g_in.equipPulse--; }
@@ -1794,6 +1987,16 @@ static bool MeleePunch()
         return true;
     }
     return false;
+}
+
+// The left hand from the head (tracking space, m)
+static bool LeftFromHead(float out[3])
+{
+    XrPosef hand, head;
+    float speed, along;
+    if (!LeftHandMotion(hand, head, speed, along)) return false;
+    out[0] = hand.position.x - head.position.x; out[1] = hand.position.y - head.position.y; out[2] = hand.position.z - head.position.z;
+    return true;
 }
 
 // The left hand at the body - chest to belt: 0.2 - 0.9 m below the eyes, within 0.4 m of them sideways (GrenadeGrab=0:
@@ -2400,7 +2603,7 @@ static const SettingItem kSettings[] = {
     { L"Input", L"StickDeadzone", L"\x041C\x0451\x0440\x0442\x0432\x0430\x044F \x0437\x043E\x043D\x0430 \x0441\x0442\x0438\x043A\x043E\x0432", L"Stick dead zone", 0.15f, 0.05f, 0, 0.5f },
     { L"Input", L"MeleeGesture", L"\x0423\x0434\x0430\x0440 \x0432\x0437\x043C\x0430\x0445\x043E\x043C \x0440\x0443\x043A\x0438", L"Melee by swinging the hand", 1, 1, 0, 1 },
     { L"Input", L"MeleeSpeed", L"\x0423\x0434\x0430\x0440: \x0441\x043A\x043E\x0440\x043E\x0441\x0442\x044C \x0432\x0437\x043C\x0430\x0445\x0430 (\x043C/\x0441)", L"Melee: swing speed (m/s)", 3, 0.25f, 1, 8 },
-    { L"Input", L"ThrowGesture", L"\x0421\x043D\x0430\x0440\x044F\x0436\x0435\x043D\x0438\x0435 \x0431\x0440\x043E\x0441\x043A\x043E\x043C \x0440\x0443\x043A\x0438", L"Equipment by a throw of the hand", 1, 1, 0, 1 },
+    { L"Input", L"ThrowGesture", L"\x042D\x043A\x0438\x043F\x0438\x0440\x043E\x0432\x043A\x0430 \x0436\x0435\x0441\x0442\x043E\x043C \x043B\x0435\x0432\x043E\x0439 \x0440\x0443\x043A\x0438", L"Equipment by the left hand's gesture", 1, 1, 0, 1 },
     { L"Input", L"ThrowSpeed", L"\x0411\x0440\x043E\x0441\x043E\x043A: \x0441\x043A\x043E\x0440\x043E\x0441\x0442\x044C (\x043C/\x0441)", L"Throw: speed (m/s)", 2.5f, 0.25f, 1, 8 },
     { L"Input", L"GrenadeGrab", L"\x041B\x0435\x0432\x044B\x0439 \x0433\x0440\x0438\x043F \x0443 \x0442\x0435\x043B\x0430 / \x0433\x043E\x043B\x043E\x0432\x044B", L"Left grip at the body / head", 1, 1, 0, 1 },
     { L"Input", L"GripUse", L"\x0413\x0440\x0438\x043F = \x0434\x0435\x0439\x0441\x0442\x0432\x0438\x0435 (\x0432\x0437\x044F\x0442\x044C, \x0440\x044B\x0447\x0430\x0433)", L"Grip = use (take, lever)", 1, 1, 0, 1 },
@@ -2409,13 +2612,9 @@ static const SettingItem kSettings[] = {
     { L"Input", L"TwoHanded", L"\x0414\x0432\x0443\x0440\x0443\x0447\x043D\x044B\x0439 \x0445\x0432\x0430\x0442", L"Two-handed hold", 1, 1, 0, 1 },
     { L"Input", L"Gunstock", L"\x041F\x0440\x0438\x043A\x043B\x0430\x0434: 0 \x043D\x0435\x0442, 1 \x043F\x043B\x0435\x0447\x043E, 2 \x0446\x0435\x0432\x044C\x0451", L"Virtual stock: 0 off, 1 shoulder, 2 front hand", 1, 1, 0, 2 },
     { L"Input", L"WeaponSmoothing", L"\x0421\x0433\x043B\x0430\x0436\x0438\x0432\x0430\x043D\x0438\x0435 \x043E\x0440\x0443\x0436\x0438\x044F", L"Weapon smoothing", 3, 0.5, 0, 10 },
-    { L"Input", L"GrenadeThrowScale", L"\x0421\x0438\x043B\x0430 \x0431\x0440\x043E\x0441\x043A\x0430 \x0433\x0440\x0430\x043D\x0430\x0442\x044B", L"Grenade throw strength", 3, 0.25, 0.5, 6 },
-    { L"Input", L"GrenadeGravity", L"\x0413\x0440\x0430\x0432\x0438\x0442\x0430\x0446\x0438\x044F \x0433\x0440\x0430\x043D\x0430\x0442\x044B", L"Grenade gravity", 1, 0.1, 0, 3 },
     { L"VR", L"MuzzleFlashScale", L"\x0420\x0430\x0437\x043C\x0435\x0440 \x0432\x0441\x043F\x044B\x0448\x043A\x0438 \x0432\x044B\x0441\x0442\x0440\x0435\x043B\x0430", L"Muzzle flash size", 0.35, 0.05, 0.05, 1.5 },
-    { L"VR", L"Cutscenes3D", L"\x041A\x0430\x0442\x0441\x0446\x0435\x043D\x044B \x0432 3D", L"Cutscenes in 3D", 1, 1, 0, 1 },
     { L"HUD", L"Minimal", L"HUD: \x0442\x043E\x043B\x044C\x043A\x043E \x0433\x043B\x0430\x0432\x043D\x043E\x0435", L"HUD: minimal only", 1, 1, 0, 1 },
     { L"HUD", L"MarkersInEyes", L"\x041C\x0435\x0442\x043A\x0438 \x0446\x0435\x043B\x0435\x0439 \x0432 \x0433\x043B\x0430\x0437\x0430\x0445", L"Objective markers in the eyes", 1, 1, 0, 1 },
-    { L"HUD", L"ButtonHints", L"\x041F\x043E\x0434\x0441\x043A\x0430\x0437\x043A\x0438 \x043A\x043D\x043E\x043F\x043E\x043A", L"Button hints", 1, 1, 0, 1 },
     { nullptr, L"@exit", L"\x0412\x044B\x0439\x0442\x0438", L"Exit", 0, 0, 0, 0 },
 };
 static const int kSettingCount = sizeof(kSettings) / sizeof(kSettings[0]);

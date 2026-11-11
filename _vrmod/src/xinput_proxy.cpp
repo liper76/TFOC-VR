@@ -93,11 +93,32 @@ static DWORD Merged(PFN_GetState fn, DWORD user, XINPUT_STATE* st)
     if (VRGetPad(v)) MergePad(st->Gamepad, v);
     if (DebugGetPad(v)) MergePad(st->Gamepad, v);
     RouteTurning(st->Gamepad);
-    // The store is a PC menu here (mouse-click hints, its keys blocked in VR): B presses its Close (gfx.cpp).
-    static bool storeB;
-    bool b = (st->Gamepad.wButtons & XINPUT_GAMEPAD_B) && VRIsRunning() && StoreInUse();
-    if (b && !storeB) GfxCloseStore();
-    storeB = b;
+    // The store is a PC menu here (mouse-click hint buttons, mouse and keys blocked in VR; of the pad it takes only
+    // the d-pad / stick and A = next page): the buttons press its own functions (gfx.cpp). A = buy / equip the item,
+    // X = upgrade, Y / the bumpers (the grips) = next page, B = close.
+    static WORD storeWas;
+    static DWORD storeSince;
+    static bool storeB;   // B closed the store: not the game's B (change handedness) until let go
+    if (VRIsRunning() && StoreInUse()) {
+        if (!storeSince) storeSince = GetTickCount() | 1;
+        WORD now = st->Gamepad.wButtons, down = now & ~storeWas;
+        storeWas = now;
+        if (GetTickCount() - storeSince < 700) down = 0;   // (the grip that opened it is a bumper now: no page turn)
+        if (down & XINPUT_GAMEPAD_A) GfxStoreCall("_global.buttonEquipSelectedItem");
+        if (down & XINPUT_GAMEPAD_X) GfxStoreCall("_global.buttonUpgradeSelectedItem");
+        if (down & (XINPUT_GAMEPAD_Y | XINPUT_GAMEPAD_LEFT_SHOULDER | XINPUT_GAMEPAD_RIGHT_SHOULDER))
+            GfxStoreCall("_global.cycleStoreItems");
+        if (down & XINPUT_GAMEPAD_B) GfxCloseStore();
+        if (now & XINPUT_GAMEPAD_B) storeB = true;
+        st->Gamepad.wButtons &= ~(XINPUT_GAMEPAD_A | XINPUT_GAMEPAD_B | XINPUT_GAMEPAD_X | XINPUT_GAMEPAD_Y |
+                                  XINPUT_GAMEPAD_LEFT_SHOULDER | XINPUT_GAMEPAD_RIGHT_SHOULDER);
+        GfxTick();   // (no camera update runs under the store: the gfx debug commands)
+    } else {
+        storeSince = 0;
+        if (!(st->Gamepad.wButtons & XINPUT_GAMEPAD_B)) storeB = false;
+        else if (storeB) st->Gamepad.wButtons &= ~XINPUT_GAMEPAD_B;
+        storeWas = st->Gamepad.wButtons;   // (a button held as the store opens presses nothing in it)
+    }
     st->dwPacketNumber += ++packet;   // the game may skip a state whose packet number did not change
     return r;
 }

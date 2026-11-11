@@ -478,19 +478,20 @@ void GfxInstall()
 
 // The store's Close (its PC hint button, a mouse click otherwise): _global.buttonCloseStore in the Store_GFX movie,
 // found among the views drawn lately (its player is not among ui.cpp's). Game thread (the pad poll).
-bool GfxCloseStore()
+bool GfxStoreCall(const char* fn)
 {
-    const char* fn = "_global.buttonCloseStore";
     if (void* view = FindDrawnStoreView()) {
         GFxValue r = {};
         bool ok = CallInvoke(view, fn, &r, nullptr, 0);
         Release(r);
-        Log("gfx: store close in view %p: %s", view, ok ? "called" : "FAILED");
+        Log("gfx: store %s in view %p: %s", fn, view, ok ? "called" : "FAILED");
         return ok;
     }
-    Log("gfx: store close: no drawn movie has %s", fn);
+    Log("gfx: store: no drawn movie for %s", fn);
     return false;
 }
+
+bool GfxCloseStore() { return GfxStoreCall("_global.buttonCloseStore"); }
 
 void GfxQueue(const char* line)
 {

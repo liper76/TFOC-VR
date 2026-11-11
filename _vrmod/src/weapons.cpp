@@ -317,6 +317,15 @@ bool WeaponsTurretAim(uintptr_t pawn, int& pitch, int& yaw)
     yaw = (int)(short)(uint16_t)ReadU32(turret + g_desiredAimOff + 4);
     return true;
 }
+// An actor the aim's trace met is the mounted turret itself: the turret, its gun, or any other mountable / mounted piece.
+bool WeaponsIsTurretPart(uintptr_t pawn, uintptr_t actor)
+{
+    if (!actor || !pawn) return false;
+    if (actor == (uintptr_t)CurrentWeapon(pawn)) return true;
+    char cls[128] = "";
+    if (!ClassName(actor, cls, sizeof cls)) return false;
+    return strstr(cls, "Mountable") || strstr(cls, "TnWeaponMounted") || strstr(cls, "Turret");
+}
 // vehicle form in first person (the forms were told apart)
 bool WeaponsVehicleForm() { return g_formsKnown && !g_robot && GetTickCount() - g_seenAt < 500; }
 

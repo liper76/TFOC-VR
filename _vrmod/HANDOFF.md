@@ -1,5 +1,199 @@
 # TFOC-VR handoff notes
 
+## Development update (2026-11-11)
+
+### Evening: pad glyphs in the UI hints (`[HUD] ButtonHints`)
+
+Built, MockXR only, not seen in the headset, not committed. Game stopped, saves restored, guns/headset txt put back.
+
+- **The HUD hints showed keyboard keys ("F") although the mod forces `bUsingGamepad` / `PrefersGamepad` - fixed.**
+  The Scaleform movies don't ask TnPlayerInput: they call
+  `HmExternalInterface.DataStores.ReadBoolValue("<OnlinePlayerData:ProfileData.PreferGamepad>")`, i.e. the saved
+  profile (hud reload/tech/ability hints, button icon clips). `camera.cpp` `HookPreferGamepadRead` (first camera frame)
+  replaces the native pointer of the UFunction `HM_Engine.HmDataStoreActionScriptBinding.ReadBoolValue` (UFunction
+  +0x68 = Func; script functions share exe ProcessInternal there, natives have their own; FunctionFlags +0x54,
+  UFunction size 0x70) with `ReadBoolHook`: calls the original, and for that markup (the ProcessEvent parms are
+  `{FString markup; UBOOL ret}`, so the FString sits 0x0C before the result pointer; read under `__try`) answers true
+  while VR runs and `ButtonHints=1`. The profile is never written. Seen: the store prompt reads "Нажмите (X) чтобы войти
+  в Магазин" with the pad X glyph (overlay1 dump); log `hints: UI asked PreferGamepad -> pad glyphs`.
+- **The store keeps its PC button bar** (text buttons, no glyphs). `HmButtonHints` picks PC buttons when
+  `HmUtility.Platform == "WIN"`, which comes from Scaleform's `$version`; `PCUseConsoleIcons` (instance flag,
+  `setUseConsoleIcons(true)`) changed nothing visible. Faking the platform would also switch the movies' keyboard /
+  mouse handling - not done. The store's VR buttons are A = buy/equip, X = upgrade, Y/grips = page, B = close.
+- **The glyphs are the pad's, not VR names** (pad X = right grip in VR, etc.). They are attached clips from
+  `ButtonIcons.swf` (`UI_GFxButtonIcons_p.Gamepad_*` textures), not text, so TWFC's text rewrite (`hints.cpp`) does
+  not apply. Remapping would mean swapping those clips/textures - open.
+- Snapshot note: the HUD panel is dumped as `overlay1` (`snap.sh <png> 1000 overlay1`), the store as `quad`.
+
+### Shell session (2026-11-11, afternoon): the store, equipment, bug list items 3, 4, 6
+
+Session with a real shell (`_vrmod\build.bat`, `_vrmod/tools/*.sh`). **Built, MockXR only, nothing seen in the
+headset, nothing committed** (branch `main`, the user wants the work on the checked-out branch). The game is stopped,
+the saves restored, `tfocvr_guns.txt` / `tfocvr_headset.txt` put back from `_vrmod\backup\dev_20261111_shell`.
+
+- **The Teletraan store could not be used in VR - fixed** (`xinput_proxy.cpp` `Merged`, `gfx.cpp` `GfxStoreCall`).
+  It is a PC menu here (mouse-click hint buttons; mouse and keys are blocked in VR; of the pad it took only the
+  d-pad / stick, and A switched the item tab): nothing could be bought. While `StoreInUse()` the pad buttons now call
+  the movie's own ActionScript globals (found with a memory scan, no arguments needed): A =
+  `_global.buttonEquipSelectedItem` (buy / equip), X = `_global.buttonUpgradeSelectedItem`, Y / LB / RB (the grips are
+  bumpers in menus) = `_global.cycleStoreItems` (next item page), B = `_global.buttonCloseStore`. Those buttons are
+  stripped from the pad meanwhile; presses in the first 0.7 s are ignored (the grip that opened the store). Other
+  globals seen, unused: `buttonBack`, `buttonUpgradeSelectedNode`, `buttonRateSelectedItem/Node`, `buttonBuyDLC`.
+  Checked: A bought the attack drone (credits 2175 -> 1375, "Активно"), Y showed the next item, B closed it. **Not
+  checked: X (upgrade), the weapon pages, the perks page.** The store's hints still show PC icons (the "F" key, mouse
+  buttons) - no pad glyphs (see `[HUD] ButtonHints`, still unused).
+- **B leaked out of the store - fixed.** The game's B is `ChangeHandedness`: the B that closed the store reached the
+  game and moved the gun to the left hand (then the left grip at the body was the gun hand's "use" and reopened the
+  store). B is now stripped while the store is open and after it until let go (`storeB`).
+- **`GfxTick()` now also runs from the pad poll while the store is open** (no camera update runs under it, so the
+  `gfx*` debug commands printed nothing there).
+- **(6) Equipment re-thought.** This game has no grenades: T.E.C.H. items are one-use abilities that start at once
+  (d-pad left = OffensiveEquipment, right = DefensiveEquipment). D-pad left with the bought drone spawned
+  `TnWeaponAttackDrone` beside the player; no projectile appears, `grenades.cpp` has nothing to catch. Classes:
+  `TnAttackDroneCharacter`, `TnBuffMinePooper` (`PoopMine`: mines dropped behind over time),
+  `TnKillstreak[Activated]MinePooper`, `TnAbilityBarrier`, `TnEquipmentPickup*`. New gesture (`vr.cpp` UpdateInput):
+  the left grip squeezed at the body takes the item (haptic), **let go with the hand brought >= 0.25 m away from
+  where it was taken (or thrown forward, ThrowSpeed) uses it, let go in place puts it back** - a one-use 800-credit
+  item is not spent by a stray squeeze. The left trigger does nothing meanwhile. Defensive: unchanged (a squeeze at
+  the head, at once). `GrenadeGrab=0`: taken anywhere, used only by a throw forward. `grenades.cpp` is dormant now
+  (`GrenadeGrab()` is never called; `GrenadesUpdate` still runs idle); `GrenadeThrowScale` / `GrenadeGravity` are out
+  of the settings menu, `ThrowGesture` is labelled "Equipment by the left hand's gesture". Checked on MockXR: take +
+  let go in place -> `vr: equipment put back`, no drone; take, hand 0.45 m forward, let go -> `vr: offensive
+  equipment used`, pad 0004, the drone spawned. **Not checked: the defensive item, the Decimator, the mine layer
+  (credits), any of it in the headset.** The user's `BinariesVR\tfocvr.ini` still has the old grenade comments (not
+  rewritten: only new installs get `default_ini.h`'s text).
+- **(3) confirmed on MockXR:** gun in the left hand (`press B`), `left_trigger 1` fired (`HmWeapon._AmmoClipCount`
+  11 -> 5), `right_trigger 1` did not.
+- **(4) partly confirmed:** `fakescene 3` with the body 116 deg off the scene's direction: the body yaw moved 11 deg
+  in the first frame and went on from there (the exponential glide of CutsceneTurnTime=0.5), no one-frame turn.
+  `fakescene` on the player's own view makes "scene look" spin the pawn, so the rest of that run says nothing; a real
+  cutscene in the headset is still the test.
+- **Recipes.** The store reachable from the user's checkpoint (chapter II, OBJ10): `TnInteractStore` at
+  116864 -43520 2048: `god 1; tp 116464 -43520 2251; wait 1500; face 116864 -43520`, then
+  `vrpose.sh "right_grip 1" 900` (log `pull: store ... in use`), `press DOWN` x2 = "Боевой модуль", `vrpose.sh
+  "button_a 1" 300` buys. A second store: 134016 512 -128. A hand gesture in phases: write
+  `mockxr_pose.txt` directly (`head 0 0 0 0 0` + `left_grip_pose -0.1 -0.4 -0.15 0 0 0` + `left_grip 1`, then the
+  next phase) - `vrpose.sh` holds one pose only. The whole run: `C:\tmp_vr\equiptest.sh` (outside the repo, may be
+  gone). Ammo for a fire test: `props TnWeaponAssaultRifle_<n> Ammo` -> `_AmmoClipCount` (the instance name from
+  `objs TnWeaponAssaultRifle`).
+- **Notes.** `exception: C0000005 at TFOC.exe+15432C` at start is old (in the 2026-11-06/07 logs too), like the
+  `80000003`. `[Debug] Automation` is read but not needed: `tfocvr_cmd.txt` works with 0. A MockXR run adds an `@L`
+  line to `tfocvr_guns.txt` and rewrites `tfocvr_headset.txt` - restore both.
+- **Next:** pad glyphs / hints in the store and the HUD (`[HUD] ButtonHints`), the weapon setup page, contact
+  melee, turret handrails, chapters other than II; in the headset: items 1, 2, the store, the equipment gesture.
+
+### Earlier that day (no shell)
+
+Session with file access to the two game folders plus File Explorer clicks only (no shell). **Built with MSVC and
+smoke-tested on MockXR** (see the loop below); nothing here was seen in the headset, nothing is committed to git.
+The DLL the user had before these edits: `_vrmod\backup\dev_20261111_before_blind_edits\xinput1_3.dll` (+ `tfocvr.ini`).
+
+**The build / test loop without a shell** (new files): double-click `_vrmod\build_log.bat` (build.bat, output in
+`_vrmod\build_out.log`, cp866); `_vrmod\tools\test_start.bat` (run_test.ps1 -NoContinue; `backup\test_start.out`);
+then drive the game by writing `BinariesVR\tfocvr_cmd.txt` (needs `[Debug] Automation=1` in `tfocvr.ini` - put it
+back to 0 afterwards) and `mockxr_pose.txt`, read `tfocvr.log` and the `mockxr_<frame>_eye0.bmp` dumps (1280x1280,
+the last frame number is at the end of `mockxr.log`); `_vrmod\tools\test_stop.bat` (test_stop.ps1: kills the test PID,
+restores the saves with a hash check, deletes the dumps, resets the pose; `backup\test_stop.out`). A file written and
+used at once can still be the old one: wait a few seconds after writing, check the size in the listing.
+MockXR gives both hands the same fixed pose unless `left_aim_pose` / `right_aim_pose` are in the pose file.
+After a MockXR run restore `BinariesVR\tfocvr_headset.txt` (its first line is the last headset: Meta Quest 3).
+
+MockXR run 2026-11-11 01:18-01:24 (chapter II, the user's checkpoint, OBJ10): title -> Continue -> first person, gun
+on the right controller; `press B` (ChangeHandedness): `body: the gun's aim map (TnWeaponAssaultRifle@L) mirrored from
+the right hand's`, `vr: the gun is in the left hand: the controllers swap roles`, the reticle quad moved to the left
+controller, and the eye dump shows the gun in the left hand pointing forward and the free right hand on the right
+controller, arms whole (ArmJoin=2). No new exception. Not tested: firing with the left trigger, the cutscene glide.
+
+- **Ported from TWFC-VR 1.0.2: the 32-bit OpenXR runtime fallback** (`vr.cpp`: `RegString`, `DirOf`,
+  `Is32BitRuntimeManifest`, `SteamVRFolder`, `UseA32BitRuntime`, `Find32BitRuntime`, copied unchanged). When
+  `xrCreateInstance` returns `XR_ERROR_RUNTIME_UNAVAILABLE` and no `XR_RUNTIME_JSON` is set, a 32-bit runtime manifest
+  is looked for (next to the 64-bit active one, the 32-bit view's AvailableRuntimes, SteamVR's `steamxr_win32.json`)
+  and given to the loader. Nothing changes when a 32-bit runtime is registered (Virtual Desktop here) or under MockXR
+  (`XR_RUNTIME_JSON` is set). Expected log lines only on machines without one: `vr: no OpenXR runtime for 32-bit apps`.
+- **The user's bug list (2026-11-11, from the headset)** - work through it in this order:
+  1. hands / gun do not sit where the real controllers are;
+  2. thinner arms leave gaps at the joints - the arm should keep its length;
+  3. the gun moved to the left hand (VR Y): the binds stay (left trigger still aims, right still fires) and the gun
+     is drawn turned half round;
+  4. cutscenes: the view snaps to some direction on entering one instead of going over smoothly;
+  5. turrets: they "shoot into themselves" instead of along the barrel, and the turret blocks the whole view;
+  6. this game has no grenades: equipment / abilities took their place - the grenade code (grab, arm, throw) is TWFC's
+     mechanic and has to be re-thought for TFOC's items;
+  7. the goal: plays like the Titanfall 2 VR mod - whole campaign, nothing to get stuck on, cutscenes, gameplay and UI
+     adapted. The user works unattended: do not ask, write down decisions here.
+- **(3) Gun in the left hand - built, MockXR-checked (see above).** `[Input] SwapHands=1` (new, default on):
+  - `body.cpp` exports `BodyGunSide()` (`_CurrentHandedness`, read whether or not a weapon is out; 1 when the robot
+    was not posed for 0.5 s). `vr.cpp ApplyHandSwap` (from `UpdateInput`, gameplay + robot form only) swaps the
+    *handles* of the two hands in `xr` (trigger, grip, aim/grip pose actions and spaces, touch actions, the haptic
+    subaction path): index 1 is then the left controller = the gun hand, index 0 the right = the free hand. So all of
+    vr.cpp's hand logic mirrors by itself: left trigger fires, right trigger is fine aim, the aim/reticle/wheel are
+    on the left controller, equipment / two-handed hold / pulling / melee on the right. Sticks and face buttons stay.
+    Log: `vr: the gun is in the left hand: the controllers swap roles ...`.
+  - `body.cpp`: each arm still follows its own controller (`ctl = swapped ? 1 - s : s` for `CameraHandPose` /
+    `VRFingerCurls`); `g_rightGun` / `putAway` go by the gun hand's role (`gunCtl`).
+  - The half-turned gun: `tfocvr_guns.txt` maps were keyed by weapon class only, and the right hand's map was applied
+    to the left weapon bone. The left arm's bones are the right's with every local axis reversed (seen in the log:
+    hold `-36.5 14.2 6.2` right, `36.4 -14.2 -6.2` left), so the left map = the right one with rows 0 and 2 negated
+    (`MirrorGunMap`). Left maps are now kept as `<class>@L`; without one the mirrored right map is used until the
+    first fine aim in the left hand takes the exact one. **If the gun is still wrong in the left hand before the first
+    LT, the mirror rule is wrong - check `body: weapon bone in the aim's frame (fine aim)` for both hands.**
+  - Mirrored for the left hand as well: `GunGrip` (quat y, z and shift x negated), `Foregrip` x, `StockShoulder` /
+    `StockButt` x; the grip adjustment saves right-hand values.
+- **(2) Arm joints - built; one MockXR picture looks whole, not judged in the headset.** `[VR] ArmJoin` (new): `2` (default) = the arm keeps its length: every bone
+  of a segment keeps its place along the segment's line, comes in towards the line by the size and shrinks there
+  (`SizeLimbs`); `1` = segments shrink whole about their body-side joint and `SolveArm` solves with the shorter
+  lengths, so elbow and wrist join and a far reach lifts the arm off the shoulder. **Needs eyes:** with `2`, geometry
+  skinned straight to the `_XB` bones still shrinks about the joint (a gap could remain at the far end of a segment);
+  if it looks worse than before, try `ArmJoin=1`. `SolveArm` also fixed: the forearm's turn used the solved elbow,
+  not where the elbow was.
+- **(4) Cutscenes - built, not tested.** `[VR] CutsceneTurnTime=0.5` (new): entering a scripted view the body yaw
+  glides to the scene's direction (it was set in one frame), and it starts from first person's last yaw when the scene
+  begins within 1.5 s of it (it restarted from the game camera's yaw). Still there: the ~3 eye frames of the game's
+  own camera before `g_sceneFrames >= 3`.
+- **(5) Turrets - built and checked on MockXR (chapter II OBJ06, 2026-11-11 10:40-12:05).**
+  - `camera.cpp`: on a mounted turret the eyes go up by `[VR] TurretEyeUp` (0.35 m; it was read and never used), and
+    their forward / up offset turns and pitches with the pawn (= the gun; "seat", 0.25 s glide): turned 90 deg and
+    aimed down the robot leans over the gun, and the eyes used to stay behind its shoulder. Dumps: the horizon is
+    clear over the gun, straight and turned.
+  - "Shoots into itself": the line check from the hand never meets the turret (aim hits 57-62 m), so TWFC's clearance
+    is not the cure here. The cause is the turret's reach: the ion turret turns 90 deg to each side and 20 down
+    (`DesiredAimRotation` stops there), while the game fires at the *aim's* target - with the controller 150 deg right
+    / 45 down the aim hit the floor 4.6 m behind the turret and the shots left the barrels towards it. The turret
+    follows the game's aim (PC rotation), not the look stick: with the aim set to the turret's own direction it stood
+    still. Fix: the game's aim = the turret's direction + at most 3 deg towards the controller (`lead`). Checked: the
+    turret still comes round to its stops (-20 / +90), and firing there the shots go along the barrels.
+    (The log line "turret aim X Y deg off" printed radians; degrees now. `aim hits` in `state` is still the
+    controller's ray, not the barrels'.)
+  - Also written, never triggered: the aim's start walks past turret parts the ray meets (`WeaponsIsTurretPart`).
+  - Not done: the view does not turn with the turret (the player turns the head), no handrails, the reticle is drawn
+    along the controller's ray, not the barrels'.
+  - Mount recipe - works on a FRESH start only (retries after a failed lever did not): `tools\test_start_obj06.bat`
+    (the OBJ06 save `backup\saves_20261108_221857`; the user's checkpoint is past it), MockXR pose aiming straight
+    (the pawn faces where the controller aims), then: `press UP 200`, `wait 1000`, `press A 200`, `wait 22000`,
+    `god 1`, `tp 104512 -80976 715`, `wait 800`, `face TnInteractLever_4173`, `wait 1200`, `press X 900`, `wait 2500`,
+    `stick LY -1 6000`, `wait 4000`, `tp 105728 -81328 715`, `wait 1000`, `face TnMountableTurretIonicDisplacer_12106`,
+    `wait 1500`, `press X 2000`. Then change the pose (`right_aim_pose 0.25 -0.28 -0.40 -150 -45 0` = far right / down;
+    MockXR yaw: negative = right).
+- **(1) Hands / gun vs the controllers - built, cannot be seen on MockXR.** `camera.cpp` took the hand's orientation
+  from the *grip* pose; TWFC-VR uses the grip pose's place and the *aim* pose's orientation ("the weapon points along
+  the aim ray"). On real controllers the two differ by tens of degrees, on MockXR they are the same - so the robot's
+  hands and the gun were tilted against the real controller and the gun did not point where it shot. Now as in TWFC.
+  Also: `HandOffset*` are centimetres now (they were added as raw units), the free hand's palm sits on the grip after
+  `HandScale`. **Needs the headset.** If the hands now look pitched the other way, the per-weapon grip (`GunGrip`,
+  the ini) is the place to trim, not this.
+- **Never leave a test running at the end of a turn**: the Explorer grant lapses after 30 idle minutes and nobody can
+  stop the game (it ran 5 hours on 2026-11-11 and wrote 11665 MockXR dumps, ~45 GB).
+- Not started: (6) equipment instead of grenades, button hints, the weapon setup page, chapters other than II.
+  `CameraTurret*` / `WeaponsTurret*` (the eyes seated on the gun, the view lifted over it).
+- Parity audit against the TWFC sources (by ini keys and function names). Still absent here: button hints
+  (`hints.cpp`: `[HUD] ButtonHints` is read and shown in the VR menu but nothing uses it - the game shows its pad
+  buttons, which differ from the VR layout for B / RB / LB / Y / RS / LS), contact melee (`melee.cpp`), the turret
+  handrails, the belt grenade, the setup / camera-placement pages of the menu. `[VR] SyncEyeTime*` is read but unused.
+- From the user's Quest 3 session log (2026-11-09 01:01-01:11, Virtual Desktop, chapter II): no mod exception during
+  play; the session ended with the player's death and a quit from the death menu. `exception: C0000005 at DEDEDEDE`
+  2 s after `exit:` (inside process teardown) and a second instance that crashed at start (`tfocvr_2.log`,
+  `TFOC.exe+4D5E22`, started 8 s after the first) are not explained yet.
+
 ## Development update (2026-11-08)
 
 - Baseline re-checked on MockXR with the current sources: isolated build OK, then a live run at the current
