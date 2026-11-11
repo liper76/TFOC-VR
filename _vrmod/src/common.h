@@ -241,6 +241,7 @@ void BodyStart();                        // keeps the own body solid in first pe
 void BodyDebugSkel();
 void BodyDebugGunSkel(uintptr_t weapon);
 void BodyDebugComposeLog();
+void BodyDebugParts();                   // debug "armparts": the robot's body parts
 void BodyDebugRefs(uintptr_t obj, int bytes, int depth);   // obj 0: the first-person pawn
 void BodyDebugRefTable(int index, int count);
 void BodyDebugBones(uintptr_t skelMesh, int off, int stride);

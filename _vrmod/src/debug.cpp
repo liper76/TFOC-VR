@@ -1153,6 +1153,8 @@ static void RunLine(const char* line)
     } else if (sscanf_s(line, "poslog %f", &v) == 1) {
         extern volatile DWORD g_posLogUntil;
         g_posLogUntil = GetTickCount() + (DWORD)(v * 1000.0f);
+    } else if (!strncmp(line, "armparts", 8)) {
+        BodyDebugParts();
     } else if (!strncmp(line, "composelog", 10)) {
         BodyDebugComposeLog();
     } else if (sscanf_s(line, "refs %31s %x %f", a, 32u, &u, &v) >= 1) {   // refs <addr|pawn> [bytes hex] [depth]

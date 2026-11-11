@@ -857,6 +857,21 @@ void PlaceGunPieces(float* a, int weapon, float k)
         b[7] *= k;
     }
 }
+// the wheel's empty hand: the gun's bones (the weapon bone with all under it and the gun side's cloud pieces) shrink to
+// nothing at the wrist. The gun meshes also carry the arm (they are skinned on the whole robot skeleton), so shrinking
+// their components hid the arm with the gun.
+void HideGunPieces(float* a, int n, int elbow, int hand, int weapon)
+{
+    Vec3 at = V3(a + hand * 8 + 4);
+    for (int i = elbow + 1; i < n; i++) {
+        bool gun = IsUnder(i, weapon) || (IsUnder(i, elbow) && !IsUnder(i, hand) && strstr(g_sk.name[i], "_Cloud"));
+        if (!gun) continue;
+        float* b = a + i * 8;
+        b[4] = at.x; b[5] = at.y; b[6] = at.z;
+        b[7] *= 0.001f;
+        g_gunBone[i] = true;
+    }
+}
 volatile DWORD g_rightGunAt;
 // the hand the game holds the gun in (TnArmAttachmentManager._CurrentHandedness), as the arms last saw it
 volatile int g_gunSideSeen = 1;
@@ -917,7 +932,7 @@ void ArmsIK(uintptr_t comp, float* a, int n)
     const bool swapped = VRHandsSwapped();
     const int gunCtl = swapped ? 1 - gunSide : gunSide;   // the gun hand's controller role (1: the aiming one)
     bool putAway = weapon && gunCtl == 1 && VRRightEmpty();   // the wheel's empty hand: no gun, a free hand
-    SizeGun(weapon, putAway ? 0.001f : 1.0f);   // (the gun's size is on its bones: PlaceGunPieces)
+    SizeGun(weapon, 1.0f);   // (the gun's size is on its bones: PlaceGunPieces; put away: HideGunPieces)
     g_rightGun = weapon && gunCtl == 1;
     g_rightGunAt = GetTickCount();
     if (putAway) weapon = 0;
@@ -1094,7 +1109,12 @@ void ArmsIK(uintptr_t comp, float* a, int n)
                     fminf(fmaxf(g_cfg.weaponScale, 0.1f), 2.0f) / fmaxf(cf.scale, 0.05f));
             }
         }
-        else if (g_cfg.fingerPoses) {   // (the gun hand keeps the game's fingers round the grip)
+        else if (putAway && s == gunSide && A.weapon >= 0) {
+            HideGunPieces(a, n, A.elbow, A.hand, A.weapon);
+            static DWORD told;
+            if (GetTickCount() - told > 5000) { told = GetTickCount(); Log("body: the gun put away: its bones hidden at the wrist"); }
+        }
+        if (!gunHand && g_cfg.fingerPoses) {   // (the gun hand keeps the game's fingers round the grip)
             float curl[4];
             VRFingerCurls(ctl, curl);
             PoseFingers(a, n, s, curl);
@@ -1541,6 +1561,34 @@ void __fastcall HookCompose(void* comp, void* edx, float arg)
 }
 
 void BodyDebugGunSkel(uintptr_t weapon) { GunSkelLog(weapon); }
+
+// debug `armparts`: the robot's body parts (the robot form's _MeshAttachments): mesh, hidden, scale
+void BodyDebugParts()
+{
+    static int attOff = PropOffset("TransGame.TnTransformerForm._MeshAttachments");
+    static uint32_t hidMask;
+    static int hidOff = PropOffset("Engine.PrimitiveComponent.HiddenGame", &hidMask);
+    static int scaleOff = PropOffset("Engine.PrimitiveComponent.Scale");
+    static int smOff = PropOffset("Engine.StaticMeshComponent.StaticMesh");
+    static uintptr_t smc = FindObject("Engine.SkeletalMeshComponent");
+    uintptr_t rc = g_robotComp, form = rc ? ObjOuter(rc) : 0;
+    if (!form || attOff <= 0) { Log("armparts: no robot form"); return; }
+    uintptr_t data = ReadU32(form + attOff);
+    uint32_t n = ReadU32(form + attOff + 4);
+    Log("armparts: %u parts (HiddenGame +%X/%X, Scale +%X)", n, hidOff, hidMask, scaleOff);
+    for (uint32_t i = 0; data && i < n && i < 64; i++) {
+        uintptr_t c = ReadU32(data + i * 4);
+        if (!IsObject(c)) continue;
+        char cn[100] = "?", mn[120] = "-";
+        ObjName(c, cn, sizeof cn);
+        uintptr_t m = IsA(c, smc) ? ReadU32(c + g_off.skelMesh) : smOff > 0 ? ReadU32(c + smOff) : 0;
+        if (IsObject(m)) ObjName(m, mn, sizeof mn);
+        float sc = 0;
+        if (scaleOff > 0) { uint32_t u = ReadU32(c + scaleOff); memcpy(&sc, &u, 4); }
+        Log("armparts: [%u] %s %08X %s hidden %d scale %.3f", i, cn, (unsigned)c, mn,
+            hidOff > 0 ? (ReadU32(c + hidOff) & hidMask) != 0 : -1, sc);
+    }
+}
 
 void BodyDebugComposeLog()
 {
