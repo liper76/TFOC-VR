@@ -1172,6 +1172,7 @@ static struct GripCalib {
     VRHandPose aim = {}, grip = {};   // the adjusted right-hand poses when it started: the gun stays there
     bool triggerWas = false, aWas = false, bWas = false;
 } g_calib;
+static volatile bool g_calibLeftSqueezed;   // (the left grip squeezed while adjusting: BuildGripMarks)
 static void HintPanelPlace();   // (the instructions panel while adjusting: the settings menu's quad)
 
 static int ReadIniFloats(const wchar_t* sec, const wchar_t* key, float* out, int n)
@@ -1646,7 +1647,8 @@ static void UpdateInput()
             // none of them reaches the game meanwhile
             if (!GunInRightHand()) { g_calib.active = false; Log("vr: grip adjustment ended (no gun in hand)"); }
             bool trig = GetFloat(xr.trigger[1]) > 0.8f, a = GetBool(xr.btn[kA]);
-            if (g_calib.active && trig && !g_calib.triggerWas) GripCalibConfirm(GetFloat(xr.grip[0]) > 0.6f);
+            g_calibLeftSqueezed = GetFloat(xr.grip[0]) > 0.6f;
+            if (g_calib.active && trig && !g_calib.triggerWas) GripCalibConfirm(g_calibLeftSqueezed);
             else if (g_calib.active && a && !g_calib.aWas) GripCalibConfirm(false, true);
             else if (g_calib.active && b && !g_calib.bWas && !menuBtn) GripCalibToggle();
             g_calib.triggerWas = trig; g_calib.aWas = a; g_calib.bWas = b;
@@ -2747,6 +2749,69 @@ static bool BuildPullMark(const XrPosef& head, XrCompositionLayerQuad& q)
     return true;
 }
 
+// While the grip is adjusted (Menu + B) the gun and the game's hand on it stay frozen, so the real hand was not seen:
+// marks over the scene (TWFC-VR's zone marks): white - the frozen gun's grip and, 8 cm along its aim, where the barrel
+// points; orange - the same two for the real right controller (both pairs met = the grip as it is); green - the front
+// (two-handed) grip on the frozen gun, brighter with the left hand at it; yellow-green - the left hand while its grip
+// is squeezed (the trigger then saves the front grip there).
+static Chain g_gripMarkChain[5];
+
+static int BuildGripMarks(const XrPosef& head, XrCompositionLayerQuad* q, int max)
+{
+    if (!g_calib.active || max < 1) return 0;
+    static const float col[5][3] = { { 1.0f, 1.0f, 1.0f }, { 1.0f, 0.55f, 0.12f }, { 0.16f, 0.85f, 0.31f },
+                                     { 0.35f, 1.0f, 0.45f }, { 0.85f, 1.0f, 0.2f } };
+    for (int i = 0; i < 5; i++)
+        if (!g_gripMarkChain[i].sc && !MakeDotChain(g_gripMarkChain[i], col[i][0], col[i][1], col[i][2])) return 0;
+    XrTime t = g_lastDisplayTime.load();
+    VRHandPose aim, grip, left;
+    bool real = t && LocateHandPose(xr.aimSpace[1], t, aim) && LocateHandPose(xr.gripSpace[1], t, grip);
+    bool haveLeft = t && LocateHandPose(xr.gripSpace[0], t, left);
+    struct M { XrVector3f at; int chain; float size; } m[8];
+    int n = 0;
+    const VRHandPose& ca = g_calib.aim;
+    const VRHandPose& cg = g_calib.grip;
+    XrQuaternionf cq = { ca.qx, ca.qy, ca.qz, ca.qw };
+    XrVector3f cgp = cg.valid ? XrVector3f{ cg.px, cg.py, cg.pz } : XrVector3f{ ca.px, ca.py, ca.pz };
+    XrVector3f cf = QRot(cq, { 0, 0, -0.08f });
+    m[n++] = { cgp, 0, 0.035f };
+    m[n++] = { { cgp.x + cf.x, cgp.y + cf.y, cgp.z + cf.z }, 0, 0.018f };
+    if (real) {
+        XrQuaternionf rq = { aim.qx, aim.qy, aim.qz, aim.qw };
+        XrVector3f rf = QRot(rq, { 0, 0, -0.08f });
+        m[n++] = { { grip.px, grip.py, grip.pz }, 1, 0.04f };
+        m[n++] = { { grip.px + rf.x, grip.py + rf.y, grip.pz + rf.z }, 1, 0.02f };
+    }
+    // the front grip as LeftAtForegrip finds it, on the frozen gun
+    float fg[3];
+    XrVector3f fp;
+    if (cg.valid && ForegripFor(fg)) { XrVector3f f = QRot(cq, { fg[0], fg[1], fg[2] }); fp = { cg.px + f.x, cg.py + f.y, cg.pz + f.z }; }
+    else { XrVector3f f = QRot(cq, { 0, 0, -g_cfg.twoHandReach }); fp = { ca.px + f.x, ca.py + f.y, ca.pz + f.z }; }
+    bool atFront = false;
+    if (haveLeft) {
+        float dx = left.px - fp.x, dy = left.py - fp.y, dz = left.pz - fp.z;
+        atFront = dx * dx + dy * dy + dz * dz < g_cfg.twoHandRadius * g_cfg.twoHandRadius;
+    }
+    m[n++] = { fp, atFront ? 3 : 2, atFront ? 0.055f : 0.045f };
+    if (haveLeft && g_calibLeftSqueezed) m[n++] = { { left.px, left.py, left.pz }, 4, 0.04f };
+    int k = 0;
+    for (int i = 0; i < n && k < max; i++) {
+        float dx = m[i].at.x - head.position.x, dy = m[i].at.y - head.position.y, dz = m[i].at.z - head.position.z;
+        if (dx * dx + dy * dy + dz * dz < 0.0025f) continue;
+        XrCompositionLayerQuad& l = q[k++];
+        l = { XR_TYPE_COMPOSITION_LAYER_QUAD };
+        l.layerFlags = XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT;
+        l.space = xr.localSpace;
+        l.eyeVisibility = XR_EYE_VISIBILITY_BOTH;
+        l.subImage.swapchain = g_gripMarkChain[m[i].chain].sc;
+        l.subImage.imageRect = { { 0, 0 }, { 64, 64 } };
+        l.pose.orientation = head.orientation;
+        l.pose.position = m[i].at;
+        l.size = { m[i].size, m[i].size };
+    }
+    return k;
+}
+
 static bool BuildReticle(XrCompositionLayerQuad& q)
 {
     // a vehicle's or a turret's shots: the reticle on the point they go to (camera.cpp), the gun hand empty or not
@@ -3100,6 +3165,8 @@ static bool DrawSettings()
                 L"A \x2014 \x0441\x043E\x0445\x0440\x0430\x043D\x0438\x0442\x044C \x0442\x043E\x043B\x044C\x043A\x043E \x043F\x043E\x043B\x043E\x0436\x0435\x043D\x0438\x0435",
                 L"\x041B\x0435\x0432\x044B\x0439 \x0433\x0440\x0438\x043F \x043D\x0430 \x0446\x0435\x0432\x044C\x0435 + \x043A\x0443\x0440\x043E\x043A \x2014 \x0438 \x043F\x0435\x0440\x0435\x0434\x043D\x0438\x0439 \x0445\x0432\x0430\x0442",
                 L"B \x2014 \x043E\x0442\x043C\x0435\x043D\x0430",
+                L"\x041E\x0440\x0430\x043D\x0436\x0435\x0432\x044B\x0435 \x0442\x043E\x0447\x043A\x0438 \x2014 \x0432\x0430\x0448\x0430 \x0440\x0443\x043A\x0430 \x0438 \x043A\x0443\x0434\x0430 \x0441\x043C\x043E\x0442\x0440\x0438\x0442 \x0441\x0442\x0432\x043E\x043B",
+                L"\x0411\x0435\x043B\x044B\x0435 \x2014 \x0445\x0432\x0430\x0442 \x0441\x0435\x0439\x0447\x0430\x0441, \x0437\x0435\x043B\x0451\x043D\x0430\x044F \x2014 \x043F\x0435\x0440\x0435\x0434\x043D\x0438\x0439 \x0445\x0432\x0430\x0442",
             };
             static const wchar_t* const en[] = {
                 L"The gun is frozen: put the hand where it should hold the grip",
@@ -3107,9 +3174,11 @@ static bool DrawSettings()
                 L"A \x2014 save the place only",
                 L"Left grip on the front + trigger \x2014 the front grip too",
                 L"B \x2014 cancel",
+                L"Orange dots \x2014 your hand and where the barrel points",
+                L"White \x2014 the grip now, green \x2014 the front grip",
             };
-            for (int i = 0; i < 5; i++) {
-                SetTextColor(dc, i ? RGB(150, 222, 245) : RGB(255, 214, 150));
+            for (int i = 0; i < 7; i++) {
+                SetTextColor(dc, i == 5 ? RGB(255, 170, 90) : i == 6 ? RGB(140, 235, 160) : i ? RGB(150, 222, 245) : RGB(255, 214, 150));
                 RECT rl = { 22, y, (LONG)kSetW - 22, y + 26 };
                 DrawTextW(dc, Tr(ru[i], en[i]), -1, &rl, DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS);
                 y += kMenuRowH;
@@ -3196,7 +3265,7 @@ static bool BuildSettings(XrCompositionLayerQuad& q)
     if (!g_calib.active) g_set.hint = false;
     bool hint = !g_set.open && g_set.hint;
     if ((!g_set.open && !hint) || !DrawSettings()) return false;
-    const int h = hint ? kMenuTop + 5 * kMenuRowH + 8 : (int)kSetH;   // (the instructions: only the top of the picture)
+    const int h = hint ? kMenuTop + 7 * kMenuRowH + 8 : (int)kSetH;   // (the instructions: only the top of the picture)
     q = { XR_TYPE_COMPOSITION_LAYER_QUAD };
     q.layerFlags = XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT;
     q.space = xr.localSpace;
@@ -3329,7 +3398,7 @@ static void PresentFrame(ID3D11Texture2D* bb)
         proj.space = xr.localSpace;
         proj.viewCount = 2;
         proj.views = g_eyeViews;
-        const XrCompositionLayerBaseHeader* layers[8] = { (const XrCompositionLayerBaseHeader*)&proj };
+        const XrCompositionLayerBaseHeader* layers[16] = { (const XrCompositionLayerBaseHeader*)&proj };
         uint32_t count = 1;
         XrCompositionLayerQuad hud;
         XrPosef head = g_eyeViews[0].pose;   // (between the eyes, the left eye's turn)
@@ -3339,6 +3408,8 @@ static void PresentFrame(ID3D11Texture2D* bb)
         if (BuildHud(head, hud)) layers[count++] = (const XrCompositionLayerBaseHeader*)&hud;
         XrCompositionLayerQuad pullMark;
         if (BuildPullMark(head, pullMark)) layers[count++] = (const XrCompositionLayerBaseHeader*)&pullMark;
+        XrCompositionLayerQuad gripMarks[6];
+        for (int i = 0, k = BuildGripMarks(head, gripMarks, 6); i < k; i++) layers[count++] = (const XrCompositionLayerBaseHeader*)&gripMarks[i];
         XrCompositionLayerQuad wheel;
         XrCompositionLayerQuad reticle;
         if (BuildReticle(reticle)) layers[count++] = (const XrCompositionLayerBaseHeader*)&reticle;

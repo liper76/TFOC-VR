@@ -2,6 +2,18 @@
 
 ## Development update (2026-11-12)
 
+### Grip adjustment marks (vr.cpp `BuildGripMarks`)
+
+Headset feedback: TWFC-VR showed the front-grip zone and the real hand while the grip was adjusted; here the gun
+and the game's hand freeze (Menu + B) and the real hand was placed blind. Now, while adjusting, compositor dots over
+the scene (MakeDotChain, head-facing): white - the frozen gun's grip and a small one 8 cm along its aim; orange - the
+same pair for the real right controller (pairs met = the grip unchanged, so both the place and the turn show);
+green - the front grip on the frozen gun as LeftAtForegrip finds it (Foregrip, else TwoHandReach), brighter and
+bigger with the left hand within TwoHandRadius; yellow-green - the left hand while its grip is squeezed (the trigger
+saves the front grip there). The instructions panel has two more lines on the colours. The stereo layer array went
+from 8 to 16. MockXR: the quad positions checked in mockxr.log (frozen grip, real hand, 0.25 m front, left hand), the
+colours in the overlay dumps, the marks gone after a cancel; headset check pending.
+
 ### Arm IK rework (`[VR] ArmFit`, on by default)
 
 Headset feedback: the arm longer than the player's, too wide (it covered the view unless ArmSize/LimbThickness were
