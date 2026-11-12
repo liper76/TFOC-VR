@@ -66,6 +66,7 @@ struct Config {
     int   hudMarkersInEyes = 1;     // the HUD's markers (waypoints, names, lock-on marks) drawn into the eyes
     int   cutsceneHideChest = 1;    // first-person scenes: the chest and shoulder pads under the eyes are hidden
     int   cutsceneFollowBody = 1;   // first-person scenes: a turn inside the animation (the pelvis) turns the view
+    int   followSpecialMoves = 1; // a kill in the game's cinematic mode (the pawn still the view target): the eyes follow the animated head
     int   cutsceneLockHead = 1;     // first-person scenes: walking round the room does not move the eyes out of the head
     float cutsceneTurnTime = 0.5f;  // ... the view turns to the scene's direction over this long (seconds; 0 = at once)
     int   cutsceneFirstPerson = 1;  // scripted views with the player's robot near: from its head
@@ -133,7 +134,7 @@ struct Config {
     float chaseDistance = 651.1461f;   // chase camera: distance behind (Unreal units)
     float chaseHeight = 358.5327f;     // chase camera: height above the vehicle origin
     float vehicleWorldScale = 140.0f; // vehicle form: Unreal units per metre (0 = WorldScale); smaller = the drive feels faster
-    float vehicleViewFollow = 1.0f; // vehicle form: the view turns after the vehicle, in about this many seconds (0 = never)
+    float vehicleViewFollow = 0.0f; // vehicle form: the view turns after the vehicle, in about this many seconds (0 = never)
     int   vehicleRoofClamp = 1;     // the vehicle's eyes / chase pivot come down under a low roof (narrow tunnels)
     int   chaseCollide = 1;         // the chase camera stops at walls and ceilings (pulled in towards the vehicle)
     int   chaseAutoFirstPerson = 1; // ... and goes to the driver's seat while it is pulled in under 40% of its distance
@@ -341,6 +342,7 @@ bool WorldLineHit(uintptr_t source, const float a[3], const float b[3], float hi
 void CameraFaceYaw(int yaw);           // debug: turn the first-person body to this yaw (rotator units)
 float CameraBodyYawDeg();
 bool CameraSceneOn();
+bool CameraSpecialMove();               // a special move (a stealth kill) plays: the eyes on the animated head, the arms the game's
 bool BodyBoneYawDelta(bool puppet, float* d);
 bool CameraCinematic();
 void CameraAskSceneSkip();              // the scene skip asked: the playing scenes made skippable (ForceSkipScenes)                 // the game's cinematic mode (a Matinee scene the game's B skips)
@@ -348,8 +350,10 @@ void PullUpdate(uintptr_t pawn);       // game thread, each camera update (0: no
 bool PullGrab(int hand);               // VR input: a new squeeze of the hand's grip - true when it pulls something
 bool PullWantInteract();
 void PlantUpdate(uintptr_t pawn);      // plant.cpp: game thread, each camera update
-void PlantGrip(int hand, bool pressed, bool down);   // VR input: the grips (a new squeeze, held)
-bool PlantBlocksUse();                 // a det-pack floats by the player: no plain grip-use
+bool PlantBlocksUse();                 // a det-pack spot is near: no plain grip-use
+void VRSetPlantSite(bool on, const float local[3]);   // vr.cpp: the det-pack spot (headset local space, metres)
+bool VRPlantPlaced();                  // vr.cpp: the det-pack was let go on its spot (once)
+bool CameraWorldToVR(const float w[3], float local[3]);   // camera.cpp: a world point in the headset's local space
 bool PlantWantInteract();              // a det-pack was put on its spot: hold the interact button (X)               // a pulled pickup arrived: hold the interact button (X)
 bool PullMarkWorld(float centre[3], float& radius);   // the pickup a squeeze would pull (world, Unreal units)
 void PullDebug(int what);

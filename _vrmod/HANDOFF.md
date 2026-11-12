@@ -2,6 +2,26 @@
 
 ## Development update (2026-11-12)
 
+### Video feedback: the belt, the empty arm, stealth kills, the det-pack, vehicles
+
+- **Vehicles:** `[VR] VehicleViewFollow` now defaults to 0. The head no longer turns with the vehicle; turn with the stick.
+- **Belt and leg joint:** at ShowBody=1 only the torso (group 1) is hidden again. The root, the yaw bone and the waist stay visible, so the belt joins the legs. The user wants the belt and pelvis seen.
+- **Empty hand without an arm:** SizeLimbs ArmFit no longer shrinks the upper-arm pieces whose bones start near the shoulder (`t < 0.15*Len`). Their origins sit at the shoulder, so the cut removed the whole upper arm, leaving only the hand. The clavicle pieces are still shrunk at ShowBody<2.
+- **Stealth kill (`[VR] FollowSpecialMoves=1`):**
+  - X behind an enemy turns on the controller's bCinematicMode, but the view target stays the pawn, so it was not treated as a scene.
+  - While first person, not a scene, not a vehicle or turret, and CameraCinematic(), the eyes glide onto the robot's animated head (head bone + R(pawnYaw)*g_headCal; τ 0.1 s in, 0.25 s out).
+  - VR head and hand tracking are off, so ArmsIK leaves the arms to the game's animation. BodyFacesHead and the head calibration are skipped.
+  - `CameraSpecialMove()` tells body.cpp. The log shows "camera: a special move ... - the eyes follow the robot's head" / "over".
+- **Det-pack by hand v2 (`PlantByHand`):** the user wants the white ghost to stay on the wall and a separate bomb at the belt that glows.
+  - plant.cpp no longer moves the actor. It finds the nearest armed TnInteractDetpack within PlantNear and gives its place to vr.cpp each frame (`CameraWorldToVR` → `VRSetPlantSite`, headset local space).
+  - vr.cpp `BombGrip` runs in the input thread. The bomb floats 0.32 m ahead, 0.24 m left and 0.55 m below the eyes by the head's yaw, outside the grenade zone.
+  - A new grip squeeze within 0.16 m takes it, and it follows the hand.
+  - Let go within PlantSnap (0.5 m) of the ghost → `VRPlantPlaced` → plant.cpp holds X 1.5 s for the game. Let go elsewhere, it floats back.
+  - That grip is no use, equipment, pull or two-handed hold. Haptics fire when the hand reaches the bomb, on grab, near the spot and on plant.
+  - `BuildPlantMarks`: a procedural 128² det-pack (dark box, straps, red light, cyan glow), pulsing, larger when a hand is at it. While held, a dot shows on the ghost (cyan, green within snap).
+  - `UploadChain` is shared with `MakeDotChain`.
+  - Windows `near` is a macro: don't use it as a name.
+
 ### Grip adjustment marks (vr.cpp `BuildGripMarks`)
 
 Headset feedback: TWFC-VR showed the front-grip zone and the real hand while the grip was adjusted; here the gun

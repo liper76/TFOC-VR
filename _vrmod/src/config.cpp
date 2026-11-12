@@ -75,6 +75,7 @@ void LoadConfig()
     g_cfg.cutsceneTurnTime = IniFloat(ini, L"VR", L"CutsceneTurnTime", g_cfg.cutsceneTurnTime);
     g_cfg.cutsceneHideChest = (int)IniFloat(ini, L"VR", L"CutsceneHideChest", (float)g_cfg.cutsceneHideChest);
     g_cfg.cutsceneFollowBody = (int)IniFloat(ini, L"VR", L"CutsceneFollowBody", (float)g_cfg.cutsceneFollowBody);
+    g_cfg.followSpecialMoves = (int)IniFloat(ini, L"VR", L"FollowSpecialMoves", (float)g_cfg.followSpecialMoves);
     g_cfg.cutsceneLockHead = (int)IniFloat(ini, L"VR", L"CutsceneLockHead", (float)g_cfg.cutsceneLockHead);
     g_cfg.reticleSize = IniFloat(ini, L"VR", L"ReticleSize", g_cfg.reticleSize);
     g_cfg.reticleStyle = (int)IniFloat(ini, L"VR", L"ReticleStyle", (float)g_cfg.reticleStyle);

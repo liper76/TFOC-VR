@@ -1016,6 +1016,7 @@ static bool LeftGripAtHead();
 static bool LeftThrow();
 static bool LeftFromHead(float out[3]);
 static bool LocateSpace(XrSpace s, XrTime t, XrPosef& out);
+static bool BombGrip(int h, bool pressed, bool down);   // the det-pack by the player (PlantByHand): a grip at it
 static std::atomic<XrTime> g_lastDisplayTime{ 0 };
 static std::atomic<XrDuration> g_displayPeriod{ 0 };   // (xrWaitFrame's: the headset's refresh)
 
@@ -1723,10 +1724,12 @@ static void UpdateInput()
         // thrown forward) uses it; let go where it was taken puts it back - a one-use item is not spent by accident
         float grip0 = GetFloat(xr.grip[0]);
         bool gripDown = g_in.gripWas ? grip0 > 0.4f : grip0 > 0.6f;
+        // the det-pack by the player (PlantByHand): its grip before anything else the left grip does
+        const bool bombL = BombGrip(0, gripDown && !g_in.gripWas && !g_twoHand && !g_in.equipHeld, gripDown);
         // the two-handed hold: a new squeeze at the gun's front, kept while the grip stays squeezed
         if (!TwoHandGun()) g_twoHand = false;
         else if (g_twoHand) g_twoHand = grip0 > 0.35f;
-        else if (gripDown && !g_in.gripWas && !g_in.equipHeld && LeftAtForegrip()) {
+        else if (gripDown && !g_in.gripWas && !g_in.equipHeld && !bombL && LeftAtForegrip()) {
             g_twoHand = true;
             VRHaptic(0, 0.4f, 0.05f);
             Log("vr: two-handed hold");
@@ -1738,7 +1741,7 @@ static void UpdateInput()
         bool aimNow = g_cfg.physicalAim && twoHand && g_raised && WeaponsRobotForm() && !WheelIsOpen() && !GrenadeHeld();
         if (aimNow != aimWas) { aimWas = aimNow; Log("vr: physical aim %s", aimNow ? "on (LT held by the mod)" : "off"); }
         if (aimNow) p.bLeftTrigger = 255;
-        if (g_cfg.throwGesture && gripDown && !g_in.gripWas && !twoHand && !WheelIsOpen() && WeaponsRobotForm() && LeftGripAtBody()) {
+        if (g_cfg.throwGesture && gripDown && !g_in.gripWas && !twoHand && !bombL && !WheelIsOpen() && WeaponsRobotForm() && LeftGripAtBody()) {
             g_in.equipHeld = true;
             VRHaptic(0, 0.4f, 0.04f);
             Log("vr: equipment taken (left hand)");
@@ -1746,7 +1749,7 @@ static void UpdateInput()
         }
         // the defensive equipment (d-pad right): a new squeeze of the left grip at the head / shoulder
         bool defense = false;
-        if (g_cfg.throwGesture && gripDown && !g_in.gripWas && !twoHand && !g_in.equipHeld && !WheelIsOpen() && WeaponsRobotForm() &&
+        if (g_cfg.throwGesture && gripDown && !g_in.gripWas && !twoHand && !bombL && !g_in.equipHeld && !WheelIsOpen() && WeaponsRobotForm() &&
             LeftGripAtHead()) {
             defense = true;
             g_in.defPulse = 10;
@@ -1781,14 +1784,13 @@ static void UpdateInput()
         // equipment) or of the right grip, held - takes a weapon lying there, pulls a lever, presses a button
         float grip1 = GetFloat(xr.grip[1]);
         bool grip1Down = g_in.grip1Was ? grip1 > 0.4f : grip1 > 0.6f;
-        PlantGrip(0, gripDown && !g_in.gripWas && !twoHand && !g_in.equipHeld && !defense, gripDown && !twoHand);
-        PlantGrip(1, grip1Down && !g_in.grip1Was, grip1Down);
+        const bool bombR = BombGrip(1, grip1Down && !g_in.grip1Was, grip1Down);
         bool useOk = g_cfg.gripUse && !WheelIsOpen() && WeaponsRobotForm() && !PlantBlocksUse();
         // (a free hand pointing at a pickup pulls it instead: pull.cpp)
-        bool pulled0 = gripDown && !g_in.gripWas && !twoHand && !g_in.equipHeld && !defense && !WheelIsOpen() && PullGrab(0);
-        bool pulled1 = grip1Down && !g_in.grip1Was && !WheelIsOpen() && PullGrab(1);
-        if (useOk && gripDown && !g_in.gripWas && !twoHand && !g_in.equipHeld && !defense && !pulled0) { g_in.use[0] = true; VRHaptic(0, 0.2f, 0.02f); }
-        if (useOk && grip1Down && !g_in.grip1Was && !pulled1) { g_in.use[1] = true; VRHaptic(1, 0.2f, 0.02f); }
+        bool pulled0 = gripDown && !g_in.gripWas && !twoHand && !bombL && !g_in.equipHeld && !defense && !WheelIsOpen() && PullGrab(0);
+        bool pulled1 = grip1Down && !g_in.grip1Was && !bombR && !WheelIsOpen() && PullGrab(1);
+        if (useOk && gripDown && !g_in.gripWas && !twoHand && !bombL && !g_in.equipHeld && !defense && !pulled0) { g_in.use[0] = true; VRHaptic(0, 0.2f, 0.02f); }
+        if (useOk && grip1Down && !g_in.grip1Was && !bombR && !pulled1) { g_in.use[1] = true; VRHaptic(1, 0.2f, 0.02f); }
         if (!gripDown || !useOk || twoHand) g_in.use[0] = false;
         if (!grip1Down || !useOk) g_in.use[1] = false;
         g_in.grip1Was = grip1Down;
@@ -2685,6 +2687,7 @@ void VRSetPullMark(bool on, const float local[3], float radiusM)
     if (on) { g_pullMark.at = { local[0], local[1], local[2] }; g_pullMark.radius = radiusM; g_pullMark.tick = GetTickCount(); }
 }
 
+static bool UploadChain(Chain& c, UINT S, const std::vector<uint32_t>& px);
 static bool MakeDotChain(Chain& c, float r, float g, float b)
 {
     const UINT S = 64;
@@ -2704,6 +2707,189 @@ static bool MakeDotChain(Chain& c, float r, float g, float b)
             uint32_t R = (uint32_t)(255 * cr * 0.95f), G = (uint32_t)(255 * cg * 0.95f), B = (uint32_t)(255 * cb * 0.95f);
             px[y * S + x] = (rgba ? (R | (G << 8) | (B << 16)) : (B | (G << 8) | (R << 16))) | ((uint32_t)(255 * a) << 24);
         }
+    return UploadChain(c, S, px);
+}
+
+// [VR] PlantByHand (plant.cpp finds the det-pack spot - the game's white ghost on the wall - and gives its place here):
+// the det-pack itself floats by the player - ahead, to the left, at the belt - drawn by the mod as a lit box in a
+// pulsing cyan glow (the game's colour for what can be used); a grip squeezed with the hand at it (kBombReach) takes
+// it, it goes with the hand; let go within PlantSnap of the ghost it is planted (plant.cpp holds the use button for
+// the game, the game's own plant plays), let go elsewhere it floats back by the player. The ghost stays on its spot,
+// marked with a dot while the det-pack is in the hand (green once it is near enough).
+static std::mutex g_plantMutex;
+static struct { bool on; XrVector3f site; DWORD tick; } g_plantSite;
+static struct { int state; int hand; XrVector3f at; bool placed; bool atSite; bool reach[2]; DWORD tick; } g_bomb;   // state 0 hovers, 1 held
+static volatile LONG g_plantPlaced;
+static const float kBombReach = 0.16f;   // metres from the hand's grip to the det-pack's middle
+
+void VRSetPlantSite(bool on, const float local[3])
+{
+    std::lock_guard<std::mutex> lock(g_plantMutex);
+    if (on && !g_plantSite.on) { g_bomb.state = 0; g_bomb.hand = -1; g_bomb.placed = false; g_bomb.tick = 0; }
+    g_plantSite.on = on;
+    if (on) { g_plantSite.site = { local[0], local[1], local[2] }; g_plantSite.tick = GetTickCount(); }
+}
+bool VRPlantPlaced() { return InterlockedExchange(&g_plantPlaced, 0) != 0; }
+
+static float Dist3(const XrVector3f& a, const XrVector3f& b)
+{
+    float x = a.x - b.x, y = a.y - b.y, z = a.z - b.z;
+    return sqrtf(x * x + y * y + z * z);
+}
+
+// the det-pack's place by the player: 0.32 m ahead, 0.24 m to the left, 0.55 m under the eyes, by the head's yaw
+static bool BombHover(XrTime t, XrVector3f& out)
+{
+    XrPosef head;
+    if (!LocateSpace(xr.viewSpace, t, head)) return false;
+    const XrQuaternionf& o = head.orientation;
+    float fx = -2 * (o.x * o.z + o.y * o.w), fz = -(1 - 2 * (o.x * o.x + o.y * o.y));   // forward = -Z
+    float l = sqrtf(fx * fx + fz * fz);
+    if (l < 1e-3f) return false;
+    fx /= l; fz /= l;
+    float lx = fz, lz = -fx;   // (left of the heading, y up)
+    out = { head.position.x + fx * 0.32f + lx * 0.24f, head.position.y - 0.55f, head.position.z + fz * 0.32f + lz * 0.24f };
+    return true;
+}
+
+// VR input thread, each hand each frame: true while the det-pack is in this hand or was just taken or let go by it
+// (the grip then is no use, equipment, pull or two-handed hold)
+static bool BombGrip(int h, bool pressed, bool down)
+{
+    XrTime t = g_lastDisplayTime.load();
+    std::lock_guard<std::mutex> lock(g_plantMutex);
+    if (!g_cfg.plantByHand || !g_plantSite.on || GetTickCount() - g_plantSite.tick > 400 || g_bomb.placed || !t) {
+        if (h == 0) { g_bomb.state = 0; g_bomb.hand = -1; g_bomb.tick = 0; }
+        g_bomb.reach[h] = false;
+        return false;
+    }
+    DWORD now = GetTickCount();
+    XrPosef grip;
+    bool gripOk = xr.gripSpace[h] && LocateSpace(xr.gripSpace[h], t, grip);
+    if (h == 0 || !g_bomb.tick) {   // (once per frame: the left hand's call)
+        XrVector3f want;
+        if (g_bomb.state == 0 && BombHover(t, want)) {
+            float dt = g_bomb.tick ? fminf((now - g_bomb.tick) / 1000.0f, 0.1f) : 0.0f;
+            if (!g_bomb.tick) g_bomb.at = want;
+            float k = 1.0f - expf(-dt / 0.2f);
+            g_bomb.at = { g_bomb.at.x + (want.x - g_bomb.at.x) * k, g_bomb.at.y + (want.y - g_bomb.at.y) * k, g_bomb.at.z + (want.z - g_bomb.at.z) * k };
+            if (!g_bomb.tick) Log("vr: the det-pack spot is near - the det-pack floats by the player");
+        }
+        g_bomb.tick = now;
+    }
+    if (g_bomb.state == 0) {
+        bool reach = gripOk && Dist3(grip.position, g_bomb.at) < kBombReach;
+        if (reach && !g_bomb.reach[h]) VRHaptic(h, 0.15f, 0.03f);
+        g_bomb.reach[h] = reach;
+        if (pressed && reach) {
+            g_bomb.state = 1;
+            g_bomb.hand = h;
+            g_bomb.atSite = false;
+            VRHaptic(h, 0.45f, 0.05f);
+            Log("vr: the det-pack taken in the %s hand", h ? "right" : "left");
+            return true;
+        }
+        if (pressed && gripOk) Log("vr: a grip %.2f m from the det-pack (it takes %.2f)", Dist3(grip.position, g_bomb.at), kBombReach);
+        return false;
+    }
+    if (g_bomb.hand != h) return false;
+    if (gripOk) {
+        XrVector3f f = QRot(grip.orientation, { 0.0f, -0.01f, -0.05f });
+        g_bomb.at = { grip.position.x + f.x, grip.position.y + f.y, grip.position.z + f.z };
+    }
+    float d = Dist3(g_bomb.at, g_plantSite.site);
+    bool atSite = d < g_cfg.plantSnap;
+    if (atSite && !g_bomb.atSite) VRHaptic(h, 0.3f, 0.04f);
+    g_bomb.atSite = atSite;
+    if (down) return true;
+    if (atSite) {
+        g_bomb.placed = true;
+        InterlockedExchange(&g_plantPlaced, 1);
+        VRHaptic(h, 0.7f, 0.1f);
+        Log("vr: the det-pack put on its spot (%.2f m off) - planting", d);
+    } else {
+        VRHaptic(h, 0.2f, 0.03f);
+        Log("vr: the det-pack let go %.2f m from its spot - back by the player", d);
+    }
+    g_bomb.state = 0;
+    g_bomb.hand = -1;
+    return true;
+}
+
+// the det-pack's picture: a dark metal box with two straps and a red light, a light edge, in a cyan glow
+static Chain g_bombChain;
+static bool MakeBombChain(Chain& c)
+{
+    const UINT S = 128;
+    if (!CreateChain(c, S, S)) return false;
+    std::vector<uint32_t> px(S * S);
+    bool rgba = xr.format == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB || xr.format == DXGI_FORMAT_R8G8B8A8_UNORM;
+    auto clamp01 = [](float v) { return v < 0.0f ? 0.0f : v > 1.0f ? 1.0f : v; };
+    const float hx = 30.0f, hy = 21.0f, rr = 7.0f;
+    for (UINT y = 0; y < S; y++)
+        for (UINT x = 0; x < S; x++) {
+            float X = x + 0.5f - S / 2.0f, Y = y + 0.5f - S / 2.0f;
+            float qx = fabsf(X) - (hx - rr), qy = fabsf(Y) - (hy - rr);
+            float out = sqrtf(fmaxf(qx, 0.0f) * fmaxf(qx, 0.0f) + fmaxf(qy, 0.0f) * fmaxf(qy, 0.0f)) + fminf(fmaxf(qx, qy), 0.0f) - rr;
+            float inside = clamp01(0.5f - out);
+            float glow = out > 0.0f ? 0.85f * expf(-out / 7.0f) : 0.0f;   // (premultiplied alpha)
+            float r = 0.2f * glow, g = 0.85f * glow, b = 1.0f * glow, a = glow;
+            if (inside > 0.0f) {
+                float shade = 0.30f + 0.12f * (1.0f - (Y + hy) / (2 * hy));   // lighter on top
+                float cr = shade, cg = shade * 1.02f, cb = shade * 1.08f;
+                if (fabsf(fabsf(X) - 13.0f) < 2.5f) { cr *= 0.45f; cg *= 0.45f; cb *= 0.45f; }   // the straps
+                float ld = sqrtf((X - 19.0f) * (X - 19.0f) + (Y + 9.0f) * (Y + 9.0f));
+                float lamp = clamp01(5.5f - ld);
+                cr += (1.0f - cr) * lamp; cg += (0.25f - cg) * lamp; cb += (0.1f - cb) * lamp;
+                float edge = clamp01(1.0f - fabsf(out + 1.5f) / 1.5f);   // a light cyan edge
+                cr += (0.7f - cr) * edge; cg += (0.97f - cg) * edge; cb += (1.0f - cb) * edge;
+                r = r * (1 - inside) + cr * inside; g = g * (1 - inside) + cg * inside; b = b * (1 - inside) + cb * inside;
+                a = a * (1 - inside) + inside;
+            }
+            uint32_t R = (uint32_t)(255 * clamp01(r)), G = (uint32_t)(255 * clamp01(g)), B = (uint32_t)(255 * clamp01(b));
+            px[y * S + x] = (rgba ? (R | (G << 8) | (B << 16)) : (B | (G << 8) | (R << 16))) | ((uint32_t)(255 * clamp01(a)) << 24);
+        }
+    return UploadChain(c, S, px);
+}
+
+static Chain g_plantDot[2];   // the ghost's spot: cyan, green once the det-pack is near enough
+static int BuildPlantMarks(const XrPosef& head, XrCompositionLayerQuad* q, int max)
+{
+    XrVector3f at, site;
+    bool held, atSite, reach;
+    {
+        std::lock_guard<std::mutex> lock(g_plantMutex);
+        if (!g_cfg.plantByHand || !g_plantSite.on || GetTickCount() - g_plantSite.tick > 400 || g_bomb.placed || !g_bomb.tick) return 0;
+        at = g_bomb.at; site = g_plantSite.site;
+        held = g_bomb.state == 1; atSite = g_bomb.atSite; reach = g_bomb.reach[0] || g_bomb.reach[1];
+    }
+    if (!g_bombChain.sc && !MakeBombChain(g_bombChain)) { g_cfg.plantByHand = 0; return 0; }
+    if (!g_plantDot[0].sc && (!MakeDotChain(g_plantDot[0], 0.3f, 0.8f, 1.0f) || !MakeDotChain(g_plantDot[1], 0.35f, 1.0f, 0.45f))) return 0;
+    int k = 0;
+    auto add = [&](const Chain& c, UINT S, XrVector3f p, float size) {
+        if (k >= max || Dist3(p, head.position) < 0.05f) return;
+        XrCompositionLayerQuad& l = q[k++];
+        l = { XR_TYPE_COMPOSITION_LAYER_QUAD };
+        l.layerFlags = XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT;
+        l.space = xr.localSpace;
+        l.eyeVisibility = XR_EYE_VISIBILITY_BOTH;
+        l.subImage.swapchain = c.sc;
+        l.subImage.imageRect = { { 0, 0 }, { (int32_t)S, (int32_t)S } };
+        l.pose.orientation = head.orientation;
+        l.pose.position = p;
+        l.size = { size, size };
+    };
+    if (held) {
+        float ds = Dist3(site, head.position);
+        add(g_plantDot[atSite ? 1 : 0], 64, site, std::max(ds * 0.04f, 0.02f) * (atSite ? 1.5f : 1.0f) * (1.0f + 0.15f * sinf(GetTickCount() * 0.0094f)));
+    }
+    float pulse = 1.0f + 0.08f * sinf(GetTickCount() * 0.006f);
+    add(g_bombChain, 128, at, 0.17f * (reach && !held ? 1.2f : 1.0f) * (held ? 1.0f : pulse));
+    return k;
+}
+
+static bool UploadChain(Chain& c, UINT S, const std::vector<uint32_t>& px)
+{
     ID3D11DeviceContext* imm = nullptr;
     xr.device->GetImmediateContext(&imm);
     for (auto& img : c.images) imm->UpdateSubresource(img.texture, 0, nullptr, px.data(), S * 4, 0);
@@ -2903,7 +3089,7 @@ static const SettingItem kSettings[] = {
     { L"VR", L"CutsceneFirstPerson", L"\x0421\x0446\x0435\x043D\x044B \x043E\x0442 \x043F\x0435\x0440\x0432\x043E\x0433\x043E \x043B\x0438\x0446\x0430", L"Scenes in first person", 1, 1, 0, 1 },
     { L"VR", L"VehicleHeadAim", L"\x041C\x0430\x0448\x0438\x043D\x0430: \x043F\x0440\x0438\x0446\x0435\x043B \x0432\x0437\x0433\x043B\x044F\x0434\x043E\x043C", L"Vehicle: aim with your gaze", 0, 1, 0, 1 },
     { L"VR", L"VehicleWorldScale", L"\x041C\x0430\x0448\x0438\x043D\x0430: \x043C\x0430\x0441\x0448\x0442\x0430\x0431 \x043C\x0438\x0440\x0430 (\x043C\x0435\x043D\x044C\x0448\x0435 = \x0431\x044B\x0441\x0442\x0440\x0435\x0435)", L"Vehicle: world scale (less = faster)", 140, 10, 0, 300 },
-    { L"VR", L"VehicleViewFollow", L"\x041C\x0430\x0448\x0438\x043D\x0430: \x0432\x0438\x0434 \x0437\x0430 \x043C\x0430\x0448\x0438\x043D\x043E\x0439, \x0441 (0 \x043D\x0435\x0442)", L"Vehicle: view follows, s (0 off)", 1, 0.25f, 0, 3 },
+    { L"VR", L"VehicleViewFollow", L"\x041C\x0430\x0448\x0438\x043D\x0430: \x0432\x0438\x0434 \x0437\x0430 \x043C\x0430\x0448\x0438\x043D\x043E\x0439, \x0441 (0 \x043D\x0435\x0442)", L"Vehicle: view follows, s (0 off)", 0, 0.25f, 0, 3 },
     { L"VR", L"Reticle", L"\x041A\x043E\x043B\x044C\x0446\x043E \x043F\x0440\x0438\x0446\x0435\x043B\x0430", L"Aim ring", 1, 1, 0, 1 },
     { L"VR", L"ReticleSize", L"\x0420\x0430\x0437\x043C\x0435\x0440 \x043F\x0440\x0438\x0446\x0435\x043B\x0430 \x0438\x0433\x0440\x044B", L"Game crosshair size", 0.3f, 0.05f, 0.1f, 3 },
     { L"VR", L"NearClip", L"\x0411\x043B\x0438\x0436\x043D\x044F\x044F \x0433\x0440\x0430\x043D\x0438\x0446\x0430 \x0432\x0438\x0434\x0438\x043C\x043E\x0441\x0442\x0438", L"Near clipping distance", 30, 5, 1, 100 },
@@ -3410,6 +3596,8 @@ static void PresentFrame(ID3D11Texture2D* bb)
         if (BuildPullMark(head, pullMark)) layers[count++] = (const XrCompositionLayerBaseHeader*)&pullMark;
         XrCompositionLayerQuad gripMarks[6];
         for (int i = 0, k = BuildGripMarks(head, gripMarks, 6); i < k; i++) layers[count++] = (const XrCompositionLayerBaseHeader*)&gripMarks[i];
+        XrCompositionLayerQuad plantMarks[2];
+        for (int i = 0, k = BuildPlantMarks(head, plantMarks, 2); i < k; i++) layers[count++] = (const XrCompositionLayerBaseHeader*)&plantMarks[i];
         XrCompositionLayerQuad wheel;
         XrCompositionLayerQuad reticle;
         if (BuildReticle(reticle)) layers[count++] = (const XrCompositionLayerBaseHeader*)&reticle;

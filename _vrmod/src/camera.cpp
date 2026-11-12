@@ -287,6 +287,8 @@ static volatile LONG g_faceYaw = -1;   // debug `face`: the body turns to this y
 void CameraFaceYaw(int yaw) { g_faceYaw = yaw & 0xFFFF; }
 float CameraBodyYawDeg() { return g_bodyYaw * 360.0f / 65536.0f; }
 bool CameraSceneOn() { return g_scene; }
+static bool g_special;                 // a special move plays (FirstPerson)
+bool CameraSpecialMove() { return g_special && GetTickCount() - g_fpTick < 250; }
 static Vec3 CAdd(Vec3 a, Vec3 b) { return { a.x + b.x, a.y + b.y, a.z + b.z }; }
 static Vec3 CSub(Vec3 a, Vec3 b) { return { a.x - b.x, a.y - b.y, a.z - b.z }; }
 static Vec3 CScl(Vec3 a, float k) { return { a.x * k, a.y * k, a.z * k }; }
@@ -431,6 +433,19 @@ uintptr_t CameraFirstPersonPawn() { return GetTickCount() - g_fpTick < 250 ? g_f
 
 // The pickup a squeeze of the grip would pull (pull.cpp): its place in the headset's LOCAL space for the dot (vr.cpp)
 // - the inverse of the eyes' world = base + body x (XrToUE(local) x scale).
+bool CameraWorldToVR(const float w[3], float local[3])
+{
+    if (GetTickCount() - g_fpTick >= 250 || g_scene) return false;
+    Mat3 body = RotatorToMat(0, (int)g_bodyYaw & 0xFFFF, 0);
+    Vec3 d = CSub(Vec3{ w[0], w[1], w[2] }, g_base), u;
+    u.x = body.m[0][0] * d.x + body.m[1][0] * d.y + body.m[2][0] * d.z;   // (body transposed: world -> body axes)
+    u.y = body.m[0][1] * d.x + body.m[1][1] * d.y + body.m[2][1] * d.z;
+    u.z = body.m[0][2] * d.x + body.m[1][2] * d.y + body.m[2][2] * d.z;
+    float s = 1.0f / kWorldScale;
+    local[0] = u.y * s; local[1] = u.z * s; local[2] = -u.x * s;   // (UE x fwd, y right, z up -> OpenXR)
+    return true;
+}
+
 static void PullMarkToVR()
 {
     float c[3] = {}, r = 0;
@@ -1017,6 +1032,15 @@ static bool FirstPerson(uintptr_t cam, TPOV* pov, const VREyeView& eye)
         }
     }
     float vehEye = roofUp >= 0.0f ? fminf(roofUp, g_cfg.vehicleEyeHeight) : g_cfg.vehicleEyeHeight;
+    // [VR] FollowSpecialMoves: a stealth kill (the use button behind an enemy) plays in the game's cinematic mode with
+    // the pawn still the view target; its animation carries the robot's head away from the pawn's place - the eyes
+    // stayed there, the arms on the controllers fought the animation. Now the eyes go with the animated head bone (+ the
+    // eyes' calibrated offset from it), glided in and out, and the arms are the game's (g_hand not valid).
+    if (eye.eye == 0) {
+        bool on = g_cfg.followSpecialMoves && !scene && !vehicle && g_headCalValid && pawnYawOk && !WeaponsMountedTurret(pawn) && CameraCinematic();
+        if (on != g_special) Log("camera: a special move (the game's cinematic mode, the pawn in view) %s", on ? "- the eyes follow the robot's head" : "over");
+        g_special = on;
+    }
     Vec3 base;
     float headW[3];
     if (scene && SceneHeadWorld(headW)) {
@@ -1058,6 +1082,17 @@ static bool FirstPerson(uintptr_t cam, TPOV* pov, const VREyeView& eye)
             }
         }
         Vec3 want = { loc[0] + cosf(oy) * of, loc[1] + sinf(oy) * of, loc[2] + ou };
+        {   // (the special move's offset from the usual eyes to the animated head's, glided)
+            static Vec3 spOff;
+            Vec3 spWant = { 0, 0, 0 };
+            float hw[3];
+            if (g_special && BodyHeadWorld(hw))
+                spWant = CSub(CAdd(Vec3{ hw[0], hw[1], hw[2] }, Mul(RotatorToMat(0, pawnYaw, 0), g_headCal)), want);
+            float ks = 1.0f - expf(-pdt / (g_special ? 0.1f : 0.25f));
+            spOff = CAdd(spOff, CScl(CSub(spWant, spOff), ks));
+            if (fabsf(spOff.x) + fabsf(spOff.y) + fabsf(spOff.z) < 0.3f && !g_special) spOff = { 0, 0, 0 };
+            want = CAdd(want, spOff);
+        }
         // [VR] ChaseCollide: the chase eyes were placed blindly - in a low or curved tunnel above the ceiling or in a
         // wall, the vehicle hidden. Traced from the vehicle's top to them: on a hit they come in (at once; out again
         // with the glide). Mostly pulled in (under 40%) for 0.3 s: the driver's seat until 1.5 s clear (over 80%).
@@ -1136,7 +1171,7 @@ static bool FirstPerson(uintptr_t cam, TPOV* pov, const VREyeView& eye)
     g_headPov = *pov;
     if (eye.eye == 0) g_headDrop = scene ? 0.0f : -off.z * kWorldScale;   // (LOCAL space: 0 = the head at the start)
     // calibrate the eyes against the head bone: standing up straight in ordinary play, the robot form
-    if (!scene && !vehicle && eye.eye == 0 && pawnYawOk && fabsf(g_headDrop) < 10.0f && g_baseFwd == g_eyeForward && g_baseUp == g_eyeUp) {
+    if (!scene && !vehicle && !g_special && eye.eye == 0 && pawnYawOk && fabsf(g_headDrop) < 10.0f && g_baseFwd == g_eyeForward && g_baseUp == g_eyeUp) {
         float hw[3];
         if (BodyHeadWorld(hw)) {
             Vec3 rel = Mul(RotatorToMat(0, (-pawnYaw) & 0xFFFF, 0), CSub(base, Vec3{ hw[0], hw[1], hw[2] }));
@@ -1154,11 +1189,11 @@ static bool FirstPerson(uintptr_t cam, TPOV* pov, const VREyeView& eye)
             Vec3 hw = Mul(body, Vec3{ mid.x * kWorldScale, mid.y * kWorldScale, mid.z * kWorldScale });
             g_head.rel = { base.x + hw.x - loc[0], base.y + hw.y - loc[1], base.z + hw.z - loc[2] };
             g_head.rot = Mul(body, XrRotToUE(QuatToMat(eye.qx, eye.qy, eye.qz, eye.qw)));
-            g_head.valid = !scene;
+            g_head.valid = !scene && !g_special;
         }
         for (int h = 0; h < 2; h++) {
             const VRHandPose& g = eye.grip[h];
-            g_hand[h].valid = g.valid && !scene;
+            g_hand[h].valid = g.valid && !scene && !g_special;
             if (!g.valid) continue;
             Vec3 o = XrToUE({ g.px, g.py, g.pz });
             const float* ho = g_cfg.handOffset;   // (cm, body frame)

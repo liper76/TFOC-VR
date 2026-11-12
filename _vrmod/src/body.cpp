@@ -1321,8 +1321,8 @@ void SizeLimbs(float* a, int n)
                 float* b = a + i * 8;
                 Vec3 d = Sub(V3(b + 4), o);
                 float t = Dot(d, ax);
-                // (the upper arm's own pad at the shoulder joint: the same)
-                if (!fore && g_cfg.showBody < 2 && t < 0.15f * Len(Sub(E, S))) k = 0.01f;
+                // (the upper arm's pieces stay: their origins sit at the shoulder joint, a cut by the distance from
+                // it took the whole upper arm - a hand with no arm up to it)
                 Vec3 p = Add(o, Add(Scl(ax, t * f), Scl(Sub(d, Scl(ax, t)), k)));
                 b[4] = p.x; b[5] = p.y; b[6] = p.z;
                 b[7] *= k;
@@ -1585,7 +1585,7 @@ static void TurnBodyToHead(uintptr_t comp, float* a, int n)
     uintptr_t pawn = CameraFirstPersonPawn();
     float head;
     g_bodyTurn = 0.0f;
-    if (!g_cfg.bodyFacesHead || !pawn || CameraSceneOn() || WeaponsMountedTurret(pawn) || !CameraHeadYaw(&head)) { at = 0; return; }
+    if (!g_cfg.bodyFacesHead || !pawn || CameraSceneOn() || CameraSpecialMove() || WeaponsMountedTurret(pawn) || !CameraHeadYaw(&head)) { at = 0; return; }
     static int locOff = -2, rotOff, velOff, l2wOff;
     if (locOff == -2) {
         locOff = PropOffset("Engine.Actor.Location");
@@ -1775,12 +1775,10 @@ void __fastcall HookCompose(void* comp, void* edx, float arg)
         int r = g_sk.hideRoot[i];
         if (r < 0 && show == 0) r = g_sk.legRoot[i];
         if (r < 0) {
-            // the torso (and the waist): those bones alone shrink, what hangs on them (arms, legs) stays. With the
-            // torso hidden the belt goes too - the waist bones, the pelvis (C_Spine00_Hips) and the root, whose own
-            // pieces stood in front of the eyes looking down (only the waist's named bones went before, and only with
-            // ShowBody=0); ShowBody=0 leaves nothing but the arms (their clavicles and all on them).
-            bool hide = (g_sk.group[i] == 1 && show < 2) || (g_sk.group[i] == 2 && show < 2) ||
-                        (show < 2 && (i == 0 || i == g_sk.yawBone));
+            // the torso (and the waist): those bones alone shrink, what hangs on them (arms, legs) stays. ShowBody=1
+            // keeps the belt - the waist, the pelvis and the root join the legs (hiding them left two loose legs);
+            // ShowBody=0 leaves nothing but the arms (their clavicles and all on them).
+            bool hide = (g_sk.group[i] == 1 && show < 2) || (g_sk.group[i] == 2 && show == 0);
             if (show == 0 && !hide) {
                 bool arm = false;
                 for (const Arm& A : g_arm) {
