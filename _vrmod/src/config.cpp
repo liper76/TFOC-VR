@@ -166,6 +166,7 @@ void LoadConfig()
     g_cfg.vehicleEyeHeight = IniFloat(ini, L"VR", L"VehicleEyeHeight", g_cfg.vehicleEyeHeight);
     g_cfg.vehicleEyeForward = IniFloat(ini, L"VR", L"VehicleEyeForward", g_cfg.vehicleEyeForward);
     g_cfg.moveByHead = (int)IniFloat(ini, L"Input", L"MoveByHead", (float)g_cfg.moveByHead);
+    g_cfg.dashAlongHead = (int)IniFloat(ini, L"Input", L"DashAlongHead", (float)g_cfg.dashAlongHead);
     g_cfg.eyeHeight = IniFloat(ini, L"VR", L"FirstPersonEyeHeight", g_cfg.eyeHeight);
     g_cfg.eyeForward = IniFloat(ini, L"VR", L"FirstPersonEyeForward", g_cfg.eyeForward);
     g_cfg.turretEyeUp = IniFloat(ini, L"VR", L"TurretEyeUp", g_cfg.turretEyeUp);

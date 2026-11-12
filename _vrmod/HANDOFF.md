@@ -47,6 +47,12 @@
   the weapon bone; a frozen shape the hip pose stays 15 deg off for 1 s is taken again (logged). MockXR L03a rifle:
   "shape frozen ... 1.1 s after the draw, out to 151 uu"; hip and LT dumps show the gun the same, along the aim.
   MockXR's still poses cannot show the jitter case; the headset log should show "shape frozen" once per draw.
+- **The dash along the gaze** (`[Input] DashAlongHead=1`, vr.cpp): the head-yaw override (VRSprinting, the aim on the
+  head for 0.8 s) was keyed to the left stick click - WFC's sprint, Transform in FOC - so it never ran on a dash
+  (LB, Ability1, the right stick click) and swung the aim on every transform. Now the right stick click sets it, in
+  robot form only (LB in vehicle form is the car's ability). MockXR L03a, head at -6 deg, right controller turned
+  40 deg: the dash went 2300 uu at -11 deg ("run / dash - along the head" ... "over" 1.1 s later).
+  (vrpose/MockXR pose lines are `x y z yaw pitch roll`.)
 
 ### Stage 1, part 1: shots from the gun hand, the Megatron cinematic in first person
 

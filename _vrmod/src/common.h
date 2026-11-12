@@ -117,6 +117,7 @@ struct Config {
     int   english = 1;              // the mod's own text: 1 English, 0 Russian ([General] Language=auto|en|ru)
     int   bodyFollowHead = 1;       // first person: the body stays under the head when you walk around the room
     int   moveByHead = 1;           // left stick moves where the head looks (0 = where the right controller aims)
+    int   dashAlongHead = 1;        // the dash (right stick click) goes where the head looks, not the controller
     int   vehicleCamera = 1;        // vehicle form: 0 = driver's seat, 1 = chase camera behind and above
     float chaseDistance = 651.1461f;   // chase camera: distance behind (Unreal units)
     float chaseHeight = 358.5327f;     // chase camera: height above the vehicle origin

@@ -160,6 +160,8 @@ static const char kDefaultIni[] =
     "VRTurning=1\n"
     "; 1 = the left stick walks where your head looks, 0 = where the right controller aims\n"
     "MoveByHead=1\n"
+    "; 1 = the dash (right stick click) goes where your head looks, 0 = where the right controller aims\n"
+    "DashAlongHead=1\n"
     "; A punch forward (where you look) with the left hand is a melee attack (speed in m/s that counts as a punch)\n"
     "MeleeGesture=1\n"
     "MeleeSpeed=3.0\n"
