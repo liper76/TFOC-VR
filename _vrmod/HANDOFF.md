@@ -78,6 +78,14 @@
     the head 0.5 m up moved the eyes 100 uu on foot, 70 uu in vehicle form. Both new keys are in the VR menu.
     Not felt in a headset yet; the real speed is unchanged (TnVehicle's speed fields are not known).
   - Still open from the headset list: the bounce (needs ProcessEvent).
+- **The other hand followed the gun hand** (body.cpp TurnBodyToHead, `[VR] BodyFacesHead=1`): the pawn turns with
+  the right controller's aim, so the whole skeleton (the other arm's shoulder and elbow too) swung round with the gun
+  hand. Before the arms are solved, every bone is now turned about the pawn's upright line to a body yaw that follows
+  the head, as in TWFC-VR: it stays while the head looks round, steps round once the head is 50 deg off (6/s,
+  10/s while walking), and is never more than 90 deg off the head. The gun hand's IK aim is turned with it
+  (g_bodyTurn). It is skipped in scenes and on a mounted turret. MockXR L03a, left controller held still, right controller
+  turned yaw 0 -> -60: "turned to the head's way: -62 deg"; the left arm stays where it was. With the option off,
+  the left arm swung into the middle of the view. Not tried in a headset yet.
 
 ### Stage 1, part 1: shots from the gun hand, the Megatron cinematic in first person
 

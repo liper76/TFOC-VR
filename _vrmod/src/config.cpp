@@ -159,6 +159,7 @@ void LoadConfig()
         g_cfg.english = ru ? 0 : 1;
     }
     g_cfg.bodyFollowHead = (int)IniFloat(ini, L"VR", L"BodyFollowHead", (float)g_cfg.bodyFollowHead);
+    g_cfg.bodyFacesHead = (int)IniFloat(ini, L"VR", L"BodyFacesHead", (float)g_cfg.bodyFacesHead);
     g_cfg.vehicleCamera = (int)IniFloat(ini, L"VR", L"VehicleCamera", (float)g_cfg.vehicleCamera);
     g_cfg.chaseDistance = IniFloat(ini, L"VR", L"ChaseDistance", g_cfg.chaseDistance);
     g_cfg.chaseHeight = IniFloat(ini, L"VR", L"ChaseHeight", g_cfg.chaseHeight);

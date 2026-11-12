@@ -409,6 +409,12 @@ bool CameraAimRotation(int& pitch, int& yaw)
     pitch = g_aimPov.pitch; yaw = g_aimPov.yaw;
     return true;
 }
+bool CameraHeadYaw(float* uu)
+{
+    if (GetTickCount() - g_fpTick >= 250 || g_scene) return false;
+    *uu = (float)(g_headPov.yaw & 0xFFFF);
+    return true;
+}
 float CameraHeadDrop() { return GetTickCount() - g_fpTick < 250 ? g_headDrop : 0.0f; }
 uintptr_t CameraFirstPersonPawn() { return GetTickCount() - g_fpTick < 250 ? g_fpPawn : 0; }
 

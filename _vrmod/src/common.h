@@ -116,6 +116,7 @@ struct Config {
     float muzzleFlashScale = 0.35f; // first person: size of the weapon's muzzle flash effects
     int   english = 1;              // the mod's own text: 1 English, 0 Russian ([General] Language=auto|en|ru)
     int   bodyFollowHead = 1;       // first person: the body stays under the head when you walk around the room
+    int   bodyFacesHead = 1;        // first person: the body faces where the head looks (steps round past 50 deg), not the gun's aim
     int   moveByHead = 1;           // left stick moves where the head looks (0 = where the right controller aims)
     int   dashAlongHead = 1;        // the dash (right stick click) goes where the head looks, not the controller
     int   vehicleCamera = 1;        // vehicle form: 0 = driver's seat, 1 = chase camera behind and above
@@ -244,6 +245,7 @@ void BodyWantPuppet();                   // body.cpp: a cinematic plays far from
 bool BodyPuppetHead(const float at[3], float maxDist, float head[3], float* meshYaw);   // its head (nearest to `at`)
 bool BodyRobotMeshYaw(float* yaw);       // the pawn's robot mesh yaw (Unreal units, fresh: true)
 float CameraVehicleSteer();              // vehicle form: right stick x (-1..1) that turns it towards the aim
+bool CameraHeadYaw(float* uu);            // first person: the head's world yaw (Unreal rotator units) this frame
 float CameraHeadDrop();                  // first person: how far (Unreal units) the head is below its start height
 bool CameraAimRotation(int& pitch, int& yaw);   // the controller aim (first person)
 bool CameraReticlePoint(float local[3]);          // vehicle / turret: where the shots go, headset LOCAL space (m)

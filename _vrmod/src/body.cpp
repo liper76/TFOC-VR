@@ -498,6 +498,7 @@ Vec3 DirToComp(const CompFrame& c, Vec3 d) { return Mul(Tr(c.rot), d); }
 // a gap at every joint.) A reach longer than the arm takes the whole arm along, off the shoulder - the one joint out
 // of sight in first person - instead of leaving the hand behind.
 bool g_armSolved[2];
+float g_bodyTurn;   // TurnBodyToHead's turn of the skeleton this frame (world yaw, UU)
 void SolveArm(float* a, int n, int s, const Mat3& handRot, Vec3 T, Vec3 fwd, Vec3 up, Vec3 out, float k1, float k2)
 {
     const Arm& A = g_arm[s];
@@ -1047,7 +1048,8 @@ void ArmsIK(uintptr_t comp, float* a, int n)
         int pitch, yaw;
         // (a map taken from a poor pose - the 3 s ran out - is taken again from a better one)
         if ((!g_weaponMapOk || (fine && !mapFromAim) || mapWorst < 0.8f) && CameraAimRotation(pitch, yaw)) {
-            Mat3 aim = Mul(Tr(cf.rot), RotatorToMat(pitch, yaw, 0));   // in component space
+            // in component space; (turned with the body: the game's hip pose of the gun was turned with it)
+            Mat3 aim = Mul(Tr(cf.rot), RotatorToMat(pitch, (yaw + (int)g_bodyTurn) & 0xFFFF, 0));
             Mat3 m = Mul(Tr(aim), BoneRot(wb));
             Mat3 snap = {};
             bool used[3] = {};
@@ -1479,6 +1481,72 @@ static float BoneCompYaw(const float* a, int b)
     return atan2f(y, x) * 65536.0f / 6.2831853f;
 }
 static float WrapUU(float d) { return remainderf(d, 65536.0f); }
+
+// [VR] BodyFacesHead: the pawn turns with the aim (the right controller is the game's aim), and the whole robot with
+// it - turning the gun hand swung the other arm's shoulder and elbow round with it ("the other hand follows the gun
+// hand"). The skeleton is turned (before the arms are solved) to a body yaw that follows the head, as TWFC-VR's:
+// it stays while the head looks round and steps round once the head is 50 degrees off it (never more than 90);
+// walking lines it up with the head at once.
+static void TurnBodyToHead(uintptr_t comp, float* a, int n)
+{
+    static float bodyYaw;   // world, UU
+    static DWORD at;
+    static bool stepping;
+    DWORD now = GetTickCount();
+    uintptr_t pawn = CameraFirstPersonPawn();
+    float head;
+    g_bodyTurn = 0.0f;
+    if (!g_cfg.bodyFacesHead || !pawn || CameraSceneOn() || WeaponsMountedTurret(pawn) || !CameraHeadYaw(&head)) { at = 0; return; }
+    static int locOff = -2, rotOff, velOff, l2wOff;
+    if (locOff == -2) {
+        locOff = PropOffset("Engine.Actor.Location");
+        rotOff = PropOffset("Engine.Actor.Rotation");
+        velOff = PropOffset("Engine.Actor.Velocity");
+        l2wOff = PropOffset("Engine.PrimitiveComponent.LocalToWorld");
+    }
+    if (locOff <= 0 || rotOff <= 0 || velOff <= 0 || l2wOff <= 0) return;
+    float dt = at && now - at < 500 ? (now - at) / 1000.0f : -1.0f;
+    at = now;
+    float v[2], loc[3];
+    for (int i = 0; i < 2; i++) { uint32_t u = ReadU32(pawn + velOff + i * 4); memcpy(&v[i], &u, 4); }
+    for (int i = 0; i < 3; i++) { uint32_t u = ReadU32(pawn + locOff + i * 4); memcpy(&loc[i], &u, 4); }
+    bool walking = v[0] * v[0] + v[1] * v[1] > 150.0f * 150.0f;
+    const float deg = 65536.0f / 360.0f;
+    if (dt < 0) { bodyYaw = head; stepping = false; }
+    float off = WrapUU(head - bodyYaw);
+    if (walking || fabsf(off) > 50.0f * deg) stepping = true;
+    if (stepping && dt > 0) {
+        bodyYaw += off * (1.0f - expf(-dt * (walking ? 10.0f : 6.0f)));
+        off = WrapUU(head - bodyYaw);
+        if (!walking && fabsf(off) < 3.0f * deg) stepping = false;
+    }
+    off = fminf(fmaxf(off, -90.0f * deg), 90.0f * deg);
+    bodyYaw = fmodf(head - off + 65536.0f, 65536.0f);
+    int pawnYaw = (int)(ReadU32(pawn + rotOff + 4) & 0xFFFF);
+    float turn = WrapUU(bodyYaw - (float)pawnYaw);
+    if (fabsf(turn) < 1.0f) return;
+    g_bodyTurn = turn;
+    float l2w[16];
+    for (int i = 0; i < 16; i++) { uint32_t u = ReadU32(comp + l2wOff + i * 4); memcpy(&l2w[i], &u, 4); }
+    Vec3 rx = V3(l2w), ry = V3(l2w + 4), rz = V3(l2w + 8);
+    float scale = Len(rx);
+    if (scale < 1e-4f) return;
+    CompFrame cf;
+    cf.rot = FromCols(Nrm(rx), Nrm(ry), Nrm(rz));
+    cf.scale = scale;
+    cf.pos = V3(l2w + 12);
+    // the world turn about the pawn's upright line, in component space
+    Mat3 t = Mul(Mul(Tr(cf.rot), RotatorToMat(0, (int)turn & 0xFFFF, 0)), cf.rot);
+    Vec3 piv = ToComp(cf, { loc[0], loc[1], loc[2] });
+    for (int i = 0; i < n; i++) {
+        float* b = a + i * 8;
+        Vec3 p = Add(piv, Mul(t, Sub(V3(b + 4), piv)));
+        SetBoneRot(b, Mul(t, BoneRot(b)));
+        b[4] = p.x; b[5] = p.y; b[6] = p.z;
+    }
+    static DWORD told;
+    if (now - told > 10000) { told = now; Log("body: turned to the head's way: %.0f deg from the aim's", turn / deg); }
+}
 // the pawn's pelvis yaw as play has it (low-passed out of scenes), now; the chosen puppet's
 static float g_boneYawCal, g_pawnBoneYaw, g_puppetBoneYaw;
 static bool g_boneYawCalOk;
@@ -1626,6 +1694,7 @@ void __fastcall HookCompose(void* comp, void* edx, float arg)
         if (i != r) for (int k = 4; k < 7; k++) b[k] = t[k] + (b[k] - t[k]) * 0.01f;
         b[7] *= 0.01f;
     }
+    TurnBodyToHead((uintptr_t)comp, a, n);
     Crouch((uintptr_t)comp, a, n);
     ArmsIK((uintptr_t)comp, a, n);
     SizeLimbs(a, n);
