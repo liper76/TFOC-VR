@@ -69,8 +69,16 @@
     the hand and long turns took the whole body. Without the 20 deg dead zone MockXR's resting hand spun it in place.
   - `[VR] ChaseCollide=1`: a trace from the vehicle's top (VehicleEyeHeight) to the full chase point; on a hit the
     chase eyes come in at once (30 uu short of the hit), back out with the 0.15 s glide. Backed into a wall: pulled
-    in to 48%, the car seen from just behind it ("the chase camera pulled in to N%" every 5 s). The L03a tunnel is
-    tall enough that nothing was hit there.
+    in to 48%, the car seen from just behind it ("the chase camera pulled in to N%" every 5 s). The tall L03a tunnel
+    is not the one from the headset report: that was the narrow car-sized ones (a white-blue half circle round the
+    exit), see VehicleRoofClamp.
+  - `[VR] VehicleRoofClamp=1`: the seat eyes and the chase pivot sat VehicleEyeHeight (1.5 m) over the vehicle's
+    middle - in a car-sized tunnel in or above the roof, so the chase trace started inside the rock and missed it
+    (the car hidden). Now a trace up from the vehicle's middle; on a hit both come 30 uu under it (at once, back up
+    over 0.3 s), and the chase trace from there hits the low roof -> ChaseAutoFirstPerson. Logged "a low roof over
+    the vehicle - the eyes down to N uu". MockXR: VehicleEyeHeight=3000 in the det-pack hall -> 2125 (the ceiling);
+    at 154 nothing in the open. The narrow tunnel itself was not reached in MockXR (the shore near L03a's Shore
+    Access Tunnel did not stream in after teleports, tools/vrch4.sh); not seen in a headset yet.
   - `[VR] ChaseAutoFirstPerson=1`: under 40% for 0.3 s -> the driver's seat until 1.5 s over 80% (logged both ways).
     Not seen triggered in MockXR yet.
   - `[VR] VehicleWorldScale=140` (uu per metre in vehicle form, 0 = WorldScale; glided over 0.3 s on a transform):

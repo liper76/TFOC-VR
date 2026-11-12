@@ -980,6 +980,32 @@ static bool FirstPerson(uintptr_t cam, TPOV* pov, const VREyeView& eye)
     }
     if (!chaseWanted) chaseBlocked = false;
     bool chase = chaseWanted && !(g_cfg.chaseAutoFirstPerson && chaseBlocked);
+    // [VR] VehicleRoofClamp: the seat's eyes and the chase camera's pivot sit VehicleEyeHeight (1.5 m) over the
+    // vehicle's middle - in a narrow car-sized tunnel that is in or above the roof: the chase trace started inside the
+    // rock and missed it, the eyes outside the tunnel, the car hidden. Traced up from the vehicle's middle: on a hit
+    // both come down under it (at once; up again gliding).
+    static float roofUp = -1.0f;
+    if (eye.eye == 0) {
+        float full = g_cfg.vehicleEyeHeight, up = full;
+        if (vehicle && g_cfg.vehicleRoofClamp && full > 40.0f) {
+            float ra[3] = { loc[0], loc[1], loc[2] + 10.0f }, rb[3] = { loc[0], loc[1], loc[2] + full + 30.0f }, rt = 1.0f;
+            if (WorldWallHit(pawn, ra, rb, &rt)) up = fminf(full, fmaxf(10.0f + rt * (full + 20.0f) - 30.0f, 30.0f));
+        }
+        static bool low;
+        if (up < full - 1.0f && !low) {
+            static DWORD told;
+            DWORD n = GetTickCount();
+            if (n - told > 5000) { told = n; Log("camera: a low roof over the vehicle - the eyes down to %.0f uu (of %.0f)", up, full); }
+        }
+        low = up < full - 1.0f;
+        if (roofUp < 0.0f || up < roofUp) {
+            roofUp = up;
+        } else {
+            roofUp += (up - roofUp) * (1.0f - expf(-(g_pairDraw ? dt : dt * 2.0f) / 0.3f));
+            if (fabsf(up - roofUp) < 0.5f) roofUp = up;
+        }
+    }
+    float vehEye = roofUp >= 0.0f ? fminf(roofUp, g_cfg.vehicleEyeHeight) : g_cfg.vehicleEyeHeight;
     Vec3 base;
     float headW[3];
     if (scene && SceneHeadWorld(headW)) {
@@ -989,7 +1015,7 @@ static bool FirstPerson(uintptr_t cam, TPOV* pov, const VREyeView& eye)
         g_baseInit = false;
         g_chaseValid = false;
     } else if (eye.eye == 0 || !g_baseInit) {
-        float height = chase ? g_cfg.chaseHeight : vehicle ? g_cfg.vehicleEyeHeight : g_eyeUp;
+        float height = chase ? g_cfg.chaseHeight : vehicle ? vehEye : g_eyeUp;
         // on a mounted turret the eyes go up ([VR] TurretEyeUp, metres) to see over it: at the robot's eye height the
         // turret's body filled the view (the game's own turret camera sits above and behind)
         if (!vehicle && !scene && WeaponsMountedTurret(pawn)) height += g_cfg.turretEyeUp * kWorldScale;
@@ -1026,7 +1052,7 @@ static bool FirstPerson(uintptr_t cam, TPOV* pov, const VREyeView& eye)
         // with the glide). Mostly pulled in (under 40%) for 0.3 s: the driver's seat until 1.5 s clear (over 80%).
         bool pulled = false;
         if (chaseWanted && g_cfg.chaseCollide && eye.eye == 0) {
-            Vec3 piv = { loc[0], loc[1], loc[2] + g_cfg.vehicleEyeHeight };
+            Vec3 piv = { loc[0], loc[1], loc[2] + vehEye };
             float cy = yr, cf = -g_cfg.chaseDistance, cu = g_cfg.chaseHeight;   // (the full chase point, even from the seat)
             Vec3 full = { loc[0] + cosf(cy) * cf, loc[1] + sinf(cy) * cf, loc[2] + cu };
             Vec3 dv = CSub(full, piv);
@@ -1054,7 +1080,7 @@ static bool FirstPerson(uintptr_t cam, TPOV* pov, const VREyeView& eye)
         }
         if (chase && g_chaseValid && g_baseInit) {
             float k = 1.0f - expf(-pdt / 0.15f);
-            Vec3 piv = { loc[0], loc[1], loc[2] + g_cfg.vehicleEyeHeight };
+            Vec3 piv = { loc[0], loc[1], loc[2] + vehEye };
             Vec3 gw = CSub(g_base, piv), ww = CSub(want, piv);
             if (pulled && ww.x * ww.x + ww.y * ww.y + ww.z * ww.z < gw.x * gw.x + gw.y * gw.y + gw.z * gw.z) g_base = want;   // (in at once)
             else g_base = CAdd(g_base, CScl(CSub(want, g_base), k));
@@ -1157,7 +1183,7 @@ static bool FirstPerson(uintptr_t cam, TPOV* pov, const VREyeView& eye)
             rayO = CAdd(base, hw);
             dir = Mul(body, XrRotToUE(QuatToMat(a.qx, a.qy, a.qz, a.qw))).col(0);
         }
-        Vec3 o = chase ? Vec3{ loc[0], loc[1], loc[2] + g_cfg.vehicleEyeHeight } : rayO;
+        Vec3 o = chase ? Vec3{ loc[0], loc[1], loc[2] + vehEye } : rayO;
         // the shots go to what the ray hits, near or far (TWFC-VR's), and the reticle sits there (50 m: nothing hit yet)
         if (eye.eye == 0) {
             UpdateAimHit(pawn, rayO, dir);

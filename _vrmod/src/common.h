@@ -124,6 +124,7 @@ struct Config {
     float chaseHeight = 358.5327f;     // chase camera: height above the vehicle origin
     float vehicleWorldScale = 140.0f; // vehicle form: Unreal units per metre (0 = WorldScale); smaller = the drive feels faster
     float vehicleViewFollow = 1.0f; // vehicle form: the view turns after the vehicle, in about this many seconds (0 = never)
+    int   vehicleRoofClamp = 1;     // the vehicle's eyes / chase pivot come down under a low roof (narrow tunnels)
     int   chaseCollide = 1;         // the chase camera stops at walls and ceilings (pulled in towards the vehicle)
     int   chaseAutoFirstPerson = 1; // ... and goes to the driver's seat while it is pulled in under 40% of its distance
     int   vehicleHeadAim = 0;       // vehicle form: 0 = aim (and steer) with the right controller, 1 = where the head looks

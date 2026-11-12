@@ -93,6 +93,8 @@ static const char kDefaultIni[] =
     "; 1 = the chase camera stops at walls and ceilings; and (ChaseAutoFirstPerson=1) in a tight tunnel it goes to the seat\n"
     "ChaseCollide=1\n"
     "ChaseAutoFirstPerson=1\n"
+    "; 1 = under a low roof (a narrow car-sized tunnel) the vehicle's eyes and the chase camera's pivot come down under it\n"
+    "VehicleRoofClamp=1\n"
     "; Vehicle form: Unreal units per metre (0 = WorldScale). Smaller = you are smaller, the drive feels faster\n"
     "VehicleWorldScale=140\n"
     "; The view turns after the vehicle in about this many seconds (0 = never: long turns need your whole body)\n"
