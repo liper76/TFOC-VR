@@ -73,7 +73,11 @@
     tall enough that nothing was hit there.
   - `[VR] ChaseAutoFirstPerson=1`: under 40% for 0.3 s -> the driver's seat until 1.5 s over 80% (logged both ways).
     Not seen triggered in MockXR yet.
-  - Still open from the headset list: vehicles too slow (VehicleWorldScale), the bounce (needs ProcessEvent).
+  - `[VR] VehicleWorldScale=140` (uu per metre in vehicle form, 0 = WorldScale; glided over 0.3 s on a transform):
+    the 1500 uu/s top speed was 27 km/h at 200, it reads 39 km/h at 140 (the player smaller in the world). MockXR:
+    the head 0.5 m up moved the eyes 100 uu on foot, 70 uu in vehicle form. Both new keys are in the VR menu.
+    Not felt in a headset yet; the real speed is unchanged (TnVehicle's speed fields are not known).
+  - Still open from the headset list: the bounce (needs ProcessEvent).
 
 ### Stage 1, part 1: shots from the gun hand, the Megatron cinematic in first person
 

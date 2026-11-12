@@ -23,7 +23,9 @@
 #include <unordered_map>
 
 static const uint32_t kFillCameraCacheRva = 0x28CEA0;
-#define kWorldScale (g_cfg.worldScale)   // Unreal units per metre ([VR] WorldScale)
+// Unreal units per metre: [VR] WorldScale, in vehicle form VehicleWorldScale (glided over ~0.3 s on a transform)
+static float g_curScale;
+#define kWorldScale (g_curScale > 0.0f ? g_curScale : g_cfg.worldScale)
 static const uint32_t kSetFromPOVRva = 0x7E1530, kGetViewPointRva = 0x64F400, kPlayerViewPointRva = 0x3B04E0;
 static const uintptr_t kLineCheckRva = 0x5C7B0;      // UWorld::SingleLineCheck (pull.cpp calls it)
 static const uint32_t kTargetingViewPointRet = 0x2B4FC5;   // GetCameraViewPoint returning to the targeting (exe+2B4F30)
@@ -961,6 +963,15 @@ static bool FirstPerson(uintptr_t cam, TPOV* pov, const VREyeView& eye)
     static bool chaseBlocked;    // (ChaseAutoFirstPerson: the chase camera pulled in hard - the seat for now)
     static DWORD chaseTightSince, chaseClearSince;
     bool chaseWanted = vehicle && g_cfg.vehicleCamera == 1;
+    // [VR] VehicleWorldScale: the vehicle at 1500 uu/s was 27 km/h at WorldScale 200 - slow in the headset. A smaller
+    // scale makes the player smaller in the world (the eyes closer, the head's motion shorter): the same drive reads
+    // faster (140: 39 km/h). Glided, the transform does not jump.
+    if (eye.eye == 0) {
+        float want = vehicle && g_cfg.vehicleWorldScale > 1.0f ? g_cfg.vehicleWorldScale : g_cfg.worldScale;
+        if (g_curScale <= 0.0f) g_curScale = want;
+        g_curScale += (want - g_curScale) * (1.0f - expf(-(g_pairDraw ? dt : dt * 2.0f) / 0.3f));
+        if (fabsf(want - g_curScale) < 0.5f) g_curScale = want;
+    }
     if (!chaseWanted) chaseBlocked = false;
     bool chase = chaseWanted && !(g_cfg.chaseAutoFirstPerson && chaseBlocked);
     Vec3 base;
