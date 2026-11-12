@@ -27,7 +27,34 @@
   equipment) or the head (defensive).
 - No weapon slots on the body (user, VR_DESIGN.md): the gun is the arm transforming; switching stays on the wheel
   and the stick. The left-hip laser pointer stays deferred: FoC has no designator (the Metroplex call is RB).
-- Next in stage 3: doors (if any are hand-held in FoC), turrets with two handles.
+- Next in stage 3: doors (if any are hand-held in FoC).
+
+### Stage 3: turret handles (`[Input] TurretGrips`, vr.cpp `UpdateTurretGrips` / `BuildTurretGrips`)
+- On a mounted turret, camera.cpp's turret branch calls `VRSetTurret`. It passes the turret's yaw relative to the
+  body (headset local, + = left), its pitch, and DesiredAimRotation.
+- Two handles (TWFC-VR's places) sit at the head position from mounting time + (±0.18, -0.30, -0.40) m and turn with
+  the turret about that point.
+  - Drawn as upright stretched dots: dim blue, bright with a hand at it, orange when held.
+  - The layer array is now 20.
+- Taking a handle: a squeeze within 0.10 m horizontally / 0.13 m vertically.
+- Aim: the held handles turn the turret by how far the hands went round the anchor (both: the mean) from where it
+  pointed when they took hold, so taking hold does not move it. `VRTurretGripAim` replaces the controller aim before
+  the existing servo + 3 deg lead.
+- At a stop (aim > 15 deg off for 0.5 s) the hands' start slips.
+- While a handle is held, either trigger is RT and LT is 0.
+- On a turret, grip-use (X), pull, equipment, the two-hand hold and zone haptics are off.
+- Both let go (after one was held) for 0.5 s gives an X pulse: off the turret. The left controller's X still works.
+- The view is not turned by the turret: the room keeps the body yaw, as before.
+- MockXR (chapter II OBJ06, TnMountableTurretIonicDisplacer_12106):
+  - no jump on taking hold;
+  - hands 30 deg clockwise -> yaw -16384 -> -10919 (+30 deg, right);
+  - hands 0.15 m up -> pitch +15.5 deg;
+  - `left_trigger` on a handle -> the mounted gun's bIsFiring 1;
+  - both let go -> X, off, the burst rifle back in hand.
+  - MockXR does not draw quads into its eye dumps: the handles were seen only as submitted layers in mockxr.log.
+- Tooling: `tools\test_start_obj06.bat` writes neither `backup/test_pid` nor `backup/test_saves`. Write them from
+  `backup/test_start.out`, or vrstop.sh cannot kill the game or restore the saves.
+
 
 ### Video feedback: the belt, the empty arm, stealth kills, the det-pack, vehicles
 

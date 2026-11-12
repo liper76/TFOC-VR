@@ -1018,6 +1018,7 @@ static bool LeftFromHead(float out[3]);
 static bool LocateSpace(XrSpace s, XrTime t, XrPosef& out);
 static bool BombGrip(int h, bool pressed, bool down);   // the det-pack by the player (PlantByHand): a grip at it
 static bool LeverPull(bool down0, bool down1, float& stickY);   // a held lever pulled by the hand (LeverByHand)
+static bool UpdateTurretGrips(float sq0, float sq1, bool& held, bool& exitX);   // a mounted turret's handles (TurretGrips)
 static std::atomic<XrTime> g_lastDisplayTime{ 0 };
 static std::atomic<XrDuration> g_displayPeriod{ 0 };   // (xrWaitFrame's: the headset's refresh)
 
@@ -1725,12 +1726,16 @@ static void UpdateInput()
         // thrown forward) uses it; let go where it was taken puts it back - a one-use item is not spent by accident
         float grip0 = GetFloat(xr.grip[0]);
         bool gripDown = g_in.gripWas ? grip0 > 0.4f : grip0 > 0.6f;
+        // a mounted turret's handles (TurretGrips): on a turret the grips are for them - no use, equipment, pull or
+        // two-handed hold
+        bool turretHeld = false, turretX = false;
+        const bool onTurret = UpdateTurretGrips(grip0, GetFloat(xr.grip[1]), turretHeld, turretX);
         // the det-pack by the player (PlantByHand): its grip before anything else the left grip does
         const bool bombL = BombGrip(0, gripDown && !g_in.gripWas && !g_twoHand && !g_in.equipHeld, gripDown);
         // the two-handed hold: a new squeeze at the gun's front, kept while the grip stays squeezed
         if (!TwoHandGun()) g_twoHand = false;
         else if (g_twoHand) g_twoHand = grip0 > 0.35f;
-        else if (gripDown && !g_in.gripWas && !g_in.equipHeld && !bombL && LeftAtForegrip()) {
+        else if (gripDown && !g_in.gripWas && !g_in.equipHeld && !bombL && !onTurret && LeftAtForegrip()) {
             g_twoHand = true;
             VRHaptic(0, 0.4f, 0.05f);
             Log("vr: two-handed hold");
@@ -1744,7 +1749,7 @@ static void UpdateInput()
         if (aimNow) p.bLeftTrigger = 255;
         // the body zones felt (VR_DESIGN: a buzz when the hand is over a slot): the free hand coming to the chest / belt
         // (the offensive equipment) or to the head (the defensive one) - a light tick, once per visit (out 0.3 s first)
-        if (g_cfg.zoneHaptics && g_cfg.throwGesture && g_cfg.grenadeGrab && !twoHand && !g_in.equipHeld && !WheelIsOpen() && WeaponsRobotForm()) {
+        if (g_cfg.zoneHaptics && g_cfg.throwGesture && g_cfg.grenadeGrab && !twoHand && !onTurret && !g_in.equipHeld && !WheelIsOpen() && WeaponsRobotForm()) {
             static int zoneWas;
             static DWORD outSince;
             int zone = LeftGripAtHead() ? 2 : LeftGripAtBody() ? 1 : 0;
@@ -1753,7 +1758,7 @@ static void UpdateInput()
             if (!zone && zoneWas) outSince = now;
             zoneWas = zone;
         }
-        if (g_cfg.throwGesture && gripDown && !g_in.gripWas && !twoHand && !bombL && !WheelIsOpen() && WeaponsRobotForm() && LeftGripAtBody()) {
+        if (g_cfg.throwGesture && gripDown && !g_in.gripWas && !twoHand && !bombL && !onTurret && !WheelIsOpen() && WeaponsRobotForm() && LeftGripAtBody()) {
             g_in.equipHeld = true;
             VRHaptic(0, 0.4f, 0.04f);
             Log("vr: equipment taken (left hand)");
@@ -1761,7 +1766,7 @@ static void UpdateInput()
         }
         // the defensive equipment (d-pad right): a new squeeze of the left grip at the head / shoulder
         bool defense = false;
-        if (g_cfg.throwGesture && gripDown && !g_in.gripWas && !twoHand && !bombL && !g_in.equipHeld && !WheelIsOpen() && WeaponsRobotForm() &&
+        if (g_cfg.throwGesture && gripDown && !g_in.gripWas && !twoHand && !bombL && !onTurret && !g_in.equipHeld && !WheelIsOpen() && WeaponsRobotForm() &&
             LeftGripAtHead()) {
             defense = true;
             g_in.defPulse = 10;
@@ -1797,10 +1802,10 @@ static void UpdateInput()
         float grip1 = GetFloat(xr.grip[1]);
         bool grip1Down = g_in.grip1Was ? grip1 > 0.4f : grip1 > 0.6f;
         const bool bombR = BombGrip(1, grip1Down && !g_in.grip1Was, grip1Down);
-        bool useOk = g_cfg.gripUse && !WheelIsOpen() && WeaponsRobotForm() && !PlantBlocksUse();
+        bool useOk = g_cfg.gripUse && !WheelIsOpen() && WeaponsRobotForm() && !PlantBlocksUse() && !onTurret;
         // (a free hand pointing at a pickup pulls it instead: pull.cpp)
-        bool pulled0 = gripDown && !g_in.gripWas && !twoHand && !bombL && !g_in.equipHeld && !defense && !WheelIsOpen() && PullGrab(0);
-        bool pulled1 = grip1Down && !g_in.grip1Was && !bombR && !WheelIsOpen() && PullGrab(1);
+        bool pulled0 = gripDown && !g_in.gripWas && !twoHand && !bombL && !onTurret && !g_in.equipHeld && !defense && !WheelIsOpen() && PullGrab(0);
+        bool pulled1 = grip1Down && !g_in.grip1Was && !bombR && !onTurret && !WheelIsOpen() && PullGrab(1);
         if (useOk && gripDown && !g_in.gripWas && !twoHand && !bombL && !g_in.equipHeld && !defense && !pulled0) { g_in.use[0] = true; VRHaptic(0, 0.2f, 0.02f); }
         if (useOk && grip1Down && !g_in.grip1Was && !bombR && !pulled1) { g_in.use[1] = true; VRHaptic(1, 0.2f, 0.02f); }
         if (!gripDown || !useOk || twoHand) g_in.use[0] = false;
@@ -1810,6 +1815,12 @@ static void UpdateInput()
         // a lever the game holds (lever.cpp): the hand pulled back with a grip squeezed is the left stick held back
         float leverY;
         if (LeverPull(gripDown, grip1Down, leverY)) { p.sThumbLX = 0; p.sThumbLY = AxisToShort(leverY); }
+        // the turret's handles held: either hand's trigger fires (no aim button on a turret); both let go = X, off
+        if (turretHeld) {
+            p.bRightTrigger = (BYTE)(std::min(std::max(GetFloat(xr.trigger[0]), GetFloat(xr.trigger[1])), 1.0f) * 255.0f);
+            p.bLeftTrigger = 0;
+        }
+        if (turretX) p.wButtons |= XINPUT_GAMEPAD_X;
         if (g_in.equipHeld) p.bLeftTrigger = 0;   // (no fine aim with the equipment in the hand)
         if (!gripDown && g_in.equipHeld) {
             g_in.equipHeld = false;
@@ -2889,6 +2900,213 @@ static bool LeverPull(bool down0, bool down1, float& stickY)
     return true;
 }
 
+// [VR] TurretGrips (VR_DESIGN: turrets - both handles taken with the grips, turned with the hands, the trigger fires,
+// both let go = off). camera.cpp tells where the turret points (VRSetTurret, while on one); two handles float in front
+// of where the head was when the player got on - 0.18 m to each side, 0.30 m down, 0.40 m ahead (TWFC-VR's), turned
+// with the turret about that point (it turns under the hands, the view does not turn with it). A squeeze at a handle
+// takes it; the held ones turn the turret by how far the hands went round that point since they took hold (both: the
+// mean), from where the turret pointed then - so taking hold never moves it. At the turret's stops (it lags the aim by
+// more than 15 degrees for 0.5 s) the hands' start slips along: turning back moves it at once. Both handles let go
+// (after one was held) for 0.5 s = the game's X: off the turret.
+static const XrVector3f kTurretGrip[2] = { { -0.18f, -0.30f, -0.40f }, { 0.18f, -0.30f, -0.40f } };
+static const float kTurretGripHalf = 0.07f;
+static const float kRadToUU = 65536.0f / 6.2831853f;
+static std::mutex g_turretMutex;
+static struct { bool on; float seatYaw, seatPitch; int tp, ty; DWORD tick; } g_turretSite;
+static struct {
+    bool on, everHeld, aimOn;
+    XrVector3f anchor;
+    XrQuaternionf seat;
+    int held[2], hover;
+    int baseP, baseY, aimP, aimY;
+    float handYaw[2], handPitch[2];
+    DWORD freeSince, stopSince;
+    int exitPulse;
+} g_tg = { false, false, false, {}, { 0, 0, 0, 1 }, { -1, -1 }, -1 };
+
+void VRSetTurret(bool on, float seatYaw, float seatPitch, int tp, int ty)
+{
+    std::lock_guard<std::mutex> lock(g_turretMutex);
+    g_turretSite.on = on;
+    if (on) { g_turretSite.seatYaw = seatYaw; g_turretSite.seatPitch = seatPitch; g_turretSite.tp = tp; g_turretSite.ty = ty; g_turretSite.tick = GetTickCount(); }
+}
+
+bool VRTurretGripAim(int& pitch, int& yaw)
+{
+    std::lock_guard<std::mutex> lock(g_turretMutex);
+    if (!g_tg.on || !g_tg.aimOn) return false;
+    pitch = g_tg.aimP;
+    yaw = g_tg.aimY;
+    return true;
+}
+
+static XrVector3f TurretGripMid(int g)
+{
+    XrVector3f r = QRot(g_tg.seat, kTurretGrip[g]);
+    return { g_tg.anchor.x + r.x, g_tg.anchor.y + r.y, g_tg.anchor.z + r.z };
+}
+
+// VR input thread: true while on a turret (with the handles); held: one is in a hand; exitX: press X now (get off)
+static bool UpdateTurretGrips(float sq0, float sq1, bool& held, bool& exitX)
+{
+    held = exitX = false;
+    XrTime t = g_lastDisplayTime.load();
+    DWORD now = GetTickCount();
+    std::lock_guard<std::mutex> lock(g_turretMutex);
+    bool on = g_cfg.turretGrips && g_turretSite.on && now - g_turretSite.tick < 400 && t;
+    if (!on) {
+        if (g_tg.on) Log("vr: turret: off - the handles gone");
+        g_tg.on = g_tg.everHeld = g_tg.aimOn = false;
+        g_tg.held[0] = g_tg.held[1] = g_tg.hover = -1;
+        g_tg.exitPulse = 0;
+        return false;
+    }
+    if (!g_tg.on) {
+        XrPosef head;
+        if (!LocateSpace(xr.viewSpace, t, head)) return false;
+        g_tg.on = true;
+        g_tg.everHeld = g_tg.aimOn = false;
+        g_tg.held[0] = g_tg.held[1] = g_tg.hover = -1;
+        g_tg.freeSince = g_tg.stopSince = 0;
+        g_tg.exitPulse = 0;
+        g_tg.anchor = head.position;
+        Log("vr: turret: on - the handles in front (anchor %.2f %.2f %.2f) - take them with the grips", head.position.x, head.position.y, head.position.z);
+    }
+    float sy = g_turretSite.seatYaw, sp = g_turretSite.seatPitch;
+    g_tg.seat = QMul({ 0, sinf(sy * 0.5f), 0, cosf(sy * 0.5f) }, { sinf(sp * 0.5f), 0, 0, cosf(sp * 0.5f) });
+    const int tp = g_turretSite.tp, ty = g_turretSite.ty;
+    float sq[2] = { sq0, sq1 };
+    XrVector3f hp[2] = {};
+    bool ok[2];
+    for (int h = 0; h < 2; h++) {
+        XrPosef pose;
+        ok[h] = xr.gripSpace[h] && LocateSpace(xr.gripSpace[h], t, pose);
+        if (ok[h]) hp[h] = { pose.position.x - g_tg.anchor.x, pose.position.y - g_tg.anchor.y, pose.position.z - g_tg.anchor.z };
+    }
+    bool changed = false;
+    int hover = -1;
+    for (int h = 0; h < 2; h++) {
+        if (g_tg.held[h] >= 0) {
+            if (sq[h] < 0.35f) { g_tg.held[h] = -1; changed = true; VRHaptic(h, 0.15f, 0.02f); }
+            continue;
+        }
+        if (!ok[h]) continue;
+        for (int g = 0; g < 2; g++) {
+            XrVector3f c = QRot(g_tg.seat, kTurretGrip[g]);
+            float dx = hp[h].x - c.x, dy = hp[h].y - c.y, dz = hp[h].z - c.z;
+            if (g_tg.held[1 - h] == g || dx * dx + dz * dz > 0.1f * 0.1f || fabsf(dy) > kTurretGripHalf + 0.06f) continue;
+            if (sq[h] > 0.6f) {
+                g_tg.held[h] = g;
+                changed = true;
+                VRHaptic(h, 0.4f, 0.05f);
+                Log("vr: turret: the %s handle taken in the %s hand", g ? "right" : "left", h ? "right" : "left");
+            } else {
+                if (g_tg.hover != g) VRHaptic(h, 0.1f, 0.02f);
+                hover = g;
+            }
+            break;
+        }
+    }
+    g_tg.hover = hover;
+    float hy[2], hpi[2];
+    for (int h = 0; h < 2; h++) {
+        hy[h] = atan2f(-hp[h].x, -hp[h].z);
+        hpi[h] = atan2f(hp[h].y, sqrtf(hp[h].x * hp[h].x + hp[h].z * hp[h].z));
+    }
+    if (changed) {   // (the hands now holding take the turret as it points)
+        g_tg.baseP = tp;
+        g_tg.baseY = ty;
+        for (int h = 0; h < 2; h++) { g_tg.handYaw[h] = hy[h]; g_tg.handPitch[h] = hpi[h]; }
+        g_tg.stopSince = 0;
+    }
+    int n = 0;
+    float dyaw = 0.0f, dpitch = 0.0f;
+    for (int h = 0; h < 2; h++)
+        if (g_tg.held[h] >= 0 && ok[h]) {
+            dyaw += remainderf(hy[h] - g_tg.handYaw[h], 6.2831853f);
+            dpitch += hpi[h] - g_tg.handPitch[h];
+            n++;
+        }
+    int nHeld = (g_tg.held[0] >= 0) + (g_tg.held[1] >= 0);
+    if (nHeld) g_tg.everHeld = true;
+    if (n) {
+        g_tg.aimOn = true;
+        g_tg.aimY = g_tg.baseY - (int)(dyaw / n * kRadToUU);   // (local yaw + = left, the game's + = right)
+        g_tg.aimP = g_tg.baseP + (int)(dpitch / n * kRadToUU);
+        const int lim = 2731;   // 15 degrees
+        int ey = (short)(uint16_t)((g_tg.aimY - ty) & 0xFFFF), ep = (short)(uint16_t)((g_tg.aimP - tp) & 0xFFFF);
+        if (abs(ey) > lim || abs(ep) > lim) {
+            if (!g_tg.stopSince) g_tg.stopSince = now;
+            else if (now - g_tg.stopSince > 500) {
+                int cy = ey > lim ? lim : ey < -lim ? -lim : ey, cp = ep > lim ? lim : ep < -lim ? -lim : ep;
+                g_tg.baseY -= ey - cy;
+                g_tg.baseP -= ep - cp;
+                g_tg.aimY = ty + cy;
+                g_tg.aimP = tp + cp;
+                static DWORD told;
+                if (now - told > 2000) { told = now; Log("vr: turret: at its stop - the handles slip (%.0f %.0f deg)", ey / kRadToUU * 57.29578f, ep / kRadToUU * 57.29578f); }
+            }
+        } else {
+            g_tg.stopSince = 0;
+        }
+        static DWORD told;
+        if (now - told > 2000) {
+            told = now;
+            Log("vr: turret: %d hand(s) on the handles, hands turned %.1f / %.1f deg -> aim %d/%d (turret %d/%d)", n,
+                dyaw / n * 57.29578f, dpitch / n * 57.29578f, g_tg.aimP, g_tg.aimY, tp, ty);
+        }
+    } else {
+        g_tg.aimOn = false;   // (let go: the turret stays where it was turned - the controller aim takes over only if)
+    }
+    held = nHeld > 0;
+    if (!nHeld && g_tg.everHeld) {
+        if (!g_tg.freeSince) g_tg.freeSince = now;
+        else if (now - g_tg.freeSince > 500) {
+            g_tg.exitPulse = 10;
+            g_tg.everHeld = false;
+            Log("vr: turret: both handles let go - X (get off)");
+        }
+    } else {
+        g_tg.freeSince = 0;
+    }
+    if (g_tg.exitPulse > 0) { exitX = true; g_tg.exitPulse--; }
+    return true;
+}
+
+// the handles: an upright bar each (a stretched dot): dim blue, bright when a hand is at it, orange in a hand
+static Chain g_turretDot[3];
+static int BuildTurretGrips(const XrPosef& head, XrCompositionLayerQuad* q, int max)
+{
+    XrVector3f mid[2];
+    int state[2];
+    {
+        std::lock_guard<std::mutex> lock(g_turretMutex);
+        if (!g_tg.on) return 0;
+        for (int g = 0; g < 2; g++) {
+            mid[g] = TurretGripMid(g);
+            state[g] = g_tg.held[0] == g || g_tg.held[1] == g ? 2 : g_tg.hover == g ? 1 : 0;
+        }
+    }
+    if (!g_turretDot[0].sc && (!MakeDotChain(g_turretDot[0], 0.2f, 0.45f, 0.8f) || !MakeDotChain(g_turretDot[1], 0.4f, 0.85f, 1.0f) ||
+                               !MakeDotChain(g_turretDot[2], 1.0f, 0.6f, 0.15f))) { g_cfg.turretGrips = 0; return 0; }
+    int k = 0;
+    for (int g = 0; g < 2 && k < max; g++) {
+        XrCompositionLayerQuad& l = q[k++];
+        l = { XR_TYPE_COMPOSITION_LAYER_QUAD };
+        l.layerFlags = XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT;
+        l.space = xr.localSpace;
+        l.eyeVisibility = XR_EYE_VISIBILITY_BOTH;
+        l.subImage.swapchain = g_turretDot[state[g]].sc;
+        l.subImage.imageRect = { { 0, 0 }, { 64, 64 } };
+        // (upright, turned to face the head about the vertical)
+        float fx = head.position.x - mid[g].x, fz = head.position.z - mid[g].z, yaw = atan2f(fx, fz);
+        l.pose.orientation = { 0, sinf(yaw * 0.5f), 0, cosf(yaw * 0.5f) };
+        l.pose.position = mid[g];
+        l.size = { 0.05f, kTurretGripHalf * 2.0f + 0.02f };
+    }
+    return k;
+}
+
 // the det-pack's picture: a dark metal box with two straps and a red light, a light edge, in a cyan glow
 static Chain g_bombChain;
 static bool MakeBombChain(Chain& c)
@@ -3181,6 +3399,7 @@ static const SettingItem kSettings[] = {
     { L"Input", L"ThrowSpeed", L"\x0411\x0440\x043E\x0441\x043E\x043A: \x0441\x043A\x043E\x0440\x043E\x0441\x0442\x044C (\x043C/\x0441)", L"Throw: speed (m/s)", 2.5f, 0.25f, 1, 8 },
     { L"Input", L"GrenadeGrab", L"\x041B\x0435\x0432\x044B\x0439 \x0433\x0440\x0438\x043F \x0443 \x0442\x0435\x043B\x0430 / \x0433\x043E\x043B\x043E\x0432\x044B", L"Left grip at the body / head", 1, 1, 0, 1 },
     { L"Input", L"ZoneHaptics", L"\x0412\x0438\x0431\x0440\x0430\x0446\x0438\x044F \x0443 \x0437\x043E\x043D \x0441\x043D\x0430\x0440\x044F\x0436\x0435\x043D\x0438\x044F", L"Buzz at the equipment zones", 1, 1, 0, 1 },
+    { L"Input", L"TurretGrips", L"\x0422\x0443\x0440\x0435\x043B\x044C \x0440\x0443\x043A\x0430\x043C\x0438", L"Turret by hand", 1, 1, 0, 1 },
     { L"Input", L"LeverByHand", L"\x0420\x044B\x0447\x0430\x0433 \x0440\x0443\x043A\x043E\x0439", L"Lever by hand", 1, 1, 0, 1 },
     { L"Input", L"GripUse", L"\x0413\x0440\x0438\x043F = \x0434\x0435\x0439\x0441\x0442\x0432\x0438\x0435 (\x0432\x0437\x044F\x0442\x044C, \x0440\x044B\x0447\x0430\x0433)", L"Grip = use (take, lever)", 1, 1, 0, 1 },
     { L"Input", L"WheelSize", L"\x0420\x0430\x0437\x043C\x0435\x0440 \x043A\x043E\x043B\x0435\x0441\x0430 \x043E\x0440\x0443\x0436\x0438\x044F", L"Weapon wheel size", 0.3f, 0.05f, 0.15f, 0.6f },
@@ -3659,7 +3878,7 @@ static void PresentFrame(ID3D11Texture2D* bb)
         proj.space = xr.localSpace;
         proj.viewCount = 2;
         proj.views = g_eyeViews;
-        const XrCompositionLayerBaseHeader* layers[16] = { (const XrCompositionLayerBaseHeader*)&proj };
+        const XrCompositionLayerBaseHeader* layers[20] = { (const XrCompositionLayerBaseHeader*)&proj };
         uint32_t count = 1;
         XrCompositionLayerQuad hud;
         XrPosef head = g_eyeViews[0].pose;   // (between the eyes, the left eye's turn)
@@ -3673,6 +3892,8 @@ static void PresentFrame(ID3D11Texture2D* bb)
         for (int i = 0, k = BuildGripMarks(head, gripMarks, 6); i < k; i++) layers[count++] = (const XrCompositionLayerBaseHeader*)&gripMarks[i];
         XrCompositionLayerQuad plantMarks[2];
         for (int i = 0, k = BuildPlantMarks(head, plantMarks, 2); i < k; i++) layers[count++] = (const XrCompositionLayerBaseHeader*)&plantMarks[i];
+        XrCompositionLayerQuad turretGrips[2];
+        for (int i = 0, k = BuildTurretGrips(head, turretGrips, 2); i < k; i++) layers[count++] = (const XrCompositionLayerBaseHeader*)&turretGrips[i];
         XrCompositionLayerQuad wheel;
         XrCompositionLayerQuad reticle;
         if (BuildReticle(reticle)) layers[count++] = (const XrCompositionLayerBaseHeader*)&reticle;

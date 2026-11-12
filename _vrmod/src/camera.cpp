@@ -1328,6 +1328,11 @@ static bool FirstPerson(uintptr_t cam, TPOV* pov, const VREyeView& eye)
         // turret follows the controller (its YawRange / PitchRange still limit it). vr.cpp adds it to the pad.
         int tp = 0, ty = 0;
         if (WeaponsTurretAim(pawn, tp, ty)) {
+            // [VR] TurretGrips: vr.cpp's handles turn with the turret (its yaw from the body, its pitch); held, they give
+            // the aim in place of the controller's
+            VRSetTurret(true, -remainderf((ty - (int)g_bodyYaw) * kUURotToRad, 6.2831853f), (short)(uint16_t)(tp & 0xFFFF) * kUURotToRad, tp, ty);
+            int gp, gy;
+            if (VRTurretGripAim(gp, gy)) { aim.pitch = gp & 0xFFFF; aim.yaw = gy & 0xFFFF; }
             float ey = (short)(uint16_t)((aim.yaw - ty) & 0xFFFF) * kUURotToRad;     // + = the aim is to the left
             float ep = (short)(uint16_t)((aim.pitch - tp) & 0xFFFF) * kUURotToRad;
             g_turretStickX = fminf(fmaxf(-ey / 8.0f, -1.0f), 1.0f);
@@ -1351,6 +1356,7 @@ static bool FirstPerson(uintptr_t cam, TPOV* pov, const VREyeView& eye)
             g_aimPov.pitch = tp + (dp > lead ? lead : dp < -lead ? -lead : dp);
         } else {
             g_turretStickX = g_turretStickY = 0.0f;
+            VRSetTurret(false, 0.0f, 0.0f, 0, 0);
         }
         // on a turret the trace and the reticle follow where the shots go (the barrels' line), not the controller
         if (onTurretAim && eye.eye == 0) {
