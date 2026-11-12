@@ -61,6 +61,7 @@ struct Config {
     float grenadeThrowScale = 3.0f; // thrown grenade speed = hand speed x this
     float grenadeGravity = 1.0f;    // a thrown grenade falls (x 9.8 m/s²; the game's own fly almost straight)
     int   hudMarkersInEyes = 1;     // the HUD's markers (waypoints, names, lock-on marks) drawn into the eyes
+    int   cutsceneLockHead = 1;     // first-person scenes: walking round the room does not move the eyes out of the head
     float cutsceneTurnTime = 0.5f;  // ... the view turns to the scene's direction over this long (seconds; 0 = at once)
     int   cutsceneFirstPerson = 1;  // scripted views with the player's robot near: from its head
     int   cutscenes3D = 1;          // 1 = in-engine cutscenes in 3D around you (0 = on the virtual screen)
@@ -90,6 +91,8 @@ struct Config {
     int   physicalAim = 0;          // weapon held two-handed and raised to the eyes = aiming (the game's FineAim)
     int   gripAbilities = 0;        // 1 = old layout: grips are the ability buttons (LB/RB), Y = next weapon
     float wheelSize = 0.30f;        // weapon wheel diameter (metres)
+    float skipHold = 0.5f;
+    int   forceSkipScenes = 1;      // the scene skip skips scenes the game marks not skippable too          // a face button held this long skips a movie / a scene (seconds; 0 = a press)
     int   leftWheel = 1;            // Y held opens the weapon wheel on the left hand (a Y tap = the game's B)
     float handOffset[3] = { 0, 0, 0 };   // robot hands moved by this (cm, body frame: forward, right, up)
     float gunGrip[7] = { 0, 0, 0, 1, 0, 0, 0 };   // the gun in the right hand: turn (quaternion) and shift (m), aim axes
@@ -287,6 +290,10 @@ int WeaponsInHandName(char* out, int n);   // weapons.cpp: the class in hand (""
 bool VRSprinting();
 bool CameraSceneStick(float& x, float& y);   // camera.cpp: a scripted view that looks around - the right stick for the head                    // vr.cpp: run / dash held or just let go (the aim yields to the head)
 bool VRIsRunning();                    // vr.cpp: the OpenXR session is running
+void MovieInstall();                   // movie.cpp: the Bink movies' hooks (which plays, the skip)
+bool MoviePlaying();                   // a skippable Bink movie (a logo, a story video) is playing
+bool MovieAnyPlaying();                // any Bink movie (a loading screen's too)
+void MovieSkip();                      // jump the playing skippable movie to its end
 void InputBlockInstall();              // inputblock.cpp: no DirectInput mouse/keyboard while it is
 bool GfxStoreCall(const char* fn);    // gfx.cpp: a button function of the store movie (game thread)
 bool GfxCloseStore();                  // gfx.cpp: the store menu's Close (game thread)
@@ -311,6 +318,8 @@ bool WorldLineHit(uintptr_t source, const float a[3], const float b[3], float hi
 void CameraFaceYaw(int yaw);           // debug: turn the first-person body to this yaw (rotator units)
 float CameraBodyYawDeg();
 bool CameraSceneOn();
+bool CameraCinematic();
+void CameraAskSceneSkip();              // the scene skip asked: the playing scenes made skippable (ForceSkipScenes)                 // the game's cinematic mode (a Matinee scene the game's B skips)
 void PullUpdate(uintptr_t pawn);       // game thread, each camera update (0: no first-person pawn)
 bool PullGrab(int hand);               // VR input: a new squeeze of the hand's grip - true when it pulls something
 bool PullWantInteract();               // a pulled pickup arrived: hold the interact button (X)

@@ -1025,6 +1025,7 @@ static void RunLine(const char* line)
     unsigned u = 0, w = 0;
     XINPUT_GAMEPAD p = {};
     Log("debug: %s", line);
+    if (!strncmp(line, "skipmovie", 9)) { MovieSkip(); return; }   // skipmovie: skip the playing movie
     if (sscanf_s(line, "press %31s %f", a, 32u, &ms) == 2) {
         if (!_stricmp(a, "LT")) p.bLeftTrigger = 255;
         else if (!_stricmp(a, "RT")) p.bRightTrigger = 255;

@@ -85,6 +85,7 @@ void SingleThreadPatch()
 static DWORD WINAPI InitThread(LPVOID)
 {
     EngineScanStart();
+    MovieInstall();   // (binkw32.dll's code, not the exe's: before the logos)
     VRStart();
     // The hooks and patches below change the exe's code: done while the game's startup still checked it, they made it
     // crash in its first 0.2 s now and then (an access violation in MSVCR100 memcpy, then at exe+363ED2)

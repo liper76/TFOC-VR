@@ -73,6 +73,7 @@ void LoadConfig()
     g_cfg.cutscenes3D = (int)IniFloat(ini, L"VR", L"Cutscenes3D", (float)g_cfg.cutscenes3D);
     g_cfg.cutsceneFirstPerson = (int)IniFloat(ini, L"VR", L"CutsceneFirstPerson", (float)g_cfg.cutsceneFirstPerson);
     g_cfg.cutsceneTurnTime = IniFloat(ini, L"VR", L"CutsceneTurnTime", g_cfg.cutsceneTurnTime);
+    g_cfg.cutsceneLockHead = (int)IniFloat(ini, L"VR", L"CutsceneLockHead", (float)g_cfg.cutsceneLockHead);
     g_cfg.reticleSize = IniFloat(ini, L"VR", L"ReticleSize", g_cfg.reticleSize);
     g_cfg.reticleStyle = (int)IniFloat(ini, L"VR", L"ReticleStyle", (float)g_cfg.reticleStyle);
     g_cfg.hudMarkersInEyes = (int)IniFloat(ini, L"HUD", L"MarkersInEyes", (float)g_cfg.hudMarkersInEyes);
@@ -115,6 +116,8 @@ void LoadConfig()
     g_cfg.gripAbilities = (int)IniFloat(ini, L"Input", L"GripAbilities", (float)g_cfg.gripAbilities);
     g_cfg.wheelSize = IniFloat(ini, L"Input", L"WheelSize", g_cfg.wheelSize);
     g_cfg.leftWheel = (int)IniFloat(ini, L"Input", L"LeftWheel", (float)g_cfg.leftWheel);
+    g_cfg.skipHold = IniFloat(ini, L"Input", L"SkipHold", g_cfg.skipHold);
+    g_cfg.forceSkipScenes = (int)IniFloat(ini, L"Input", L"ForceSkipScenes", (float)g_cfg.forceSkipScenes);
     g_cfg.handOffset[0] = IniFloat(ini, L"VR", L"HandOffsetForward", 0.0f);
     g_cfg.handOffset[1] = IniFloat(ini, L"VR", L"HandOffsetRight", 0.0f);
     g_cfg.handOffset[2] = IniFloat(ini, L"VR", L"HandOffsetUp", 0.0f);

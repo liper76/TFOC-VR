@@ -20,6 +20,7 @@
 #include <string.h>
 #include <intrin.h>
 #include <mutex>
+#include <unordered_map>
 
 static const uint32_t kFillCameraCacheRva = 0x28CEA0;
 #define kWorldScale (g_cfg.worldScale)   // Unreal units per metre ([VR] WorldScale)
@@ -307,6 +308,24 @@ bool CameraSceneStick(float& x, float& y)
 bool CameraOwnsTurning() { return GetTickCount() - g_fpTick < 250; }
 float CameraMoveYawDelta() { return CameraOwnsTurning() ? g_moveYawDelta : 0.0f; }
 uintptr_t CameraPlayerController() { return g_aimPC; }
+// the game's cinematic mode (a Matinee scene: PlayerController.bCinematicMode) - the scenes the game's B
+// (SkipMatinee) skips; not the levers' scripted views
+static DWORD g_cineOnTick;   // cinematic mode came on then (the scene skip picks the scene started with it)
+bool CameraCinematic()
+{
+    static int off = -2;
+    static uint32_t mask;
+    if (off == -2) {
+        off = PropOffset("Engine.PlayerController.bCinematicMode", &mask);
+        Log("camera: PlayerController.bCinematicMode +%X/%X", off, mask);
+    }
+    uintptr_t pc = g_aimPC;
+    if (off < 0 || !pc) return false;
+    bool on = (ReadU32(pc + off) & mask) != 0;
+    static bool was;
+    if (on != was) { was = on; if (on) g_cineOnTick = GetTickCount(); Log("camera: cinematic mode %s", on ? "on" : "off"); }
+    return on;
+}
 uintptr_t CameraPlayerPawn() { return GetTickCount() - g_playerPawnTick < 500 ? g_playerPawn : 0; }
 float CameraVehicleSteer() { return GetTickCount() - g_vehicleTick < 250 ? g_vehicleSteer : 0.0f; }
 void CameraSetEyes(float up, float forward)
@@ -962,6 +981,22 @@ static bool FirstPerson(uintptr_t cam, TPOV* pov, const VREyeView& eye)
     if (scene && eye.eye == 0) { g_sceneLookPawn = pawn; TPOV h = *pov; h.x = base.x; h.y = base.y; h.z = base.z; SceneLook(cam, gamePov, h); }
     else if (!scene) g_sceneLook.on = false;
     Vec3 off = XrToUE({ eye.px, eye.py, eye.pz });
+    // A first-person scene with CutsceneLockHead: the eyes stay in the character's head however the player walks
+    // round the room - only each eye's own offset from the middle of the head (half the IPD) is kept.
+    {
+        static Vec3 eyeAt[2];
+        static bool eyeSeen[2];
+        int e = eye.eye & 1;
+        eyeAt[e] = off;
+        eyeSeen[e] = true;
+        static bool lockWas;
+        bool lock = scene && g_cfg.cutsceneLockHead;
+        if (lock != lockWas) { lockWas = lock; Log("camera: the head %s the character's head in the scene", lock ? "locked in" : "free in"); }
+        if (lock) {
+            Vec3 mid = eyeSeen[0] && eyeSeen[1] ? CScl(CAdd(eyeAt[0], eyeAt[1]), 0.5f) : off;
+            off = CSub(off, mid);
+        }
+    }
     Vec3 w = Mul(body, Vec3{ off.x * kWorldScale, off.y * kWorldScale, off.z * kWorldScale });
     pov->x = base.x + w.x; pov->y = base.y + w.y; pov->z = base.z + w.z;
     pov->fov = eye.renderFovDeg;
@@ -1199,8 +1234,71 @@ static void StepTimed(const char* name, LARGE_INTEGER& from)
     if (ms > 30.0 && GetTickCount() - logAt > 2000) { logAt = GetTickCount(); Log("frame: slow mod step %s %.0f ms", name, ms); }
 }
 
+// The scene skip (vr.cpp: B / Y held in cinematic mode). The game's B is SkipMatinee, which skips only the playing
+// scenes (SeqAct_Interp) marked bIsSkippable - none of chapter II's is, and even marked ones were not skipped by it.
+// [Input] ForceSkipScenes=1 (here, on the game thread) jumps the playing scenes to their end instead; 0 leaves the
+// skip to the game's B (vr.cpp sends it).
+static volatile LONG g_sceneSkipAsk;
+void CameraAskSceneSkip() { InterlockedExchange(&g_sceneSkipAsk, 1); }
+static void SceneSkipStep()
+{
+    if (!InterlockedExchange(&g_sceneSkipAsk, 0)) return;
+    if (!g_cfg.forceSkipScenes) return;
+    static uintptr_t cls;
+    static int playOff = -1, skipOff = -1, loopOff = -1, posOff = -1, dataOff = -1, lenOff = -1;
+    static uint32_t playMask, skipMask, loopMask;
+    if (!cls) {
+        cls = FindObject("SeqAct_Interp", FindObject("Class"));
+        playOff = PropOffset("Engine.SeqAct_Interp.bIsPlaying", &playMask);
+        skipOff = PropOffset("Engine.SeqAct_Interp.bIsSkippable", &skipMask);
+        loopOff = PropOffset("Engine.SeqAct_Interp.bLooping", &loopMask);
+        posOff = PropOffset("Engine.SeqAct_Interp.Position");
+        dataOff = PropOffset("Engine.SeqAct_Interp.InterpData");
+        lenOff = PropOffset("Engine.InterpData.InterpLength");
+        Log("camera: SeqAct_Interp play +%X skip +%X loop +%X pos +%X data +%X, InterpLength +%X", playOff, skipOff,
+            loopOff, posOff, dataOff, lenOff);
+    }
+    float since = (GetTickCount() - g_cineOnTick) / 1000.0f;   // the cinematic's age
+    if (!cls || playOff < 0 || skipOff < 0) { Log("camera: no SeqAct_Interp fields - the scene skip is the game's own only"); return; }
+    int playing = 0, jumped = 0;
+    char name[128];
+    static std::unordered_map<uintptr_t, bool> interpClass;   // (IsA scans the objects: once per class)
+    for (uint32_t i = 0, n = ObjCount(); i < n; i++) {
+        uintptr_t o = ObjAt(i);
+        if (!o) continue;
+        uintptr_t c = ObjClass(o);
+        auto it = interpClass.find(c);
+        bool is;
+        if (it != interpClass.end()) is = it->second;
+        else {
+            // (a subclass is named so - IsA, slow, only for those)
+            char cn[128] = "";
+            is = c == cls || (c && ObjName(c, cn, sizeof cn) && strstr(cn, "SeqAct_Interp") && IsA(o, cls));
+            interpClass[c] = is;
+        }
+        if (!is || !(ReadU32(o + playOff) & playMask)) continue;
+        playing++;
+        bool was = (ReadU32(o + skipOff) & skipMask) != 0;
+        ObjName(o, name, sizeof name);
+        // the jump: a playing scene that does not loop (a looping one is the level's ambience) goes to just before its
+        // end - its next step ends it as if played out (the event keys between still fire, the Completed output too).
+        // (Not by age: the level's first cinematic plays from the load, long before cinematic mode is seen.)
+        float* pos = posOff >= 0 ? (float*)(o + posOff) : nullptr;
+        uintptr_t data = dataOff >= 0 ? ReadU32(o + dataOff) : 0;
+        float len = 0.0f;
+        if (data && lenOff >= 0) { uint32_t lb = ReadU32(data + lenOff); memcpy(&len, &lb, 4); }
+        bool loop = loopOff >= 0 && (ReadU32(o + loopOff) & loopMask);
+        bool jump = pos && len > 0.5f && !loop && *pos < len - 0.1f;
+        Log("camera: scene skip - %s playing at %.2f of %.2f s%s%s%s", name, pos ? *pos : -1.0f, len, loop ? " looping" : "",
+            was ? " (skippable)" : "", jump ? ", jumped to its end" : "");
+        if (jump) { *pos = len - 0.02f; jumped++; }
+    }
+    Log("camera: scene skip - %d scenes playing, %d jumped (cinematic %.1f s old)", playing, jumped, since);
+}
+
 static void __fastcall HookFillCameraCache(void* self, void* edx, TPOV* pov)
 {
+    SceneSkipStep();
     LARGE_INTEGER st;
     QueryPerformanceCounter(&st);
     g_updates++;

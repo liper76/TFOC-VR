@@ -2,6 +2,28 @@
 
 ## Development update (2026-11-12)
 
+### Headset feedback round 2, part 1: skipping movies and scenes, the head held still in scenes
+
+- **Movies and logos** (`src/movie.cpp`, new): TFOC on PC skips no Bink movie with any button (SkipMatinee is for
+  real-time scenes only). Hooks on binkw32 `_BinkOpen@8 / _BinkDoFrame@4 / _BinkNextFrame@4 / _BinkClose@4` keep a
+  name per movie; a face button (A/B/X/Y) held `[Input] SkipHold` (0.5 s) while a skippable movie plays writes
+  FrameNum (+0x0C) = Frames (+0x08) after the decoded frame, so the game sees the end and closes it. `BinkGoto` from
+  the game's movie thread crashed in binkw32 - not used. Never skipped: TF_LoadingScreen*, TF_InitialStartup* (it
+  covers the load), BG_*, Blank*, movies opened from memory (no printable name). Debug `skipmovie`. MockXR: the
+  logos HighMoon -> Activision -> Hasbro -> Mercenary each skip on a held B, the front end comes right after.
+- **Matinee scenes** (`camera.cpp` SceneSkipStep, `vr.cpp`): in `PlayerController.bCinematicMode` B or Y held
+  SkipHold asks the skip (no wheel, no ability meanwhile). The game's own B (SkipMatinee) did nothing even with
+  bIsSkippable set on the playing SeqAct_Interps (all chapter II scenes have it 0), so with `[Input]
+  ForceSkipScenes=1` the game thread writes `Position` (+C8) = `InterpData.InterpLength` (+34) - 0.02 for every
+  playing, non-looping SeqAct_Interp (`bLooping` ones are ambience): its next step ends it as played out, Kismet
+  goes on from its Completed output. Not by the scene's age: the level's first cinematic plays from the load, long
+  before cinematic mode is seen. ForceSkipScenes=0 sends the game's B instead. MockXR, chapter II first scene: the
+  cinematic ends 27 ms after the hold (4.4 s early), the level goes on to the next scene. The object walk takes
+  ~0.35 s once (a hitch at the skip); `IsA` is called once per class (it scans all objects).
+- **The head held still in scenes** (`[VR] CutsceneLockHead=1`): in a scene shown in first person the head's
+  position tracking is cancelled (the eye pair's middle is kept at the scene camera), only the rotation is
+  tracked, so leaning does not move the view out of the scripted shot.
+
 ### Stage 1, part 1: shots from the gun hand, the Megatron cinematic in first person
 
 - **Shots (old open item "shots from the head"):** measured with the new debug `shotdbg 1` (MockXR, head yaw 0,

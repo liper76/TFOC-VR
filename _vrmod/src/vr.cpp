@@ -879,6 +879,9 @@ static struct PadLogic {
     DWORD punchAt = 0;       // last punch that went to the game (meleeAt: a throw too)
     int meleePulse = 0;      // a punch: the game's melee (RS) for a few updates
     int scenePunch = 0;      // the same outside gameplay (a scene's RS prompt)
+    DWORD skipAt = 0;        // B / Y held since then in a cinematic (the skip)
+    bool skipSent = false;
+    int skipPulse = 0;       // the game's B for SkipMatinee
     bool gripWas = false;    // the left grip squeezed
     bool equipHeld = false;  // ... at the body: the equipment is in the hand
     float equipAt[3] = {};   // where it was taken, from the head (tracking space, m)
@@ -1541,6 +1544,25 @@ static void UpdateInput()
     bool gameplay = CameraInGameplay();
     // a game menu over gameplay (the Teletraan-1 store...) takes the pad: the plain pad layout (B = back)
     if (gameplay && (UIMenuCapturesInput() || StoreInUse())) gameplay = false;
+    // a movie (a logo, a story video; the game keeps ticking its camera under some): the plain pad, and a face button
+    // held [Input] SkipHold skips it (movie.cpp) - the game itself skips none of them
+    bool movie = MoviePlaying();
+    if (movie) gameplay = false;
+    {
+        static DWORD skipAt;
+        static bool skipDone;
+        bool face = GetBool(xr.btn[kA]) || GetBool(xr.btn[kB]) || GetBool(xr.btn[kX]) || GetBool(xr.btn[kY]);
+        if (!movie || !face) { skipAt = 0; skipDone = false; }
+        else {
+            if (!skipAt) skipAt = now;
+            if (!skipDone && now - skipAt >= (DWORD)(std::max(g_cfg.skipHold, 0.0f) * 1000.0f)) {
+                skipDone = true;
+                MovieSkip();
+                VRHaptic(0, 0.5f, 0.08f);
+                VRHaptic(1, 0.5f, 0.08f);
+            }
+        }
+    }
     ApplyHandSwap(g_cfg.swapHands && gameplay && WeaponsRobotForm() && BodyGunSide() == 0);
     static DWORD cfgAt;   // tfocvr.ini edited (the settings menu, or by hand): applied live
     if (now - cfgAt > 500) { cfgAt = now; ConfigReloadIfChanged(); ApplyFpsCap(); ApplyPhysicsStep(); }
@@ -1633,6 +1655,27 @@ static void UpdateInput()
             if (b) { g_in.bAt = now; g_in.bHeld = true; }   // (no ability, no wheel)
             if (!g_calib.active) g_in.afterMenu = true;   // (the confirming pull / A is no shot or jump)
         }
+        // In the game's cinematic mode (a Matinee scene) B or Y held [Input] SkipHold skips it: the game's B
+        // (SkipMatinee) for a moment, or with [Input] ForceSkipScenes the jump to its end (camera.cpp) - no wheel, no
+        // ability meanwhile
+        bool cine = CameraCinematic();
+        if (cine && (b || y)) {
+            if (!g_in.skipAt) g_in.skipAt = now;
+            if (!g_in.skipSent && now - g_in.skipAt >= (DWORD)(std::max(g_cfg.skipHold, 0.0f) * 1000.0f)) {
+                g_in.skipSent = true;
+                g_in.skipPulse = g_cfg.forceSkipScenes ? 0 : 12;   // (ForceSkipScenes: the jump, no B)
+                CameraAskSceneSkip();
+                VRHaptic(0, 0.5f, 0.08f);
+                VRHaptic(1, 0.5f, 0.08f);
+                Log("vr: scene skip asked (%s)", g_cfg.forceSkipScenes ? "the jump to its end" : "the game's B");
+            }
+            g_in.bAt = now; g_in.bHeld = true;     // (its release is no ability tap)
+            g_in.yAt = now; g_in.yHeld = true;
+            b = y = false;
+        } else if (!b && !y) {
+            g_in.skipAt = 0; g_in.skipSent = false;
+        }
+        if (g_in.skipPulse > 0) { p.wButtons |= XINPUT_GAMEPAD_B; g_in.skipPulse--; }
         // B: a tap is the main ability, sent when it is let go; held 0.35 s it opens the right hand's weapon wheel,
         // let go to take the slot under the hand
         if (b) {
