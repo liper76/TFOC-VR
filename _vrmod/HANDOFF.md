@@ -2,6 +2,33 @@
 
 ## Development update (2026-11-12)
 
+### Stage 3: levers by hand (`lever.cpp`, `[Input] LeverByHand`), zone haptics, no weapon slots
+- How the game's levers work (TnInteractLever "GrabLever", probed on TnInteractLever_8411, L03a OBJ21):
+  - the use button (X, the VR grip) takes it: the player is snapped to Location + DesiredLocationOffset (-181 uu X)
+    facing it, the gun goes away;
+  - then the left stick held back pulls it (TnInteractActionInteractiveLeverPull -> TnInteractivePull ->
+    TnInputOverrideModuleStickPull, `_IsPullingOnLeft`) until `_PercentComplete` 1;
+  - B cancels; X alone does nothing more.
+  - The earlier "the lever does not work" was the test pulling from the checkpoint, 53 m away, with no stick.
+- LeverByHand:
+  - lever.cpp, game thread: an enabled lever within LeverNear (3.5 m) and no gun in the hand = held. Its place goes
+    to vr.cpp (`VRSetLever`).
+  - vr.cpp `LeverPull`: while a grip is squeezed, the hand pulled back flat along lever -> head is the left stick
+    back. The first 0.03 m is dead; LeverPull (0.25 m) more is the whole way. A tick in the hand at each quarter.
+  - The stick still works while no grip is held.
+- MockXR: right grip -> taken, hand moved 0.30 m back -> 1/4 .. 4/4, `_PercentComplete` 1, the platform moves,
+  OBJ21 -> OBJ22, without the stick. Holding X with the grip did not disturb anything.
+- Known limits:
+  - "held" is not read from the game's pull state. It is "near + gun away", and in that probe it was already true on
+    arrival. So a grip near an enabled lever with no gun would turn the hand pull into a short step back.
+  - The grab is anywhere within the game's range, not at the handle: its bone place is not known
+    (AP_InteractLever_SKEL, Socket_FX1 on C_Robo04_XT at -65 -20 -28).
+- ZoneHaptics (`[Input]`, on): a light tick in the left hand once per visit to the chest / belt (offensive
+  equipment) or the head (defensive).
+- No weapon slots on the body (user, VR_DESIGN.md): the gun is the arm transforming; switching stays on the wheel
+  and the stick. The left-hip laser pointer stays deferred: FoC has no designator (the Metroplex call is RB).
+- Next in stage 3: doors (if any are hand-held in FoC), turrets with two handles.
+
 ### Video feedback: the belt, the empty arm, stealth kills, the det-pack, vehicles
 
 - **Vehicles:** `[VR] VehicleViewFollow` now defaults to 0. The head no longer turns with the vehicle; turn with the stick.

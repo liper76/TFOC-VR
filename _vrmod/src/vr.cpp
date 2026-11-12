@@ -1017,6 +1017,7 @@ static bool LeftThrow();
 static bool LeftFromHead(float out[3]);
 static bool LocateSpace(XrSpace s, XrTime t, XrPosef& out);
 static bool BombGrip(int h, bool pressed, bool down);   // the det-pack by the player (PlantByHand): a grip at it
+static bool LeverPull(bool down0, bool down1, float& stickY);   // a held lever pulled by the hand (LeverByHand)
 static std::atomic<XrTime> g_lastDisplayTime{ 0 };
 static std::atomic<XrDuration> g_displayPeriod{ 0 };   // (xrWaitFrame's: the headset's refresh)
 
@@ -1806,6 +1807,9 @@ static void UpdateInput()
         if (!grip1Down || !useOk) g_in.use[1] = false;
         g_in.grip1Was = grip1Down;
         if (g_in.use[0] || g_in.use[1] || PullWantInteract() || PlantWantInteract()) p.wButtons |= XINPUT_GAMEPAD_X;
+        // a lever the game holds (lever.cpp): the hand pulled back with a grip squeezed is the left stick held back
+        float leverY;
+        if (LeverPull(gripDown, grip1Down, leverY)) { p.sThumbLX = 0; p.sThumbLY = AxisToShort(leverY); }
         if (g_in.equipHeld) p.bLeftTrigger = 0;   // (no fine aim with the equipment in the hand)
         if (!gripDown && g_in.equipHeld) {
             g_in.equipHeld = false;
@@ -2827,6 +2831,64 @@ static bool BombGrip(int h, bool pressed, bool down)
     return true;
 }
 
+// [VR] LeverByHand (lever.cpp: a lever the game holds - the player put in front of it, the gun away - its place here).
+// The game pulls it with the left stick held back; here a grip held is the hand on the lever: the way it is pulled
+// back - from the lever towards the player, flat - for LeverPull metres is the stick held all the way back. A tick
+// in the hand at each quarter of the way.
+static std::mutex g_leverMutex;
+static struct { bool on; XrVector3f at; DWORD tick; } g_leverSite;
+static struct { int hand; XrVector3f start, axis; int quarter; } g_lever = { -1 };
+
+void VRSetLever(bool on, const float local[3])
+{
+    std::lock_guard<std::mutex> lock(g_leverMutex);
+    g_leverSite.on = on;
+    if (on) { g_leverSite.at = { local[0], local[1], local[2] }; g_leverSite.tick = GetTickCount(); }
+}
+
+// VR input thread: true while a held lever is pulled by a hand (stickY: the left stick, -1 all the way back .. 0)
+static bool LeverPull(bool down0, bool down1, float& stickY)
+{
+    XrTime t = g_lastDisplayTime.load();
+    bool on;
+    XrVector3f at;
+    {
+        std::lock_guard<std::mutex> lock(g_leverMutex);
+        on = g_leverSite.on && GetTickCount() - g_leverSite.tick < 400;
+        at = g_leverSite.at;
+    }
+    if (!g_cfg.leverByHand || !on || !t) {
+        if (g_lever.hand >= 0) Log("vr: the lever let go");
+        g_lever.hand = -1;
+        return false;
+    }
+    if (g_lever.hand >= 0 && !(g_lever.hand ? down1 : down0)) { Log("vr: the lever let go by the hand"); g_lever.hand = -1; }
+    if (g_lever.hand < 0) {
+        int h = down1 ? 1 : down0 ? 0 : -1;
+        XrPosef grip, head;
+        if (h < 0 || !xr.gripSpace[h] || !LocateSpace(xr.gripSpace[h], t, grip) || !LocateSpace(xr.viewSpace, t, head)) return false;
+        float ax = head.position.x - at.x, az = head.position.z - at.z, l = sqrtf(ax * ax + az * az);
+        if (l < 0.05f) return false;
+        g_lever.hand = h;
+        g_lever.start = grip.position;
+        g_lever.axis = { ax / l, 0.0f, az / l };
+        g_lever.quarter = 0;
+        VRHaptic(h, 0.4f, 0.05f);
+        Log("vr: the lever in the %s hand (%.1f m ahead) - pull it back", h ? "right" : "left", l);
+    }
+    stickY = 0.0f;
+    XrPosef grip;
+    if (!LocateSpace(xr.gripSpace[g_lever.hand], t, grip)) return true;
+    float d = (grip.position.x - g_lever.start.x) * g_lever.axis.x + (grip.position.z - g_lever.start.z) * g_lever.axis.z;
+    float k = (d - 0.03f) / fmaxf(g_cfg.leverPull, 0.05f);
+    k = k < 0.0f ? 0.0f : k > 1.0f ? 1.0f : k;
+    int q = (int)(k * 4.0f);
+    if (q > g_lever.quarter) { VRHaptic(g_lever.hand, 0.15f + 0.1f * q, 0.03f); Log("vr: the lever pulled %.2f m (%d/4)", d, q); }
+    g_lever.quarter = q;
+    stickY = -k;
+    return true;
+}
+
 // the det-pack's picture: a dark metal box with two straps and a red light, a light edge, in a cyan glow
 static Chain g_bombChain;
 static bool MakeBombChain(Chain& c)
@@ -3119,6 +3181,7 @@ static const SettingItem kSettings[] = {
     { L"Input", L"ThrowSpeed", L"\x0411\x0440\x043E\x0441\x043E\x043A: \x0441\x043A\x043E\x0440\x043E\x0441\x0442\x044C (\x043C/\x0441)", L"Throw: speed (m/s)", 2.5f, 0.25f, 1, 8 },
     { L"Input", L"GrenadeGrab", L"\x041B\x0435\x0432\x044B\x0439 \x0433\x0440\x0438\x043F \x0443 \x0442\x0435\x043B\x0430 / \x0433\x043E\x043B\x043E\x0432\x044B", L"Left grip at the body / head", 1, 1, 0, 1 },
     { L"Input", L"ZoneHaptics", L"\x0412\x0438\x0431\x0440\x0430\x0446\x0438\x044F \x0443 \x0437\x043E\x043D \x0441\x043D\x0430\x0440\x044F\x0436\x0435\x043D\x0438\x044F", L"Buzz at the equipment zones", 1, 1, 0, 1 },
+    { L"Input", L"LeverByHand", L"\x0420\x044B\x0447\x0430\x0433 \x0440\x0443\x043A\x043E\x0439", L"Lever by hand", 1, 1, 0, 1 },
     { L"Input", L"GripUse", L"\x0413\x0440\x0438\x043F = \x0434\x0435\x0439\x0441\x0442\x0432\x0438\x0435 (\x0432\x0437\x044F\x0442\x044C, \x0440\x044B\x0447\x0430\x0433)", L"Grip = use (take, lever)", 1, 1, 0, 1 },
     { L"Input", L"WheelSize", L"\x0420\x0430\x0437\x043C\x0435\x0440 \x043A\x043E\x043B\x0435\x0441\x0430 \x043E\x0440\x0443\x0436\x0438\x044F", L"Weapon wheel size", 0.3f, 0.05f, 0.15f, 0.6f },
     { L"Input", L"LeftWheel", L"\x041A\x043E\x043B\x0435\x0441\x043E \x043D\x0430 \x043B\x0435\x0432\x043E\x0439 \x0440\x0443\x043A\x0435 (Y)", L"Wheel on the left hand (Y)", 1, 1, 0, 1 },
