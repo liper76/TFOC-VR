@@ -60,6 +60,7 @@ struct Config {
     float plantNear = 5.0f;        // metres: the ghost comes out within this of its spot
     float plantSnap = 0.5f;        // metres: let go this close to the spot, it is planted
     int   gripUse = 1;              // a free hand's grip away from the body = the game's use button (X)
+    int   zoneHaptics = 1;         // a light buzz when the free hand comes to an equipment zone (chest / belt, head)
     int   grenadeGrab = 1;         // grenades taken from the body with the left hand, armed, thrown (replaces the gesture)
     float grenadeThrowScale = 3.0f; // thrown grenade speed = hand speed x this
     float grenadeGravity = 1.0f;    // a thrown grenade falls (x 9.8 m/s²; the game's own fly almost straight)

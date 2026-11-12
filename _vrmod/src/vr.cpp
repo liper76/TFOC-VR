@@ -1741,6 +1741,17 @@ static void UpdateInput()
         bool aimNow = g_cfg.physicalAim && twoHand && g_raised && WeaponsRobotForm() && !WheelIsOpen() && !GrenadeHeld();
         if (aimNow != aimWas) { aimWas = aimNow; Log("vr: physical aim %s", aimNow ? "on (LT held by the mod)" : "off"); }
         if (aimNow) p.bLeftTrigger = 255;
+        // the body zones felt (VR_DESIGN: a buzz when the hand is over a slot): the free hand coming to the chest / belt
+        // (the offensive equipment) or to the head (the defensive one) - a light tick, once per visit (out 0.3 s first)
+        if (g_cfg.zoneHaptics && g_cfg.throwGesture && g_cfg.grenadeGrab && !twoHand && !g_in.equipHeld && !WheelIsOpen() && WeaponsRobotForm()) {
+            static int zoneWas;
+            static DWORD outSince;
+            int zone = LeftGripAtHead() ? 2 : LeftGripAtBody() ? 1 : 0;
+            DWORD now = GetTickCount();
+            if (zone && zone != zoneWas && (zoneWas || now - outSince > 300)) VRHaptic(0, zone == 2 ? 0.18f : 0.12f, 0.02f);
+            if (!zone && zoneWas) outSince = now;
+            zoneWas = zone;
+        }
         if (g_cfg.throwGesture && gripDown && !g_in.gripWas && !twoHand && !bombL && !WheelIsOpen() && WeaponsRobotForm() && LeftGripAtBody()) {
             g_in.equipHeld = true;
             VRHaptic(0, 0.4f, 0.04f);
@@ -3107,6 +3118,7 @@ static const SettingItem kSettings[] = {
     { L"Input", L"ThrowGesture", L"\x042D\x043A\x0438\x043F\x0438\x0440\x043E\x0432\x043A\x0430 \x0436\x0435\x0441\x0442\x043E\x043C \x043B\x0435\x0432\x043E\x0439 \x0440\x0443\x043A\x0438", L"Equipment by the left hand's gesture", 1, 1, 0, 1 },
     { L"Input", L"ThrowSpeed", L"\x0411\x0440\x043E\x0441\x043E\x043A: \x0441\x043A\x043E\x0440\x043E\x0441\x0442\x044C (\x043C/\x0441)", L"Throw: speed (m/s)", 2.5f, 0.25f, 1, 8 },
     { L"Input", L"GrenadeGrab", L"\x041B\x0435\x0432\x044B\x0439 \x0433\x0440\x0438\x043F \x0443 \x0442\x0435\x043B\x0430 / \x0433\x043E\x043B\x043E\x0432\x044B", L"Left grip at the body / head", 1, 1, 0, 1 },
+    { L"Input", L"ZoneHaptics", L"\x0412\x0438\x0431\x0440\x0430\x0446\x0438\x044F \x0443 \x0437\x043E\x043D \x0441\x043D\x0430\x0440\x044F\x0436\x0435\x043D\x0438\x044F", L"Buzz at the equipment zones", 1, 1, 0, 1 },
     { L"Input", L"GripUse", L"\x0413\x0440\x0438\x043F = \x0434\x0435\x0439\x0441\x0442\x0432\x0438\x0435 (\x0432\x0437\x044F\x0442\x044C, \x0440\x044B\x0447\x0430\x0433)", L"Grip = use (take, lever)", 1, 1, 0, 1 },
     { L"Input", L"WheelSize", L"\x0420\x0430\x0437\x043C\x0435\x0440 \x043A\x043E\x043B\x0435\x0441\x0430 \x043E\x0440\x0443\x0436\x0438\x044F", L"Weapon wheel size", 0.3f, 0.05f, 0.15f, 0.6f },
     { L"Input", L"LeftWheel", L"\x041A\x043E\x043B\x0435\x0441\x043E \x043D\x0430 \x043B\x0435\x0432\x043E\x0439 \x0440\x0443\x043A\x0435 (Y)", L"Wheel on the left hand (Y)", 1, 1, 0, 1 },
