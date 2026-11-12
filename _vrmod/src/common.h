@@ -121,6 +121,9 @@ struct Config {
     int   vehicleCamera = 1;        // vehicle form: 0 = driver's seat, 1 = chase camera behind and above
     float chaseDistance = 651.1461f;   // chase camera: distance behind (Unreal units)
     float chaseHeight = 358.5327f;     // chase camera: height above the vehicle origin
+    float vehicleViewFollow = 1.0f; // vehicle form: the view turns after the vehicle, in about this many seconds (0 = never)
+    int   chaseCollide = 1;         // the chase camera stops at walls and ceilings (pulled in towards the vehicle)
+    int   chaseAutoFirstPerson = 1; // ... and goes to the driver's seat while it is pulled in under 40% of its distance
     int   vehicleHeadAim = 0;       // vehicle form: 0 = aim (and steer) with the right controller, 1 = where the head looks
     float vehicleEyeHeight = 154.6557f;  // vehicle form: eye height above the pawn origin
     float vehicleEyeForward = 20.9122f; // vehicle form: eye offset forward (negative = behind)

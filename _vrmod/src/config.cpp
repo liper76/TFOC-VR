@@ -162,6 +162,9 @@ void LoadConfig()
     g_cfg.vehicleCamera = (int)IniFloat(ini, L"VR", L"VehicleCamera", (float)g_cfg.vehicleCamera);
     g_cfg.chaseDistance = IniFloat(ini, L"VR", L"ChaseDistance", g_cfg.chaseDistance);
     g_cfg.chaseHeight = IniFloat(ini, L"VR", L"ChaseHeight", g_cfg.chaseHeight);
+    g_cfg.vehicleViewFollow = IniFloat(ini, L"VR", L"VehicleViewFollow", g_cfg.vehicleViewFollow);
+    g_cfg.chaseCollide = (int)IniFloat(ini, L"VR", L"ChaseCollide", (float)g_cfg.chaseCollide);
+    g_cfg.chaseAutoFirstPerson = (int)IniFloat(ini, L"VR", L"ChaseAutoFirstPerson", (float)g_cfg.chaseAutoFirstPerson);
     g_cfg.vehicleHeadAim = (int)IniFloat(ini, L"VR", L"VehicleHeadAim", (float)g_cfg.vehicleHeadAim);
     g_cfg.vehicleEyeHeight = IniFloat(ini, L"VR", L"VehicleEyeHeight", g_cfg.vehicleEyeHeight);
     g_cfg.vehicleEyeForward = IniFloat(ini, L"VR", L"VehicleEyeForward", g_cfg.vehicleEyeForward);

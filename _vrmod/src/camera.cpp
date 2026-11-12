@@ -934,6 +934,19 @@ static bool FirstPerson(uintptr_t cam, TPOV* pov, const VREyeView& eye)
         }
         LONG face = InterlockedExchange(&g_faceYaw, -1);
         if (face >= 0) { g_bodyYaw = (float)face; turn = 0.0f; Log("camera: body faces %.1f deg", face * 360.0f / 65536.0f); }
+        // [VR] VehicleViewFollow: in vehicle form the frame turns after the vehicle. The vehicle steers towards the
+        // aim's yaw, and the aim is the hand in this frame: a hand held turned keeps the vehicle turning (as the flat
+        // game's stick does) - without it a turn faded once the vehicle faced the hand, long turns took the whole body.
+        if (!scene && g_cfg.vehicleViewFollow > 0.01f && WeaponsVehicleForm()) {
+            if (pawnYawOk) {
+                // (only what is past 20 deg: a hand held a little off turned the vehicle round and round, even
+                // standing - now it stops facing the hand, a hand held further off keeps it turning)
+                const float dead = 20.0f * 65536.0f / 360.0f;
+                float d = remainderf((float)pawnYaw - g_bodyYaw, 65536.0f);
+                float over = d > dead ? d - dead : d < -dead ? d + dead : 0.0f;
+                g_bodyYaw += over * (1.0f - expf(-g_turnDt / g_cfg.vehicleViewFollow));
+            }
+        }
         g_bodyYaw = fmodf(g_bodyYaw + turn + 65536.0f, 65536.0f);
         g_turnDt = 0.0f;
     }
@@ -945,7 +958,11 @@ static bool FirstPerson(uintptr_t cam, TPOV* pov, const VREyeView& eye)
     // the vehicle steers towards the aim). Transforming glides the eyes there (about half a second); the chase camera
     // catches up with the vehicle smoothly. Made on the left eye; the right eye of the pair follows any pawn motion.
     bool vehicle = !scene && WeaponsVehicleForm();
-    bool chase = vehicle && g_cfg.vehicleCamera == 1;
+    static bool chaseBlocked;    // (ChaseAutoFirstPerson: the chase camera pulled in hard - the seat for now)
+    static DWORD chaseTightSince, chaseClearSince;
+    bool chaseWanted = vehicle && g_cfg.vehicleCamera == 1;
+    if (!chaseWanted) chaseBlocked = false;
+    bool chase = chaseWanted && !(g_cfg.chaseAutoFirstPerson && chaseBlocked);
     Vec3 base;
     float headW[3];
     if (scene && SceneHeadWorld(headW)) {
@@ -987,9 +1004,43 @@ static bool FirstPerson(uintptr_t cam, TPOV* pov, const VREyeView& eye)
             }
         }
         Vec3 want = { loc[0] + cosf(oy) * of, loc[1] + sinf(oy) * of, loc[2] + ou };
+        // [VR] ChaseCollide: the chase eyes were placed blindly - in a low or curved tunnel above the ceiling or in a
+        // wall, the vehicle hidden. Traced from the vehicle's top to them: on a hit they come in (at once; out again
+        // with the glide). Mostly pulled in (under 40%) for 0.3 s: the driver's seat until 1.5 s clear (over 80%).
+        bool pulled = false;
+        if (chaseWanted && g_cfg.chaseCollide && eye.eye == 0) {
+            Vec3 piv = { loc[0], loc[1], loc[2] + g_cfg.vehicleEyeHeight };
+            float cy = yr, cf = -g_cfg.chaseDistance, cu = g_cfg.chaseHeight;   // (the full chase point, even from the seat)
+            Vec3 full = { loc[0] + cosf(cy) * cf, loc[1] + sinf(cy) * cf, loc[2] + cu };
+            Vec3 dv = CSub(full, piv);
+            float len = sqrtf(dv.x * dv.x + dv.y * dv.y + dv.z * dv.z), t = 1.0f;
+            float pa[3] = { piv.x, piv.y, piv.z }, pb[3] = { full.x, full.y, full.z };
+            float clear = 1.0f;
+            if (len > 1.0f && WorldWallHit(pawn, pa, pb, &t)) clear = fmaxf(t - 30.0f / len, 0.0f);
+            DWORD nowc = GetTickCount();
+            if (clear < 0.4f) { if (!chaseTightSince) chaseTightSince = nowc; chaseClearSince = 0; }
+            else { chaseTightSince = 0; if (clear > 0.8f) { if (!chaseClearSince) chaseClearSince = nowc; } else chaseClearSince = 0; }
+            if (!chaseBlocked && chaseTightSince && nowc - chaseTightSince > 300) {
+                chaseBlocked = true;
+                if (g_cfg.chaseAutoFirstPerson) Log("camera: the chase camera has no room (%.0f%%) - the driver's seat", clear * 100.0f);
+            } else if (chaseBlocked && chaseClearSince && nowc - chaseClearSince > 1500) {
+                chaseBlocked = false;
+                if (g_cfg.chaseAutoFirstPerson) Log("camera: room again - the chase camera");
+            }
+            if (chase && clear < 1.0f) {
+                Vec3 wv = CSub(want, piv);
+                float wl = sqrtf(wv.x * wv.x + wv.y * wv.y + wv.z * wv.z), cl = clear * len;
+                if (wl > cl && wl > 1.0f) { want = CAdd(piv, CScl(wv, cl / wl)); pulled = true; }
+                static DWORD told;
+                if (nowc - told > 5000) { told = nowc; Log("camera: the chase camera pulled in to %.0f%% (a wall or ceiling)", clear * 100.0f); }
+            }
+        }
         if (chase && g_chaseValid && g_baseInit) {
             float k = 1.0f - expf(-pdt / 0.15f);
-            g_base = CAdd(g_base, CScl(CSub(want, g_base), k));
+            Vec3 piv = { loc[0], loc[1], loc[2] + g_cfg.vehicleEyeHeight };
+            Vec3 gw = CSub(g_base, piv), ww = CSub(want, piv);
+            if (pulled && ww.x * ww.x + ww.y * ww.y + ww.z * ww.z < gw.x * gw.x + gw.y * gw.y + gw.z * gw.z) g_base = want;   // (in at once)
+            else g_base = CAdd(g_base, CScl(CSub(want, g_base), k));
         } else {
             g_base = want;
         }

@@ -62,6 +62,18 @@
 - The gun shape's re-freeze (above) needs more than half the pieces 15 deg off: the launcher's idle animation turns
   one piece up to 180 deg every ~10-20 s, which re-froze the shape from the idle pose over and over ("N of M pieces
   moved off the frozen shape - kept" is logged instead).
+- **Vehicles: the view follows the vehicle, the chase camera stops at walls** (camera.cpp, MockXR L03a):
+  - `[VR] VehicleViewFollow=1.0` (s): in vehicle form the body yaw glides after the vehicle's yaw, for the part past
+    20 deg only. The vehicle steers to the hand's yaw in the body frame, so a hand held 60 deg off keeps it turning
+    (~55 deg/s, like a held stick) and a hand held straight stops it; before, a turn faded once the vehicle faced
+    the hand and long turns took the whole body. Without the 20 deg dead zone MockXR's resting hand spun it in place.
+  - `[VR] ChaseCollide=1`: a trace from the vehicle's top (VehicleEyeHeight) to the full chase point; on a hit the
+    chase eyes come in at once (30 uu short of the hit), back out with the 0.15 s glide. Backed into a wall: pulled
+    in to 48%, the car seen from just behind it ("the chase camera pulled in to N%" every 5 s). The L03a tunnel is
+    tall enough that nothing was hit there.
+  - `[VR] ChaseAutoFirstPerson=1`: under 40% for 0.3 s -> the driver's seat until 1.5 s over 80% (logged both ways).
+    Not seen triggered in MockXR yet.
+  - Still open from the headset list: vehicles too slow (VehicleWorldScale), the bounce (needs ProcessEvent).
 
 ### Stage 1, part 1: shots from the gun hand, the Megatron cinematic in first person
 
