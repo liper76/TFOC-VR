@@ -1019,6 +1019,7 @@ static bool LocateSpace(XrSpace s, XrTime t, XrPosef& out);
 static bool BombGrip(int h, bool pressed, bool down);   // the det-pack by the player (PlantByHand): a grip at it
 static bool LeverPull(bool down0, bool down1, float& stickY);   // a held lever pulled by the hand (LeverByHand)
 static bool UpdateTurretGrips(float sq0, float sq1, bool& held, bool& exitX);   // a mounted turret's handles (TurretGrips)
+static bool TransformGesture(bool down0, bool down1);   // both grips at the chest thrown down (TransformGesture)
 static std::atomic<XrTime> g_lastDisplayTime{ 0 };
 static std::atomic<XrDuration> g_displayPeriod{ 0 };   // (xrWaitFrame's: the headset's refresh)
 
@@ -1843,7 +1844,7 @@ static void UpdateInput()
         // a swing of the gun hand is the game's melee attack (RS); not in vehicle form. A scripted third-person
         // moment (Megatron's end: "press RS") has no form known (first person is off): the swing counts there too.
         bool meleeForm = WeaponsRobotForm() || !CameraFirstPersonPawn();
-        if (g_cfg.meleeGesture && !g_in.equipHeld && !WheelIsOpen() && meleeForm && now - g_in.meleeAt > 600 &&
+        if (g_cfg.meleeGesture && !g_in.equipHeld && !WheelIsOpen() && meleeForm && now - g_in.meleeAt > 600 && !(gripDown && grip1Down) &&
             MeleePunch()) {
             g_in.meleeAt = g_in.punchAt = now;
             g_in.meleePulse = 10;
@@ -1857,6 +1858,15 @@ static void UpdateInput()
             if (g_cfg.dashAlongHead && WeaponsRobotForm()) g_sprintAt = now;
         }
         g_in.rClickWas = rClick;
+        // the transformation (VR_DESIGN: both grips at the chest and sharply down; the left stick click stays): what
+        // the grips started there - the equipment in the left hand, the two-handed hold - is dropped, not used
+        static int transformPulse;
+        if (!onTurret && !WheelIsOpen() && TransformGesture(gripDown, grip1Down)) {
+            transformPulse = 8;
+            if (g_in.equipHeld) { g_in.equipHeld = false; Log("vr: the equipment put back (transforming)"); }
+            g_twoHand = false;
+        }
+        if (transformPulse > 0) { p.wButtons |= XINPUT_GAMEPAD_LEFT_THUMB; transformPulse--; }
         if (lClick) p.wButtons |= XINPUT_GAMEPAD_LEFT_THUMB;
     }
 
@@ -3107,6 +3117,51 @@ static int BuildTurretGrips(const XrPosef& head, XrCompositionLayerQuad* q, int 
     return k;
 }
 
+// [VR] TransformGesture: both grips squeezed, both hands at the chest (0.1 - 0.6 m under the eyes, within 0.45 m
+// flat), then both thrown down at least 0.2 m within 0.3 s - the game's transform (the left stick click). Measured
+// against the head, so a crouch is no throw. Once per 1.5 s.
+static bool TransformGesture(bool down0, bool down1)
+{
+    static struct { DWORD at; float drop[2]; bool chest; } ring[64];
+    static int n, head_;
+    static DWORD firedAt;
+    if (!g_cfg.transformGesture) return false;
+    DWORD now = GetTickCount();
+    XrTime t = g_lastDisplayTime.load();
+    XrPosef head, g[2];
+    if (!down0 || !down1 || !t || !LocateSpace(xr.viewSpace, t, head) || !xr.gripSpace[0] || !xr.gripSpace[1] ||
+        !LocateSpace(xr.gripSpace[0], t, g[0]) || !LocateSpace(xr.gripSpace[1], t, g[1])) {
+        n = 0;   // (a grip let go: the gesture starts again)
+        return false;
+    }
+    auto& s = ring[head_];
+    s.at = now;
+    s.chest = true;
+    for (int h = 0; h < 2; h++) {
+        float dx = g[h].position.x - head.position.x, dz = g[h].position.z - head.position.z;
+        s.drop[h] = head.position.y - g[h].position.y;
+        s.chest = s.chest && s.drop[h] > 0.1f && s.drop[h] < 0.6f && dx * dx + dz * dz < 0.45f * 0.45f;
+    }
+    int cur = head_;
+    head_ = (head_ + 1) % 64;
+    if (n < 64) n++;
+    if (now - firedAt < 1500) return false;
+    // a sample at the chest 0.3 s back or less, with both hands at least 0.2 m lower now
+    for (int i = 1; i < n; i++) {
+        const auto& o = ring[(cur - i + 64) % 64];
+        if (now - o.at > 300) break;
+        if (o.chest && s.drop[0] - o.drop[0] > 0.2f && s.drop[1] - o.drop[1] > 0.2f) {
+            firedAt = now;
+            n = 0;
+            VRHaptic(0, 0.6f, 0.08f);
+            VRHaptic(1, 0.6f, 0.08f);
+            Log("vr: transform gesture (hands down %.2f / %.2f m in %u ms) -> transform", s.drop[0] - o.drop[0], s.drop[1] - o.drop[1], now - o.at);
+            return true;
+        }
+    }
+    return false;
+}
+
 // the det-pack's picture: a dark metal box with two straps and a red light, a light edge, in a cyan glow
 static Chain g_bombChain;
 static bool MakeBombChain(Chain& c)
@@ -3399,6 +3454,7 @@ static const SettingItem kSettings[] = {
     { L"Input", L"ThrowSpeed", L"\x0411\x0440\x043E\x0441\x043E\x043A: \x0441\x043A\x043E\x0440\x043E\x0441\x0442\x044C (\x043C/\x0441)", L"Throw: speed (m/s)", 2.5f, 0.25f, 1, 8 },
     { L"Input", L"GrenadeGrab", L"\x041B\x0435\x0432\x044B\x0439 \x0433\x0440\x0438\x043F \x0443 \x0442\x0435\x043B\x0430 / \x0433\x043E\x043B\x043E\x0432\x044B", L"Left grip at the body / head", 1, 1, 0, 1 },
     { L"Input", L"ZoneHaptics", L"\x0412\x0438\x0431\x0440\x0430\x0446\x0438\x044F \x0443 \x0437\x043E\x043D \x0441\x043D\x0430\x0440\x044F\x0436\x0435\x043D\x0438\x044F", L"Buzz at the equipment zones", 1, 1, 0, 1 },
+    { L"Input", L"TransformGesture", L"\x0422\x0440\x0430\x043D\x0441\x0444\x043E\x0440\x043C\x0430\x0446\x0438\x044F \x0436\x0435\x0441\x0442\x043E\x043C", L"Transform by gesture", 1, 1, 0, 1 },
     { L"Input", L"TurretGrips", L"\x0422\x0443\x0440\x0435\x043B\x044C \x0440\x0443\x043A\x0430\x043C\x0438", L"Turret by hand", 1, 1, 0, 1 },
     { L"Input", L"LeverByHand", L"\x0420\x044B\x0447\x0430\x0433 \x0440\x0443\x043A\x043E\x0439", L"Lever by hand", 1, 1, 0, 1 },
     { L"Input", L"GripUse", L"\x0413\x0440\x0438\x043F = \x0434\x0435\x0439\x0441\x0442\x0432\x0438\x0435 (\x0432\x0437\x044F\x0442\x044C, \x0440\x044B\x0447\x0430\x0433)", L"Grip = use (take, lever)", 1, 1, 0, 1 },

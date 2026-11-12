@@ -58,6 +58,7 @@ struct Config {
     float throwSpeed = 2.5f;        // hand speed (m/s) that counts as a throw
     int   plantByHand = 1;         // the det-pack plant by hand: its ghost floats to the player, taken and put on the spot
     float plantNear = 5.0f;        // metres: the ghost comes out within this of its spot
+    int   transformGesture = 1;    // both grips squeezed at the chest and the hands thrown down = transform (the left stick click too)
     int   turretGrips = 1;         // a mounted turret: two handles taken with the grips turn it, both let go = get off
     int   leverByHand = 1;         // the game's levers pulled back by the hand (not the stick)
     float leverNear = 3.5f;        // metres: a lever this near, the gun away = the lever is held

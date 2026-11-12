@@ -2,6 +2,18 @@
 
 ## Development update (2026-11-12)
 
+### Stage 4: transform by gesture (`[Input] TransformGesture`, vr.cpp `TransformGesture`)
+- Both grips squeezed with both hands at the chest (0.1 - 0.6 m under the eyes, within 0.45 m flat), then both thrown
+  down at least 0.2 m within 0.3 s: an 8-frame left stick click (FoC's transform). Measured against the head, so a
+  crouch is no throw. Once per 1.5 s; a grip let go starts it again. A tick in both hands.
+- What the grips started at the chest is dropped, not used: the left-hand equipment is put back, the two-hand hold
+  ends. Melee is skipped while both grips are down. Not on a turret or with the weapon wheel open.
+- The left stick click still transforms.
+- MockXR (L03a): robot -> vehicle and back (hands 0.30 m down at once); 0.05 m steps every 0.4 s and one grip only
+  do not fire; no equipment used, no melee.
+- Known: in robot form the right grip's use (X) is held while it is squeezed for the gesture (its normal binding) -
+  next to a usable thing the gesture's squeeze would use it.
+
 ### Stage 3: levers by hand (`lever.cpp`, `[Input] LeverByHand`), zone haptics, no weapon slots
 - How the game's levers work (TnInteractLever "GrabLever", probed on TnInteractLever_8411, L03a OBJ21):
   - the use button (X, the VR grip) takes it: the player is snapped to Location + DesiredLocationOffset (-181 uu X)

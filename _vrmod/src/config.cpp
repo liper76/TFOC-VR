@@ -99,6 +99,7 @@ void LoadConfig()
     g_cfg.plantByHand = (int)IniFloat(ini, L"Input", L"PlantByHand", (float)g_cfg.plantByHand);
     g_cfg.plantNear = IniFloat(ini, L"Input", L"PlantNear", g_cfg.plantNear);
     g_cfg.plantSnap = IniFloat(ini, L"Input", L"PlantSnap", g_cfg.plantSnap);
+    g_cfg.transformGesture = (int)IniFloat(ini, L"Input", L"TransformGesture", (float)g_cfg.transformGesture);
     g_cfg.turretGrips = (int)IniFloat(ini, L"Input", L"TurretGrips", (float)g_cfg.turretGrips);
     g_cfg.leverByHand = (int)IniFloat(ini, L"Input", L"LeverByHand", (float)g_cfg.leverByHand);
     g_cfg.leverNear = IniFloat(ini, L"Input", L"LeverNear", g_cfg.leverNear);
