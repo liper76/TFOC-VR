@@ -813,12 +813,24 @@ static void FreezeGunShape(bool fine, uint32_t weapon, int side)
     }
     if (fine || g_gunPieceN < 8) { g_gunShapeOffSince = 0; return; }
     if (g_gunShapeN) {
+        // (most pieces off: the whole gun - a fold-out frozen; a few: a part the idle animation turns, kept)
         float off = 0;
-        for (int j = 0; j < g_gunShapeN && j < g_gunPieceN; j++) off = fmaxf(off, MatAngleDeg(g_gunShape[j].rot, g_gunPiece[j].rot));
-        if (off < 15.0f || g_gunShapeN != g_gunPieceN) { g_gunShapeOffSince = 0; return; }
+        int offN = 0;
+        for (int j = 0; j < g_gunShapeN && j < g_gunPieceN; j++) {
+            float d = MatAngleDeg(g_gunShape[j].rot, g_gunPiece[j].rot);
+            off = fmaxf(off, d);
+            offN += d > 15.0f;
+        }
+        static DWORD toldFew;
+        if (offN && offN * 2 <= g_gunShapeN && now - toldFew > 10000) {
+            toldFew = now;
+            Log("gun: %d of %d pieces moved off the frozen shape (up to %.0f deg) - kept", offN, g_gunShapeN, off);
+        }
+        if (offN * 2 <= g_gunShapeN || g_gunShapeN != g_gunPieceN) { g_gunShapeOffSince = 0; return; }
         if (!g_gunShapeOffSince) { g_gunShapeOffSince = now; return; }
         if (now - g_gunShapeOffSince < 1000) return;
-        Log("gun: the game's pose has been %.0f deg off the frozen shape for 1 s - taken again", off);
+        Log("gun: the game's pose has been off the frozen shape for 1 s (%d of %d pieces, up to %.0f deg) - taken again",
+            offN, g_gunShapeN, off);
         g_gunShapeN = g_gunShapePrevN = g_gunShapeHeld = 0;
         g_gunShapeSince = now - 600;
         g_gunShapeOffSince = 0;

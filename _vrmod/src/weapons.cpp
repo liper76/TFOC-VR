@@ -58,6 +58,8 @@ bool OffWheelClass(const char* cls)
     static const char* const kinds[] = { "Grenade", "Empty", "Axe", "Sword", "Club", "Hammer", "Maul", "Mace", "Staff",
                                          "Dagger", "Spear", "Blade", "Melee", "CarryObject", "Ability", "Sentry", "Drone",
                                          "Vehicle", "Plane", "Jammer", "Data" };
+    // (TnWeaponGrenadeLauncher is a gun - a heavy one, _WeaponType 2 - the thrown grenades are the GrenadeBag)
+    if (strstr(cls, "GrenadeLauncher") && !strstr(cls, "Vehicle")) return false;
     for (const char* k : kinds)
         if (strstr(cls, k)) return true;
     return false;
@@ -79,7 +81,20 @@ void Prune(void** arr, void* const* live, int n)
 std::mutex g_listMutex;
 WeaponList g_list;
 void* g_listWeapon[8];             // game objects behind g_list (game thread)
-void* g_unreachable[16];           // weapons the "next weapon" button did not reach
+void* g_unreachable[16];           // weapons the "next weapon" button did not reach (for 15 s, or until the inventory
+DWORD g_unreachableUntil[16];      // changes: a heavy weapon left out for good after one failed switch went missing)
+bool Unreachable(void* v)
+{
+    DWORD now = GetTickCount();
+    for (int i = 0; i < 16; i++)
+        if (g_unreachable[i] == v && v) { if ((int)(g_unreachableUntil[i] - now) > 0) return true; g_unreachable[i] = nullptr; }
+    return false;
+}
+void MarkUnreachable(void* v)
+{
+    Remember(g_unreachable, v);
+    for (int i = 0; i < 16; i++) if (g_unreachable[i] == v) g_unreachableUntil[i] = GetTickCount() + 15000;
+}
 void* g_switchStart;               // weapon in hand when the switch began
 void* volatile g_want;             // weapon to switch to (game thread)
 volatile long g_wantIndex = -1;    // ... asked for by the wheel (list index; any thread)
@@ -88,6 +103,7 @@ DWORD g_pressAt;
 void* g_pressFrom;
 volatile long g_pressNext;         // a "next weapon" press wanted by the game thread (read by VR input)
 DWORD g_seenAt;
+bool g_formsKnown;                 // TnPawn._CurrentForm / _RobotForm read
 volatile bool g_robot;             // the pawn is in robot form (TnPawn._CurrentForm is its _RobotForm)
 
 // The weapon in hand: Pawn.Weapon, or (it can stay empty in this game) the robot form's
@@ -115,6 +131,12 @@ void UpdateList(uintptr_t pawn)
     void* live[17] = {};
     int n = 0;
     for (uintptr_t w = inv ? ReadU32(inv + g_o.chain) : 0; w && n < 16; w = ReadU32(w + g_o.next)) live[n++] = (void*)w;
+    if (cur && n < 16 && !Contains(live, n, cur)) live[n++] = cur;   // (the gun in hand is always on the wheel's list)
+    // a new weapon picked up (or one dropped): every one is tried again
+    static uintptr_t chainSum;
+    uintptr_t sum = n;
+    for (int i = 0; i < n; i++) sum = sum * 31 + (uintptr_t)live[i];
+    if (sum != chainSum) { chainSum = sum; memset(g_unreachable, 0, sizeof g_unreachable); }
     if (n) Prune(g_unreachable, live, n);
     WeaponList l;
     void* ptrs[8] = {};
@@ -122,7 +144,7 @@ void UpdateList(uintptr_t pawn)
     for (int i = 0; i < n && l.count < 8; i++) {
         char cls[128];
         if (!ClassName((uintptr_t)live[i], cls, sizeof cls)) continue;
-        if (OffWheelClass(cls) || Contains(g_unreachable, 16, live[i])) {
+        if (OffWheelClass(cls) || Unreachable(live[i])) {
             if (strlen(left) + strlen(cls) + 3 < sizeof left) { if (left[0]) strcat_s(left, ", "); strcat_s(left, cls); }
             continue;
         }
@@ -156,17 +178,20 @@ void UpdateSwitch(uintptr_t pawn, DWORD now)
     if (!want) return;
     void* cur = CurrentWeapon(pawn);
     if (cur == want) { g_want = nullptr; return; }
+    if (g_formsKnown && !g_robot) { g_pressAt = 0; return; }   // (not in robot form: the presses would be lost - wait, no try counted)
     // back where we started (a whole round of "next weapon") or out of tries: that weapon cannot be reached this
     // way - stop, and leave it out of the wheel from now on
     if (g_tries <= 0 || (g_pressAt && cur == g_switchStart && cur != g_pressFrom)) {
-        Remember(g_unreachable, want);
-        Log("weapons: cannot switch to that weapon - left out of the wheel");
+        MarkUnreachable(want);
+        char cls[128] = "?";
+        ClassName((uintptr_t)want, cls, sizeof cls);
+        Log("weapons: cannot switch to %s (%d presses) - left out of the wheel for 15 s", cls, 10 - g_tries);
         g_want = nullptr;
         return;
     }
     if (!g_pressAt) g_switchStart = cur;
     // one press at a time: wait until the weapon has changed (or a second has passed)
-    if (g_pressAt && cur == g_pressFrom && now - g_pressAt < 1200) return;
+    if (g_pressAt && cur == g_pressFrom && now - g_pressAt < 2000) return;
     if (g_pressAt && now - g_pressAt < 250) return;
     g_pressNext = 1;
     g_pressAt = now;
@@ -176,7 +201,6 @@ void UpdateSwitch(uintptr_t pawn, DWORD now)
 
 }  // namespace
 
-static bool g_formsKnown;   // TnPawn._CurrentForm / _RobotForm read
 static std::mutex g_handMutex;
 static char g_handName[128];     // the class of the weapon in hand ("" none)
 static int g_handVersion;        // changes with it

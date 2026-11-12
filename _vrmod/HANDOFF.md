@@ -53,6 +53,15 @@
   robot form only (LB in vehicle form is the car's ability). MockXR L03a, head at -6 deg, right controller turned
   40 deg: the dash went 2300 uu at -11 deg ("run / dash - along the head" ... "over" 1.1 s later).
   (vrpose/MockXR pose lines are `x y z yaw pitch roll`.)
+- **The heavy weapon missing from the wheel** (weapons.cpp): `TnWeaponGrenadeLauncher` is a gun (`_WeaponType` 2,
+  the heavy one - the rifle is 1; clip 3, reserve 6; the thrown grenades are the GrenadeBag), but OffWheelClass left
+  out every class with "Grenade". Now on the wheel (MockXR L03a: 3 slots, slot 1 -> the launcher in hand in 20 ms,
+  a trigger pull 3 -> 2 in the clip). Also: a weapon "next weapon" does not reach is left out 15 s (not for good),
+  every mark is cleared when the inventory changes, the gun in hand is always on the list, a press waits 2 s for
+  the weapon to change, presses out of robot form are not counted; the failure log names the class.
+- The gun shape's re-freeze (above) needs more than half the pieces 15 deg off: the launcher's idle animation turns
+  one piece up to 180 deg every ~10-20 s, which re-froze the shape from the idle pose over and over ("N of M pieces
+  moved off the frozen shape - kept" is logged instead).
 
 ### Stage 1, part 1: shots from the gun hand, the Megatron cinematic in first person
 
