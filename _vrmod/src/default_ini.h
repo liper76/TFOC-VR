@@ -218,6 +218,8 @@ static const char kDefaultIni[] =
     "SkipHold=0.5\n"
     "; 1 = that skip also skips the scenes the game itself does not let you skip (0 = only the game's own)\n"
     "ForceSkipScenes=1\n"
+    "; 1 = the weapon wheel's empty hand puts the gun away as the game does (its own unarmed arm); 0 = the gun is hidden\n"
+    "EmptyHandHolster=1\n"
     "; Keep the game active when its window is not in front (needed in VR)\n"
     "AlwaysFocused=1\n"
     "; 1 = the equipment is taken at the body only (left grip at chest / belt; at the head: the defensive one),\n"

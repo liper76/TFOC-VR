@@ -934,7 +934,22 @@ void ArmsIK(uintptr_t comp, float* a, int n)
     // left controller (the gun hand), pose 0 the right one; each arm still follows its own controller
     const bool swapped = VRHandsSwapped();
     const int gunCtl = swapped ? 1 - gunSide : gunSide;   // the gun hand's controller role (1: the aiming one)
-    bool putAway = weapon && gunCtl == 1 && VRRightEmpty();   // the wheel's empty hand: no gun, a free hand
+    // The wheel's empty hand, the game's own way ([Input] EmptyHandHolster=1): the gun's TnWeapon._IsHolstered held
+    // set every frame - the game puts it away (_CurrentWeapon none) and the arm is its own unarmed one, the forearm
+    // armour folded as on the left. (The game clears the bit within a frame and takes the gun out again: it is set
+    // while the empty hand is chosen, cleared once.) The holstered gun still shows on the arm: putAway hides its pieces either way.
+    static int holOff = -2;
+    static uint32_t holMask, holstered;
+    if (holOff == -2) { holOff = PropOffset("TransGame.TnWeapon._IsHolstered", &holMask); Log("body: TnWeapon._IsHolstered +%X/%X", holOff, holMask); }
+    if (holOff > 0 && holMask && g_cfg.emptyHandHolster && gunCtl == 1 && VRRightEmpty()) {
+        if (weapon && weapon != holstered) { holstered = weapon; Log("body: the empty hand: the game holsters the gun"); }
+        if (holstered) *(uint32_t*)(holstered + holOff) |= holMask;
+    } else if (holstered) {
+        if (holOff > 0) *(uint32_t*)(holstered + holOff) &= ~holMask;
+        holstered = 0;
+        Log("body: the empty hand is over: the game takes the gun out");
+    }
+    bool putAway = (weapon || holstered) && gunCtl == 1 && VRRightEmpty();   // the empty hand: no gun (held or holstered)
     SizeGun(weapon, 1.0f);   // (the gun's size is on its bones: PlaceGunPieces; put away: HideGunPieces)
     g_rightGun = weapon && gunCtl == 1;
     g_rightGunAt = GetTickCount();

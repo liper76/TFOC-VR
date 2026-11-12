@@ -32,6 +32,13 @@
   is 45 deg from the last followed value, until it is calm for 30 frames. The turn glide smooths it. A switch between
   the pawn and a puppet lines the scene up again. MockXR chapter II first scene: sways of 20-25 deg were seen (below
   the 45), no real turn there; the 180 deg turn the user saw is not located yet.
+- **The wheel's empty hand, the game's way** (`[Input] EmptyHandHolster=1`, body.cpp): while the empty hand is
+  chosen `TnWeapon._IsHolstered` (+310, mask 0x40) of the gun is set every frame (the game clears it within a frame
+  otherwise); the game then holsters it - `_ArmAttachmentManager._CurrentWeapon` goes none, `Pawn.Weapon` stays the
+  gun. Setting `TnPawn._InteractWeaponHolster` / `_WeaponEquipEnabled` (+5D0, 0x2000 / 0x800) alone did nothing
+  lasting. The holstered gun's meshes still show on the arm, so the gun's bones are hidden at the wrist as before
+  (putAway is now held or holstered). Choosing a weapon again clears the bit once and the game takes the gun out.
+  MockXR L03a: empty hand chosen -> the open hand, no rifle in the dump; slot 0 chosen -> the rifle back in 10 ms.
 
 ### Stage 1, part 1: shots from the gun hand, the Megatron cinematic in first person
 
