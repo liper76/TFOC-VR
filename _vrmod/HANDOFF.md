@@ -39,6 +39,14 @@
   lasting. The holstered gun's meshes still show on the arm, so the gun's bones are hidden at the wrist as before
   (putAway is now held or holstered). Choosing a weapon again clears the bit once and the game takes the gun out.
   MockXR L03a: empty hand chosen -> the open hand, no rifle in the dump; slot 0 chosen -> the rifle back in 10 ms.
+- **The gun body off the aim while its blades are on it** (body.cpp FreezeGunShape / PlaceGunPieces): the gun's body
+  is the arm's _Cloud pieces, placed from a frozen shape; the blades hang under the weapon bone (on the aim). The
+  shape could freeze in the fold-out right after a draw (kept for good), or never with a real controller (1 deg still
+  frames needed; the pieces then stayed along the IK forearm). Now: not before 0.6 s after the draw, 2 deg a frame
+  counts as still, after 2.5 s it freezes anyway (not while fine-aiming); until then the live pieces are placed on
+  the weapon bone; a frozen shape the hip pose stays 15 deg off for 1 s is taken again (logged). MockXR L03a rifle:
+  "shape frozen ... 1.1 s after the draw, out to 151 uu"; hip and LT dumps show the gun the same, along the aim.
+  MockXR's still poses cannot show the jitter case; the headset log should show "shape frozen" once per draw.
 
 ### Stage 1, part 1: shots from the gun hand, the Megatron cinematic in first person
 
