@@ -56,6 +56,9 @@ struct Config {
     float meleeSpeed = 3.0f;        // hand speed (m/s) that counts as a swing
     int   throwGesture = 1;         // a throw with the free left hand throws a grenade
     float throwSpeed = 2.5f;        // hand speed (m/s) that counts as a throw
+    int   plantByHand = 1;         // the det-pack plant by hand: its ghost floats to the player, taken and put on the spot
+    float plantNear = 5.0f;        // metres: the ghost comes out within this of its spot
+    float plantSnap = 0.5f;        // metres: let go this close to the spot, it is planted
     int   gripUse = 1;              // a free hand's grip away from the body = the game's use button (X)
     int   grenadeGrab = 1;         // grenades taken from the body with the left hand, armed, thrown (replaces the gesture)
     float grenadeThrowScale = 3.0f; // thrown grenade speed = hand speed x this
@@ -334,7 +337,11 @@ bool CameraCinematic();
 void CameraAskSceneSkip();              // the scene skip asked: the playing scenes made skippable (ForceSkipScenes)                 // the game's cinematic mode (a Matinee scene the game's B skips)
 void PullUpdate(uintptr_t pawn);       // game thread, each camera update (0: no first-person pawn)
 bool PullGrab(int hand);               // VR input: a new squeeze of the hand's grip - true when it pulls something
-bool PullWantInteract();               // a pulled pickup arrived: hold the interact button (X)
+bool PullWantInteract();
+void PlantUpdate(uintptr_t pawn);      // plant.cpp: game thread, each camera update
+void PlantGrip(int hand, bool pressed, bool down);   // VR input: the grips (a new squeeze, held)
+bool PlantBlocksUse();                 // a det-pack floats by the player: no plain grip-use
+bool PlantWantInteract();              // a det-pack was put on its spot: hold the interact button (X)               // a pulled pickup arrived: hold the interact button (X)
 bool PullMarkWorld(float centre[3], float& radius);   // the pickup a squeeze would pull (world, Unreal units)
 void PullDebug(int what);
 void VRDebugCalib(int confirm, int left);   // vr.cpp, debug: the grip adjustment (Menu + B / the trigger)

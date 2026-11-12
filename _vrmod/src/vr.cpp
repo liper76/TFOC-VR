@@ -1779,7 +1779,9 @@ static void UpdateInput()
         // equipment) or of the right grip, held - takes a weapon lying there, pulls a lever, presses a button
         float grip1 = GetFloat(xr.grip[1]);
         bool grip1Down = g_in.grip1Was ? grip1 > 0.4f : grip1 > 0.6f;
-        bool useOk = g_cfg.gripUse && !WheelIsOpen() && WeaponsRobotForm();
+        PlantGrip(0, gripDown && !g_in.gripWas && !twoHand && !g_in.equipHeld && !defense, gripDown && !twoHand);
+        PlantGrip(1, grip1Down && !g_in.grip1Was, grip1Down);
+        bool useOk = g_cfg.gripUse && !WheelIsOpen() && WeaponsRobotForm() && !PlantBlocksUse();
         // (a free hand pointing at a pickup pulls it instead: pull.cpp)
         bool pulled0 = gripDown && !g_in.gripWas && !twoHand && !g_in.equipHeld && !defense && !WheelIsOpen() && PullGrab(0);
         bool pulled1 = grip1Down && !g_in.grip1Was && !WheelIsOpen() && PullGrab(1);
@@ -1788,7 +1790,7 @@ static void UpdateInput()
         if (!gripDown || !useOk || twoHand) g_in.use[0] = false;
         if (!grip1Down || !useOk) g_in.use[1] = false;
         g_in.grip1Was = grip1Down;
-        if (g_in.use[0] || g_in.use[1] || PullWantInteract()) p.wButtons |= XINPUT_GAMEPAD_X;
+        if (g_in.use[0] || g_in.use[1] || PullWantInteract() || PlantWantInteract()) p.wButtons |= XINPUT_GAMEPAD_X;
         if (g_in.equipHeld) p.bLeftTrigger = 0;   // (no fine aim with the equipment in the hand)
         if (!gripDown && g_in.equipHeld) {
             g_in.equipHeld = false;

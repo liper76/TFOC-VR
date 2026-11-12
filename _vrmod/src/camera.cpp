@@ -1462,6 +1462,7 @@ static void __fastcall HookFillCameraCache(void* self, void* edx, TPOV* pov)
     StepTimed("weapons", st);
     PullUpdate(CameraFirstPersonPawn());
     GrenadesUpdate(CameraFirstPersonPawn());
+    PlantUpdate(CameraFirstPersonPawn());
     PullMarkToVR();
     StepTimed("pull / grenades", st);
     UIScanStep();

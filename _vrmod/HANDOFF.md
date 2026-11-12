@@ -86,6 +86,22 @@
     the head 0.5 m up moved the eyes 100 uu on foot, 70 uu in vehicle form. Both new keys are in the VR menu.
     Not felt in a headset yet; the real speed is unchanged (TnVehicle's speed fields are not known).
   - Still open from the headset list: the bounce (needs ProcessEvent).
+- **The det-pack plant by hand** (plant.cpp, `[Input] PlantByHand=1`, PlantNear=5, PlantSnap=0.5; MockXR L03a, the
+  user's save at OBJ33 "Plant a Det-Pack on the Tomb Cave In"):
+  - The game's TnInteractDetpack_9875 (12560 42864 11083) shows a white ghost of the det-pack on the rock
+    (AttachedMeshes[0], StaticMeshComponent AP_DetPack_STAT at the actor's origin; the real AP_DetPack_SKEL is
+    hidden until the plant) and plants it on X within 3 m, facing it (UseConditions: NotMeleeing, WithinDistance 300,
+    WithinAngle 45, Downed, VehicleForm, NotJumping). It is _Disabled (+0x2E0 mask 2) and bHidden until the level
+    script turns it on: a tp straight to it from the checkpoint found it off; ~15 s later (or by walking) it is on.
+  - Within PlantNear of an enabled one the mod moves the actor (the ghost) to the player's front-left, a hand below
+    the eyes (follows the head's yaw, 0.25 s glide). A grip with that hand within 0.35 m takes it into the palm; let
+    go within PlantSnap of the spot (pulled towards it inside that) -> back on the spot and X held 1.5 s -> the game's
+    own plant (TnActivateDestructible_6567, Interp_6372 - the same as the plain grip). Let go elsewhere: it floats
+    back. Plain grip-use is off while it floats (no plant from afar). Walking 2 m past PlantNear, a transform or no
+    first-person pawn puts it back on the rock. Ghost still shown 4 s after the plant -> it can be taken again.
+  - MockXR: taken with the right hand 0.01 m off, carried, let go 0.00 m off -> planted. The X held while the game's
+    facing check needs the pawn within 45 deg of it: fine with MockXR's straight aim; not tried with the body turned
+    away in a headset.
 - **The other hand followed the gun hand** (body.cpp TurnBodyToHead, `[VR] BodyFacesHead=1`): the pawn turns with
   the right controller's aim, so the whole skeleton (the other arm's shoulder and elbow too) swung round with the gun
   hand. Before the arms are solved, every bone is now turned about the pawn's upright line to a body yaw that follows

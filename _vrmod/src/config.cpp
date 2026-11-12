@@ -94,6 +94,9 @@ void LoadConfig()
     g_cfg.pullAutoTake = (int)IniFloat(ini, L"Input", L"PullAutoTake", (float)g_cfg.pullAutoTake);
     g_cfg.pullTrace = (int)IniFloat(ini, L"Input", L"PullTrace", (float)g_cfg.pullTrace);
     g_cfg.pullMark = (int)IniFloat(ini, L"Input", L"PullMark", (float)g_cfg.pullMark);
+    g_cfg.plantByHand = (int)IniFloat(ini, L"Input", L"PlantByHand", (float)g_cfg.plantByHand);
+    g_cfg.plantNear = IniFloat(ini, L"Input", L"PlantNear", g_cfg.plantNear);
+    g_cfg.plantSnap = IniFloat(ini, L"Input", L"PlantSnap", g_cfg.plantSnap);
     g_cfg.gripUse = (int)IniFloat(ini, L"Input", L"GripUse", (float)g_cfg.gripUse);
     g_cfg.twoHanded = (int)IniFloat(ini, L"Input", L"TwoHanded", (float)g_cfg.twoHanded);
     g_cfg.swapHands = (int)IniFloat(ini, L"Input", L"SwapHands", (float)g_cfg.swapHands);
