@@ -2,6 +2,23 @@
 
 ## Development update (2026-11-12)
 
+### Stage 4: the steering wheel (`[Input] SteeringWheel`, `WheelTurn`; vr.cpp `UpdateSteeringWheel`, camera.cpp vehicle branch)
+- In vehicle form both grips squeezed with both hands in front (0.05 - 0.7 m under the eyes, 0.15 - 0.75 m out flat,
+  0.2 - 0.9 m apart) hold a wheel; either grip let go drops it. Ticks: both hands on taking, one at each quarter lock.
+- Its turn: the tilt of the left -> right hand line from where it was taken (3 deg dead), WheelTurn (90) deg = a full
+  lock, right hand lower = right.
+- camera.cpp: on taking, the wheel's yaw starts at the last aim yaw; while held it turns by steer x 90 deg/s and is
+  the aim's yaw (the game steers a vehicle towards its aim, the shots go along it); the pitch is the head's; the
+  reticle ray goes along it from the eyes. Boost (LT) steers the right stick from the same aim.
+- The first try aimed at Actor.Rotation + steer x 30 deg: in vehicle form Rotation follows the aim - it fed back and
+  spun the vehicle (MockXR), and a level wheel held body yaw + 180.
+- Grips in vehicle form: no pickup pull. The transform gesture still works from the wheel (hands thrown down).
+- MockXR (L03a): no jump on taking; level -> heading held exactly; 0.38 steer -> +34 deg/s right, mirror -> -34 deg/s;
+  let go -> back on the right controller's aim; in robot form no wheel.
+- Known: a turned wheel turns the vehicle standing still too (the aim keeps turning); "shots where the head looks"
+  is only the pitch - FoC's vehicle steers and fires along one aim. Not drawn (the hands are the wheel). The flight
+  yoke is not done: no flying vehicle form found to test yet.
+
 ### Stage 4: transform by gesture (`[Input] TransformGesture`, vr.cpp `TransformGesture`)
 - Both grips squeezed with both hands at the chest (0.1 - 0.6 m under the eyes, within 0.45 m flat), then both thrown
   down at least 0.2 m within 0.3 s: an 8-frame left stick click (FoC's transform). Measured against the head, so a

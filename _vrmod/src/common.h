@@ -59,6 +59,8 @@ struct Config {
     int   plantByHand = 1;         // the det-pack plant by hand: its ghost floats to the player, taken and put on the spot
     float plantNear = 5.0f;        // metres: the ghost comes out within this of its spot
     int   transformGesture = 1;    // both grips squeezed at the chest and the hands thrown down = transform (the left stick click too)
+    int   steeringWheel = 1;       // vehicle form: both grips squeezed with the hands in front = a steering wheel (aim: the head)
+    float wheelTurn = 90.0f;       // ... degrees the wheel is turned for a full lock
     int   turretGrips = 1;         // a mounted turret: two handles taken with the grips turn it, both let go = get off
     int   leverByHand = 1;         // the game's levers pulled back by the hand (not the stick)
     float leverNear = 3.5f;        // metres: a lever this near, the gun away = the lever is held
@@ -363,6 +365,7 @@ bool CameraWorldToVR(const float w[3], float local[3]);   // camera.cpp: a world
 void LeverUpdate(uintptr_t pawn);      // lever.cpp: game thread, each camera update
 void VRSetLever(bool on, const float local[3]);
 void VRSetTurret(bool on, float seatYaw, float seatPitch, int tp, int ty);   // vr.cpp: on a turret (seat: headset local yaw + = left, pitch; radians; the turret's aim UU)
+bool VRSteeringWheel(float& steer);   // vr.cpp: the held steering wheel, -1 (left) .. 1 (right); false while none is held
 bool VRTurretGripAim(int& pitch, int& yaw);   // vr.cpp: the aim the held turret handles give (UU), false while none is held   // vr.cpp: the held lever (headset local space, metres)
 bool PlantWantInteract();              // a det-pack was put on its spot: hold the interact button (X)               // a pulled pickup arrived: hold the interact button (X)
 bool PullMarkWorld(float centre[3], float& radius);   // the pickup a squeeze would pull (world, Unreal units)

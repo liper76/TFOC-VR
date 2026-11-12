@@ -1227,11 +1227,31 @@ static bool FirstPerson(uintptr_t cam, TPOV* pov, const VREyeView& eye)
         // vehicle form: the vehicle drives towards its aim - the right controller's, or the gaze's (VehicleHeadAim=1).
         // The aim ray starts at the hand (or the eyes) in the view; with the chase camera that is behind the vehicle,
         // so the shots start at the vehicle's top and go to the point 50 m along the ray.
-        bool gaze = g_cfg.vehicleHeadAim != 0 || !a.valid;
+        // [VR] SteeringWheel (vr.cpp): the wheel held turns the aim's yaw itself, from where the aim was when it was
+        // taken, by the wheel's turn (a full lock 90 deg/s); the vehicle steers towards it as towards the hand. The
+        // pitch is the head's. (Not off Actor.Rotation: in vehicle form that follows the aim - it fed back and spun.)
+        float wheel = 0.0f;
+        const bool onWheel = VRSteeringWheel(wheel);
+        static float wheelYaw;   // UU
+        static bool wheelWas;
+        if (eye.eye == 0) {
+            static DWORD wheelTick;
+            DWORD n = GetTickCount();
+            if (onWheel && !wheelWas) {
+                wheelYaw = (float)(g_aimValid ? g_aimPov.yaw & 0xFFFF : pov->yaw & 0xFFFF);
+                Log("camera: steering wheel - the aim's yaw %.0f deg turned by the wheel now", wheelYaw * kUURotToRad * 57.29578f);
+            } else if (onWheel) {
+                float dt = fminf((n - wheelTick) * 0.001f, 0.1f);
+                wheelYaw = fmodf(wheelYaw + wheel * (90.0f * 0.0174533f / kUURotToRad) * dt + 65536.0f, 65536.0f);
+            }
+            wheelTick = n;
+            wheelWas = onWheel;
+        }
+        bool gaze = onWheel || g_cfg.vehicleHeadAim != 0 || !a.valid;
         Vec3 rayO, dir;
         if (gaze) {
             rayO = { pov->x, pov->y, pov->z };
-            dir = RotatorToMat(pov->pitch, pov->yaw, 0).col(0);
+            dir = RotatorToMat(pov->pitch, onWheel ? (int)wheelYaw : pov->yaw, 0).col(0);
         } else {
             Vec3 h = XrToUE({ a.px, a.py, a.pz });
             Vec3 hw = Mul(body, Vec3{ h.x * kWorldScale, h.y * kWorldScale, h.z * kWorldScale });
@@ -1251,6 +1271,7 @@ static bool FirstPerson(uintptr_t cam, TPOV* pov, const VREyeView& eye)
         TPOV aim = *pov;
         aim.pitch = (int)(atan2f(t.z, sqrtf(t.x * t.x + t.y * t.y)) / kUURotToRad) & 0xFFFF;   // (the game limits it)
         aim.yaw = (int)(atan2f(t.y, t.x) / kUURotToRad) & 0xFFFF;
+        if (onWheel) aim.yaw = (int)wheelYaw & 0xFFFF;   // (the wheel's own yaw: no ray target turned about)
         aim.roll = 0;
         aim.x = o.x; aim.y = o.y; aim.z = o.z;
         g_aimPov = aim;

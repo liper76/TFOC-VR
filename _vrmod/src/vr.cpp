@@ -1020,6 +1020,7 @@ static bool BombGrip(int h, bool pressed, bool down);   // the det-pack by the p
 static bool LeverPull(bool down0, bool down1, float& stickY);   // a held lever pulled by the hand (LeverByHand)
 static bool UpdateTurretGrips(float sq0, float sq1, bool& held, bool& exitX);   // a mounted turret's handles (TurretGrips)
 static bool TransformGesture(bool down0, bool down1);   // both grips at the chest thrown down (TransformGesture)
+static bool UpdateSteeringWheel(bool down0, bool down1);   // vehicle form: both grips in front (SteeringWheel)
 static std::atomic<XrTime> g_lastDisplayTime{ 0 };
 static std::atomic<XrDuration> g_displayPeriod{ 0 };   // (xrWaitFrame's: the headset's refresh)
 
@@ -1804,9 +1805,12 @@ static void UpdateInput()
         bool grip1Down = g_in.grip1Was ? grip1 > 0.4f : grip1 > 0.6f;
         const bool bombR = BombGrip(1, grip1Down && !g_in.grip1Was, grip1Down);
         bool useOk = g_cfg.gripUse && !WheelIsOpen() && WeaponsRobotForm() && !PlantBlocksUse() && !onTurret;
+        // vehicle form: the grips are the steering wheel's (SteeringWheel), no pickup pull
+        const bool driving = g_cfg.steeringWheel && WeaponsVehicleForm();
+        if (!onTurret) UpdateSteeringWheel(gripDown, grip1Down);
         // (a free hand pointing at a pickup pulls it instead: pull.cpp)
-        bool pulled0 = gripDown && !g_in.gripWas && !twoHand && !bombL && !onTurret && !g_in.equipHeld && !defense && !WheelIsOpen() && PullGrab(0);
-        bool pulled1 = grip1Down && !g_in.grip1Was && !bombR && !onTurret && !WheelIsOpen() && PullGrab(1);
+        bool pulled0 = gripDown && !g_in.gripWas && !twoHand && !bombL && !onTurret && !driving && !g_in.equipHeld && !defense && !WheelIsOpen() && PullGrab(0);
+        bool pulled1 = grip1Down && !g_in.grip1Was && !bombR && !onTurret && !driving && !WheelIsOpen() && PullGrab(1);
         if (useOk && gripDown && !g_in.gripWas && !twoHand && !bombL && !g_in.equipHeld && !defense && !pulled0) { g_in.use[0] = true; VRHaptic(0, 0.2f, 0.02f); }
         if (useOk && grip1Down && !g_in.grip1Was && !bombR && !pulled1) { g_in.use[1] = true; VRHaptic(1, 0.2f, 0.02f); }
         if (!gripDown || !useOk || twoHand) g_in.use[0] = false;
@@ -3117,6 +3121,70 @@ static int BuildTurretGrips(const XrPosef& head, XrCompositionLayerQuad* q, int 
     return k;
 }
 
+// [VR] SteeringWheel (VR_DESIGN: in a vehicle both grips in front = a wheel, the shots where the head looks): in
+// vehicle form both grips squeezed with both hands in front of the chest (0.05 - 0.7 m under the eyes, 0.15 - 0.75 m
+// out flat, 0.2 - 0.9 m apart) hold a wheel. Its turn is the tilt of the line between the hands from where it was
+// taken (3 deg dead), WheelTurn degrees = a full lock; camera.cpp turns the vehicle's aim by it (a full lock 90 deg/s,
+// the game steers a vehicle towards its aim) at the head's pitch. A tick in the hand at each quarter of the lock.
+static std::atomic<float> g_wheelSteer{ 0.0f };
+static std::atomic<DWORD> g_wheelAt{ 0 };
+
+bool VRSteeringWheel(float& steer)
+{
+    if (GetTickCount() - g_wheelAt.load() > 250) return false;
+    steer = g_wheelSteer.load();
+    return true;
+}
+
+// + = the right hand above the left (turned left), radians; flat about the line between the hands
+static float WheelAngle(const XrPosef g[2])
+{
+    float dx = g[1].position.x - g[0].position.x, dz = g[1].position.z - g[0].position.z;
+    return atan2f(g[1].position.y - g[0].position.y, sqrtf(dx * dx + dz * dz));
+}
+
+static bool UpdateSteeringWheel(bool down0, bool down1)
+{
+    static bool held;
+    static float base;
+    static int notch;
+    XrTime t = g_lastDisplayTime.load();
+    XrPosef head, g[2];
+    bool ok = g_cfg.steeringWheel && WeaponsVehicleForm() && !WheelIsOpen() && down0 && down1 && t && xr.gripSpace[0] && xr.gripSpace[1] &&
+              LocateSpace(xr.viewSpace, t, head) && LocateSpace(xr.gripSpace[0], t, g[0]) && LocateSpace(xr.gripSpace[1], t, g[1]);
+    if (!ok) {
+        if (held) { held = false; Log("vr: steering wheel let go"); }
+        return false;
+    }
+    if (!held) {
+        float sx = g[1].position.x - g[0].position.x, sy = g[1].position.y - g[0].position.y, sz = g[1].position.z - g[0].position.z;
+        float sep = sqrtf(sx * sx + sy * sy + sz * sz);
+        bool front = sep > 0.2f && sep < 0.9f;
+        for (int h = 0; h < 2; h++) {
+            float drop = head.position.y - g[h].position.y;
+            float dx = g[h].position.x - head.position.x, dz = g[h].position.z - head.position.z, flat = sqrtf(dx * dx + dz * dz);
+            front = front && drop > 0.05f && drop < 0.7f && flat > 0.15f && flat < 0.75f;
+        }
+        if (!front) return false;
+        held = true;
+        base = WheelAngle(g);
+        notch = 0;
+        VRHaptic(0, 0.35f, 0.04f);
+        VRHaptic(1, 0.35f, 0.04f);
+        Log("vr: steering wheel taken (hands %.2f m apart)", sep);
+    }
+    const float dead = 3.0f * 0.0174533f;
+    float a = WheelAngle(g) - base;
+    a = a > dead ? a - dead : a < -dead ? a + dead : 0.0f;
+    float s = -a / (g_cfg.wheelTurn * 0.0174533f);
+    s = s > 1.0f ? 1.0f : s < -1.0f ? -1.0f : s;
+    int n = (int)(s * 4.0f);
+    if (n != notch) { VRHaptic(s > 0.0f ? 1 : 0, 0.15f, 0.015f); notch = n; }
+    g_wheelSteer = s;
+    g_wheelAt = GetTickCount();
+    return true;
+}
+
 // [VR] TransformGesture: both grips squeezed, both hands at the chest (0.1 - 0.6 m under the eyes, within 0.45 m
 // flat), then both thrown down at least 0.2 m within 0.3 s - the game's transform (the left stick click). Measured
 // against the head, so a crouch is no throw. Once per 1.5 s.
@@ -3455,6 +3523,8 @@ static const SettingItem kSettings[] = {
     { L"Input", L"GrenadeGrab", L"\x041B\x0435\x0432\x044B\x0439 \x0433\x0440\x0438\x043F \x0443 \x0442\x0435\x043B\x0430 / \x0433\x043E\x043B\x043E\x0432\x044B", L"Left grip at the body / head", 1, 1, 0, 1 },
     { L"Input", L"ZoneHaptics", L"\x0412\x0438\x0431\x0440\x0430\x0446\x0438\x044F \x0443 \x0437\x043E\x043D \x0441\x043D\x0430\x0440\x044F\x0436\x0435\x043D\x0438\x044F", L"Buzz at the equipment zones", 1, 1, 0, 1 },
     { L"Input", L"TransformGesture", L"\x0422\x0440\x0430\x043D\x0441\x0444\x043E\x0440\x043C\x0430\x0446\x0438\x044F \x0436\x0435\x0441\x0442\x043E\x043C", L"Transform by gesture", 1, 1, 0, 1 },
+    { L"Input", L"SteeringWheel", L"\x0420\x0443\x043B\x044C \x0432 \x043C\x0430\x0448\x0438\x043D\x0435 (\x043E\x0431\x0430 \x0433\x0440\x0438\x043F\x0430)", L"Steering wheel (both grips)", 1, 1, 0, 1 },
+    { L"Input", L"WheelTurn", L"\x0420\x0443\x043B\x044C: \x043F\x043E\x0432\x043E\x0440\x043E\x0442 \x0434\x043E \x0443\x043F\x043E\x0440\x0430, \x0433\x0440\x0430\x0434.", L"Wheel: degrees to full lock", 90, 10, 20, 180 },
     { L"Input", L"TurretGrips", L"\x0422\x0443\x0440\x0435\x043B\x044C \x0440\x0443\x043A\x0430\x043C\x0438", L"Turret by hand", 1, 1, 0, 1 },
     { L"Input", L"LeverByHand", L"\x0420\x044B\x0447\x0430\x0433 \x0440\x0443\x043A\x043E\x0439", L"Lever by hand", 1, 1, 0, 1 },
     { L"Input", L"GripUse", L"\x0413\x0440\x0438\x043F = \x0434\x0435\x0439\x0441\x0442\x0432\x0438\x0435 (\x0432\x0437\x044F\x0442\x044C, \x0440\x044B\x0447\x0430\x0433)", L"Grip = use (take, lever)", 1, 1, 0, 1 },

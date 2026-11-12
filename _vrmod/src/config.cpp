@@ -100,6 +100,9 @@ void LoadConfig()
     g_cfg.plantNear = IniFloat(ini, L"Input", L"PlantNear", g_cfg.plantNear);
     g_cfg.plantSnap = IniFloat(ini, L"Input", L"PlantSnap", g_cfg.plantSnap);
     g_cfg.transformGesture = (int)IniFloat(ini, L"Input", L"TransformGesture", (float)g_cfg.transformGesture);
+    g_cfg.steeringWheel = (int)IniFloat(ini, L"Input", L"SteeringWheel", (float)g_cfg.steeringWheel);
+    g_cfg.wheelTurn = IniFloat(ini, L"Input", L"WheelTurn", g_cfg.wheelTurn);
+    if (g_cfg.wheelTurn < 20.0f) g_cfg.wheelTurn = 20.0f;
     g_cfg.turretGrips = (int)IniFloat(ini, L"Input", L"TurretGrips", (float)g_cfg.turretGrips);
     g_cfg.leverByHand = (int)IniFloat(ini, L"Input", L"LeverByHand", (float)g_cfg.leverByHand);
     g_cfg.leverNear = IniFloat(ini, L"Input", L"LeverNear", g_cfg.leverNear);
