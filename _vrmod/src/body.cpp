@@ -306,6 +306,7 @@ struct Skeleton {
     int parent[kMaxBones];
     char name[kMaxBones][48];
     int head;                  // the head bone (-1: none)
+    int yawBone;               // the pelvis: a turn inside an animation shows on it (scenes follow it)
     int hideRoot[kMaxBones];   // the hidden part's top bone (collapsed onto it), -1: shown
     uint8_t group[kMaxBones];   // 1 = torso (hidden unless ShowBody=2), 2 = waist (hidden with ShowBody=0)
     int legRoot[kMaxBones];     // the thigh a leg bone hangs on (hidden with ShowBody=0), -1: none
@@ -338,6 +339,8 @@ bool ResolveSkeleton(uintptr_t mesh)
     for (int i = 0; i < n && head < 0; i++)
         if (strstr(g_sk.name[i], "Head") && !(g_sk.parent[i] >= 0 && strstr(g_sk.name[g_sk.parent[i]], "Head"))) head = i;
     g_sk.head = head;
+    g_sk.yawBone = n > 1 ? 1 : 0;
+    for (int i = 0; i < n; i++) if (strstr(g_sk.name[i], "Spine00_Hips")) { g_sk.yawBone = i; break; }
     for (int i = 0; i < n; i++) {
         int p = g_sk.parent[i];
         g_sk.hideRoot[i] = i == head ? i : p >= 0 ? g_sk.hideRoot[p] : -1;
@@ -1412,7 +1415,21 @@ static float MeshYaw(uintptr_t comp)
 volatile DWORD g_puppetWantTick;
 volatile uintptr_t g_puppetUsed;     // the puppet the eyes are in: its head is hidden (fresh: g_puppetUsedTick)
 volatile DWORD g_puppetUsedTick;
-struct Puppet { uintptr_t comp; float head[3]; float yaw; DWORD tick; };
+struct Puppet { uintptr_t comp; float head[3]; float yaw; float boneYaw; DWORD tick; };
+
+// The yaw (UU) of a bone's X axis in its component (FBoneAtom quat xyzw at a[b*8]): a turn the animation makes
+// inside the component (root motion left in the bones) - the component's own yaw does not show it.
+static float BoneCompYaw(const float* a, int b)
+{
+    const float* q = a + b * 8;
+    float x = 1.0f - 2.0f * (q[1] * q[1] + q[2] * q[2]), y = 2.0f * (q[0] * q[1] + q[3] * q[2]);
+    return atan2f(y, x) * 65536.0f / 6.2831853f;
+}
+static float WrapUU(float d) { return remainderf(d, 65536.0f); }
+// the pawn's pelvis yaw as play has it (low-passed out of scenes), now; the chosen puppet's
+static float g_boneYawCal, g_pawnBoneYaw, g_puppetBoneYaw;
+static bool g_boneYawCalOk;
+static DWORD g_pawnBoneYawTick, g_puppetBoneYawTick;
 Puppet g_puppets[4];
 CRITICAL_SECTION g_puppetLock;
 bool g_puppetLockInit;
@@ -1467,6 +1484,7 @@ static void NotePuppet(uintptr_t comp, float* a, int n)
     q.comp = comp;
     for (int k = 0; k < 3; k++) q.head[k] = p[0] * m[k] + p[1] * m[4 + k] + p[2] * m[8 + k] + m[12 + k];
     q.yaw = MeshYaw(comp);
+    q.boneYaw = g_sk.yawBone < n ? BoneCompYaw(a, g_sk.yawBone) : 0.0f;
     q.tick = GetTickCount();
     if (!g_puppetLockInit) return;
     EnterCriticalSection(&g_puppetLock);
@@ -1486,6 +1504,9 @@ static void NotePuppet(uintptr_t comp, float* a, int n)
             if (i != h) for (int k = 4; k < 7; k++) b[k] = t[k] + (b[k] - t[k]) * 0.01f;
             b[7] *= 0.01f;
         }
+        // and its chest and shoulder pads under the eyes (what hangs on them stays: scale only)
+        if (g_cfg.cutsceneHideChest)
+            for (int i = 0; i < n; i++) if (g_sk.hideRoot[i] < 0 && g_sk.group[i] == 1) a[i * 8 + 7] *= 0.01f;
     }
 }
 
@@ -1515,6 +1536,15 @@ void __fastcall HookCompose(void* comp, void* edx, float arg)
     int n = (int)ReadU32((uintptr_t)comp + g_off.spaceBases + 4);
     if (!a || n != g_sk.n) return;
     NoteHead((uintptr_t)comp, a, n);
+    if (g_sk.yawBone < n) {
+        // (before the VR edits: the game's own pose)
+        g_pawnBoneYaw = BoneCompYaw(a, g_sk.yawBone);
+        g_pawnBoneYawTick = GetTickCount();
+        if (!CameraSceneOn()) {
+            if (!g_boneYawCalOk) { g_boneYawCal = g_pawnBoneYaw; g_boneYawCalOk = true; }
+            g_boneYawCal = fmodf(g_boneYawCal + WrapUU(g_pawnBoneYaw - g_boneYawCal) * 0.02f + 65536.0f, 65536.0f);
+        }
+    }
     g_robotMeshYaw = MeshYaw((uintptr_t)comp);
     g_robotMeshYawTick = GetTickCount();
     if (!CameraFirstPersonPawn()) return;
@@ -1528,6 +1558,7 @@ void __fastcall HookCompose(void* comp, void* edx, float arg)
     MeleeHold((uintptr_t)comp, a, n);
     // FBoneAtom (8 floats): quat xyzw, pos xyz, scale. Hidden parts shrink onto their top bone.
     int show = g_cfg.showBody;
+    if (show == 2 && g_cfg.cutsceneHideChest && CameraSceneOn()) show = 1;   // (a scene's bow: no chest in the eyes)
     for (int i = g_dbgHideLo; i >= 0 && i <= g_dbgHideHi && i < n; i++) a[i * 8 + 7] *= 0.01f;
     for (int i = 0; i < n; i++) {
         int r = g_sk.hideRoot[i];
@@ -1623,6 +1654,16 @@ void BodyInstallHooks()
 
 void BodyWantPuppet() { g_puppetWantTick = GetTickCount(); }
 
+// how far the pelvis is turned inside the animation (UU, + = the yaw's way) from where play holds it: the pawn's, or
+// with puppet the puppet's chosen by BodyPuppetHead; false until play has been seen or when not fresh
+bool BodyBoneYawDelta(bool puppet, float* d)
+{
+    DWORD t = puppet ? g_puppetBoneYawTick : g_pawnBoneYawTick;
+    if (!g_boneYawCalOk || GetTickCount() - t > 250) return false;
+    *d = WrapUU((puppet ? g_puppetBoneYaw : g_pawnBoneYaw) - g_boneYawCal);
+    return true;
+}
+
 bool BodyRobotMeshYaw(float* yaw)
 {
     if (GetTickCount() - g_robotMeshYawTick > 250) return false;
@@ -1649,6 +1690,8 @@ bool BodyPuppetHead(const float at[3], float maxDist, float head[3], float* mesh
     if (bi >= 0) {
         memcpy(head, g_puppets[bi].head, 3 * sizeof(float));
         *meshYaw = g_puppets[bi].yaw;
+        g_puppetBoneYaw = g_puppets[bi].boneYaw;
+        g_puppetBoneYawTick = now;
         if (g_puppetUsed != g_puppets[bi].comp) {
             char nm[120] = "?";
             ObjName(ObjOuter(g_puppets[bi].comp), nm, sizeof nm);

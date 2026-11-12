@@ -61,6 +61,8 @@ struct Config {
     float grenadeThrowScale = 3.0f; // thrown grenade speed = hand speed x this
     float grenadeGravity = 1.0f;    // a thrown grenade falls (x 9.8 m/s²; the game's own fly almost straight)
     int   hudMarkersInEyes = 1;     // the HUD's markers (waypoints, names, lock-on marks) drawn into the eyes
+    int   cutsceneHideChest = 1;    // first-person scenes: the chest and shoulder pads under the eyes are hidden
+    int   cutsceneFollowBody = 1;   // first-person scenes: a turn inside the animation (the pelvis) turns the view
     int   cutsceneLockHead = 1;     // first-person scenes: walking round the room does not move the eyes out of the head
     float cutsceneTurnTime = 0.5f;  // ... the view turns to the scene's direction over this long (seconds; 0 = at once)
     int   cutsceneFirstPerson = 1;  // scripted views with the player's robot near: from its head
@@ -318,6 +320,7 @@ bool WorldLineHit(uintptr_t source, const float a[3], const float b[3], float hi
 void CameraFaceYaw(int yaw);           // debug: turn the first-person body to this yaw (rotator units)
 float CameraBodyYawDeg();
 bool CameraSceneOn();
+bool BodyBoneYawDelta(bool puppet, float* d);
 bool CameraCinematic();
 void CameraAskSceneSkip();              // the scene skip asked: the playing scenes made skippable (ForceSkipScenes)                 // the game's cinematic mode (a Matinee scene the game's B skips)
 void PullUpdate(uintptr_t pawn);       // game thread, each camera update (0: no first-person pawn)

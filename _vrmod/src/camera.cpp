@@ -871,6 +871,32 @@ static bool FirstPerson(uintptr_t cam, TPOV* pov, const VREyeView& eye)
         }
     }
     if (scene && g_scenePuppet) { pawnYaw = (int)g_puppetYaw & 0xFFFF; pawnYawOk = true; }
+    // a switch between the pawn and a puppet changes what the yaw is measured on: lined up again
+    static bool lastPuppet;
+    if (scene && eye.eye == 0 && g_scenePuppet != lastPuppet) g_sceneAlign = true;
+    lastPuppet = g_scenePuppet;
+    // [VR] CutsceneFollowBody: a turn the animation makes inside the mesh (the pelvis turns, the actor does not) - the
+    // 180 deg turn of a cinematic - joins the yaw. Followed once it is 45 deg away from the last followed one (a
+    // pelvis sways 20-25 deg in chapter II's first scene), then until it is calm; the turn glide (CutsceneTurnTime) smooths it.
+    static float boneFollow;
+    static bool boneFollowing;
+    static int boneCalm;
+    float boneD;
+    bool boneOk = scene && g_cfg.cutsceneFollowBody && BodyBoneYawDelta(g_scenePuppet, &boneD);
+    if (boneOk && eye.eye == 0) {
+        float e = remainderf(boneD - boneFollow, 65536.0f);
+        if (g_sceneAlign) { boneFollow = boneD; boneFollowing = false; e = 0.0f; }
+        if (fabsf(e) > 8192.0f && !boneFollowing) {
+            boneFollowing = true;
+            Log("camera: the scene turns the body %.0f deg - the view follows", e * 360.0f / 65536.0f);
+        }
+        if (boneFollowing) {
+            boneFollow = boneD;
+            boneCalm = fabsf(e) < 90.0f ? boneCalm + 1 : 0;
+            if (boneCalm > 30) boneFollowing = false;
+        }
+    }
+    if (boneOk) pawnYaw = (pawnYaw + (int)boneFollow) & 0xFFFF;
     if (scene && pawnYawOk) {
         if (g_sceneAlign && eye.eye == 0) {
             int hp, hy, hr;

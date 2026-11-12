@@ -23,6 +23,15 @@
 - **The head held still in scenes** (`[VR] CutsceneLockHead=1`): in a scene shown in first person the head's
   position tracking is cancelled (the eye pair's middle is kept at the scene camera), only the rotation is
   tracked, so leaning does not move the view out of the scripted shot.
+- **The chest hidden in scenes** (`[VR] CutsceneHideChest=1`, body.cpp): the cinematic puppet the eyes are in also
+  shrinks its torso group (C_Spine02/03, Lumbar02Robo, ClavRobo, PadRobo - scale only, the arms stay); the pawn in a
+  scene hides it even with ShowBody=2. Not checked in a dump yet.
+- **The view follows a turn inside the animation** (`[VR] CutsceneFollowBody=1`): the pelvis bone's yaw in its
+  component (`C_Spine00_Hips_XB`, bone 1 of RB_Iconic_SKEL; the game's pose, before the VR edits) is low-passed in
+  play as the calibration; in a scene its difference (the pawn's, or the chosen puppet's) joins the pawn yaw once it
+  is 45 deg from the last followed value, until it is calm for 30 frames. The turn glide smooths it. A switch between
+  the pawn and a puppet lines the scene up again. MockXR chapter II first scene: sways of 20-25 deg were seen (below
+  the 45), no real turn there; the 180 deg turn the user saw is not located yet.
 
 ### Stage 1, part 1: shots from the gun hand, the Megatron cinematic in first person
 
