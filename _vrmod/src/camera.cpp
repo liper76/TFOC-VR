@@ -393,6 +393,7 @@ static Vec3 WallStop(uintptr_t pawn, int h, const Vec3& head, const Vec3& hand, 
     return CSub(p, hand);
 }
 static struct { bool valid; Vec3 rel; Mat3 rot; } g_hand[2];   // grip poses: world offset from the pawn, axes
+static struct { bool valid; Vec3 rel; Mat3 rot; } g_head;      // the middle of the eyes: world offset from the pawn, axes (body IK)
 static volatile DWORD g_handTick;
 
 bool CameraHandPose(int hand, float rel[3], float axes[3][3])
@@ -400,6 +401,16 @@ bool CameraHandPose(int hand, float rel[3], float axes[3][3])
     if (hand < 0 || hand > 1 || !g_hand[hand].valid || GetTickCount() - g_handTick > 250) return false;
     rel[0] = g_hand[hand].rel.x; rel[1] = g_hand[hand].rel.y; rel[2] = g_hand[hand].rel.z;
     for (int c = 0; c < 3; c++) for (int r = 0; r < 3; r++) axes[c][r] = g_hand[hand].rot.m[r][c];
+    return true;
+}
+
+float CameraWorldScale() { return kWorldScale; }
+// the head (the middle of the eyes) for the arms' shoulders (body.cpp): world offset from the pawn, axes[0..2] = fwd/right/up
+bool CameraHeadPose(float rel[3], float axes[3][3])
+{
+    if (!g_head.valid || GetTickCount() - g_handTick > 250) return false;
+    rel[0] = g_head.rel.x; rel[1] = g_head.rel.y; rel[2] = g_head.rel.z;
+    for (int c = 0; c < 3; c++) for (int r = 0; r < 3; r++) axes[c][r] = g_head.rot.m[r][c];
     return true;
 }
 
@@ -1101,6 +1112,7 @@ static bool FirstPerson(uintptr_t cam, TPOV* pov, const VREyeView& eye)
     if (scene && eye.eye == 0) { g_sceneLookPawn = pawn; TPOV h = *pov; h.x = base.x; h.y = base.y; h.z = base.z; SceneLook(cam, gamePov, h); }
     else if (!scene) g_sceneLook.on = false;
     Vec3 off = XrToUE({ eye.px, eye.py, eye.pz });
+    Vec3 headMid = off;   // the middle of the two eyes (the head for the arms' shoulders)
     // A first-person scene with CutsceneLockHead: the eyes stay in the character's head however the player walks
     // round the room - only each eye's own offset from the middle of the head (half the IPD) is kept.
     {
@@ -1109,6 +1121,7 @@ static bool FirstPerson(uintptr_t cam, TPOV* pov, const VREyeView& eye)
         int e = eye.eye & 1;
         eyeAt[e] = off;
         eyeSeen[e] = true;
+        if (eyeSeen[0] && eyeSeen[1]) headMid = CScl(CAdd(eyeAt[0], eyeAt[1]), 0.5f);
         static bool lockWas;
         bool lock = scene && g_cfg.cutsceneLockHead;
         if (lock != lockWas) { lockWas = lock; Log("camera: the head %s the character's head in the scene", lock ? "locked in" : "free in"); }
@@ -1136,6 +1149,13 @@ static bool FirstPerson(uintptr_t cam, TPOV* pov, const VREyeView& eye)
 
     // the hands for the body's IK (body.cpp): grip poses relative to the pawn, once per eye pair
     if (eye.eye == 0) {
+        {
+            Vec3 mid = headMid;
+            Vec3 hw = Mul(body, Vec3{ mid.x * kWorldScale, mid.y * kWorldScale, mid.z * kWorldScale });
+            g_head.rel = { base.x + hw.x - loc[0], base.y + hw.y - loc[1], base.z + hw.z - loc[2] };
+            g_head.rot = Mul(body, XrRotToUE(QuatToMat(eye.qx, eye.qy, eye.qz, eye.qw)));
+            g_head.valid = !scene;
+        }
         for (int h = 0; h < 2; h++) {
             const VRHandPose& g = eye.grip[h];
             g_hand[h].valid = g.valid && !scene;

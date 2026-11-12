@@ -147,6 +147,12 @@ void LoadConfig()
     g_cfg.limbThickness = IniFloat(ini, L"VR", L"LimbThickness", g_cfg.limbThickness);
     g_cfg.legThickness = IniFloat(ini, L"VR", L"LegThickness", g_cfg.legThickness);
     g_cfg.armSize = IniFloat(ini, L"VR", L"ArmSize", g_cfg.armSize);
+    g_cfg.armFit = (int)IniFloat(ini, L"VR", L"ArmFit", (float)g_cfg.armFit);
+    g_cfg.armLength = IniFloat(ini, L"VR", L"ArmLength", g_cfg.armLength);
+    g_cfg.shoulderWidth = IniFloat(ini, L"VR", L"ShoulderWidth", g_cfg.shoulderWidth);
+    g_cfg.shoulderDrop = IniFloat(ini, L"VR", L"ShoulderDrop", g_cfg.shoulderDrop);
+    g_cfg.armWidth = IniFloat(ini, L"VR", L"ArmWidth", g_cfg.armWidth);
+    g_cfg.upperArmWidth = IniFloat(ini, L"VR", L"UpperArmWidth", g_cfg.upperArmWidth);
     g_cfg.armJoin = (int)IniFloat(ini, L"VR", L"ArmJoin", (float)g_cfg.armJoin);
     g_cfg.handScale = IniFloat(ini, L"VR", L"HandScale", g_cfg.handScale);
     g_cfg.weaponScale = IniFloat(ini, L"VR", L"WeaponScale", g_cfg.weaponScale);

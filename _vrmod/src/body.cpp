@@ -498,7 +498,9 @@ Vec3 DirToComp(const CompFrame& c, Vec3 d) { return Mul(Tr(c.rot), d); }
 // a gap at every joint.) A reach longer than the arm takes the whole arm along, off the shoulder - the one joint out
 // of sight in first person - instead of leaving the hand behind.
 bool g_armSolved[2];
-float g_bodyTurn;   // TurnBodyToHead's turn of the skeleton this frame (world yaw, UU)
+bool g_armFitOn[2];   // ArmFit this frame: the arm solved at g_armFit times the robot's length (SizeLimbs sizes it so)
+float g_armFit[2];
+float g_bodyTurn;  // TurnBodyToHead's turn of the skeleton this frame (world yaw, UU)
 void SolveArm(float* a, int n, int s, const Mat3& handRot, Vec3 T, Vec3 fwd, Vec3 up, Vec3 out, float k1, float k2)
 {
     const Arm& A = g_arm[s];
@@ -1099,6 +1101,34 @@ void ArmsIK(uintptr_t comp, float* a, int n)
 
     Vec3 right = g_arm[0].shoulder >= 0 && g_arm[1].shoulder >= 0
                      ? Nrm(Sub(V3(a + g_arm[1].shoulder * 8 + 4), V3(a + g_arm[0].shoulder * 8 + 4))) : Vec3{ 0, 1, 0 };
+    // ArmFit (VRArmIK / Lone Echo / Final IK's arm length): the arms are the player's. The shoulders go where the
+    // player's are - from the headset: a neck pivot behind and below the eyes (turning with the head), the shoulders
+    // below it on the head's heading - not where the robot's are (~50 uu under, 26 behind and 22 to the side of the
+    // eyes: the arm then spanned more than the player's, and wide robot shoulders put the upper arms into the view).
+    // The arm is as long as the player's (ArmLength, or half UserArmSpan less half the shoulders), shoulder to grip,
+    // at the world scale; its thickness goes with its length (SizeLimbs), ArmWidth / UpperArmWidth on top.
+    // (ShowBody=2: the torso is drawn - the arms stay on its shoulders, fitted in length only.)
+    Vec3 fitShoulder[2];
+    bool fitAt = false;
+    float ws = CameraWorldScale();
+    g_armFitOn[0] = g_armFitOn[1] = false;
+    if (g_cfg.armFit && ws > 1.0f) {
+        float hr[3], hax[3][3];
+        if (g_cfg.showBody < 2 && CameraHeadPose(hr, hax)) {
+            Vec3 hf = V3(hax[0]), hu = V3(hax[2]);
+            Vec3 eye = { loc[0] + hr[0], loc[1] + hr[1], loc[2] + hr[2] };
+            Vec3 neck = Sub(eye, Add(Scl(hf, 0.08f * ws), Scl(hu, 0.10f * ws)));
+            Vec3 f2 = Sub(hf, Scl(hu, hf.z));   // the heading (looking straight down or up: the head's up gives it)
+            f2.z = 0;
+            f2 = Nrm(f2);
+            Vec3 r2 = { -f2.y, f2.x, 0 };       // (UE: x forward, y right, z up)
+            float drop = fmaxf(g_cfg.shoulderDrop - 0.10f, 0.0f) * ws, half = 0.5f * g_cfg.shoulderWidth * ws;
+            for (int s = 0; s < 2; s++)
+                fitShoulder[s] = ToComp(cf, Add(Add(neck, Scl(f2, -0.02f * ws)), Add(Scl(r2, s ? half : -half), Vec3{ 0, 0, -drop })));
+            fitAt = true;
+            right = Nrm(Sub(fitShoulder[1], fitShoulder[0]));
+        }
+    }
     for (int s = 0; s < 2; s++) {
         const Arm& A = g_arm[s];
         if (A.shoulder < 0 || A.elbow < 0 || A.hand < 0) continue;
@@ -1149,7 +1179,37 @@ void ArmsIK(uintptr_t comp, float* a, int n)
             FreezeGunShape(fine, weapon, gunSide);
             GunShapeDiag(fine);
         }
-        {
+        if (g_cfg.armFit && ws > 1.0f) {
+            // the shoulder (with the clavicle and all on it) onto the player's shoulder
+            Vec3 S = V3(a + A.shoulder * 8 + 4);
+            if (fitAt) {
+                int top = A.clav >= 0 && IsUnder(A.shoulder, A.clav) ? A.clav : A.shoulder;
+                float* tb = a + top * 8;
+                MoveSubtree(a, n, top, BoneRot(tb), Add(V3(tb + 4), Sub(fitShoulder[s], S)));
+                S = fitShoulder[s];
+            }
+            // the robot's shoulder - wrist, shortened (or lengthened) to the player's shoulder - wrist: the player's
+            // shoulder - grip less the robot hand's wrist - grip (as placed above, at HandScale)
+            float L = Len(Sub(V3(a + A.elbow * 8 + 4), S)) + Len(Sub(V3(a + A.hand * 8 + 4), V3(a + A.elbow * 8 + 4)));
+            float armM = g_cfg.armLength > 0.05f ? g_cfg.armLength
+                       : g_cfg.userArmSpan > 0.5f ? 0.5f * (g_cfg.userArmSpan - g_cfg.shoulderWidth) : 0.58f;
+            float palm = Len(Sub(grip, handPos)) * cf.scale;
+            float want = fmaxf(armM * ws - palm, 0.2f * ws);
+            float f = L > 1e-3f ? fminf(fmaxf(want / (L * cf.scale), 0.25f), 1.6f) : 1.0f;
+            g_armFit[s] = f;
+            g_armFitOn[s] = true;
+            static DWORD told[2];
+            if (GetTickCount() - told[s] > 20000) {
+                told[s] = GetTickCount();
+                Log("body: %s arm fitted: the robot's %.0f uu shoulder - wrist x %.2f = %.0f uu (arm %.2f m, palm %.0f uu, world %.0f uu/m)%s",
+                    s ? "right" : "left", L * cf.scale, f, L * cf.scale * f, armM, palm, ws,
+                    fitAt ? ", the shoulder at the player's" : ", the robot's shoulder");
+            }
+            // the elbow as VRArmIK's: down and out from the body, the body's heading more than the controller's
+            // (a hand turned down keeps the elbow at the side, not up at the face)
+            Vec3 ef = Nrm(Add(Scl(Nrm(Cross(right, up)), 0.7f), Scl(ctrl.col(0), 0.3f)));
+            SolveArm(a, n, s, handWant, handPos, ef, up, Scl(right, s ? 1.0f : -1.0f), f, f);
+        } else {
             float k2 = fminf(fmaxf(g_cfg.armSize, 0.1f), 2.0f), k1 = k2 * fminf(fmaxf(g_cfg.limbThickness, 0.1f), 2.0f);
             if (g_cfg.armJoin != 1) k1 = k2 = 1.0f;   // (ArmJoin=2: the arm keeps its length)
             SolveArm(a, n, s, handWant, handPos, ctrl.col(0), up, Scl(right, s ? 1.0f : -1.0f), k1, k2);
@@ -1240,6 +1300,35 @@ void SizeLimbs(float* a, int n)
         if (A.shoulder < 0 || A.elbow < 0 || A.hand < 0) continue;
         const float k1 = arm * upper, k2 = arm;
         Vec3 S = V3(a + A.shoulder * 8 + 4), E = V3(a + A.elbow * 8 + 4), wrist = V3(a + A.hand * 8 + 4);
+        if (g_armFitOn[s] && g_armSolved[s]) {
+            // ArmFit: the arm was solved at f times its length (the joints are there already); every piece of it comes
+            // to f of its place along its segment's line and ArmWidth (the upper arm: x UpperArmWidth) times f of its
+            // distance from that line, at that size - the robot's arm in proportion, at the player's length. The
+            // clavicle's own pieces (not the arm) go with the upper arm about the shoulder.
+            const float f = g_armFit[s], w = fminf(fmaxf(g_cfg.armWidth, 0.1f), 2.0f) * f;
+            const float wu = w * fminf(fmaxf(g_cfg.upperArmWidth, 0.1f), 2.0f);
+            Vec3 ax1 = Nrm(Sub(E, S)), ax2 = Nrm(Sub(wrist, E));
+            int top = A.clav >= 0 && IsUnder(A.shoulder, A.clav) ? A.clav : A.shoulder;
+            for (int i = top; i < n; i++) {
+                if (!IsUnder(i, top) || (A.weapon >= 0 && IsUnder(i, A.weapon)) || g_gunBone[i]) continue;
+                if (IsUnder(i, A.hand)) { if (fabsf(hand - 1) > 1e-3f) ShrinkBone(a, i, hand, wrist); continue; }
+                // (the clavicle's pieces - the shoulder armour, on the player's shoulder just under the eyes it stood
+                // in the view looking down: gone without the torso, ShowBody < 2)
+                if (!IsUnder(i, A.shoulder)) { ShrinkBone(a, i, g_cfg.showBody < 2 ? 0.01f : wu, S); continue; }
+                bool fore = IsUnder(i, A.elbow);
+                float k = fore ? w : wu;
+                Vec3 o = fore ? E : S, ax = fore ? ax2 : ax1;
+                float* b = a + i * 8;
+                Vec3 d = Sub(V3(b + 4), o);
+                float t = Dot(d, ax);
+                // (the upper arm's own pad at the shoulder joint: the same)
+                if (!fore && g_cfg.showBody < 2 && t < 0.15f * Len(Sub(E, S))) k = 0.01f;
+                Vec3 p = Add(o, Add(Scl(ax, t * f), Scl(Sub(d, Scl(ax, t)), k)));
+                b[4] = p.x; b[5] = p.y; b[6] = p.z;
+                b[7] *= k;
+            }
+            continue;
+        }
         if (g_cfg.armJoin != 1) {
             // ArmJoin=2: the arm keeps its length. Every bone of a segment keeps its place along the segment's line
             // (shoulder - elbow, elbow - wrist), comes in towards that line by the segment's size and shrinks there:
@@ -1681,12 +1770,26 @@ void __fastcall HookCompose(void* comp, void* edx, float arg)
     int show = g_cfg.showBody;
     if (show == 2 && g_cfg.cutsceneHideChest && CameraSceneOn()) show = 1;   // (a scene's bow: no chest in the eyes)
     for (int i = g_dbgHideLo; i >= 0 && i <= g_dbgHideHi && i < n; i++) a[i * 8 + 7] *= 0.01f;
+    FindArms(g_sk.mesh);
     for (int i = 0; i < n; i++) {
         int r = g_sk.hideRoot[i];
         if (r < 0 && show == 0) r = g_sk.legRoot[i];
         if (r < 0) {
-            // the torso (and the waist): those bones alone shrink, what hangs on them (arms, legs) stays
-            if ((g_sk.group[i] == 1 && show < 2) || (g_sk.group[i] == 2 && show == 0)) a[i * 8 + 7] *= 0.01f;
+            // the torso (and the waist): those bones alone shrink, what hangs on them (arms, legs) stays. With the
+            // torso hidden the belt goes too - the waist bones, the pelvis (C_Spine00_Hips) and the root, whose own
+            // pieces stood in front of the eyes looking down (only the waist's named bones went before, and only with
+            // ShowBody=0); ShowBody=0 leaves nothing but the arms (their clavicles and all on them).
+            bool hide = (g_sk.group[i] == 1 && show < 2) || (g_sk.group[i] == 2 && show < 2) ||
+                        (show < 2 && (i == 0 || i == g_sk.yawBone));
+            if (show == 0 && !hide) {
+                bool arm = false;
+                for (const Arm& A : g_arm) {
+                    int top = A.clav >= 0 ? A.clav : A.shoulder;
+                    if (top >= 0 && IsUnder(i, top)) arm = true;
+                }
+                hide = !arm;
+            }
+            if (hide) a[i * 8 + 7] *= 0.01f;
             continue;
         }
         float* b = a + i * 8;

@@ -111,6 +111,13 @@ struct Config {
     float limbThickness = 0.65f;     // first person: upper arms drawn thinner (1 = original), on top of armSize
     int   armJoin = 2;               // thinner arms: 2 = full length, each piece drawn in towards the arm's line; 1 = the arm
                                      // shorter as a whole, joined at elbow and wrist (it comes off at the shoulder)
+    int   armFit = 1;                // first person: the arms fitted to the player's (shoulders where the player's are, from the
+                                     // headset; the arm as long as the player's, its thickness in proportion); 0 = the robot's own
+    float armLength = 0.0f;          // armFit: shoulder to the controller's grip (metres; 0 = from UserArmSpan)
+    float shoulderWidth = 0.36f;     // armFit: between the two shoulder joints (metres)
+    float shoulderDrop = 0.21f;      // armFit: the shoulders below the eyes, looking straight ahead (metres)
+    float armWidth = 0.75f;          // armFit: thickness of the fitted arm (1 = the robot's arm in proportion to its new length)
+    float upperArmWidth = 0.8f;      // armFit: the upper arm thinner still (1 = as the forearm), on top of armWidth
     float armSize = 0.65f;           // first person: thickness of the whole arms - forearms, armour, arm shell (1 = original)
     float legThickness = 0.65f;     // first person: legs drawn thinner (1 = original)
     float handScale = 0.65f;         // first person: size of the robot's hands
@@ -249,6 +256,8 @@ void BodyWantPuppet();                   // body.cpp: a cinematic plays far from
 bool BodyPuppetHead(const float at[3], float maxDist, float head[3], float* meshYaw);   // its head (nearest to `at`)
 bool BodyRobotMeshYaw(float* yaw);       // the pawn's robot mesh yaw (Unreal units, fresh: true)
 float CameraVehicleSteer();              // vehicle form: right stick x (-1..1) that turns it towards the aim
+float CameraWorldScale();                // Unreal units per metre now (vehicle form: VehicleWorldScale)
+bool CameraHeadPose(float rel[3], float axes[3][3]);   // first person: the middle of the eyes, world offset from the pawn, axes fwd/right/up
 bool CameraHeadYaw(float* uu);            // first person: the head's world yaw (Unreal rotator units) this frame
 float CameraHeadDrop();                  // first person: how far (Unreal units) the head is below its start height
 bool CameraAimRotation(int& pitch, int& yaw);   // the controller aim (first person)

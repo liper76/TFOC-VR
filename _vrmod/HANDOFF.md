@@ -2,6 +2,31 @@
 
 ## Development update (2026-11-12)
 
+### Arm IK rework (`[VR] ArmFit`, on by default)
+
+Headset feedback: the arm longer than the player's, too wide (it covered the view unless ArmSize/LimbThickness were
+tuned), a piece of the waist in the view with the body off. Causes: the arm was the robot's full length (ArmJoin=2),
+hung from the robot's animated shoulder (~50 uu under, 26 behind and 22 beside the eyes) - UserArmSpan was read but
+never used; the width was the stock robot arm; ShowBody<2 still drew the pelvis (bone 1) and the root (bone 0), and
+the clavicle's shoulder armour stood just under the eyes.
+
+Research basis (VRArmIK, Lone Echo, Final IK armLengthMlp, Boneworks/Bonelab, Alyx, VRChat head chop): the shoulders
+come from the headset, the hand is 1:1 on the controller, the arm is the player's length, the body parts at the eyes
+are hidden. Now (body.cpp ArmsIK / SizeLimbs, camera.cpp CameraHeadPose):
+- shoulders: neck pivot 8 cm behind and 10 cm under the eyes (turning with the head), the shoulders ShoulderWidth
+  (0.36) apart on the head's heading, ShoulderDrop (0.21) under the eyes; the clavicle subtree is moved there
+  (ShowBody=2 keeps the robot's own shoulders, the length fit only);
+- length: shoulder to grip = ArmLength, or 0 = (UserArmSpan - ShoulderWidth) / 2; the robot's shoulder - wrist is
+  scaled by f (log `body: left arm fitted: ... x 0.76`; MockXR with span 1.49: f 0.72-0.76);
+- width: every arm piece f of its place along its segment, ArmWidth (0.75) x f from the segment's line, the upper
+  arm x UpperArmWidth (0.8) on top; VR menu: ArmWidth, UpperArmWidth, ArmLength;
+- elbow pole: 0.7 of the body's heading + 0.3 of the controller's (a hand turned down no longer swings the elbow
+  up to the face);
+- hidden with ShowBody<2: the clavicle pieces, the upper arm's pad at the shoulder (first 15 % of the segment), the
+  pelvis/root bones; ShowBody=0 hides all but the arms.
+ArmFit=0 is the old path (ArmSize, LimbThickness, ArmJoin). MockXR only: hands out at reach land on the controller,
+the look down shows no shoulder armour; headset check pending.
+
 ### Headset feedback round 2, part 1: skipping movies and scenes, the head held still in scenes
 
 - **Movies and logos** (`src/movie.cpp`, new): TFOC on PC skips no Bink movie with any button (SkipMatinee is for
