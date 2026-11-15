@@ -289,6 +289,7 @@ static int g_sceneFrames;
 volatile DWORD g_fakeSceneUntil;       // debug `fakescene <s>`: treat the player's own view as a scripted one
 volatile DWORD g_frameLogUntil;         // debug `framelog <s>`: the pawn and the view every frame
 volatile DWORD g_posLogUntil;          // debug `poslog <s>`: log the pawn, body, head and aim yaw
+volatile DWORD g_drawLogUntil;         // debug `drawlog <s>`: the eyes, the robot and its hands at the draw (body.cpp)
 static volatile LONG g_faceYaw = -1;   // debug `face`: the body turns to this yaw (rotator units) on the next frame
 void CameraFaceYaw(int yaw) { g_faceYaw = yaw & 0xFFFF; }
 float CameraBodyYawDeg() { return g_bodyYaw * 360.0f / 65536.0f; }
@@ -1938,6 +1939,10 @@ static void __fastcall HookViewportDraw(void* viewport, void* edx)
 {
     InterlockedIncrement(&g_viewportDraws);
     if (!g_pairReady || !CameraInGameplay()) {
+        if (CameraInGameplay()) {   // (the frame the robot is drawn with, here too: body.cpp's walking lag)
+            void BodyNoteDrawn(uintptr_t pawn);
+            BodyNoteDrawn(g_fpPawn);
+        }
         g_origViewportDraw(viewport, edx);   // AFR: the frame eye stays set for the HUD split (see the camera update)
         return;
     }
@@ -1946,6 +1951,8 @@ static void __fastcall HookViewportDraw(void* viewport, void* edx)
     if (++pairs == 1) Log("camera: first stereo pair drawn (viewport %p)", viewport);
     // Physics may advance the pawn after UpdateCamera but before drawing its mesh.
     // Translate both eyes together; IK targets are already pawn-relative.
+    float latch[3] = {};
+    bool latched = false;
     if (g_pairMotionPawn && g_pairMotionPawn == g_fpPawn) {
         float location[3];
         if (ReadVec(g_pairMotionPawn + g_fp.location, location)) {
@@ -1954,8 +1961,16 @@ static void __fastcall HookViewportDraw(void* viewport, void* edx)
                 delta.x * delta.x + delta.y * delta.y + delta.z * delta.z < kWorldScale * kWorldScale) {
                 for (auto& view : g_pairPov) { view.x += delta.x; view.y += delta.y; view.z += delta.z; }
                 g_headPov = g_pairPov[0];
+                latch[0] = delta.x; latch[1] = delta.y; latch[2] = delta.z;
+                latched = true;
             }
         }
+    }
+    {   // the hands as drawn against the controllers while walking (body.cpp: a few log lines; debug drawlog: each 2nd frame)
+        void BodyDrawLog(const float eye[3], const float latch[3], bool latched, bool debug);
+        float mid[3] = { (g_pairPov[0].x + g_pairPov[1].x) * 0.5f, (g_pairPov[0].y + g_pairPov[1].y) * 0.5f,
+                         (g_pairPov[0].z + g_pairPov[1].z) * 0.5f };
+        BodyDrawLog(mid, latch, latched, g_drawLogUntil && GetTickCount() < g_drawLogUntil);
     }
     {   // the frame the robot is drawn with: the next pose foresees it from this one (body.cpp, the walking lag)
         void BodyNoteDrawn(uintptr_t pawn);

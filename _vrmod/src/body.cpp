@@ -304,7 +304,12 @@ void BodyDebugRefTable(int index, int count)
 // holds that drawn frame (once the game has updated it, it is right as it is).
 static struct { uintptr_t comp; float l2w[16], loc[3]; int yaw; bool ok; } g_drawnFrame;
 static float g_foreseenPos[3], g_staleComposePos[3];
+static float g_gripWorld[2][3];   // the IK's grip targets in the world (debug drawlog)
 static uintptr_t g_foreseenComp;
+// the last compose's frame (the walk check): 0 foreseen, 1 no frame drawn yet, 2 another component, 3 no pawn, 4 the
+// component's frame already new (the game updated it), 5 a teleport
+static int g_foresight = 1;
+static const char* const kForesight[] = { "foreseen", "no drawn frame", "another component", "no pawn", "already new", "a teleport" };
 static bool ReadPawnPlace(uintptr_t pawn, float loc[3], int* yaw)
 {
     static int locOff = PropOffset("Engine.Actor.Location"), rotOff = PropOffset("Engine.Actor.Rotation");
@@ -319,12 +324,16 @@ static void BodyCompFrameNow(uintptr_t comp, float l2w[16])
     g_foreseenComp = comp;
     float loc[3];
     int yaw;
+    g_foresight = !g_drawnFrame.ok ? 1 : comp != g_drawnFrame.comp ? 2 : 3;
     if (!g_drawnFrame.ok || comp != g_drawnFrame.comp || !ReadPawnPlace(CameraFirstPersonPawn(), loc, &yaw)) goto done;
+    g_foresight = 4;
     for (int i = 0; i < 15; i++)
         if (fabsf(l2w[i] - g_drawnFrame.l2w[i]) > 1e-3f) goto done;
+    g_foresight = 5;
     {
         float d[3] = { loc[0] - g_drawnFrame.loc[0], loc[1] - g_drawnFrame.loc[1], loc[2] - g_drawnFrame.loc[2] };
         if (d[0] * d[0] + d[1] * d[1] + d[2] * d[2] > 200.0f * 200.0f) goto done;   // a teleport or a respawn: no guess
+        g_foresight = 0;
         float t = (float)(short)(uint16_t)(yaw - g_drawnFrame.yaw) * (6.2831853f / 65536.0f);
         float c = cosf(t), s = sinf(t);
         auto turn = [c, s](float* v) { float x = v[0], y = v[1]; v[0] = x * c - y * s; v[1] = x * s + y * c; };
@@ -1246,6 +1255,7 @@ void ArmsIK(uintptr_t comp, float* a, int n)
         }
         Mat3 ctrl = Mul(Tr(cf.rot), FromCols(V3(ax[0]), V3(ax[1]), V3(ax[2])));   // controller axes, component space
         Vec3 grip = ToComp(cf, { loc[0] + rel[0], loc[1] + rel[1], loc[2] + rel[2] });
+        for (int i = 0; i < 3; i++) g_gripWorld[s][i] = loc[i] + rel[i];   // (debug drawlog)
         float* hb = a + A.hand * 8;
         Mat3 handNow = BoneRot(hb);
         Mat3 handWant;
@@ -1634,6 +1644,7 @@ void NoteHead(uintptr_t comp, const float* a, int n)
     if (l2wOff <= 0 || h < 0 || h >= n) return;
     float m[16];
     for (int i = 0; i < 16; i++) { uint32_t u = ReadU32(comp + l2wOff + i * 4); memcpy(&m[i], &u, 4); }
+    BodyCompFrameNow(comp, m);   // (the frame it will be drawn with: walking, the last one is a step behind)
     const float* p = a + h * 8 + 4;
     for (int k = 0; k < 3; k++) g_headWorld[k] = p[0] * m[k] + p[1] * m[4 + k] + p[2] * m[8 + k] + m[12 + k];
     g_headTick = GetTickCount();
@@ -1920,6 +1931,105 @@ void __fastcall HookCompose(void* comp, void* edx, float arg)
 }
 
 void BodyDebugGunSkel(uintptr_t weapon) { GunSkelLog(weapon); }
+
+// The walk check (user, 2026-11-15: "pushing the stick, the hands are a little ahead of the controllers and the body
+// goes ahead of you - forward, back, left and right alike"; MockXR shows none): at each pair's draw, after the eyes'
+// late latch, the drawn hands against the controllers as the player sees them (the eyes + the hand's offset from the
+// head), in the controller's own axes - the same standing and walking if nothing trails. Logged while walking, 1 a
+// second for the first 20 (then 1 in 30 s), and a standing line after each walk to compare with:
+//   body: walk check walking: step <f r> cm | <foresight> | rhand <f r u> lhand <f r u> cm (controller axes) | ...
+// debug `drawlog <s>`: each 2nd frame, the eyes, the robot's frame, its hands and the IK's grip targets against the
+// pawn / the eyes, in the pawn's axes (cm: forward, right, up).
+static void WalkCheck(const float* step, const float* eye, const float* hr, const float* hl, const float* lt, bool latched)
+{
+    DWORD now = GetTickCount();
+    static DWORD movedAt, toldAt, standAt;
+    static int lines;
+    bool walking = step[0] * step[0] + step[1] * step[1] > 0.25f;   // (> 0.5 cm a frame)
+    if (walking) movedAt = now;
+    if (lines >= 60) return;
+    if (walking && now - toldAt > (lines < 20 ? 1000u : 30000u)) toldAt = now;
+    else if (!walking && toldAt > standAt && now - movedAt > 700) standAt = toldAt = now;
+    else return;
+    lines++;
+    float hax[3][3], hrel[3], head[3], hdax[3][3];
+    float rc[3] = {}, lc[3] = {};
+    for (int s = 0; s < 2; s++) {
+        const float* h = s ? hr : hl;
+        if (!h || !CameraHandPose(s, hrel, hax) || !CameraHeadPose(head, hdax)) continue;
+        float d[3];   // the drawn hand - the controller where the player sees it (the eyes + its offset from the head)
+        for (int i = 0; i < 3; i++) d[i] = h[i] - (eye[i] + hrel[i] - head[i]);
+        float* o = s ? rc : lc;
+        for (int c = 0; c < 3; c++) o[c] = (d[0] * hax[c][0] + d[1] * hax[c][1] + d[2] * hax[c][2]) * (100.0f / CameraWorldScale());
+    }
+    Log("body: walk check %s: step %.1f %.1f cm | pose frame %s | rhand %.1f %.1f %.1f lhand %.1f %.1f %.1f cm "
+        "(controller axes) | latch%s %.1f %.1f", walking ? "walking" : "standing", step[0], step[1],
+        kForesight[g_foresight < 0 || g_foresight > 5 ? 1 : g_foresight], rc[0], rc[1], rc[2], lc[0], lc[1], lc[2],
+        latched ? "" : "(off)", lt[0], lt[1]);
+}
+
+void BodyDrawLog(const float eye[3], const float latch[3], bool latched, bool debug)
+{
+    static int l2wOff = PropOffset("Engine.PrimitiveComponent.LocalToWorld");
+    uintptr_t comp = g_robotComp;
+    float loc[3];
+    int yaw;
+    if (l2wOff <= 0 || !comp || !ReadPawnPlace(CameraFirstPersonPawn(), loc, &yaw)) return;
+    float m[16];
+    for (int i = 0; i < 16; i++) { uint32_t u = ReadU32(comp + l2wOff + i * 4); memcpy(&m[i], &u, 4); }
+    const float* a = (const float*)ReadU32(comp + g_off.spaceBases);
+    int n = (int)ReadU32(comp + g_off.spaceBases + 4);
+    float t = (float)yaw * (6.2831853f / 65536.0f), c = cosf(t), s = sinf(t), k = 100.0f / CameraWorldScale();
+    auto local = [&](const float* w, const float* o, float* out) {   // w - o in the pawn's axes, cm
+        float d[3] = { w[0] - o[0], w[1] - o[1], w[2] - o[2] };
+        out[0] = (d[0] * c + d[1] * s) * k;
+        out[1] = (-d[0] * s + d[1] * c) * k;
+        out[2] = d[2] * k;
+    };
+    auto bone = [&](int b, float* w) -> bool {
+        if (!a || b < 0 || b >= n) return false;
+        const float* p = a + b * 8 + 4;
+        for (int r = 0; r < 3; r++) w[r] = p[0] * m[r] + p[1] * m[4 + r] + p[2] * m[8 + r] + m[12 + r];
+        return true;
+    };
+    static float last[3];
+    static int frame;
+    float step[3], e[3], rob[3], hr[3] = {}, hl[3] = {}, gr[3] = {}, w[3], lt[3];
+    const float zero[3] = {};
+    local(loc, last, step);
+    memcpy(last, loc, sizeof last);
+    local(latch, zero, lt);
+    if (!debug) {
+        float wr[3], wl[3];
+        bool r = bone(g_arm[1].hand, wr), l = bone(g_arm[0].hand, wl);
+        WalkCheck(step, eye, r ? wr : nullptr, l ? wl : nullptr, lt, latched);
+        return;
+    }
+    if (++frame % 2) return;
+    local(eye, loc, e);
+    local(m + 12, eye, rob);
+    if (bone(g_arm[1].hand, w)) local(w, eye, hr);
+    if (bone(g_arm[0].hand, w)) local(w, eye, hl);
+    local(g_gripWorld[1], eye, gr);
+    float want[3] = {}, hrel[3], hax[3][3], head[3];
+    if (CameraHandPose(1, hrel, hax) && CameraHeadPose(head, hax)) {
+        float d[3] = { hrel[0] - head[0], hrel[1] - head[1], hrel[2] - head[2] };
+        local(d, zero, want);
+    }
+    float rs[3] = {}, ls[3] = {}, th[3] = {}, w2[3];
+    if (bone(g_arm[1].shoulder, w)) local(w, eye, rs);
+    if (bone(g_arm[0].shoulder, w)) local(w, eye, ls);
+    if (bone(g_leg[0].thigh, w) && bone(g_leg[1].thigh, w2)) {
+        for (int i = 0; i < 3; i++) w[i] = 0.5f * (w[i] + w2[i]);
+        local(w, eye, th);
+    }
+    Log("drawlog: shoulders r %.1f %.1f %.1f l %.1f %.1f %.1f | hips %.1f %.1f %.1f", rs[0], rs[1], rs[2], ls[0], ls[1],
+        ls[2], th[0], th[1], th[2]);
+    Log("drawlog: step %.1f %.1f | eye-pawn %.1f %.1f %.1f | latch%s %.1f %.1f | robot-eye %.1f %.1f %.1f | "
+        "rhand-eye %.1f %.1f %.1f | rgrip-eye %.1f %.1f %.1f want %.1f %.1f %.1f | lhand-eye %.1f %.1f %.1f",
+        step[0], step[1], e[0], e[1], e[2], latched ? "" : "(off)", lt[0], lt[1], rob[0], rob[1], rob[2],
+        hr[0], hr[1], hr[2], gr[0], gr[1], gr[2], want[0], want[1], want[2], hl[0], hl[1], hl[2]);
+}
 
 // debug `armparts`: the robot's body parts (the robot form's _MeshAttachments): mesh, hidden, scale
 void BodyDebugParts()

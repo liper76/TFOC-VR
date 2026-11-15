@@ -42,6 +42,26 @@ The user's answers (poll, 2026-11-15; the headset log of 2026-11-14 20:23-20:38 
   the component still holds exactly that drawn frame (else the game has updated it). Log (1/s for 30 lines, then
   1/30 s, only while moving): `body: the drawn frame: the pose's frame X off it (the game's own was Y off)`.
   MockXR L03b: walking, strafing, walking + turning: 0.00 off every time; the game's own frame was 2-36 units off.
+- **Walking offset, again** (user, 2026-11-15 late: "pushing the stick, the hands are a little ahead of the
+  controllers and the body goes ahead of you - forward, back, left and right alike"; maybe a build before the fix
+  above). Not reproduced in MockXR: at the draw (after the eyes' late latch) the eyes, the robot's frame, its hands,
+  the IK's grip targets and the shoulders keep their places to 0.1 cm standing and walking 13-35 cm a frame, forward,
+  back and sideways (VR stick and debug stick); the latch moved nothing; dumps looking down: the hands in the same
+  place. So for the headset:
+  - The drawn frame is noted on every gameplay draw (also AFR / no stereo pair - the pair path alone noted it, and a
+    draw outside it left the next pose on the stale frame), and the head bone (`NoteHead`: the scene eyes and their
+    calibration) goes through the foreseen frame too.
+  - **Walk check** (always on, camera.cpp HookViewportDraw -> body.cpp `BodyDrawLog` / `WalkCheck`): while walking,
+    1 line a second for 20 lines (then 1 in 30 s, 60 at most), and a `standing` line after each walk:
+    `body: walk check walking: step <f r> cm | pose frame <foreseen | already new | no drawn frame | ...> | rhand <f
+    r u> lhand <f r u> cm (controller axes) | latch ...` - the drawn hand bone against the controller where the
+    player sees it (the eyes + the hand's offset from the head), in the controller's axes: it must be the same
+    walking and standing (MockXR: rhand -3.9 5.2 -2.3, lhand -4.0 0 0 in all of them). A difference along the
+    step = the offset the user sees, and the `pose frame` field says whether the foresight ran.
+  - main.cpp `KeepHeadsetLog`: at start a `tfocvr.log` from a real runtime (its `vr: runtime` line not MockXR) is
+    copied to `BinariesVR/tfocvr_headset.log` - the MockXR runs no longer wipe the last headset session's log.
+  - debug `drawlog <s>`: the full numbers each 2nd frame (eyes, robot, hands, grip targets in the pawn's axes).
+    Test `C:/tmp_vr/walk_check.sh` (L03b, VR stick 4 ways), `walk_offset_vr.sh` (drawlog).
 - **Turret shots from the barrel, along the barrel** - weapons.cpp `WeaponsTurretMuzzle`, camera.cpp turret branch.
   The turret's (and its gun's) skeletal mesh sockets are scanned once per turret (log `weapons: muzzle scan:`); the
   best named ones (muzzle 3 > barrel / fire / flash / tip 2, at least 2) are averaged in world space (SpaceBases

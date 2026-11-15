@@ -97,11 +97,27 @@ static DWORD WINAPI InitThread(LPVOID)
     return 0;
 }
 
+// The last headset session's log is kept as tfocvr_headset.log: each start truncates tfocvr.log, and the MockXR test
+// runs (tools/vrstart.sh) start many times between two headset sessions. (The runtime's name is ~3 KB in.)
+static void KeepHeadsetLog()
+{
+    std::wstring log = ModDir() + L"tfocvr.log";
+    FILE* f = _wfsopen(log.c_str(), L"rb", _SH_DENYNO);
+    if (!f) return;
+    static char head[64 * 1024];
+    size_t n = fread(head, 1, sizeof head - 1, f);
+    fclose(f);
+    head[n] = 0;
+    const char* rt = strstr(head, "vr: runtime ");
+    if (rt && strncmp(rt + 12, "MockXR", 6)) CopyFileW(log.c_str(), (ModDir() + L"tfocvr_headset.log").c_str(), FALSE);
+}
+
 BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, LPVOID)
 {
     if (reason == DLL_PROCESS_ATTACH) {
         g_self = inst;
         DisableThreadLibraryCalls(inst);
+        KeepHeadsetLog();
         // Deny writers so a second game instance cannot clobber this log; it gets its own file instead.
         g_log = _wfsopen((ModDir() + L"tfocvr.log").c_str(), L"w", _SH_DENYWR);
         if (!g_log) g_log = _wfsopen((ModDir() + L"tfocvr_2.log").c_str(), L"w", _SH_DENYWR);
