@@ -31,6 +31,18 @@ The user's answers (poll, 2026-11-15; the headset log of 2026-11-14 20:23-20:38 
 - Order: walking -> turret -> lever -> boost -> grapple after the skip -> T.E.C.H. pockets -> sniper lens ->
   cutscenes.
 
+### Done 2026-11-15
+- **Walking lag (the hands trailing the view)** - body.cpp `BodyCompFrameNow` / `BodyNoteDrawn`. Measured in
+  MockXR (a temporary diagnostic, removed): when ComposeSpaceBases runs, the pawn has moved already (its Location
+  then = at the camera update = at the draw), but the robot component's LocalToWorld is still the last frame's - it
+  trails the pawn by exactly that frame's step, and matches it (offset 0 0 -155) by the draw. ArmsIK put the hand
+  targets into component space through that stale frame, so the drawn hands were a frame's step (and turn) off
+  the view, jumping with the uneven steps. Now ArmsIK and TurnBodyToHead use the frame as it will be drawn: the
+  one drawn last (noted in camera.cpp HookViewportDraw), moved and turned (yaw) as the pawn has since - only while
+  the component still holds exactly that drawn frame (else the game has updated it). Log (1/s for 30 lines, then
+  1/30 s, only while moving): `body: the drawn frame: the pose's frame X off it (the game's own was Y off)`.
+  MockXR L03b: walking, strafing, walking + turning: 0.00 off every time; the game's own frame was 2-36 units off.
+
 
 ## Headset feedback round 3 (2026-11-13) - the list (status in the sections below as they are done)
 1. Transform gesture: both grips squeezed in front of the chest, then the hands spread apart sideways (not thrown down).

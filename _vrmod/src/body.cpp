@@ -295,6 +295,72 @@ void BodyDebugRefTable(int index, int count)
 // first. The reference skeleton is not in the SkeletalMesh: SkeletalMesh.RefSkeletonIndex (+0x68) indexes a global
 // table (exe+1601A60 -> entries of 0x20, TArray<FMeshBone> at +8; exe+4A1D60 is the getter). FMeshBone is 0x30
 // bytes: quat +0, pos +0x10, FName +0x20, parent index +0x28, child count +0x2C.
+// [VR] the walking lag (user, 2026-11-15: the hands trail the view while walking with the stick). When the pose is
+// composed (ComposeSpaceBases) the pawn has moved already but the robot's LocalToWorld is still the last frame's:
+// measured in MockXR, the component trails the pawn by exactly that frame's step there and matches it again by the
+// time the frame is drawn. The IK put the hand targets into component space through that stale frame, so the hands
+// were drawn a frame's step (and turn) off the view, jumping with the uneven steps. BodyCompFrameNow gives the frame
+// as it will be drawn: the one drawn last, moved and turned as the pawn has since - only while the component still
+// holds that drawn frame (once the game has updated it, it is right as it is).
+static struct { uintptr_t comp; float l2w[16], loc[3]; int yaw; bool ok; } g_drawnFrame;
+static float g_foreseenPos[3], g_staleComposePos[3];
+static uintptr_t g_foreseenComp;
+static bool ReadPawnPlace(uintptr_t pawn, float loc[3], int* yaw)
+{
+    static int locOff = PropOffset("Engine.Actor.Location"), rotOff = PropOffset("Engine.Actor.Rotation");
+    if (locOff <= 0 || rotOff <= 0 || !pawn) return false;
+    for (int i = 0; i < 3; i++) { uint32_t u = ReadU32(pawn + locOff + i * 4); memcpy(&loc[i], &u, 4); }
+    *yaw = (int)(ReadU32(pawn + rotOff + 4) & 0xFFFF);
+    return isfinite(loc[0]) && isfinite(loc[1]) && isfinite(loc[2]);
+}
+static void BodyCompFrameNow(uintptr_t comp, float l2w[16])
+{
+    memcpy(g_staleComposePos, l2w + 12, sizeof g_staleComposePos);
+    g_foreseenComp = comp;
+    float loc[3];
+    int yaw;
+    if (!g_drawnFrame.ok || comp != g_drawnFrame.comp || !ReadPawnPlace(CameraFirstPersonPawn(), loc, &yaw)) goto done;
+    for (int i = 0; i < 15; i++)
+        if (fabsf(l2w[i] - g_drawnFrame.l2w[i]) > 1e-3f) goto done;
+    {
+        float d[3] = { loc[0] - g_drawnFrame.loc[0], loc[1] - g_drawnFrame.loc[1], loc[2] - g_drawnFrame.loc[2] };
+        if (d[0] * d[0] + d[1] * d[1] + d[2] * d[2] > 200.0f * 200.0f) goto done;   // a teleport or a respawn: no guess
+        float t = (float)(short)(uint16_t)(yaw - g_drawnFrame.yaw) * (6.2831853f / 65536.0f);
+        float c = cosf(t), s = sinf(t);
+        auto turn = [c, s](float* v) { float x = v[0], y = v[1]; v[0] = x * c - y * s; v[1] = x * s + y * c; };
+        turn(l2w); turn(l2w + 4); turn(l2w + 8);   // (FMatrix rows are the axes; the turn is about the world's up)
+        float p[3] = { l2w[12] - g_drawnFrame.loc[0], l2w[13] - g_drawnFrame.loc[1], l2w[14] - g_drawnFrame.loc[2] };
+        turn(p);
+        for (int i = 0; i < 3; i++) l2w[12 + i] = loc[i] + p[i];
+    }
+done:
+    memcpy(g_foreseenPos, l2w + 12, sizeof g_foreseenPos);
+}
+// at the draw (camera.cpp HookViewportDraw, once a frame): the frame the robot is drawn with, and how well the pose foresaw it
+void BodyNoteDrawn(uintptr_t pawn)
+{
+    static int l2wOff = PropOffset("Engine.PrimitiveComponent.LocalToWorld");
+    uintptr_t comp = g_robotComp;
+    g_drawnFrame.ok = false;
+    if (l2wOff <= 0 || !comp || !ReadPawnPlace(pawn, g_drawnFrame.loc, &g_drawnFrame.yaw)) { g_foreseenComp = 0; return; }
+    for (int i = 0; i < 16; i++) { uint32_t u = ReadU32(comp + l2wOff + i * 4); memcpy(&g_drawnFrame.l2w[i], &u, 4); }
+    g_drawnFrame.comp = comp;
+    g_drawnFrame.ok = true;
+    if (g_foreseenComp == comp) {
+        auto dist = [](const float* a, const float* b) {
+            return sqrtf((a[0] - b[0]) * (a[0] - b[0]) + (a[1] - b[1]) * (a[1] - b[1]) + (a[2] - b[2]) * (a[2] - b[2]));
+        };
+        float off = dist(g_foreseenPos, g_drawnFrame.l2w + 12), stale = dist(g_staleComposePos, g_drawnFrame.l2w + 12);
+        static DWORD told;
+        static int lines;
+        if ((stale > 0.5f || off > 0.5f) && GetTickCount() - told > (lines < 30 ? 1000u : 30000u)) {
+            told = GetTickCount();
+            lines++;
+            Log("body: the drawn frame: the pose's frame %.2f off it (the game's own was %.1f off)", off, stale);
+        }
+    }
+    g_foreseenComp = 0;
+}
 namespace {
 const uint32_t kComposeRva = 0x5C9080, kRefTableRva = 0x1601A60;
 const int kCompLocalAtoms = 0x274, kMeshRefIndex = 0x68, kBoneSize = 0x30, kBoneParent = 0x28, kBoneName = 0x20;
@@ -946,6 +1012,7 @@ void ArmsIK(uintptr_t comp, float* a, int n)
     FindArms(g_sk.mesh);
     float l2w[16], loc[3];
     for (int i = 0; i < 16; i++) { uint32_t u = ReadU32(comp + l2wOff + i * 4); memcpy(&l2w[i], &u, 4); }
+    BodyCompFrameNow(comp, l2w);   // (the frame it will be drawn with, not the last one)
     for (int i = 0; i < 3; i++) { uint32_t u = ReadU32(pawn + locOff + i * 4); memcpy(&loc[i], &u, 4); }
     CompFrame cf;
     Vec3 rx = V3(l2w), ry = V3(l2w + 4), rz = V3(l2w + 8);
@@ -1620,6 +1687,7 @@ static void TurnBodyToHead(uintptr_t comp, float* a, int n)
     int pawnYaw = (int)(ReadU32(pawn + rotOff + 4) & 0xFFFF);
     float l2w[16];
     for (int i = 0; i < 16; i++) { uint32_t u = ReadU32(comp + l2wOff + i * 4); memcpy(&l2w[i], &u, 4); }
+    BodyCompFrameNow(comp, l2w);
     Vec3 rx = V3(l2w), ry = V3(l2w + 4), rz = V3(l2w + 8);
     float scale = Len(rx);
     if (scale < 1e-4f) return;

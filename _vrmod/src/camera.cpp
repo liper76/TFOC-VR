@@ -1867,6 +1867,10 @@ static void __fastcall HookViewportDraw(void* viewport, void* edx)
             }
         }
     }
+    {   // the frame the robot is drawn with: the next pose foresees it from this one (body.cpp, the walking lag)
+        void BodyNoteDrawn(uintptr_t pawn);
+        BodyNoteDrawn(g_fpPawn);
+    }
     g_pairMotionPawn = 0;
     long calls[2];
     for (int eye = 0; eye < 2; eye++) {
