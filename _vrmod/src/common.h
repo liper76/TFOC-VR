@@ -340,6 +340,7 @@ bool WeaponsTransforming();              // weapons.cpp: a transformation is pla
 bool WeaponsVehicleForm();               // weapons.cpp: vehicle form in first person
 bool WeaponsMountedTurret(uintptr_t pawn); // weapons.cpp: the gun in hand is a fixed turret's (the turret turns with the pawn)
 bool WeaponsTurretAim(uintptr_t pawn, int& pitch, int& yaw); // weapons.cpp: where the mounted turret points
+bool WeaponsTurretMuzzle(uintptr_t pawn, float out[3]);      // weapons.cpp: the mounted turret's barrel tips (their middle)
 bool WeaponsIsTurretPart(uintptr_t pawn, uintptr_t actor);   // weapons.cpp: the actor is the mounted turret or its gun
 // camera.cpp: the look input that turns a mounted turret towards the aim (xinput_proxy.cpp passes it on); 0 = not on one
 extern volatile float g_turretStickX, g_turretStickY;

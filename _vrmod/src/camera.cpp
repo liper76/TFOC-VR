@@ -1436,6 +1436,23 @@ static bool FirstPerson(uintptr_t cam, TPOV* pov, const VREyeView& eye)
             int dy = (short)(uint16_t)((aim.yaw - ty) & 0xFFFF), dp = (short)(uint16_t)((aim.pitch - tp) & 0xFFFF);
             g_aimPov.yaw = ty + (dy > lead ? lead : dy < -lead ? -lead : dy);
             g_aimPov.pitch = tp + (dp > lead ? lead : dp < -lead ? -lead : dp);
+            // [VR] and the shots leave the barrels (user, 2026-11-15: "from the barrel, where the barrel points"): the
+            // aim starts at the muzzle, a step out along the barrels - not at the hand (a hand below the barrels sent
+            // the game's aim trace into the turret, and the shots at that hit, into the turret), nor at the eyes (the
+            // shots went where the head looked). HookSetFromPOV gives it to the PC, the targeting view point too.
+            Vec3 bd = RotatorToMat(g_aimPov.pitch, g_aimPov.yaw, 0).col(0);
+            float mz[3];
+            bool muzzle = WeaponsTurretMuzzle(pawn, mz);
+            float out = (muzzle ? 0.2f : 1.5f) * kWorldScale;
+            if (!muzzle) { mz[0] = g_headPov.x; mz[1] = g_headPov.y; mz[2] = g_headPov.z; }   // (none found: ahead of the eyes)
+            g_aimPov.x = mz[0] + bd.x * out; g_aimPov.y = mz[1] + bd.y * out; g_aimPov.z = mz[2] + bd.z * out;
+            static DWORD mtold;
+            if (eye.eye == 0 && GetTickCount() - mtold > 3000) {
+                mtold = GetTickCount();
+                Log("camera: turret shots from %s %.0f %.0f %.0f (the hand %.0f %.0f %.0f, the eyes %.0f %.0f %.0f), along %d/%d",
+                    muzzle ? "the muzzle" : "ahead of the eyes (no muzzle found)", g_aimPov.x, g_aimPov.y, g_aimPov.z,
+                    aim.x, aim.y, aim.z, g_headPov.x, g_headPov.y, g_headPov.z, g_aimPov.pitch, g_aimPov.yaw);
+            }
         } else {
             g_turretStickX = g_turretStickY = 0.0f;
             VRSetTurret(false, 0.0f, 0.0f, 0, 0);
@@ -1640,7 +1657,9 @@ static void __fastcall HookSetFromPOV(void* self, void* edx, const TPOV* pov)
     TPOV controller;
     if (g_aimValid && pov && (uintptr_t)self - 0x10 == g_aimPC) {
         if (WeaponsMountedTurret(g_playerPawn)) {
-            // Keep the native weapon/camera origin. Turret rotation is driven by look input.
+            // on a turret: the barrels' line from the muzzle (camera.cpp's turret branch) - the turret follows the
+            // PC's rotation, and the game's shots start from the PC's place
+            pov = &g_aimPov;
         } else if (WeaponsRobotForm() && !CameraSceneOn() && !CameraSpecialMove()) {
             controller = g_headPov; // native body/animation follows the head, never the gun hand
             pov = &controller;
@@ -1714,7 +1733,9 @@ static void __fastcall HookGetViewPoint(void* self, void* edx, float* loc, int* 
     g_origGetViewPoint(self, edx, loc, rot);
     if (g_drawPovOn) NoteCaller(g_cvpDraw, (const uint32_t*)_AddressOfReturnAddress());
     uint32_t from = (uint32_t)(uintptr_t)_ReturnAddress() - (uint32_t)g_exeLo;
-    bool targeting = !WeaponsMountedTurret(g_playerPawn) && from == kTargetingViewPointRet && (g_shotMove >= 0 ? g_shotMove : g_cfg.shotFromHand) &&
+    // (on a turret always: the aim is the barrels' line from the muzzle there, whatever ShotFromHand says)
+    bool targeting = from == kTargetingViewPointRet &&
+                     (WeaponsMountedTurret(g_playerPawn) || (g_shotMove >= 0 ? g_shotMove : g_cfg.shotFromHand)) &&
                      GetTickCount() - g_shotAimTick < 250 && !g_scene;
     if (((g_vpSub && from == g_vpSub) || targeting) && g_aimValid && loc && rot) {
         const TPOV& aim = g_vehicleShotValid ? g_vehicleShot : g_aimPov;

@@ -4,6 +4,7 @@
 // "next weapon" button cycles through; choosing one presses that button until it is the weapon in hand (works
 // whatever order the game uses). The offsets come from the engine's reflection (PropOffset).
 #include "common.h"
+#include "vrmath.h"
 #include <mutex>
 #include <wctype.h>
 #include <algorithm>
@@ -435,18 +436,161 @@ static uintptr_t FindTurret(uintptr_t weapon)
     return c.found;
 }
 
-// Where the mounted turret points (TnMountableTurretBase.DesiredAimRotation: pitch, yaw in UT rotator units).
-// false when the player is not on a turret.
-bool WeaponsTurretAim(uintptr_t pawn, int& pitch, int& yaw)
+// the turret the player is mounted on (its scan cached for a second), 0 when none
+static uintptr_t MountedTurretActor(uintptr_t pawn)
 {
     ResolveTurretOffsets();
-    if (!WeaponsMountedTurret(pawn)) return false;
+    if (!WeaponsMountedTurret(pawn)) return 0;
     static uintptr_t turret;
     static DWORD at;
     if (!turret || GetTickCount() - at > 1000) {
         turret = FindTurret((uintptr_t)CurrentWeapon(pawn));
         at = GetTickCount();
     }
+    return turret;
+}
+
+// [VR] the muzzle (user, 2026-11-15: the turret's shots must leave the barrels, along them). The barrel tips are
+// sockets on the skeletal meshes of the turret and of its gun, named for the muzzle (or the barrel / the fire FX);
+// with several of the best name (twin barrels) their middle. Every socket of both is logged once per turret, so a
+// turret whose sockets go by other names shows them. A socket's place: the bone's pose (SpaceBases) and the
+// component's LocalToWorld, as lever.cpp's handle.
+namespace {
+struct MuzzleSocket { uintptr_t comp, socket; int bone, rank; };
+MuzzleSocket g_muzzles[8];
+int g_muzzleN;
+uintptr_t g_muzzlesOf;
+
+bool ReadFloatsW(uintptr_t a, float* out, int n)
+{
+    for (int i = 0; i < n; i++) {
+        bool ok;
+        uint32_t w = ReadU32(a + i * 4, &ok);
+        memcpy(&out[i], &w, 4);
+        if (!ok || !isfinite(out[i])) return false;
+    }
+    return true;
+}
+
+int MuzzleRank(const char* name)
+{
+    char low[64];
+    int i = 0;
+    for (; name[i] && i < 63; i++) low[i] = (char)tolower((unsigned char)name[i]);
+    low[i] = 0;
+    if (strstr(low, "muzzle")) return 3;
+    if (strstr(low, "barrel") || strstr(low, "fire") || strstr(low, "flash") || strstr(low, "tip")) return 2;
+    return 0;
+}
+
+int SocketBone(uintptr_t mesh, uintptr_t socket)
+{
+    static const int boneName = PropOffset("Engine.SkeletalMeshSocket.BoneName");
+    uintptr_t table = ReadU32((uintptr_t)GetModuleHandleW(nullptr) + 0x1601A60);   // (the reference skeletons, body.cpp)
+    unsigned index = ReadU32(mesh + 0x68);
+    if (boneName < 0 || !table || index > 4096) return -1;
+    uintptr_t entry = table + index * 0x20, ref = ReadU32(entry + 8);
+    unsigned count = ReadU32(entry + 12);
+    uint32_t wanted = ReadU32(socket + boneName);
+    if (!ref || count > 400) return -1;
+    for (unsigned k = 0; k < count; k++)
+        if (ReadU32(ref + k * 0x30 + 0x20) == wanted) return (int)k;
+    return -1;
+}
+
+bool SocketWorld(const MuzzleSocket& s, float out[3])
+{
+    static const int location = PropOffset("Engine.SkeletalMeshSocket.RelativeLocation");
+    static const int bases = PropOffset("Engine.SkeletalMeshComponent.SpaceBases");
+    static const int l2w = PropOffset("Engine.PrimitiveComponent.LocalToWorld");
+    if (location < 0 || bases < 0 || l2w < 0 || s.bone < 0) return false;
+    uintptr_t atoms = ReadU32(s.comp + bases);
+    unsigned count = ReadU32(s.comp + bases + 4);
+    float atom[8], offset[3], m[16];
+    if (!atoms || count > 400 || (unsigned)s.bone >= count || !ReadFloatsW(atoms + s.bone * 0x20, atom, 8) ||
+        !ReadFloatsW(s.socket + location, offset, 3) || !ReadFloatsW(s.comp + l2w, m, 16)) return false;
+    Vec3 p = Mul(QuatToMat(atom[0], atom[1], atom[2], atom[3]), Vec3{ offset[0] * atom[7], offset[1] * atom[7], offset[2] * atom[7] });
+    p.x += atom[4]; p.y += atom[5]; p.z += atom[6];
+    for (int i = 0; i < 3; i++) out[i] = m[12 + i] + p.x * m[i] + p.y * m[4 + i] + p.z * m[8 + i];
+    return isfinite(out[0]) && isfinite(out[1]) && isfinite(out[2]);
+}
+
+void ScanMuzzles(uintptr_t turret, uintptr_t gun)
+{
+    static const int components = PropOffset("Engine.Actor.Components");
+    static const int meshOff = PropOffset("Engine.SkeletalMeshComponent.SkeletalMesh");
+    static const int sockets = PropOffset("Engine.SkeletalMesh.Sockets");
+    static const int socketName = PropOffset("Engine.SkeletalMeshSocket.SocketName");
+    g_muzzleN = 0;
+    g_muzzlesOf = turret;
+    if (components < 0 || meshOff < 0 || sockets < 0 || socketName < 0) return;
+    MuzzleSocket all[64];
+    int n = 0, best = 1;
+    uintptr_t actors[2] = { turret, gun };
+    for (uintptr_t actor : actors) {
+        if (!actor) continue;
+        uintptr_t data = ReadU32(actor + components);
+        unsigned count = ReadU32(actor + components + 4);
+        char an[64] = "?";
+        ObjName(actor, an, sizeof an);
+        Log("weapons: muzzle scan: %s, %u components", an, data ? count : 0);
+        if (!data || count > 64) continue;
+        for (unsigned i = 0; i < count; i++) {
+            uintptr_t comp = ReadU32(data + i * 4);
+            char cc[64];
+            if (!comp || !ClassName(comp, cc, sizeof cc) || !strstr(cc, "SkeletalMeshComponent")) continue;
+            uintptr_t mesh = ReadU32(comp + meshOff);
+            char mn[80] = "-";
+            if (mesh) ObjName(mesh, mn, sizeof mn);
+            uintptr_t sd = mesh ? ReadU32(mesh + sockets) : 0;
+            unsigned sn = mesh ? ReadU32(mesh + sockets + 4) : 0;
+            Log("weapons: muzzle scan:   %s %08X mesh %s, %u sockets", cc, (unsigned)comp, mn, sd ? sn : 0);
+            if (!sd || sn > 64) continue;
+            for (unsigned j = 0; j < sn && n < 64; j++) {
+                uintptr_t socket = ReadU32(sd + j * 4);
+                char nm[64] = "?";
+                if (!socket || !FNameStr(ReadU32(socket + socketName), nm, sizeof nm)) continue;
+                MuzzleSocket s = { comp, socket, SocketBone(mesh, socket), MuzzleRank(nm) };
+                float w[3] = {};
+                bool placed = SocketWorld(s, w);
+                Log("weapons: muzzle scan:     socket %s, bone %d, %s %.0f %.0f %.0f, rank %d", nm, s.bone,
+                    placed ? "at" : "no place", w[0], w[1], w[2], s.rank);
+                if (!placed || !s.rank) continue;
+                all[n++] = s;
+                if (s.rank > best) best = s.rank;
+            }
+        }
+    }
+    for (int i = 0; i < n && g_muzzleN < 8; i++)
+        if (all[i].rank == best) g_muzzles[g_muzzleN++] = all[i];
+    Log("weapons: muzzle: %d socket(s) of rank %d", g_muzzleN, best);
+}
+}
+
+// The mounted turret's muzzle in the world (the middle of its barrel tips); false when it has none found.
+bool WeaponsTurretMuzzle(uintptr_t pawn, float out[3])
+{
+    uintptr_t turret = MountedTurretActor(pawn);
+    if (!turret) return false;
+    if (turret != g_muzzlesOf) ScanMuzzles(turret, (uintptr_t)CurrentWeapon(pawn));
+    float sum[3] = {};
+    int k = 0;
+    for (int i = 0; i < g_muzzleN; i++) {
+        float w[3];
+        if (!SocketWorld(g_muzzles[i], w)) continue;
+        for (int j = 0; j < 3; j++) sum[j] += w[j];
+        k++;
+    }
+    if (!k) return false;
+    for (int j = 0; j < 3; j++) out[j] = sum[j] / k;
+    return true;
+}
+
+// Where the mounted turret points (TnMountableTurretBase.DesiredAimRotation: pitch, yaw in UT rotator units).
+// false when the player is not on a turret.
+bool WeaponsTurretAim(uintptr_t pawn, int& pitch, int& yaw)
+{
+    uintptr_t turret = MountedTurretActor(pawn);
     if (!turret) return false;
     pitch = (int)(short)(uint16_t)ReadU32(turret + g_desiredAimOff);
     yaw = (int)(short)(uint16_t)ReadU32(turret + g_desiredAimOff + 4);

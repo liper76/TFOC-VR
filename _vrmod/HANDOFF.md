@@ -42,6 +42,17 @@ The user's answers (poll, 2026-11-15; the headset log of 2026-11-14 20:23-20:38 
   the component still holds exactly that drawn frame (else the game has updated it). Log (1/s for 30 lines, then
   1/30 s, only while moving): `body: the drawn frame: the pose's frame X off it (the game's own was Y off)`.
   MockXR L03b: walking, strafing, walking + turning: 0.00 off every time; the game's own frame was 2-36 units off.
+- **Turret shots from the barrel, along the barrel** - weapons.cpp `WeaponsTurretMuzzle`, camera.cpp turret branch.
+  The turret's (and its gun's) skeletal mesh sockets are scanned once per turret (log `weapons: muzzle scan:`); the
+  best named ones (muzzle 3 > barrel / fire / flash / tip 2, at least 2) are averaged in world space (SpaceBases
+  atom + socket offset + LocalToWorld). On the ion turret (AP_Turret_SKEL) that is MuzzleFlash01/02_L/_R - both
+  barrels. The shot (g_aimPov) starts 0.2 m out from there along the turret's own rotation (+ the 3 deg lead), and
+  the PC's POV (SetFromPOV) and the targeting view point both use it now, not the hand / the eyes. No muzzle socket:
+  the eyes + 1.5 m along the barrel. Log every 3 s: `camera: turret shots from the muzzle ... along pitch/yaw`.
+  MockXR OBJ06 (TnMountableTurretIonicDisplacer_12106): straight with the hand at the chest and 0.7 m low, 40 deg
+  left, far right and down past the stops: the origin follows the barrels each time (0.7 m ahead of the eyes, under
+  them), along the turret's rotation; the muzzle flash fires. The ion blaster hits instantly (no projectile actor),
+  so the path itself is not seen in MockXR - headset check: the beam out of the barrels, not out of the hand.
 
 
 ## Headset feedback round 3 (2026-11-13) - the list (status in the sections below as they are done)
