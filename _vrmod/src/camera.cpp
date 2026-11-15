@@ -1254,6 +1254,19 @@ static bool FirstPerson(uintptr_t cam, TPOV* pov, const VREyeView& eye)
         grapple = !scene && !vehicle && move && input > 0 && target > 0 && flags > 0 && activeMask &&
                   (ReadU32(move + flags) & activeMask) && ObjName(ObjClass(move), cls, sizeof cls) &&
                   !strcmp(cls, "TnEnvironmentGrappleMove") && ReadU32(move + input) && ReadVec(move + target, world);
+        static uintptr_t toldMove;
+        static bool toldGrapple;
+        if (move != toldMove || grapple != toldGrapple) {   // (each move, and whether the hand pulls it)
+            toldMove = move; toldGrapple = grapple;
+            char mc[64] = "?";
+            if (move) {
+                ObjName(ObjClass(move), mc, sizeof mc);
+                Log("camera: grapple move %08X %s: active %d, input %08X, scene %d, vehicle %d, view target %s - %s",
+                    (unsigned)move, mc, flags > 0 && activeMask ? (ReadU32(move + flags) & activeMask) != 0 : -1,
+                    input > 0 ? ReadU32(move + input) : 0, (int)scene, (int)vehicle,
+                    ReadU32(cam + g_fp.viewTarget) == pawn ? "the pawn" : "another", grapple ? "the hand pulls it" : "not the hand's");
+            }
+        }
         std::lock_guard<std::mutex> lock(g_grappleMutex);
         g_grappleMove = grapple ? move : 0;
         if (grapple) {

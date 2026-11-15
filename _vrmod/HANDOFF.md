@@ -100,6 +100,19 @@ The user's answers (poll, 2026-11-15; the headset log of 2026-11-14 20:23-20:38 
     -> -0.33, then the wall threw it about; 30 deg right (-67): -92 -> -76, steer 0.98 -> 0.37, then the wall;
     straight: steer 0.00, the yaw steady. Against a wall the car squares up to it and does not turn (no speed).
     Headset: the gain (full lock at 25 deg off) and the feel.
+- **The grapple after a skipped scene** (user: "after skipping the Cliffjumper scene the grapple wants the stick") -
+  not reproduced; the log now says why the hand does not pull a grapple:
+  - camera.cpp: each grapple move on the pawn, once per change: `camera: grapple move <addr> <class>: active N,
+    input <obj>, scene N, vehicle N, view target the pawn / another - the hand pulls it / not the hand's` (the hand
+    needs: no scene, robot form, a `TnEnvironmentGrappleMove`, active, with its `_Input` and target).
+  - vr.cpp `GrapplePull`: a grapple the hand would pull but held off - `vr: a grapple held off the hand: gameplay N,
+    a menu has the pad N, store N, movie N` (every 2 s).
+  - Test: `C:/tmp_vr/grapple_test.sh` (title -> Campaign -> chapter V, every scene skipped by the VR B held, as the
+    player does, until OBJ1 in first person; then TnEnvironmentGrappleActor_11706: a B tap, the right hand back).
+  - MockXR (2026-11-15): the opening scene (SeqAct_Interp_15187, 14 s) skipped at 5.3 s, OBJ1; the B tap ->
+    `grapple move ... TnEnvironmentGrappleMove: active 1, input ..., scene 0 - the hand pulls it`, the pull started at
+    0.24 m, the destructible came down (SeqAct_TnActivateDestructible). Headset: when the stick is wanted again,
+    those two lines in `tfocvr.log` say which condition failed (and which scene came before).
 
 
 ## Headset feedback round 3 (2026-11-13) - the list (status in the sections below as they are done)

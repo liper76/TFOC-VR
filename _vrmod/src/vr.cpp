@@ -2837,8 +2837,16 @@ static int GrapplePull(float& stickY)
     XrTime t = g_lastDisplayTime.load();
     // Pose slots already follow the equipped hand, including SwapHands.
     const int hand = 1;
-    bool active = CameraInGameplay() && !UIMenuCapturesInput() && !StoreInUse() && !MoviePlaying();
+    const bool gameplay = CameraInGameplay(), menu = UIMenuCapturesInput(), store = StoreInUse(), movie = MoviePlaying();
+    bool active = gameplay && !menu && !store && !movie;
     bool targetValid = active && CameraGrappleTarget(target, move);
+    if (!active && CameraGrappleTarget(target, move)) {
+        static DWORD told;
+        if (now - told > 2000) {
+            told = now;
+            Log("vr: a grapple held off the hand: gameplay %d, a menu has the pad %d, store %d, movie %d", gameplay, menu, store, movie);
+        }
+    }
     bool tracked = targetValid && t && xr.gripSpace[hand] && LocateSpace(xr.gripSpace[hand], t, grip);
     if (!tracked) {
         if (!active || !lastValid || now - lastValid > 500) {
