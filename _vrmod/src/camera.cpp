@@ -373,6 +373,12 @@ static volatile uintptr_t g_fpPawn;
 // a barrel at a wall shoots the wall.
 bool WorldWallHit(uintptr_t source, const float a[3], const float b[3], float* t, uintptr_t* actor = nullptr);   // pull.cpp
 static Vec3 g_wallPush[2];        // how far the hand was moved out of the world (uu, world)
+static Vec3 g_leverLean;          // LeverReach: the eyes' lean to a lever's crossbar now (uu, world; glided)
+bool CameraLeverLean(float world[3])
+{
+    world[0] = g_leverLean.x; world[1] = g_leverLean.y; world[2] = g_leverLean.z;
+    return true;
+}
 static int g_wallDbg;             // debug "walldbg 1"
 void CameraWallDebug(int on) { g_wallDbg = on; Log("debug: walldbg %d", on); }
 static Vec3 WallStop(uintptr_t pawn, int h, const Vec3& head, const Vec3& hand, const Vec3& dir, float reach)
@@ -462,6 +468,15 @@ bool CameraWorldToVR(const float w[3], float local[3])
     u.z = body.m[0][2] * d.x + body.m[1][2] * d.y + body.m[2][2] * d.z;
     float s = 1.0f / kWorldScale;
     local[0] = u.y * s; local[1] = u.z * s; local[2] = -u.x * s;   // (UE x fwd, y right, z up -> OpenXR)
+    return true;
+}
+
+// the eyes' base with no lever lean (world): where the player stands in the room - lever.cpp measures its lean from it
+// (the eyes sit ~0.24 m ahead of the pawn's place)
+bool CameraUnleanedBase(float world[3])
+{
+    if (GetTickCount() - g_fpTick >= 250 || g_scene || !g_baseInit) return false;
+    world[0] = g_base.x - g_leverLean.x; world[1] = g_base.y - g_leverLean.y; world[2] = g_base.z - g_leverLean.z;
     return true;
 }
 
@@ -863,7 +878,16 @@ static bool FirstPerson(uintptr_t cam, TPOV* pov, const VREyeView& eye)
     bool scene = false;
     bool fake = g_fakeSceneUntil && GetTickCount() < g_fakeSceneUntil;
     static DWORD leftAt;
-    if (pawn && (fake || ReadU32(cam + g_fp.viewTarget) != pawn)) {
+    // [VR] a lever pulled by hand (LeverByHand): the game's own camera on it (a scripted view ~1.5 s after it is taken)
+    // is no scene - the player stays in their own eyes, the hands shown, the hand on the handle (user, 2026-11-15:
+    // "the hand disappears, it is not on the handle": the scene hid the hands and the lever lost the hand).
+    bool leverView = pawn && !fake && g_cfg.leverByHand && LeverInteractionActive() && ReadU32(cam + g_fp.viewTarget) != pawn;
+    static bool leverViewWas;
+    if (leverView != leverViewWas && eye.eye == 0) {
+        leverViewWas = leverView;
+        Log("camera: the lever's scripted view %s", leverView ? "kept in first person (the player's own eyes)" : "over");
+    }
+    if (pawn && !leverView && (fake || ReadU32(cam + g_fp.viewTarget) != pawn)) {
         static int hidOff = -2;
         static uint32_t hidMask;
         if (hidOff == -2) { hidOff = PropOffset("Engine.Actor.bHidden", &hidMask); Log("camera: Actor.bHidden +%X mask %X", hidOff, hidMask); }
@@ -898,7 +922,7 @@ static bool FirstPerson(uintptr_t cam, TPOV* pov, const VREyeView& eye)
         leftAt = 0;
         Log("camera: scripted view over");
     }
-    if (!pawn || (ReadU32(cam + g_fp.viewTarget) != pawn && !scene)) {
+    if (!pawn || (ReadU32(cam + g_fp.viewTarget) != pawn && !scene && !leverView)) {
         if (g_bodyInit) Log("camera: first person off (pawn %08X, view target %08X)", (unsigned)pawn, ReadU32(cam + g_fp.viewTarget));
         g_bodyInit = false;
         return false;
@@ -1150,6 +1174,25 @@ static bool FirstPerson(uintptr_t cam, TPOV* pov, const VREyeView& eye)
             if (fabsf(spOff.x) + fabsf(spOff.y) + fabsf(spOff.z) < 0.3f && !g_special) spOff = { 0, 0, 0 };
             want = CAdd(want, spOff);
         }
+        {   // [VR] LeverReach (user, 2026-11-15: "the hand is not on the handle"): a lever taken, the game stands the robot
+            // over a metre from its crossbar (its long arms reach it) - out of a player's reach. The eyes lean flat
+            // towards it as lever.cpp wants (LeverLean: the crossbar LeverReach ahead when taken, nearer as it is
+            // pulled in), glided; gone when the lever is let go. lever.cpp takes it out of the hands' places again
+            // (CameraLeverLean) to see where the player's hand is.
+            static bool leanOn;
+            Vec3 leanWant = { 0, 0, 0 };
+            float lw[3];
+            bool lean = !vehicle && !chase && !scene && g_cfg.leverByHand && LeverLean(lw);
+            if (lean) leanWant = { lw[0], lw[1], lw[2] };
+            if (lean != leanOn) {
+                leanOn = lean;
+                Log("camera: lever lean %s (%.2f %.2f %.2f m)", lean ? "in" : "out", leanWant.x / kWorldScale,
+                    leanWant.y / kWorldScale, leanWant.z / kWorldScale);
+            }
+            g_leverLean = CAdd(g_leverLean, CScl(CSub(leanWant, g_leverLean), 1.0f - expf(-pdt / 0.2f)));
+            if (!lean && fabsf(g_leverLean.x) + fabsf(g_leverLean.y) + fabsf(g_leverLean.z) < 0.3f) g_leverLean = { 0, 0, 0 };
+            want = CAdd(want, g_leverLean);
+        }
         // [VR] ChaseCollide: the chase eyes were placed blindly - in a low or curved tunnel above the ceiling or in a
         // wall, the vehicle hidden. Traced from the vehicle's top to them: on a hit they come in (at once; out again
         // with the glide). Mostly pulled in (under 40%) for 0.3 s: the driver's seat until 1.5 s clear (over 80%).
@@ -1241,7 +1284,8 @@ static bool FirstPerson(uintptr_t cam, TPOV* pov, const VREyeView& eye)
     g_headPov = *pov;
     if (eye.eye == 0) g_headDrop = scene ? 0.0f : -off.z * kWorldScale;   // (LOCAL space: 0 = the head at the start)
     // calibrate the eyes against the head bone: standing up straight in ordinary play, the robot form
-    if (!scene && !vehicle && !g_special && eye.eye == 0 && pawnYawOk && fabsf(g_headDrop) < 10.0f && g_baseFwd == g_eyeForward && g_baseUp == g_eyeUp) {
+    if (!scene && !vehicle && !g_special && eye.eye == 0 && pawnYawOk && fabsf(g_headDrop) < 10.0f && g_baseFwd == g_eyeForward && g_baseUp == g_eyeUp &&
+        fabsf(g_leverLean.x) + fabsf(g_leverLean.y) + fabsf(g_leverLean.z) < 0.5f) {   // (not leaned to a lever)
         float hw[3];
         if (BodyHeadWorld(hw)) {
             Vec3 rel = Mul(RotatorToMat(0, (-pawnYaw) & 0xFFFF, 0), CSub(base, Vec3{ hw[0], hw[1], hw[2] }));
@@ -1280,7 +1324,8 @@ static bool FirstPerson(uintptr_t cam, TPOV* pov, const VREyeView& eye)
             const VRHandPose& r = eye.aim[h].valid ? eye.aim[h] : g;
             g_hand[h].rot = Mul(body, XrRotToUE(QuatToMat(r.qx, r.qy, r.qz, r.qw)));
             g_wallPush[h] = {};
-            if (g_cfg.handsStopAtWalls && !scene && !vehicle && !grapple && !WeaponsMountedTurret(pawn)) {
+            // (not at a lever: the hand reaches into its frame for the crossbar)
+            if (g_cfg.handsStopAtWalls && !scene && !vehicle && !grapple && !WeaponsMountedTurret(pawn) && !LeverInteractionActive()) {
                 Vec3 at = { loc[0] + g_hand[h].rel.x, loc[1] + g_hand[h].rel.y, loc[2] + g_hand[h].rel.z };
                 bool gun = h == 1 && !VRRightEmpty();   // (the aiming hand: pose 1, the gun's with SwapHands too)
                 float reach = (gun ? g_cfg.wallGunLength : g_cfg.wallHandLength) * cm;

@@ -53,6 +53,35 @@ The user's answers (poll, 2026-11-15; the headset log of 2026-11-14 20:23-20:38 
   left, far right and down past the stops: the origin follows the barrels each time (0.7 m ahead of the eyes, under
   them), along the turret's rotation; the muzzle flash fires. The ion blaster hits instantly (no projectile actor),
   so the path itself is not seen in MockXR - headset check: the beam out of the barrels, not out of the hand.
+- **The lever by hand** (user: "the hand disappears, it is not on the handle, the handle does not follow the hand")
+  - lever.cpp (rewritten), vr.cpp `LeverPull`, camera.cpp lean / lever view. `[Input] LeverPull` is gone.
+  - The crossbar: AP_InteractLever_SKEL bone C_Robo04_XT is the hinge (still), C_Robo05_XT the crossbar's middle (the
+    only bone the pull moves); mesh local Y along the crossbar, -X towards the player. Its path over the pull (angle
+    from straight up, distance from the hinge) is a 7-point table measured at OBJ06 (`kPathT/kPathAngle/kPathRadius`;
+    it eases in: -24.3 deg at 0..0.05, -13.9 at 0.25, 63.6 at the end). The model matches the live bone within 1 uu.
+  - Taking it: the grip (use, X) takes the lever natively; vr.cpp then gets the crossbar as a segment (its ends 70 uu
+    either side of the middle, `VRSetLever(lever, a, b, bar)`). A grip squeezed within 0.25 m of it, or one held on
+    from the native take that comes within 0.12 m, takes the crossbar where the hand is on it (log `lever: taken by
+    the ... hand`); until then `vr: the lever's crossbar N m from the ... hand (at x y z) - reach for it`.
+  - Lean (`[Input] LeverReach`, 0.5): the game stands the robot over a metre from the crossbar. The eyes lean flat
+    towards it until the crossbar is LeverReach ahead of where the player stands (the eyes' base with no lean,
+    camera.cpp `CameraUnleanedBase`; the pawn's place put it 0.26 m ahead) as taken, 0.25 m pulled all the way;
+    glided (0.2 s), out when let go. No head calibration and no wall stop for the hands while leaned / at a lever.
+  - Held: the travel is the one that puts the crossbar (where the hand took it) nearest the hand (101 samples of the
+    path, the lean taken out of the hand's place so it does not feed back). The lever goes there at most 1.5x its own
+    pace with the stick (`_InputDuration`, 2 s at OBJ06; 3x back): a heavy lever lags the hand. From 0.9 the game
+    finishes the pull itself (the stick held back). The robot's hand IK holds the crossbar (`LeverHandPose`).
+  - The lever's own scripted view (~1.5 s after the take) is kept in first person (log `camera: the lever's scripted
+    view kept in first person`) - it had hidden the hands like a scene.
+  - Log every 500 ms while held: `lever: pull ... (model off N uu; X m ahead of the eyes, Y m under), lean ...`.
+  - Test: `C:/tmp_vr/lever_test.sh` (OBJ06, TnInteractLever_4173; the right hand to the crossbar where the log
+    says, then along `the hand's way` to a quarter, a half, back, all the way).
+  - MockXR OBJ06 (2026-11-15): taken by the right hand (the grip held on from the native take) 0.08 m from the
+    crossbar - 0.50 m ahead of the eyes, 0.29 m under, model off 1 uu; the hand along the logged way: 0.25 -> 0.25,
+    0.50 -> 0.51, back to 0.25, then all the way -> from 0.89 the game finished it, the interaction ended, the lean
+    went out. The dumps show the robot's fingers on the crossbar at the take and at the half. After the finish the
+    game's own end animation takes the crossbar past the table (model off up to 78 uu); the hand goes with the live
+    bone. Headset: the feel of the lean (0.9 m flat towards the lever at OBJ06) and other levers' meshes.
 
 
 ## Headset feedback round 3 (2026-11-13) - the list (status in the sections below as they are done)
@@ -118,7 +147,7 @@ User explicitly requests NO live game/MockXR runs; user performs headset accepta
 User report overrides earlier MockXR-only success claims. Do not mark these fixed without addressing the new reproduction.
 
 1. HIGH: rotating/moving the right hand rotates the body and moves the other arm. Body orientation must depend only on the head; weapon aim remains independent. Open, investigation started.
-2. HIGH: levers cannot be grabbed/pulled physically in headset. Earlier intermediate version moved but did not attach the hand. Open. Review found vr.cpp chooses left first when both grips are held, even if only right is near; socket proximity gate is 0.45 m. Hand anchoring requires exact AP_InteractLever_SKEL/Socket_FX1 binding and fresh VR target. No lever fix applied in this round yet.
+2. HIGH: levers cannot be grabbed/pulled physically in headset. Earlier intermediate version moved but did not attach the hand. Open. Review found vr.cpp chooses left first when both grips are held, even if only right is near; socket proximity gate is 0.45 m. Hand anchoring requires exact AP_InteractLever_SKEL/Socket_FX1 binding and fresh VR target. Redone 2026-11-15 (see "Done 2026-11-15"): the crossbar's bones, the hand takes it, the lever turns to the hand.
 3. Vehicle steering is liked, but turning the head causes endless vehicle rotation in either direction, across vehicle types. Open: investigate head-aim and view-follow feedback. Preserve physical-left-controller steering under boost.
 4. Sniper scope appears on the HP/abilities HUD plane. It must be aligned to weapon direction on the appropriate world/weapon aiming layer. Earlier HUD re-enable is NOT a fix. Open.
 5. Purchased/looted T.E.C.H. devices have two slots; only one slot can currently be activated. This is NOT the character ability. Open: test both slot bindings and pickup/store availability.
@@ -163,7 +192,7 @@ This supersedes the wheel and exact-controller-follow grapple behavior described
 | 9. One-hand steering and fire | Superseded: physical left controller steers while boost is held; equipped hand aims and fires. |
 | 10. Vehicle camera calibration | Seat height/forward and chase height/distance available in VR settings. |
 | 11. Empty hand keeps arm | Native holster and re-equip verified in logs. Visible forearm needs a headset check. |
-| 12. Physical lever angle and attached hand | MockXR at OBJ21 confirmed 48% travel, reversal to 20%, a full stroke, native success and OBJ22. Hand IK uses the animated handle socket. Headset appearance and other lever meshes still need checking. |
+| 12. Physical lever angle and attached hand | Redone 2026-11-15 (see "Done 2026-11-15": the crossbar's bones, the lean, the travel to the hand). Headset feel and other lever meshes still need checking. |
 | 13. HUD on low health | MockXR debug check at 20/200 health with zero shield retained the HUD and reticle clips. Combat-triggered damage and headset presentation still need testing. |
 | 14. Stick turning in first-person scenes | Implemented for smooth and snap turns. Needs a controlled check in a real scene. |
 | 15. First-person scene orientation | Reset animated turn tracking when the scene aligns or begins a new pelvis turn. The reported shot remains unidentified. |
@@ -182,7 +211,7 @@ This supersedes the wheel and exact-controller-follow grapple behavior described
 - Jazz's environment grapple follows the live `TnGrappler._ActiveMove`. After attaching with a tap of B, pull the gun hand away from the target. The game still controls duration, the matinee, and rumble. The hand uses controller IK during the move. The B tap now sends RB for 150 ms. MockXR at `TnEnvironmentGrappleActor_11706` confirmed an attach from the VR B action, a 0.37 m hand pull without the stick, completion matinee `SeqAct_Interp_14878`, and the end of cinematic mode. Tactile feel and arm appearance still need a headset check.
 - Near the placement ghost, a grip now equips the det-pack directly. Entering its snap range commits placement through the game's use input. The visible charge is a procedural purple-banded cylinder in an OpenXR quad. This needs a live det-pack checkpoint. Vortex's reported ability softlock remains open.
 
-### Lever travel and hand attachment
+### Lever travel and hand attachment (superseded 2026-11-15: see "Done 2026-11-15", the lever by hand)
 
 - The lever's own `_InteractivePullAction._Pawn` and `_Input` confirm that the player has grabbed it. The grip then latches near `Socket_FX1` on `AP_InteractLever_SKEL`. The animated socket position and rotation drive the robot hand's IK. The physical controller continues to supply the requested stroke.
 - Forward travel uses the native pull speed. A partial stroke limits native progress and both animation nodes. Moving the controller back towards its starting point lowers the target. The final portion is reserved for a full stroke so a partial grasp cannot accidentally complete the interaction. Releasing the grip returns control to the game's left stick. The `LeverPull` setting controls the travel after the initial 3 cm.
@@ -230,16 +259,15 @@ This supersedes the wheel and exact-controller-follow grapple behavior described
 - LeverByHand:
   - lever.cpp, game thread: an enabled lever within LeverNear (3.5 m) and no gun in the hand = held. Its place goes
     to vr.cpp (`VRSetLever`).
-  - vr.cpp `LeverPull`: while a grip is squeezed, the hand pulled back flat along lever -> head is the left stick
-    back. The first 0.03 m is dead; LeverPull (0.25 m) more is the whole way. A tick in the hand at each quarter.
+  - (2026-11-15: replaced - the hand takes the crossbar and the lever turns to it; see "Done 2026-11-15".) Was:
+    vr.cpp `LeverPull`, the hand pulled back flat along lever -> head as the left stick back (LeverPull 0.25 m).
   - The stick still works while no grip is held.
 - MockXR: right grip -> taken, hand moved 0.30 m back -> 1/4 .. 4/4, `_PercentComplete` 1, the platform moves,
   OBJ21 -> OBJ22, without the stick. Holding X with the grip did not disturb anything.
 - Known limits:
   - "held" is not read from the game's pull state. It is "near + gun away", and in that probe it was already true on
     arrival. So a grip near an enabled lever with no gun would turn the hand pull into a short step back.
-  - The grab is anywhere within the game's range, not at the handle: its bone place is not known
-    (AP_InteractLever_SKEL, Socket_FX1 on C_Robo04_XT at -65 -20 -28).
+  - (2026-11-15: known now - C_Robo05_XT is the crossbar, C_Robo04_XT the hinge; Socket_FX1 hangs on the hinge bone, so it does not move with the bar.)
 - ZoneHaptics (`[Input]`, on): a light tick in the left hand once per visit to the chest / belt (offensive
   equipment) or the head (defensive).
 - No weapon slots on the body (user, VR_DESIGN.md): the gun is the arm transforming; switching stays on the wheel

@@ -62,7 +62,7 @@ struct Config {
     int   turretGrips = 1;         // a mounted turret: two handles taken with the grips turn it, both let go = get off
     int   leverByHand = 1;         // the game's levers pulled back by the hand (not the stick)
     float leverNear = 3.5f;        // metres: a lever this near, the gun away = the lever is held
-    float leverPull = 0.25f;       // metres of the hand pulled back for the whole stick
+    float leverReach = 0.5f;       // metres: a lever taken - the eyes lean (flat) until its crossbar is this far ahead
     float plantSnap = 0.5f;        // metres from the ghost to commit placement
     int   gripUse = 1;              // a free hand's grip away from the body = the game's use button (X)
     int   zoneHaptics = 1;         // a light buzz when the free hand comes to an equipment zone (chest / belt, head)
@@ -367,10 +367,15 @@ bool VRPlantPlaced();                  // vr.cpp: the det-pack reached its spot 
 bool CameraWorldToVR(const float w[3], float local[3]);   // camera.cpp: a world point in the headset's local space
 bool CameraGrappleTarget(float local[3], uintptr_t& move);
 void LeverUpdate(uintptr_t pawn);      // lever.cpp: game thread, each camera update
-void VRSetLever(uintptr_t lever, const float local[3], bool socket);
-bool VRLeverTarget(uintptr_t lever, int& hand, float& progress);
+void VRSetLever(uintptr_t lever, const float a[3], const float b[3], bool bar);   // vr.cpp: the lever's crossbar (its ends; headset local space, metres)
+bool VRLeverHand(uintptr_t lever, int& hand);   // vr.cpp: the hand holding that lever (a grip squeezed at it)
 bool LeverHandPose(int hand, float world[3], float axes[3][3]);
 bool LeverInteractionActive();
+bool LeverWantsPush();
+bool LeverLean(float world[3]);        // lever.cpp: a lever taken - the eyes' lean it wants (world, flat; LeverReach)
+bool CameraLeverLean(float world[3]);  // camera.cpp: the eyes' lean now (glided; in the hands' places too)
+bool CameraUnleanedBase(float world[3]);   // camera.cpp: the eyes' base with no lever lean (world): where the player stands
+float LeverHeldProgress();             // lever.cpp: the held lever's travel (0..1), -1 when none is held
 void VRSetTurret(bool on, float seatYaw, float seatPitch, int tp, int ty);   // vr.cpp: on a turret (seat: headset local yaw + = left, pitch; radians; the turret's aim UU)
 bool VRTurretGripAim(int& pitch, int& yaw);   // vr.cpp: the aim the held turret handles give (UU), false while none is held   // vr.cpp: the held lever (headset local space, metres)
 bool PlantWantInteract();              // a det-pack was put on its spot: hold the interact button (X)               // a pulled pickup arrived: hold the interact button (X)
