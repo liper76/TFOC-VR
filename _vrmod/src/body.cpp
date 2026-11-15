@@ -967,19 +967,61 @@ void PlaceGunPieces(float* a, int weapon, float k)
         b[7] *= k;
     }
 }
-// The weapon subtree shrinks at the wrist. In the equipped pose the elbow cloud pieces also form the gun.
-// After native holstering those pieces fold into forearm armor, so let arm IK and sizing keep them on the elbow.
-void HideGunPieces(float* a, int n, int elbow, int hand, int weapon, bool hideCloud)
+// The wheel's empty hand (user, 2026-11-15: "the arm is invisible, or it keeps turning into the gun and back"): the
+// gun stays the game's current weapon (vr.cpp keeps its trigger off), only its look changes. The game draws each arm
+// as its TnArmAttachmentManager's _RightArmAttachments / _LeftArmAttachments meshes (Jazz: RB_Jazz_CHARSKEL_ArmLoR,
+// ArmUpR and a wheel, skinned on the robot's own bones); with a gun in that hand they are HiddenGame and the gun's
+// meshes draw the arm instead. So the empty hand shows that arm's own meshes and shrinks the gun's away (SizeGun):
+// the arm as the game draws it unarmed, for any character and gun. Over, they are hidden again if the gun is still in
+// that hand (put away by the game - a scene - they are left to it). (Telling the game to holster - TnWeapon.
+// _IsHolstered - it took the gun out again at once: an endless transform, or no arm. The bones need nothing: with the
+// gun out the arm's _Cloud armour bones are posed as the free arm's, within a fraction of a degree.)
+static void ShowFreeArm(uintptr_t aam, int side, bool show, bool gunStill)
 {
-    Vec3 at = V3(a + hand * 8 + 4);
-    for (int i = elbow + 1; i < n; i++) {
-        bool gun = IsUnder(i, weapon) || (hideCloud && IsUnder(i, elbow) && !IsUnder(i, hand) && strstr(g_sk.name[i], "_Cloud"));
-        if (!gun) continue;
-        float* b = a + i * 8;
-        b[4] = at.x; b[5] = at.y; b[6] = at.z;
-        b[7] *= 0.001f;
-        g_gunBone[i] = true;
+    static int rightOff = -2, leftOff, meshesOff, hidOff;
+    static uint32_t hidMask;
+    if (rightOff == -2) {
+        rightOff = PropOffset("TransGame.TnArmAttachmentManager._RightArmAttachments");
+        leftOff = PropOffset("TransGame.TnArmAttachmentManager._LeftArmAttachments");
+        meshesOff = PropOffset("TransGame.TnArmAttachmentManager.TnArmAttachmentContainer.Meshes");
+        hidOff = PropOffset("Engine.PrimitiveComponent.HiddenGame", &hidMask);
+        Log("body: TnArmAttachmentManager._RightArmAttachments +%X, _LeftArmAttachments +%X, .Meshes +%X; "
+            "PrimitiveComponent.HiddenGame +%X/%X", rightOff, leftOff, meshesOff, hidOff, hidMask);
     }
+    static uintptr_t shown[8];
+    static int shownN;
+    if (!show) {
+        if (!shownN) return;
+        for (int i = 0; i < shownN; i++)
+            if (gunStill && IsObject(shown[i])) *(uint32_t*)(shown[i] + hidOff) |= hidMask;
+        Log("body: the empty hand over: the arm's %d meshes %s", shownN,
+            gunStill ? "hidden again (the gun in that hand)" : "left to the game (the gun put away)");
+        shownN = 0;
+        return;
+    }
+    int off = side ? rightOff : leftOff;
+    if (!aam || off <= 0 || meshesOff < 0 || hidOff <= 0 || !hidMask) return;
+    uint32_t arr = ReadU32(aam + off + meshesOff), num = ReadU32(aam + off + meshesOff + 4);
+    bool first = !shownN;
+    shownN = 0;
+    char names[256];
+    int len = 0;
+    names[0] = 0;
+    for (uint32_t i = 0; arr && i < num && i < 8; i++) {
+        uintptr_t c = ReadU32(arr + i * 4);
+        if (!c || !IsObject(c)) continue;
+        *(uint32_t*)(c + hidOff) &= ~hidMask;
+        shown[shownN++] = c;
+        if (first && len < (int)sizeof names - 64) {
+            char cn[64] = "?", mn[96] = "";
+            ObjName(ObjClass(c), cn, sizeof cn);
+            uintptr_t mesh = !strcmp(cn, "SkeletalMeshComponent") && g_off.skelMesh > 0 ? ReadU32(c + g_off.skelMesh) : 0;
+            if (mesh) ObjName(mesh, mn, sizeof mn);
+            len += _snprintf_s(names + len, sizeof names - len, _TRUNCATE, " %s", mesh ? mn : cn);
+        }
+    }
+    if (first && shownN) Log("body: the empty hand: the %s arm's own %d meshes shown, the gun's shrunk away:%s",
+                             side ? "right" : "left", shownN, names);
 }
 volatile DWORD g_rightGunAt;
 // the hand the game holds the gun in (TnArmAttachmentManager._CurrentHandedness), as the arms last saw it
@@ -1041,27 +1083,17 @@ void ArmsIK(uintptr_t comp, float* a, int n)
     // left controller (the gun hand), pose 0 the right one; each arm still follows its own controller
     const bool swapped = VRHandsSwapped();
     const int gunCtl = swapped ? 1 - gunSide : gunSide;   // the gun hand's controller role (1: the aiming one)
-    // The wheel's empty hand, the game's own way ([Input] EmptyHandHolster=1): the gun's TnWeapon._IsHolstered held
-    // set every frame - the game puts it away (_CurrentWeapon none) and the arm is its own unarmed one, the forearm
-    // armour folded as on the left. (The game clears the bit within a frame and takes the gun out again: it is set
-    // while the empty hand is chosen, cleared once.) While the gun is still current, also hide the unfolded armor.
-    static int holOff = -2;
-    static uint32_t holMask, holstered;
-    if (holOff == -2) { holOff = PropOffset("TransGame.TnWeapon._IsHolstered", &holMask); Log("body: TnWeapon._IsHolstered +%X/%X", holOff, holMask); }
-    if (holOff > 0 && holMask && g_cfg.emptyHandHolster && gunCtl == 1 && VRRightEmpty()) {
-        if (weapon && weapon != holstered) { holstered = weapon; Log("body: the empty hand: the game holsters the gun"); }
-        if (holstered) *(uint32_t*)(holstered + holOff) |= holMask;
-    } else if (holstered) {
-        if (holOff > 0) *(uint32_t*)(holstered + holOff) &= ~holMask;
-        holstered = 0;
-        Log("body: the empty hand is over: the game takes the gun out");
+    // the wheel's empty hand: the gun stays the game's, the arm drawn as the game draws it unarmed (ShowFreeArm)
+    const bool putAway = weapon && gunCtl == 1 && VRRightEmpty();
+    static bool wasPutAway;
+    static int putAwaySide = 1;
+    if (putAway != wasPutAway) {
+        wasPutAway = putAway;
+        Log("body: the empty hand %s", putAway ? "chosen" : "over");
     }
-    bool putAway = (weapon || holstered) && gunCtl == 1 && VRRightEmpty();   // the empty hand: no gun (held or holstered)
-    const bool nativeHolster = putAway && holstered && !weapon;
-    static bool wasNativeHolster;
-    if (nativeHolster && !wasNativeHolster) Log("body: native holster cleared the current weapon; keeping forearm armor");
-    wasNativeHolster = nativeHolster;
-    SizeGun(weapon, 1.0f);   // (the gun's size is on its bones: PlaceGunPieces; put away: HideGunPieces)
+    if (putAway) putAwaySide = gunSide;
+    ShowFreeArm(aam, putAwaySide, putAway, weapon && gunSide == putAwaySide);
+    SizeGun(weapon, putAway ? 0.001f : 1.0f);   // (put away: shrunk away; held: its size is on its bones, PlaceGunPieces)
     g_rightGun = weapon && gunCtl == 1;
     g_rightGunAt = GetTickCount();
     if (putAway) weapon = 0;
@@ -1299,11 +1331,6 @@ void ArmsIK(uintptr_t comp, float* a, int n)
                 Log("body: the gun's %d cloud pieces on the weapon bone, %.2f of their size", g_gunPieceN,
                     fminf(fmaxf(g_cfg.weaponScale, 0.1f), 2.0f) / fmaxf(cf.scale, 0.05f));
             }
-        }
-        else if (putAway && s == gunSide && A.weapon >= 0) {
-            HideGunPieces(a, n, A.elbow, A.hand, A.weapon, !nativeHolster);
-            static DWORD told;
-            if (GetTickCount() - told > 5000) { told = GetTickCount(); Log("body: the gun put away: its bones hidden at the wrist"); }
         }
         if (!gunHand && g_cfg.fingerPoses) {   // (the gun hand keeps the game's fingers round the grip)
             float curl[4];

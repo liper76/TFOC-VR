@@ -129,7 +129,6 @@ void LoadConfig()
     g_cfg.wheelSize = IniFloat(ini, L"Input", L"WheelSize", g_cfg.wheelSize);
     g_cfg.leftWheel = (int)IniFloat(ini, L"Input", L"LeftWheel", (float)g_cfg.leftWheel);
     g_cfg.skipHold = IniFloat(ini, L"Input", L"SkipHold", g_cfg.skipHold);
-    g_cfg.emptyHandHolster = (int)IniFloat(ini, L"Input", L"EmptyHandHolster", (float)g_cfg.emptyHandHolster);
     g_cfg.forceSkipScenes = (int)IniFloat(ini, L"Input", L"ForceSkipScenes", (float)g_cfg.forceSkipScenes);
     g_cfg.handOffset[0] = IniFloat(ini, L"VR", L"HandOffsetForward", 0.0f);
     g_cfg.handOffset[1] = IniFloat(ini, L"VR", L"HandOffsetRight", 0.0f);

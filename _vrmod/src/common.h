@@ -105,7 +105,6 @@ struct Config {
     float wheelSize = 0.30f;        // weapon wheel diameter (metres)
     float skipHold = 0.5f;          // a face button held this long skips a movie / a scene (seconds; 0 = a press)
     int   forceSkipScenes = 1;      // the scene skip jumps the playing scenes to their end (0: the game's own skip)
-    int   emptyHandHolster = 1;     // the wheel's empty hand holsters the gun the game's way (0: the mod hides its pieces)
     int   leftWheel = 1;            // Y held opens the weapon wheel on the left hand (a Y tap = the game's B)
     float handOffset[3] = { 0, 0, 0 };   // robot hands moved by this (cm, body frame: forward, right, up)
     float gunGrip[7] = { 0, 0, 0, 1, 0, 0, 0 };   // the gun in the right hand: turn (quaternion) and shift (m), aim axes

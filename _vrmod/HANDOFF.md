@@ -167,6 +167,29 @@ The user's answers (poll, 2026-11-15; the headset log of 2026-11-14 20:23-20:38 
     (flags 228bf) 45 deg off the steering aim, i.e. along the hand; (C) LT, the arrow 45 deg left: 218 -> 208 ->
     194 -> 188 -> 186 under the nitro, 173 when it went off; (D) after `tech fill` the same. Headset: the feel.
 
+- **The wheel's empty hand: the arm the game draws unarmed** (user: "the arm is invisible, or it keeps turning
+  into the gun and back - no character shows it right"; in the scenes where the game itself puts the gun away -
+  chapter I Optimus meeting Ratchet, Cliffjumper on the stairs - the arm is right):
+  - What draws an arm: the robot form's `TnArmAttachmentManager` (`TnRobotForm._ArmAttachmentManager`, +E4) has
+    `_RightArmAttachments` (+108) / `_LeftArmAttachments` (+120), each a `TnArmAttachmentContainer`
+    {`SearchStrings` (+0, "ArmLoR", "ArmUpR"), `Meshes` (+C)}: Jazz `RB_Jazz_CHARSKEL_ArmLoR`, `ArmUpR` and a wheel
+    `StaticMeshComponent`; Optimus `RB_OptimusPrime_CHARSKEL_ArmLoR` / `ArmUpR`. Skinned on the robot's own mesh
+    (`ParentAnimComponent`). With the gun in a hand that side's meshes are `HiddenGame` and the gun's own meshes
+    (`...R_SKEL`) draw the whole arm - so shrinking the gun took the arm with it, and the old bone-hiding left
+    pieces of gun armour.
+  - Now (body.cpp `ShowFreeArm`): while the empty hand is chosen the gun stays the game's current weapon (vr.cpp
+    keeps its trigger off); that arm's attachment meshes get `HiddenGame` cleared every frame and the gun's meshes
+    are scaled to 0.001 (`SizeGun`). Over: the meshes hidden again if the gun is still in that hand (else left to
+    the game), the gun's scale restored. The native holster (`TnWeapon._IsHolstered`, `[Input] EmptyHandHolster`)
+    is gone - the game took the gun out again at once (the endless transform). A bone mirror was tried first and
+    dropped: with the gun out the arm's `_Cloud` bones are already posed as the free arm's (0.2 deg).
+  - Log: `body: the empty hand: the right arm's own N meshes shown, the gun's shrunk away: <meshes>`, `body: the
+    empty hand over: the arm's N meshes hidden again (the gun in that hand)`.
+  - Test `C:/tmp_vr/empty_hand_test2.sh` (Jazz, `--from saves_20261115_192057`) and `empty_hand_test.sh` (chapter
+    II OBJ06, Optimus' BurstRifle), env `HAND` / `LEFT` poses. MockXR (2026-11-15): both - the gun -> the empty
+    hand: a plain forearm (Jazz's dark one as the left arm, Optimus' red one with the fist), the same in two dumps
+    (no transform cycle); slot 0 -> the gun transforms back. Headset: other characters, a left-handed gun.
+
 
 ## Headset feedback round 3 (2026-11-13) - the list (status in the sections below as they are done)
 1. Transform gesture: both grips squeezed in front of the chest, then the hands spread apart sideways (not thrown down).
@@ -275,7 +298,7 @@ This supersedes the wheel and exact-controller-follow grapple behavior described
 | 8. Head and hands lag on stick movement | Open. The shared predicted head midpoint fixes frame consistency, but does not establish the cause of the movement lag. |
 | 9. One-hand steering and fire | Superseded: physical left controller steers while boost is held; equipped hand aims and fires. |
 | 10. Vehicle camera calibration | Seat height/forward and chase height/distance available in VR settings. |
-| 11. Empty hand keeps arm | Native holster and re-equip verified in logs. Visible forearm needs a headset check. |
+| 11. Empty hand keeps arm | Redone 2026-11-15: the arm's own attachment meshes shown, the gun's shrunk (see "Done 2026-11-15"). Headset check. |
 | 12. Physical lever angle and attached hand | Redone 2026-11-15 (see "Done 2026-11-15": the crossbar's bones, the lean, the travel to the hand). Headset feel and other lever meshes still need checking. |
 | 13. HUD on low health | MockXR debug check at 20/200 health with zero shield retained the HUD and reticle clips. Combat-triggered damage and headset presentation still need testing. |
 | 14. Stick turning in first-person scenes | Implemented for smooth and snap turns. Needs a controlled check in a real scene. |
@@ -472,7 +495,8 @@ the look down shows no shoulder armour; headset check pending.
   is 45 deg from the last followed value, until it is calm for 30 frames. The turn glide smooths it. A switch between
   the pawn and a puppet lines the scene up again. MockXR chapter II first scene: sways of 20-25 deg were seen (below
   the 45), no real turn there; the 180 deg turn the user saw is not located yet.
-- **The wheel's empty hand, the game's way** (`[Input] EmptyHandHolster=1`, body.cpp): while the empty hand is
+- **(Superseded 2026-11-15, see "Done 2026-11-15": the arm the game draws unarmed.) The wheel's empty hand, the
+  game's way** (`[Input] EmptyHandHolster=1`, body.cpp): while the empty hand is
   chosen `TnWeapon._IsHolstered` (+310, mask 0x40) of the gun is set every frame (the game clears it within a frame
   otherwise); the game then holsters it - `_ArmAttachmentManager._CurrentWeapon` goes none, `Pawn.Weapon` stays the
   gun. Setting `TnPawn._InteractWeaponHolster` / `_WeaponEquipEnabled` (+5D0, 0x2000 / 0x800) alone did nothing
