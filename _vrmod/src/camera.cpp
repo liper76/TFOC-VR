@@ -1033,13 +1033,11 @@ static bool FirstPerson(uintptr_t cam, TPOV* pov, const VREyeView& eye)
         float turn = stickTurn();
         static DWORD vehicleLookAt;
         if (fabsf(turn) > 0.01f) vehicleLookAt = GetTickCount();
-        // Give free look time to settle before recentering. No follow in gaze steering:
-        // feeding vehicle yaw back into the head frame makes a held glance turn forever.
-        if (WeaponsVehicleForm() && VRVehicleBoostSteering() && pawnYawOk &&
-            GetTickCount() - vehicleLookAt > 1500 && g_cfg.vehicleViewFollow > 0.01f) {
-            float error = remainderf((float)pawnYaw - g_bodyYaw, 65536.0f);
-            g_bodyYaw += error * (1.0f - expf(-g_turnDt / fmaxf(g_cfg.vehicleViewFollow, 0.6f)));
-        }
+        // No view follow in a vehicle: both steering modes aim at a world direction (the gaze; under boost the
+        // arrow over the left controller) - turning the view with the vehicle turned that direction with it, and
+        // a held glance or a held arrow turned the vehicle forever. The right stick still turns the view (and so
+        // the arrow and the gaze with it).
+        (void)vehicleLookAt;
         LONG face = InterlockedExchange(&g_faceYaw, -1);
         if (face >= 0) { g_bodyYaw = (float)face; turn = 0.0f; Log("camera: body faces %.1f deg", face * 360.0f / 65536.0f); }
         g_bodyYaw = fmodf(g_bodyYaw + turn + 65536.0f, 65536.0f);
@@ -1414,14 +1412,26 @@ static bool FirstPerson(uintptr_t cam, TPOV* pov, const VREyeView& eye)
         if (ok) {
             int err = (short)(uint16_t)((aim.yaw - vyaw) & 0xFFFF);
             if (boostSteer) {
-                Vec3 forward = XrRotToUE(QuatToMat(steering.qx, steering.qy, steering.qz, steering.qw)).col(0);
-                float yaw = atan2f(forward.y, forward.x);
+                // [VR] boost (user, 2026-11-15: "it goes the wrong way"): the vehicle drives where the blue arrow over
+                // the left controller points - a world direction (the arrow's, through the body's yaw), not a turn
+                // rate from the controller's angle in the room (that kept turning while the arrow pointed ahead of
+                // the player but not along the room's forward axis). Turns until its heading is the arrow's, then
+                // goes straight; full stick at 25 degrees off, as the gaze steering.
+                Vec3 forward = Mul(body, XrRotToUE(QuatToMat(steering.qx, steering.qy, steering.qz, steering.qw))).col(0);
+                float off = remainderf(atan2f(forward.y, forward.x) - vyaw * kUURotToRad, 6.2831853f);
                 static float lastSide = 1.0f;
-                if (fabsf(forward.y) > 0.08f) lastSide = forward.y > 0 ? 1.0f : -1.0f;
-                // Straight back is ambiguous: keep the last turn side, never flip across +/-180 degrees.
-                if (forward.x < 0 && fabsf(forward.y) < 0.08f) yaw = lastSide * 3.14159265f;
-                float demand = copysignf(fmaxf(fabsf(yaw) - 0.0523599f, 0.0f), yaw) / 0.7330383f;
-                g_vehicleSteer = forward.x * forward.x + forward.y * forward.y < 0.01f ? 0.0f : fminf(fmaxf(demand, -1.0f), 1.0f);
+                // straight back is ambiguous: keep the side the turn began on, never flip across 180 degrees
+                if (fabsf(off) < 2.9670597f) lastSide = off > 0 ? 1.0f : -1.0f;
+                else off = lastSide * fabsf(off);
+                float flat = forward.x * forward.x + forward.y * forward.y;
+                g_vehicleSteer = flat < 0.01f ? 0.0f : fminf(fmaxf(off / (25.0f * 0.0174533f), -1.0f), 1.0f);
+                static DWORD told;
+                if (GetTickCount() - told > 500) {
+                    told = GetTickCount();
+                    Log("camera: boost - the arrow %.0f deg, the vehicle %.0f deg: %.0f deg off, steer %.2f",
+                        atan2f(forward.y, forward.x) * 57.29578f, (short)(uint16_t)(vyaw & 0xFFFF) * kUURotToRad * 57.29578f,
+                        off * 57.29578f, (float)g_vehicleSteer);
+                }
             } else g_vehicleSteer = fminf(fmaxf(err * kUURotToRad / (25.0f * 0.0174533f), -1.0f), 1.0f);
             g_vehicleTick = GetTickCount();
         }

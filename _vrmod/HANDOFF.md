@@ -82,6 +82,24 @@ The user's answers (poll, 2026-11-15; the headset log of 2026-11-14 20:23-20:38 
     went out. The dumps show the robot's fingers on the crossbar at the take and at the half. After the finish the
     game's own end animation takes the crossbar past the table (model off up to 78 uu); the hand goes with the live
     bone. Headset: the feel of the lean (0.9 m flat towards the lever at OBJ06) and other levers' meshes.
+- **Boost steers to the arrow** (user: "wrong way"; wanted: the vehicle goes where the arrow points)
+  - camera.cpp vehicle branch, `boostSteer` (LT held in vehicle form): the arrow's forward (the physical left
+    controller's aim, through the body's yaw: `Mul(body, ...)`) is a world yaw; `g_vehicleSteer` = (the arrow's yaw -
+    the vehicle's) / 25 deg, clamped - the gain of the gaze steering. The vehicle turns until it heads where the arrow
+    points, then goes straight; straight back keeps the side the turn began on. Was: a turn rate from the
+    controller's yaw in the room's axes (3 deg dead zone, /42 deg) - it kept turning whenever the arrow was not along
+    the room's forward axis, though it pointed ahead of the player.
+  - The view no longer follows the vehicle (`VehicleViewFollow` gone from the default ini and the menu; an old ini's
+    line is ignored): both steering modes aim at a world direction (the gaze, or the arrow under boost) - turning
+    the view with the vehicle turned that direction with it, so a held glance or a held arrow turned the vehicle
+    forever. The right stick still turns the view (and the gaze and the arrow with it).
+  - Log every 500 ms under boost: `camera: boost - the arrow A deg, the vehicle V deg: D deg off, steer S`.
+  - Test: `C:/tmp_vr/boost_test.sh` (the last checkpoint, L03b: from the start facing 263 - the one way with room,
+    ~2200 uu to a wall - the car with LT held, the arrow 45 deg left / 30 deg right / straight).
+  - MockXR (2026-11-15): the arrow 45 deg left (-142 deg): the car -97 -> -105 -> -128 -> -134, steer -1.00 -> -0.55
+    -> -0.33, then the wall threw it about; 30 deg right (-67): -92 -> -76, steer 0.98 -> 0.37, then the wall;
+    straight: steer 0.00, the yaw steady. Against a wall the car squares up to it and does not turn (no speed).
+    Headset: the gain (full lock at 25 deg off) and the feel.
 
 
 ## Headset feedback round 3 (2026-11-13) - the list (status in the sections below as they are done)

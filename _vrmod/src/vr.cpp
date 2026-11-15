@@ -3655,7 +3655,6 @@ static const SettingItem kSettings[] = {
     { L"VR", L"ChaseHeight", L"\x0412\x0438\x0434 \x0441\x0437\x0430\x0434\x0438: \x0432\x044B\x0441\x043E\x0442\x0430", L"Chase camera: height", 358.5327f, 25, 0, 1500 },
     { L"VR", L"ChaseDistance", L"\x0412\x0438\x0434 \x0441\x0437\x0430\x0434\x0438: \x0440\x0430\x0441\x0441\x0442\x043E\x044F\x043D\x0438\x0435", L"Chase camera: distance", 651.1461f, 25, 100, 2500 },
     { L"VR", L"VehicleHeadLeash", L"\x041C\x0430\x0448\x0438\x043D\x0430: \x0433\x043E\x043B\x043E\x0432\x0430 \x043E\x0442 \x0441\x0438\x0434\x0435\x043D\x044C\x044F, \x043C (-1 \x043D\x0435\x0442)", L"Vehicle: head leash, m (-1 off)", 0.15f, 0.05f, -1, 1 },
-    { L"VR", L"VehicleViewFollow", L"\x041C\x0430\x0448\x0438\x043D\x0430: \x0432\x0438\x0434 \x0437\x0430 \x043C\x0430\x0448\x0438\x043D\x043E\x0439, \x0441 (0 \x043D\x0435\x0442)", L"Vehicle: view follows, s (0 off)", 0.3f, 0.1f, 0, 3 },
     { L"VR", L"Reticle", L"\x041A\x043E\x043B\x044C\x0446\x043E \x043F\x0440\x0438\x0446\x0435\x043B\x0430", L"Aim ring", 1, 1, 0, 1 },
     { L"VR", L"ReticleSize", L"\x0420\x0430\x0437\x043C\x0435\x0440 \x043F\x0440\x0438\x0446\x0435\x043B\x0430 \x0438\x0433\x0440\x044B", L"Game crosshair size", 0.3f, 0.05f, 0.1f, 3 },
     { L"VR", L"NearClip", L"\x0411\x043B\x0438\x0436\x043D\x044F\x044F \x0433\x0440\x0430\x043D\x0438\x0446\x0430 \x0432\x0438\x0434\x0438\x043C\x043E\x0441\x0442\x0438", L"Near clipping distance", 30, 5, 1, 100 },

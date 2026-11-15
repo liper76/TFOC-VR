@@ -108,8 +108,6 @@ static const char kDefaultIni[] =
     "VehicleRoofClamp=1\n"
     "; Vehicle form: Unreal units per metre (0 = WorldScale). Smaller = you are smaller, the drive feels faster\n"
     "VehicleWorldScale=140\n"
-    "; The view turns after the vehicle in about this many seconds (0 = never: the head stays yours, turn with the stick)\n"
-    "VehicleViewFollow=0.3\n"
     "; vehicle form: how far (m) the head may lean from the seat - walking in the room drags the seat along with you,\n"
     ";     you stay in the vehicle (-1 = off: the room moves you off it)\n"
     "VehicleHeadLeash=0.15\n"
