@@ -651,13 +651,13 @@ bool WorldLineClear(uintptr_t source, const float a[3], const float b[3], bool p
 }
 // the first thing on the line from a to b (the world and pawns, not source): its point and actor. false = nothing.
 // (FCheckResult: Next, Actor, Location, Normal, Time...)
-bool WorldLineHit(uintptr_t source, const float a[3], const float b[3], float hit[3], uintptr_t* actor)
+bool WorldLineHit(uintptr_t source, const float a[3], const float b[3], float hit[3], uintptr_t* actor, unsigned flags)
 {
     uintptr_t world = World();
     if (!world) return false;
     alignas(16) uint8_t res[512] = {};
     Vec3f from = { a[0], a[1], a[2] }, to = { b[0], b[1], b[2] }, extent = { 0, 0, 0 };
-    if (LineCheck()((void*)world, nullptr, res, (void*)source, nullptr, &to, &from, 0x2287u,
+    if (LineCheck()((void*)world, nullptr, res, (void*)source, nullptr, &to, &from, flags,
                                                 &extent, nullptr, nullptr) != 0)
         return false;
     memcpy(hit, res + 8, 12);

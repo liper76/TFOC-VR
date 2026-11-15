@@ -1,5 +1,170 @@
 # TFOC-VR handoff notes
 
+## Session 2026-11-15: where things stand, the user's answers, the plan
+The other AI's last round (2026-11-14 20:39, deployed 20:40, backup `backup/before_regressions_20261114_203904`) was
+never run in the headset. What it changed:
+- body.cpp `TurnBodyToHead`: `turn = WrapUU(bodyYaw - pawnYaw)`, the mesh-yaw calibration removed.
+- vr.cpp: a B tap while `CameraGrappleTarget` is valid sends the game's Y (`yPulse`); the grapple tension keeps its
+  state 500 ms through a tracking loss.
+- camera.cpp: the head / hands hidden in scenes and special moves (hands kept for a lever, the left one for the
+  grapple); boost: aim pitch 0, yaw = the pawn's, `g_vehicleSteer` from the left controller's forward yaw in body
+  axes (3 deg dead zone, /42 deg); a late latch moves both eyes by the pawn's location change before drawing (robot
+  form, no scene / special / turret); the targeting hook uses `g_vehicleShot` / `g_aimPov` off a turret.
+- The cutscene comfort blink (`cutscene_blink.h` + its test) is deleted (the user reverted it).
+
+The user's answers (poll, 2026-11-15; the headset log of 2026-11-14 20:23-20:38 was the build before that round):
+- Works: the transform by spreading the hands, Jazz's grapple by hand. The body following the right hand is not
+  reported any more.
+- Broken: walking with the stick - the hands lag behind the view (the view itself is fine); the turret - shots come
+  from the hand (they should come from the barrel, along the barrel); the lever - the hand disappears, is not on
+  the handle, the handle does not follow the hand.
+- Boost steering: "wrong way". Wanted: the vehicle drives where the blue arrow over the left controller points
+  (a world direction: turn until the heading matches, then straight on), not a stick-like turn rate.
+- T.E.C.H.: the user did not know how to reach the second one. Wanted: two pockets on the belt - left hip = slot 1
+  (offensive, d-pad left), right hip = slot 2 (defensive, d-pad right), both visible, each used by taking it and
+  throwing it (as slot 1 works now). The head zone goes.
+- The grapple: in one mission, after skipping the Cliffjumper scene, the grapple wants the stick, not the hand.
+- The sniper: a TWFC-style zoom lens (a round magnified cut of the eye image around the aim, only under LT).
+- Combaticons first-person cutscenes: the camera should fly through the scene (the game's own fly-by), but it
+  sticks to one of the characters - out of the body, facing the wrong way. Fix scene by scene.
+- Not confirmed yet: the det-pack in the hand, the empty arm's forearm.
+- Order: walking -> turret -> lever -> boost -> grapple after the skip -> T.E.C.H. pockets -> sniper lens ->
+  cutscenes.
+
+
+## Headset feedback round 3 (2026-11-13) - the list (status in the sections below as they are done)
+1. Transform gesture: both grips squeezed in front of the chest, then the hands spread apart sideways (not thrown down).
+2. Vehicle, first person: walking in the room walks you off the vehicle - the vehicle should follow, or you stay bound to it.
+3. Vehicle: the steering may follow the head, but the shots and the reticle should follow the hand.
+4. Steering: the view should turn with the vehicle (turning left while still looking the old way is wrong).
+5. The steering wheel should be shown when taken (a hologram or so).
+6. Reticle depth: on the floor it comes near, on a wall it stays far - it misses walls and some surfaces.
+7. Bug: turning the right hand turns the whole body after it. The body should follow the head only.
+8. Bug: moving (most visible going round in a circle with the stick) the head and controllers lag behind the body.
+9. Wheel with one hand: steer with one, shoot with the other.
+10. No settings entry for calibrating the camera position in a vehicle.
+11. Not fixed: the empty hand equipped shows only the hand, nothing of the arm.
+12. Lever: full control - the lever turns as far as the hand moves it, seen moving, the hand stays where it took it;
+    a heavy scripted lever moves slowly.
+13. Low health: the reticle fills the screen and the HUD goes, until health comes back / the shield.
+14. First-person cutscenes: do not block turning with the right stick.
+15. First-person cutscenes: the head does not always look where it should.
+16. The sniper rifle's scope does not work.
+17. After minimizing the window a few times the UI breaks: the main menu's Teletraan UI doubles in the eyes.
+18. Jazz's grapple ("hold LS to pull the object", RB grapple points): pull it physically with the hand instead of the
+    stick; the hand matches the controller during the animation; the game's effort felt in the hand.
+19. Level UI (rocket lock-on, next-objective markers): smaller, not tied to the head's tilt.
+20. The separate-slot devices work, but need a visual sign that you have them and where to take them from.
+21. The Combaticons start (Vortex) is very bad; a softlock where he must use his ability.
+22. The bomb: the thermal charge put onto the translucent ghost - it appears in the hand and the hand only moves it
+    to that place (the attached charge model: a purple-banded cylinder).
+
+## Latest headset corrections (2026-11-14, 20:19 onward)
+
+User confirmed Vortex mandatory ability softlock FIXED in headset. Turret still untested. User reports transient body/other-arm following of moving right hand, walking offset/lag, post-scene arm recovery delay, lever hand disappearing/misaligned, scope square frame/depth/shot mismatch.
+
+Changes in current build (headset verification pending):
+- Body orientation corrects actual mesh LocalToWorld yaw with a calibrated mesh-axis offset, rather than assuming pawn yaw and rendered component yaw match during motion. Removed broad hand substitution from non-render PlayerViewPoint queries; explicit targeting hook remains. Walking lag root cause is not conclusively established.
+- Restored head steering without boost. Removed vehicle-follow loop in this mode to prevent self-sustaining turns. Boost retains physical-left aim. During boost, right-stick movement delays view recentering for 1.5 s, then follows vehicle smoothly (minimum .6 s time constant). A wholly separate free-look/control frame is not implemented; user must check steering while stick-looking and arrow agreement.
+- Head/hand IK remains available when first-person cinematic camera has ended even if native special-move flag remains. Lever pose uses controller role after swap and bypasses weapon-grip mapping. Native lever socket remains the anchor; exact controller/handle alignment needs headset check.
+- Scope now uses hit depth and aim-point placement, matching ordinary reticle path. On-foot aim publishes its actual world trace origin/direction for reticle placement. Added a circular, feathered alpha mask to scope capture only (preserves black inside the optic; removes square corners). No independent optical zoom.
+- User instruction remains: no live game or MockXR runs; compile and bounded code checks only. Build/deploy passed. Backup `_vrmod/backup/before_feedback_20261114_201954`.
+
+## Sniper aiming layer (2026-11-14, latest build)
+
+- Implemented native sniper scope artwork on the weapon-directed reticle layer instead of the head/HUD panel. `VRSniperScopeActive` requires TnWeaponSniperRifle, LT and gameplay, and excludes menus, scenes, empty hand and weapon/settings wheels.
+- GFx draws scopeManager_mc separately from HP/abilities/markers and the ordinary crosshair. Native scope visibility is preserved. The renderer captures the full layer width for the scope (ordinary crosshair still uses 20% crop), and presents it 1 m along the equipped hand aim, 0.55 m square. Works independently of ReticleStyle and ordinary Reticle toggle. Capture mode matching prevents an old scope image appearing as the normal crosshair on release.
+- Build/deploy and diff whitespace check passed; no game/MockXR run per user. No separate magnified scene rendering was added. Native scope appearance, visibility, aspect and aiming need headset confirmation; do not claim optical zoom is implemented.
+- User checks: equip sniper, hold LT; scope should follow gun while head turns independently, HP panel must not contain scope, release LT/change weapon opens normal crosshair, shots should coincide with scope centre. Prior fixes are retained for the same test session.
+- Backup: `_vrmod/backup/before_sniper_20261114_195540`.
+
+## Current build: priority headset fixes (2026-11-14)
+
+User explicitly requests NO live game/MockXR runs; user performs headset acceptance. Build/deploy passed; runtime correctness is NOT confirmed.
+- camera.cpp: native on-foot Controller POV now follows the head instead of hand. Weapon-view queries retain hand aim. Existing skeletal correction remains; test body and opposite arm while rotating/moving gun hand, including shooting and moving.
+- Vehicle: without boost, steering aim holds vehicle heading rather than head/right-hand direction. Under boost physical-left steering remains. This removes the head-aim/view-follow feedback loop. Test looking around with and without boost.
+- Turret: keep native Controller POV and targeting origin; exclude mounted weapons from hand-origin line-check rewriting. Removed hand-ray clearance workaround. Turret look steering stays. Test firing with hand below/above barrel; native barrel start needs headset verification.
+- vr.cpp: cinematic short B release now sends character ability RB; long hold keeps skip. Weapon wheel cannot open during cinematic. Test Vortex mandatory ability tutorial.
+- Lever: choose nearest held tracked hand; remove strict 0.45 m socket gate once the native interaction is already active. Animated socket IK remains. Test grip activation, partial stroke, reverse, full completion, either hand.
+- gfx.cpp: removed incorrect sniper scope from HP HUD. Proper weapon-aligned scope NOT implemented yet; remains open.
+- TECH: both DPAD_LEFT and DPAD_RIGHT already mapped. Current fallback: hold Menu and push left stick left/right for offensive/defensive slot; left grip at head invokes defensive device. User's second-slot failure remains open pending distinction between binding and game availability; no claim of fix.
+- Broad Combaticon cinematic conversion review remains open. No game sessions or save modifications in this round. Black blink remains removed.
+
+## Latest headset feedback and priorities (2026-11-14, evening)
+
+User report overrides earlier MockXR-only success claims. Do not mark these fixed without addressing the new reproduction.
+
+1. HIGH: rotating/moving the right hand rotates the body and moves the other arm. Body orientation must depend only on the head; weapon aim remains independent. Open, investigation started.
+2. HIGH: levers cannot be grabbed/pulled physically in headset. Earlier intermediate version moved but did not attach the hand. Open. Review found vr.cpp chooses left first when both grips are held, even if only right is near; socket proximity gate is 0.45 m. Hand anchoring requires exact AP_InteractLever_SKEL/Socket_FX1 binding and fresh VR target. No lever fix applied in this round yet.
+3. Vehicle steering is liked, but turning the head causes endless vehicle rotation in either direction, across vehicle types. Open: investigate head-aim and view-follow feedback. Preserve physical-left-controller steering under boost.
+4. Sniper scope appears on the HP/abilities HUD plane. It must be aligned to weapon direction on the appropriate world/weapon aiming layer. Earlier HUD re-enable is NOT a fix. Open.
+5. Purchased/looted T.E.C.H. devices have two slots; only one slot can currently be activated. This is NOT the character ability. Open: test both slot bindings and pickup/store availability.
+6. HIGH: Vortex/Combaticon opening flight tutorial waits for a gamepad ability input during a cinematic, but VR ability button is blocked there; progression softlocks. Earlier airplane deferral is superseded for this bug by the user's explicit priority. Open.
+7. Review Vortex/Combaticon first-person cutscenes; user suggests disabling most first-person animation conversions because nearly all are broken. Open; prefer a chapter/scene-specific treatment over disabling all cinematics globally.
+8. HIGH: mounted turret projectiles originate at the hand, collide with the turret when hand is low, and only fly freely if hand is above it. Must retain native barrel/muzzle origin while controlling aim. Open.
+9. User rejected teleport blink. Camera hold and black-overlay integration REMOVED from source; rebuild/deploy pending as of this entry. The section below is historical, not active behavior. Pure helper/tests remain unused for reference.
+
+Backup before this round: `_vrmod/backup/before_headset_fixes_20261114_194633`. Preserve all earlier uncommitted work. Delegate bounded work to GPT-6.1 Terra per latest user preference. Track source changes, build/deployment and actual headset results separately.
+
+## REVERTED by user: cutscene teleport comfort blink (2026-11-14)
+
+- Abrupt translation of the game-controlled camera anchor during cinematic mode (or within 0.5 s of leaving it) starts a full-screen black blink. Detection requires >0.75 m in one update and >8 m/s, excluding tracked head motion. Both first-person cinematic head anchors and ordinary scripted camera anchors are covered. Rotation-only cuts are not a trigger.
+- During 100 ms smooth closure the prior camera anchor and its orientation are held, while current headset movement/rotation remains live. Relocation happens at full black, followed by at least 60 ms black and 240 ms smooth reveal. Both eyes use the same state; the view-space veil is drawn over the HUD too. A new jump during closure retains the original held anchor; a jump during reveal closes again from the current darkness. Menus and stale/invalid tracking samples reset the state.
+- Pure state-machine tests cover normal movement, hold/switch/reveal, repeated jumps, leaving cinematic mode, invalid input and skipped deadlines at low frame rates. MSVC x86 tests and DLL build pass. MockXR at the opening of `L03b_CutAndRun` detected three native anchor cuts and created the black veil with no xrEndFrame failures. Subsequent review added rotation retention, first-stereo allocation of the veil and the guaranteed-black late-frame transition; these have build/unit coverage. Headset comfort and the user's other cutscene locations remain unverified.
+- Backup: `_vrmod/backup/before_cutscene_blink_20261114_151149`. Evidence: `_vrmod/backup/mockxr_cutscene_blink.log`. Test process stopped and original saves restored. No changes to the cinematic scripts or game progression.
+
+## Latest feedback: grapple tension and controller driving (2026-11-14)
+
+This supersedes the wheel and exact-controller-follow grapple behavior described below.
+- Boost direction indicator: a translucent blue arrow (32 cm long, 10 cm wide, 55% opacity) appears at the physical left aim pose while boosting. Crossed double-sided fins keep it visible from above and either side. Hidden without tracking, outside vehicle gameplay, or in menus/settings. Build and quaternion direction checks passed; headset appearance has not been checked. Backup: `_vrmod/backup/before_boost_arrow_20261114_150154`.
+- The virtual steering wheel is removed, including its grip capture, trigger remapping, hologram, and settings. The weapon selection wheel remains.
+- While holding vehicle boost (LT / left trigger in the usual layout), the physical left controller supplies the steering direction. The view follows vehicle yaw (`VehicleViewFollow=0.3`). Outside boost the existing VehicleHeadAim setting still applies. Shots and reticle keep the equipped-hand direction during boost; the existing projectile-weapon limitation remains.
+- Jazz's environment grapple now applies a spring-like visual resistance towards the hook to the equipped hand's IK. Raw controller travel still drives the native pull input, independently of the visual offset. Beyond 2.5 cm slack, 65% of the pull becomes hand/controller separation, capped at 22 cm and smoothed over 60 ms. The native interaction controls completion; this is simulated tension, not a measurement of native object mass.
+- Attaching gives a short pulse; sustained tension supplies its own load-dependent vibration and preserves stronger native rumble. Feedback clears on menu, target loss, tracking loss, and completion. Hand roles already account for SwapHands, so the grapple always uses pose slot 1.
+- Pre-edit backup: `_vrmod/backup/before_grapple_steering_20261114_145047` (mod, BinariesVR and saves). Build and all four existing shell-tool suites passed. MockXR in `L03b_CutAndRun` confirmed B attach to `TnEnvironmentGrappleActor_11706`, a 0.38 m pull, visual-offset requests rising from 0.049 to 0.220 m and haptic amplitudes 0.24 to 0.77. Native completion `SeqAct_Interp_14878` ran and cinematic mode ended. MockXR's haptic API is a no-op, so this confirms command generation, not tactile output.
+- Car check: with boost held, head straight and right controller pointing opposite the left, left-controller yaw +25 degrees changed vehicle yaw 357.6 -> 336.2 (left); reversing the left controller to -25 changed yaw to 57.0 (right). Body/view yaw followed (344.4 / 32.9). This confirms physical-left steering in both directions. Headset feel, projected-weapon aim, and physical rumble remain unverified.
+- Evidence: `_vrmod/backup/mockxr_grapple_tension_left_steering.log`. Test process stopped; original saves restored and SHA-256 checked.
+
+## Round 3 implementation and MockXR checks (2026-11-14)
+
+| Item | Status |
+| --- | --- |
+| 1. Transform by spreading both hands | MockXR confirmed both directions with Jazz's car, plus plane → robot in the earlier run. |
+| 2. Stay seated while walking in the room | The vehicle camera uses the head leash. Needs a measured room-scale pass in a car. |
+| 3. Steer with gaze, fire and aim with the hand | Implemented for known hitscan traces. Tested shots with the one-hand wheel on Vortex's machine gun. Projectile weapons are open. |
+| 4. Camera follows steering | MockXR confirmed the view following vehicle yaw with the wheel held. |
+| 5. Visible wheel | Cancelled by latest user feedback: virtual steering wheel and its hologram removed. |
+| 6. Reticle depth against walls | Trace uses the weapon's collision mask. A wall-by-wall comparison is pending. |
+| 7. Body turns with head | Existing robot skeleton correction enabled by BodyFacesHead. Logs confirm correction is applied. Headset report still needs reproduction. |
+| 8. Head and hands lag on stick movement | Open. The shared predicted head midpoint fixes frame consistency, but does not establish the cause of the movement lag. |
+| 9. One-hand steering and fire | Superseded: physical left controller steers while boost is held; equipped hand aims and fires. |
+| 10. Vehicle camera calibration | Seat height/forward and chase height/distance available in VR settings. |
+| 11. Empty hand keeps arm | Native holster and re-equip verified in logs. Visible forearm needs a headset check. |
+| 12. Physical lever angle and attached hand | MockXR at OBJ21 confirmed 48% travel, reversal to 20%, a full stroke, native success and OBJ22. Hand IK uses the animated handle socket. Headset appearance and other lever meshes still need checking. |
+| 13. HUD on low health | MockXR debug check at 20/200 health with zero shield retained the HUD and reticle clips. Combat-triggered damage and headset presentation still need testing. |
+| 14. Stick turning in first-person scenes | Implemented for smooth and snap turns. Needs a controlled check in a real scene. |
+| 15. First-person scene orientation | Reset animated turn tracking when the scene aligns or begins a new pelvis turn. The reported shot remains unidentified. |
+| 16. Sniper scope | Enabled the original sniper HUD under LT. Magnification and presentation still need a sniper checkpoint. |
+| 17. Theater UI doubles after minimizing | Clear cached eye images on minimize/restore and stop using the level's stereo pair when the front-end camera takes over. MockXR showed one theater layer after three minimize/restore cycles. Headset check pending. |
+| 18. Physical Jazz grapple | MockXR confirmed VR B → grapple → 0.37 m arm pull → normal completion without the stick. Hand appearance and rumble pending in headset. |
+| 19. Smaller upright mission markers | Scales marker clip art around its anchor and compensates for eye roll. Rocket-lock display still needs checking. |
+| 20. Equipment slot indicators | MockXR submitted the belt marker with slot 2 charged and slot 3 absent. The shoulder marker still needs a loaded defensive device. |
+| 21. Vortex ability softlock | Deferred per user. |
+| 22. Det-pack in hand | Direct equip near the ghost and snap placement implemented with a procedural purple-banded charge. Live placement and likeness to the reference still need checking. |
+
+- Both grips at the chest, then both hands outward, sends the same Transform input as the left stick click. MockXR in `L03b_CutAndRun` confirmed robot → car → robot. The earlier `L04a_BridgeAssault` run confirmed plane → robot and that lowering both hands did not trigger it. The aircraft tutorial was set aside.
+- A vehicle's wheel can be held with either hand or both. The free trigger fires with one hand on the wheel, the wheel has a cyan OpenXR layer, and the view follows vehicle yaw while it is held. The vehicle eye offsets and chase settings are in the VR settings menu. For tested hitscan traces, steering and firing use separate directions. MockXR saw left-hand steering, right-hand fire and the camera following the turn on Vortex's machine gun. Projectile weapons and headset appearance remain unverified.
+- Both eyes now share one predicted head midpoint for the vehicle leash and scene translation lock. Reticle depth uses the collision filter of the game's hitscan trace. During first-person scenes the right stick can turn the view, including diagonal deflections, and a new animated pelvis turn resets the calm counter. The reported on-foot movement lag, exact first-person cinematic alignment, and behavior after minimizing still need reproduction.
+- Empty Hand retains the forearm armor after native holster clears the weapon. MockXR logged that transition and re-equipping the rifle. The low-health tunnel material was disabled on the loaded maps, HUD splitting tolerates missing optional decorations, and the compositor crop is smaller. The sniper HUD is enabled under LT for `TnWeaponSniperRifle`. Screen-space world marker artwork scales around its anchor and compensates for eye roll. The actual low-health case, sniper scope, and rocket-lock presentation still need testing.
+- Jazz's environment grapple follows the live `TnGrappler._ActiveMove`. After attaching with a tap of B, pull the gun hand away from the target. The game still controls duration, the matinee, and rumble. The hand uses controller IK during the move. The B tap now sends RB for 150 ms. MockXR at `TnEnvironmentGrappleActor_11706` confirmed an attach from the VR B action, a 0.37 m hand pull without the stick, completion matinee `SeqAct_Interp_14878`, and the end of cinematic mode. Tactile feel and arm appearance still need a headset check.
+- Near the placement ghost, a grip now equips the det-pack directly. Entering its snap range commits placement through the game's use input. The visible charge is a procedural purple-banded cylinder in an OpenXR quad. This needs a live det-pack checkpoint. Vortex's reported ability softlock remains open.
+
+### Lever travel and hand attachment
+
+- The lever's own `_InteractivePullAction._Pawn` and `_Input` confirm that the player has grabbed it. The grip then latches near `Socket_FX1` on `AP_InteractLever_SKEL`. The animated socket position and rotation drive the robot hand's IK. The physical controller continues to supply the requested stroke.
+- Forward travel uses the native pull speed. A partial stroke limits native progress and both animation nodes. Moving the controller back towards its starting point lowers the target. The final portion is reserved for a full stroke so a partial grasp cannot accidentally complete the interaction. Releasing the grip returns control to the game's left stick. The `LeverPull` setting controls the travel after the initial 3 cm.
+- MockXR at `TnInteractLever_8411`: enabled the grip interaction from approximately `(-34320, 54768, 5880)`, facing 0 degrees. A partial physical stroke held 48%, a shorter stroke returned to 20%, and a full stroke climbed from 58% to 100% at the native rate. The socket moved with the animation. `_Succeeded=1`, the platform sequences and checkpoint ran, and the level reached OBJ22.
+
 ## Development update (2026-11-12)
 
 ### Stage 4: the steering wheel (`[Input] SteeringWheel`, `WheelTurn`; vr.cpp `UpdateSteeringWheel`, camera.cpp vehicle branch)

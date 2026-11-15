@@ -111,9 +111,9 @@ void PlantUpdate(uintptr_t pawn)
     float loc[3];
     if (!ActorPos(pawn, loc)) return;
     float s = g_cfg.worldScale;
-    // a plant that did not take (the ghost still shown 4 s on): it can be tried again
+    // A ghost still shown after the use pulse can be retried, including after walking out and back.
     for (int i = 0; i < g_nSites; i++)
-        if (g_sites[i].done && now - g_sites[i].doneAt > 4000 && now - g_sites[i].doneAt < 4500 && Armed(g_sites[i])) {
+        if (g_sites[i].done && now - g_sites[i].doneAt > 4500 && Armed(g_sites[i])) {
             g_sites[i].done = false;
             Log("plant: the det-pack was not planted - it can be taken again");
         }
@@ -124,7 +124,7 @@ void PlantUpdate(uintptr_t pawn)
             float d = Dist(loc, g_sites[i].home);
             if (d < best && Armed(g_sites[i])) { best = d; g_cur = i; }
         }
-        if (g_cur >= 0) Log("plant: a det-pack spot %.1f m away - the det-pack by the player, take it with a grip, put it on the spot", best / s);
+        if (g_cur >= 0) Log("plant: a det-pack spot %.1f m away - grip near it to equip the charge", best / s);
     }
     if (g_cur < 0) return;
     Site& site = g_sites[g_cur];

@@ -901,14 +901,13 @@ void PlaceGunPieces(float* a, int weapon, float k)
         b[7] *= k;
     }
 }
-// the wheel's empty hand: the gun's bones (the weapon bone with all under it and the gun side's cloud pieces) shrink to
-// nothing at the wrist. The gun meshes also carry the arm (they are skinned on the whole robot skeleton), so shrinking
-// their components hid the arm with the gun.
-void HideGunPieces(float* a, int n, int elbow, int hand, int weapon)
+// The weapon subtree shrinks at the wrist. In the equipped pose the elbow cloud pieces also form the gun.
+// After native holstering those pieces fold into forearm armor, so let arm IK and sizing keep them on the elbow.
+void HideGunPieces(float* a, int n, int elbow, int hand, int weapon, bool hideCloud)
 {
     Vec3 at = V3(a + hand * 8 + 4);
     for (int i = elbow + 1; i < n; i++) {
-        bool gun = IsUnder(i, weapon) || (IsUnder(i, elbow) && !IsUnder(i, hand) && strstr(g_sk.name[i], "_Cloud"));
+        bool gun = IsUnder(i, weapon) || (hideCloud && IsUnder(i, elbow) && !IsUnder(i, hand) && strstr(g_sk.name[i], "_Cloud"));
         if (!gun) continue;
         float* b = a + i * 8;
         b[4] = at.x; b[5] = at.y; b[6] = at.z;
@@ -978,7 +977,7 @@ void ArmsIK(uintptr_t comp, float* a, int n)
     // The wheel's empty hand, the game's own way ([Input] EmptyHandHolster=1): the gun's TnWeapon._IsHolstered held
     // set every frame - the game puts it away (_CurrentWeapon none) and the arm is its own unarmed one, the forearm
     // armour folded as on the left. (The game clears the bit within a frame and takes the gun out again: it is set
-    // while the empty hand is chosen, cleared once.) The holstered gun still shows on the arm: putAway hides its pieces either way.
+    // while the empty hand is chosen, cleared once.) While the gun is still current, also hide the unfolded armor.
     static int holOff = -2;
     static uint32_t holMask, holstered;
     if (holOff == -2) { holOff = PropOffset("TransGame.TnWeapon._IsHolstered", &holMask); Log("body: TnWeapon._IsHolstered +%X/%X", holOff, holMask); }
@@ -991,6 +990,10 @@ void ArmsIK(uintptr_t comp, float* a, int n)
         Log("body: the empty hand is over: the game takes the gun out");
     }
     bool putAway = (weapon || holstered) && gunCtl == 1 && VRRightEmpty();   // the empty hand: no gun (held or holstered)
+    const bool nativeHolster = putAway && holstered && !weapon;
+    static bool wasNativeHolster;
+    if (nativeHolster && !wasNativeHolster) Log("body: native holster cleared the current weapon; keeping forearm armor");
+    wasNativeHolster = nativeHolster;
     SizeGun(weapon, 1.0f);   // (the gun's size is on its bones: PlaceGunPieces; put away: HideGunPieces)
     g_rightGun = weapon && gunCtl == 1;
     g_rightGunAt = GetTickCount();
@@ -1134,7 +1137,10 @@ void ArmsIK(uintptr_t comp, float* a, int n)
         if (A.shoulder < 0 || A.elbow < 0 || A.hand < 0) continue;
         float rel[3], ax[3][3];
         const int ctl = swapped ? 1 - s : s;   // this arm's controller, by role
-        if (!CameraHandPose(ctl, rel, ax)) {
+        bool lever = LeverHandPose(ctl, rel, ax);
+        if (lever) {
+            for (int i = 0; i < 3; i++) rel[i] -= loc[i];
+        } else if (!CameraHandPose(ctl, rel, ax)) {
             static DWORD told;
             if (GetTickCount() - told > 5000) { told = GetTickCount(); Log("body: no controller pose for hand %d", s); }
             continue;
@@ -1146,7 +1152,7 @@ void ArmsIK(uintptr_t comp, float* a, int n)
         Mat3 handWant;
         Vec3 handPos;
         Mat3 gunRot;
-        bool gunHand = weapon && s == gunSide && A.weapon >= 0 && g_weaponMapOk && holdOk;
+        bool gunHand = !lever && weapon && s == gunSide && A.weapon >= 0 && g_weaponMapOk && holdOk;
         if (weapon && s == gunSide && !gunHand) {
             static DWORD told;
             if (GetTickCount() - told > 5000) {
@@ -1228,7 +1234,7 @@ void ArmsIK(uintptr_t comp, float* a, int n)
             }
         }
         else if (putAway && s == gunSide && A.weapon >= 0) {
-            HideGunPieces(a, n, A.elbow, A.hand, A.weapon);
+            HideGunPieces(a, n, A.elbow, A.hand, A.weapon, !nativeHolster);
             static DWORD told;
             if (GetTickCount() - told > 5000) { told = GetTickCount(); Log("body: the gun put away: its bones hidden at the wrist"); }
         }
@@ -1612,14 +1618,18 @@ static void TurnBodyToHead(uintptr_t comp, float* a, int n)
     off = fminf(fmaxf(off, -90.0f * deg), 90.0f * deg);
     bodyYaw = fmodf(head - off + 65536.0f, 65536.0f);
     int pawnYaw = (int)(ReadU32(pawn + rotOff + 4) & 0xFFFF);
-    float turn = WrapUU(bodyYaw - (float)pawnYaw);
-    if (fabsf(turn) < 1.0f) return;
-    g_bodyTurn = turn;
     float l2w[16];
     for (int i = 0; i < 16; i++) { uint32_t u = ReadU32(comp + l2wOff + i * 4); memcpy(&l2w[i], &u, 4); }
     Vec3 rx = V3(l2w), ry = V3(l2w + 4), rz = V3(l2w + 8);
     float scale = Len(rx);
     if (scale < 1e-4f) return;
+    // The component transform can lag or jump during scene transitions.  Do not
+    // calibrate its offset against the pawn at that instant: the bad offset would
+    // persist and turn the legs away from the headset.  Pawn yaw is the stable
+    // aim basis the unmodified skeleton follows.
+    float turn = WrapUU(bodyYaw - (float)pawnYaw);
+    if (fabsf(turn) < 1.0f) return;
+    g_bodyTurn = turn;
     CompFrame cf;
     cf.rot = FromCols(Nrm(rx), Nrm(ry), Nrm(rz));
     cf.scale = scale;

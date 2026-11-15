@@ -67,6 +67,40 @@ uintptr_t HudPlayer()
     return ok ? m : 0;
 }
 
+// The HUD's low-health tunnel effect is a separate post-process chain in UI_GFxHud_p.
+// Disable its material effect while leaving the HUD's health and damage indicators alone.
+void DisableLowHealthTunnel()
+{
+    static uintptr_t lastHud;
+    static DWORD nextTry;
+    static int effectsOff = -1, flagsOff = -1;
+    static uint32_t showInGame;
+    DWORD now = GetTickCount();
+    if (nextTry && (int32_t)(now - nextTry) < 0) return;
+    nextTry = now + 2000;
+    uintptr_t hud = HudPlayer();
+    if (!hud || hud == lastHud) return;
+
+    if (effectsOff < 0) effectsOff = PropOffset("Engine.PostProcessChain.Effects");
+    if (flagsOff < 0) flagsOff = PropOffset("Engine.PostProcessEffect.bShowInGame", &showInGame);
+    if (effectsOff < 0 || flagsOff < 0 || !showInGame) return;
+    uintptr_t chain = FindObject("UI_GFxHud_p.LowHealth.LowHealthScreenEffect");
+    if (!chain || ReadU32(chain + effectsOff + 4) != 1) return;
+    uintptr_t data = ReadU32(chain + effectsOff);
+    uintptr_t effect = data ? ReadU32(data) : 0;
+    char cls[64];
+    if (!effect || !ObjName(ObjClass(effect), cls, sizeof cls) || strcmp(cls, "MaterialEffect")) return;
+
+    __try {
+        auto flags = reinterpret_cast<uint32_t*>(effect + flagsOff);
+        *flags &= ~showInGame;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return;
+    }
+    lastHud = hud;
+    Log("gfx: disabled the low-health tunnel post-process effect");
+}
+
 // the movie player whose SwfMovie is named so
 uintptr_t FindPlayer(const char* name)
 {
@@ -352,9 +386,18 @@ const struct { int parent; const char* name; int depth; } kClipDef[kClips] = {
     { cHud, "lowGlowBottomLeft_mc", 0 },
     { cHud, nullptr, 125 },                  // instance22 (0, -70)
 };
+std::string g_clipPath[kClips];
 std::string g_visPath[kClips];   // "<clip>._visible"
 void* g_clipsView;               // the HUD view they were found in
 DWORD g_clipsFailedAt;
+DWORD g_optionalRetryAt;
+
+// Decorations can disappear when the movie changes timeline frames. The layer roots and
+// the crosshair must exist, but an absent decoration has nothing to hide in any pass.
+bool RequiredClip(int i)
+{
+    return i == cMarkers || i == cHud || i == cMidCenter || i == cCrossGroup || i == cCross;
+}
 
 bool FindClips(void* view)
 {
@@ -366,13 +409,17 @@ bool FindClips(void* view)
         path[i] = kClipDef[i].name ? parent + "." + kClipDef[i].name : ClipAtDepth(view, parent, kClipDef[i].depth - 16384);
         GFxValue v = {};
         if (path[i].empty() || !CallGet(view, (path[i] + "._visible").c_str(), &v) || (v.type & 0xF) != 2) {
+            Release(v);
+            if (!RequiredClip(i)) continue;
             if (!g_clipsFailedAt) Log("gfx: HUD part %d (%s) not found: no layers", i, path[i].c_str());
             g_clipsFailedAt = GetTickCount() | 1;
-            Release(v);
             return false;
         }
     }
-    for (int i = 0; i < kClips; i++) g_visPath[i] = path[i] + "._visible";
+    for (int i = 0; i < kClips; i++) {
+        g_clipPath[i] = path[i];
+        g_visPath[i] = path[i].empty() ? "" : path[i] + "._visible";
+    }
     g_clipsView = view;
     g_clipsFailedAt = 0;
     Log("gfx: HUD layers: markers %s, crosshair %s", path[cMarkers].c_str(), path[cCross].c_str());
@@ -415,10 +462,25 @@ void __fastcall HookDisplay(void* view, void* edx)
         g_origDisplay(view, edx);
         return;
     }
-    bool orig[kClips], cur[kClips];
+    bool orig[kClips] = {}, cur[kClips] = {};
+    DWORD now = GetTickCount();
+    bool retryOptional = now - g_optionalRetryAt >= 500;
+    if (retryOptional) g_optionalRetryAt = now;
     for (int i = 0; i < kClips; i++) {
         GFxValue v = {};
-        if (!CallGet(view, g_visPath[i].c_str(), &v) || (v.type & 0xF) != 2) {   // (the movie changed)
+        auto getVisible = [&] {
+            return !g_visPath[i].empty() && CallGet(view, g_visPath[i].c_str(), &v) && (v.type & 0xF) == 2;
+        };
+        bool found = getVisible();
+        if (!found && retryOptional && !RequiredClip(i) && !kClipDef[i].name) {
+            Release(v);
+            auto path = ClipAtDepth(view, g_clipPath[kClipDef[i].parent], kClipDef[i].depth - 16384);
+            g_visPath[i] = path.empty() ? "" : path + "._visible";
+            found = getVisible();
+        }
+        if (!found) {
+            Release(v);
+            if (!RequiredClip(i)) continue;
             g_clipsView = nullptr;
             HudSetLayer(kHudPanel);
             g_origDisplay(view, edx);
@@ -445,15 +507,40 @@ void __fastcall HookDisplay(void* view, void* edx)
     bool player = CameraInGameplay();
     bool minimal = g_cfg.hudMinimal && player;
     bool eyes = g_cfg.hudMarkersInEyes && player;
-    if (eyes) pass(kHudEyes, { cHud });
-    std::vector<int> panelHidden = { cScope, cCentre1, cCentre2, cCross, cReloading };
+    if (eyes) {
+        struct SavedTransform { std::string path; GFxValue value; };
+        std::vector<SavedTransform> saved;
+        const auto& root = g_clipPath[cMarkers];
+        int next = std::min(NextHighestDepth(view, root), 128);
+        for (int depth = 0; depth < next; depth++) {
+            auto marker = ClipAtDepth(view, root, depth);
+            if (marker.empty()) continue;
+            for (const char* prop : { "._xscale", "._yscale", "._rotation" }) {
+                auto path = marker + prop;
+                GFxValue value = {};
+                if (CallGet(view, path.c_str(), &value) && (value.type & 0xF) == 3) {
+                    GFxValue adjusted = value;
+                    adjusted.n = prop[2] == 'r' ? value.n - CameraDrawRollDegrees() : value.n * 0.7;
+                    if (CallSet(view, path.c_str(), &adjusted)) saved.push_back({ path, value });
+                }
+                Release(value);
+            }
+        }
+        pass(kHudEyes, { cHud });
+        for (const auto& transform : saved) CallSet(view, transform.path.c_str(), &transform.value);
+    }
+    // The scope needs its own weapon-aligned layer; the HUD panel is head-aligned.
+    std::vector<int> panelHidden = { cCentre1, cCentre2, cCross, cReloading, cScope };
     if (eyes || minimal) panelHidden.push_back(cMarkers);
     if (minimal)
         for (int i : { cDamageDir, cRightBelow, cLeftAbove, cRightAbove }) panelHidden.push_back(i);
     if (minimal && !g_cfg.hudPrompts)
         for (int i : { cHint1, cHint2 }) panelHidden.push_back(i);
     pass(kHudPanel, panelHidden);
-    if (g_cfg.reticleStyle == 1 && player)
+    if (VRSniperScopeActive())
+        pass(kHudReticle, { cMarkers, cModal, cTopLeft, cBottomLeft, cTopRight, cBottomRight, cMidCenter,
+                            cHudFirst, cTopCenter, cMidLeft, cMidRight, cBottomCenter, cGlowRight, cGlowLeft, cHudLast });
+    else if (g_cfg.reticleStyle == 1 && player)
         pass(kHudReticle, { cMarkers, cModal, cScope, cTopLeft, cBottomLeft, cTopRight, cBottomRight, cDamageDir,
                             cHint1, cRightBelow, cHint2, cLeftAbove, cRightAbove, cHudFirst, cTopCenter, cMidLeft,
                             cMidRight, cBottomCenter, cGlowRight, cGlowLeft, cHudLast });
@@ -502,6 +589,7 @@ void GfxQueue(const char* line)
 // game thread, each camera update: the queued gfx commands
 void GfxTick()
 {
+    if (g_cfg.vrHud && CameraInGameplay()) DisableLowHealthTunnel();
     std::vector<std::string> q;
     {
         std::lock_guard<std::mutex> g(g_lock);

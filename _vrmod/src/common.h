@@ -56,16 +56,14 @@ struct Config {
     float meleeSpeed = 3.0f;        // hand speed (m/s) that counts as a swing
     int   throwGesture = 1;         // a throw with the free left hand throws a grenade
     float throwSpeed = 2.5f;        // hand speed (m/s) that counts as a throw
-    int   plantByHand = 1;         // the det-pack plant by hand: its ghost floats to the player, taken and put on the spot
+    int   plantByHand = 1;         // grip near the placement ghost to equip a charge and move it into place
     float plantNear = 5.0f;        // metres: the ghost comes out within this of its spot
-    int   transformGesture = 1;    // both grips squeezed at the chest and the hands thrown down = transform (the left stick click too)
-    int   steeringWheel = 1;       // vehicle form: both grips squeezed with the hands in front = a steering wheel (aim: the head)
-    float wheelTurn = 90.0f;       // ... degrees the wheel is turned for a full lock
+    int   transformGesture = 1;    // both grips squeezed together at the chest and the hands spread apart = transform (the left stick click too)
     int   turretGrips = 1;         // a mounted turret: two handles taken with the grips turn it, both let go = get off
     int   leverByHand = 1;         // the game's levers pulled back by the hand (not the stick)
     float leverNear = 3.5f;        // metres: a lever this near, the gun away = the lever is held
     float leverPull = 0.25f;       // metres of the hand pulled back for the whole stick
-    float plantSnap = 0.5f;        // metres: let go this close to the spot, it is planted
+    float plantSnap = 0.5f;        // metres from the ghost to commit placement
     int   gripUse = 1;              // a free hand's grip away from the body = the game's use button (X)
     int   zoneHaptics = 1;         // a light buzz when the free hand comes to an equipment zone (chest / belt, head)
     int   grenadeGrab = 1;         // grenades taken from the body with the left hand, armed, thrown (replaces the gesture)
@@ -142,7 +140,8 @@ struct Config {
     float chaseDistance = 651.1461f;   // chase camera: distance behind (Unreal units)
     float chaseHeight = 358.5327f;     // chase camera: height above the vehicle origin
     float vehicleWorldScale = 140.0f; // vehicle form: Unreal units per metre (0 = WorldScale); smaller = the drive feels faster
-    float vehicleViewFollow = 0.0f; // vehicle form: the view turns after the vehicle, in about this many seconds (0 = never)
+    float vehicleHeadLeash = 0.15f; // vehicle form: the head may lean this far (m) from the seat; walking in the room drags the seat along
+    float vehicleViewFollow = 0.3f; // vehicle form: the view turns after the vehicle, in about this many seconds (0 = never)
     int   vehicleRoofClamp = 1;     // the vehicle's eyes / chase pivot come down under a low roof (narrow tunnels)
     int   chaseCollide = 1;         // the chase camera stops at walls and ceilings (pulled in towards the vehicle)
     int   chaseAutoFirstPerson = 1; // ... and goes to the driver's seat while it is pulled in under 40% of its distance
@@ -216,6 +215,7 @@ struct VREyeView {
     float px, py, pz;            // eye position in LOCAL space (OpenXR, metres)
     float qx, qy, qz, qw;        // eye orientation (OpenXR)
     float renderFovDeg;          // horizontal FOV the game must render with
+    float headX, headY, headZ;   // midpoint at the same predicted display time
     VRHandPose aim[2], grip[2];  // the controllers at the same time (0 = left, 1 = right)
 };
 bool VRBeginGameFrame(VREyeView& out);   // game thread: locates the eye this game frame is drawn for (alternating)
@@ -243,6 +243,7 @@ IDirect3DDevice9* D3D9Device();            // d3d9modes.cpp: the game's D3D9 dev
 void CameraStart();
 long CameraUpdates();
 bool CameraInGameplay();                 // a level's camera was updated just now (not the menus' theater screen)
+float CameraDrawRollDegrees();            // roll of the eye currently being drawn
 bool UIMenuCapturesInput();
 std::vector<uintptr_t> UIMoviePlayers();   // ui.cpp: the live GFxMoviePlayer objects
 void GfxQueue(const char* line);           // gfx.cpp: a gfx debug command, run on the game thread
@@ -319,6 +320,7 @@ bool GrenadeWantPress();               // ... the game's equipment button, once
 bool VRTwoHanded();                    // vr.cpp: the left hand holds the right hand's gun too
 bool VRRightEmpty();                   // vr.cpp: the wheel's "empty hand" (the gun put away), robot form
 int WeaponsInHandName(char* out, int n);   // weapons.cpp: the class in hand ("" none); a number that changes with it
+unsigned WeaponsEquipmentSlots();         // bit 0 offensive, bit 1 defensive
 bool VRSprinting();
 bool CameraSceneStick(float& x, float& y);   // camera.cpp: a scripted view that looks around - the right stick for the head                    // vr.cpp: run / dash held or just let go (the aim yields to the head)
 bool VRIsRunning();                    // vr.cpp: the OpenXR session is running
@@ -346,7 +348,7 @@ void VRDebugWheel(int hand, int hot);  // vr.cpp, debug "wheel <hand> <slot>" (h
 void VRDebugSettings(int open);
 // pull.cpp: pickups pulled from a distance with a free hand (point, squeeze the grip)
 void PullDebugMove(float x, float y, float z, uintptr_t face);   // debug: the player onto the floor at x y z (next PullUpdate), facing face
-bool WorldLineHit(uintptr_t source, const float a[3], const float b[3], float hit[3], uintptr_t* actor);   // pull.cpp
+bool WorldLineHit(uintptr_t source, const float a[3], const float b[3], float hit[3], uintptr_t* actor, unsigned flags = 0x2287u);
 void CameraFaceYaw(int yaw);           // debug: turn the first-person body to this yaw (rotator units)
 float CameraBodyYawDeg();
 bool CameraSceneOn();
@@ -360,12 +362,15 @@ bool PullWantInteract();
 void PlantUpdate(uintptr_t pawn);      // plant.cpp: game thread, each camera update
 bool PlantBlocksUse();                 // a det-pack spot is near: no plain grip-use
 void VRSetPlantSite(bool on, const float local[3]);   // vr.cpp: the det-pack spot (headset local space, metres)
-bool VRPlantPlaced();                  // vr.cpp: the det-pack was let go on its spot (once)
+bool VRPlantPlaced();                  // vr.cpp: the det-pack reached its spot (once)
 bool CameraWorldToVR(const float w[3], float local[3]);   // camera.cpp: a world point in the headset's local space
+bool CameraGrappleTarget(float local[3], uintptr_t& move);
 void LeverUpdate(uintptr_t pawn);      // lever.cpp: game thread, each camera update
-void VRSetLever(bool on, const float local[3]);
+void VRSetLever(uintptr_t lever, const float local[3], bool socket);
+bool VRLeverTarget(uintptr_t lever, int& hand, float& progress);
+bool LeverHandPose(int hand, float world[3], float axes[3][3]);
+bool LeverInteractionActive();
 void VRSetTurret(bool on, float seatYaw, float seatPitch, int tp, int ty);   // vr.cpp: on a turret (seat: headset local yaw + = left, pitch; radians; the turret's aim UU)
-bool VRSteeringWheel(float& steer);   // vr.cpp: the held steering wheel, -1 (left) .. 1 (right); false while none is held
 bool VRTurretGripAim(int& pitch, int& yaw);   // vr.cpp: the aim the held turret handles give (UU), false while none is held   // vr.cpp: the held lever (headset local space, metres)
 bool PlantWantInteract();              // a det-pack was put on its spot: hold the interact button (X)               // a pulled pickup arrived: hold the interact button (X)
 bool PullMarkWorld(float centre[3], float& radius);   // the pickup a squeeze would pull (world, Unreal units)
@@ -373,3 +378,7 @@ void PullDebug(int what);
 void VRDebugCalib(int confirm, int left);   // vr.cpp, debug: the grip adjustment (Menu + B / the trigger)
 bool StoreInUse();                     // pull.cpp: the player is at a Teletraan-1 store (its menu)              // debug "pull <n>"
 void VRSetPullMark(bool on, const float local[3], float radiusM);   // vr.cpp: the dot on that pickup (LOCAL space)       // vr.cpp, debug "settings <1|0>": open / close the VR settings menu
+
+bool VRVehicleBoostSteering(); // true while vehicle boost steering is active
+bool VRGrappleHandOffset(int hand, float offset[3]); // local tracking-space visual offset for grapple tension
+bool VRSniperScopeActive(); // sniper LT: native scope drawn on the weapon-directed layer

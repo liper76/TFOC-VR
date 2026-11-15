@@ -51,7 +51,8 @@ float4 PS(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target {
     // up as a*a; additive elements may leave alpha at 0, so their brightness counts as coverage
     if (hud > 0.5) a = saturate(max(sqrt(saturate(s.a)), max(c.r, max(c.g, c.b))));
     if (linearize > 0.5) c = pow(abs(c), 2.2);
-    return float4(c, a);
+    float mask = pad0 > 0.5 ? 1.0 - smoothstep(0.46, 0.48, length(uv - 0.5)) : 1.0;
+    return float4(c * mask, a * mask);
 }
 // the subtitles' fit: into a 256x1 target, each pixel the coverage of its band of the source's columns
 float4 PSExtent(float4 pos : SV_Position) : SV_Target {
@@ -119,11 +120,11 @@ struct Blitter {
     // Draws on a deferred context so the game's immediate-context state is untouched.
     void Draw(ID3D11Device* dev, ID3D11DeviceContext* imm, ID3D11ShaderResourceView* srv, ID3D11RenderTargetView* rtv,
               UINT w, UINT h, bool linearize, bool hud = false, const D3D11_VIEWPORT* at = nullptr, bool blendOver = false,
-              bool clearFirst = false, ID3D11PixelShader* psOther = nullptr)
+              bool clearFirst = false, ID3D11PixelShader* psOther = nullptr, bool circular = false)
     {
         ID3D11DeviceContext* dc = nullptr;
         if (FAILED(dev->CreateDeferredContext(0, &dc))) return;
-        float consts[8] = { linearize ? 1.0f : 0.0f, hud ? 1.0f : 0.0f, 0, 0, 0, 0, 1, 1 };
+        float consts[8] = { linearize ? 1.0f : 0.0f, hud ? 1.0f : 0.0f, circular ? 1.0f : 0.0f, 0, 0, 0, 1, 1 };
         dc->UpdateSubresource(cb, 0, nullptr, consts, 0, 0);
         D3D11_VIEWPORT vp = { 0, 0, (float)w, (float)h, 0, 1 };
         dc->RSSetViewports(1, at ? at : &vp);
@@ -867,7 +868,7 @@ static struct PadLogic {
     int startPulse = 0;
     DWORD bAt = 0;           // B held since (gameplay)
     bool bHeld = false;      // ... long enough: not a tap
-    int bPulse = 0;          // a tap of B: the main ability (RB) for a few updates
+    DWORD abilityAt = 0;    // a tap of B holds the main ability (RB) across input updates
     DWORD yAt = 0;           // Y held since (gameplay, [Input] LeftWheel)
     bool yHeld = false;      // ... long enough: the left hand's wheel, not a tap
     int yPulse = 0;          // a tap of Y: the game's B for a few updates
@@ -1019,8 +1020,14 @@ static bool LocateSpace(XrSpace s, XrTime t, XrPosef& out);
 static bool BombGrip(int h, bool pressed, bool down);   // the det-pack by the player (PlantByHand): a grip at it
 static bool LeverPull(bool down0, bool down1, float& stickY);   // a held lever pulled by the hand (LeverByHand)
 static bool UpdateTurretGrips(float sq0, float sq1, bool& held, bool& exitX);   // a mounted turret's handles (TurretGrips)
-static bool TransformGesture(bool down0, bool down1);   // both grips at the chest thrown down (TransformGesture)
-static bool UpdateSteeringWheel(bool down0, bool down1);   // vehicle form: both grips in front (SteeringWheel)
+static bool TransformGesture(bool down0, bool down1);   // both grips together at the chest spread apart (TransformGesture)
+static std::atomic<DWORD> g_boostSteeringAt{0};
+bool VRVehicleBoostSteering()
+{
+    DWORD at = g_boostSteeringAt.load();
+    return at && GetTickCount() - at < 250;
+}
+static int GrapplePull(float& stickY);
 static std::atomic<XrTime> g_lastDisplayTime{ 0 };
 static std::atomic<XrDuration> g_displayPeriod{ 0 };   // (xrWaitFrame's: the headset's refresh)
 
@@ -1589,7 +1596,7 @@ static void UpdateInput()
         g_in.menuWas = menuBtn;
         g_in.startPulse = 0;
         g_in.afterMenu = true;
-        g_in.bAt = 0; g_in.bHeld = false; g_in.bPulse = 0;
+        g_in.bAt = 0; g_in.bHeld = false; g_in.abilityAt = 0;
         g_in.yAt = 0; g_in.yHeld = false; g_in.yPulse = 0;
         g_in.stickDir = 0; g_in.weaponPulse = 0; g_in.meleePulse = 0;
         g_in.equipHeld = false; g_in.equipPulse = 0; g_in.defPulse = 0;
@@ -1632,7 +1639,7 @@ static void UpdateInput()
         }
         if (g_in.scenePunch > 0) { p.wButtons |= XINPUT_GAMEPAD_RIGHT_THUMB; g_in.scenePunch--; }
         // (a B still held when the menu goes - the store's close - counts as held: its release is no ability tap)
-        g_in.bAt = b ? now : 0; g_in.bHeld = b; g_in.bPulse = 0;
+        g_in.bAt = b ? now : 0; g_in.bHeld = b; g_in.abilityAt = 0;
         g_in.yAt = y ? now : 0; g_in.yHeld = y; g_in.yPulse = 0;
         g_in.stickDir = 0; g_in.weaponPulse = 0; g_in.meleePulse = 0;
         g_in.equipHeld = false; g_in.equipPulse = 0; g_in.defPulse = 0;
@@ -1676,9 +1683,12 @@ static void UpdateInput()
                 VRHaptic(1, 0.5f, 0.08f);
                 Log("vr: scene skip asked (%s)", g_cfg.forceSkipScenes ? "the jump to its end" : "the game's B");
             }
-            g_in.bAt = now; g_in.bHeld = true;     // (its release is no ability tap)
+            // Keep timing B so a short release can still activate the character ability.
+            // A long hold is reserved for skip and never opens the weapon wheel.
+            if (b && !g_in.bAt) g_in.bAt = now;
+            if (g_in.skipSent) g_in.bHeld = true;
             g_in.yAt = now; g_in.yHeld = true;
-            b = y = false;
+            y = false;
         } else if (!b && !y) {
             g_in.skipAt = 0; g_in.skipSent = false;
         }
@@ -1687,10 +1697,14 @@ static void UpdateInput()
         // let go to take the slot under the hand
         if (b) {
             if (!g_in.bAt) g_in.bAt = now;
-            if (!g_in.bHeld && now - g_in.bAt > 350) { g_in.bHeld = true; WheelOpenHand(1); }
+            if (!cine && !g_in.bHeld && now - g_in.bAt > 350) { g_in.bHeld = true; WheelOpenHand(1); }
         } else if (g_in.bAt) {
             if (WheelIsOpen() && WheelHand() == 1) WheelCloseRight(true);
-            else if (!g_in.bHeld) g_in.bPulse = 8;
+            else if (!g_in.bHeld) {
+                float grappleTarget[3]; uintptr_t grappleMove;
+                if (CameraGrappleTarget(grappleTarget, grappleMove)) g_in.yPulse = 8;
+                else g_in.abilityAt = now;
+            }
             g_in.bAt = 0;
             g_in.bHeld = false;
         }
@@ -1710,8 +1724,9 @@ static void UpdateInput()
         }
         if (g_in.yPulse > 0) { p.wButtons |= XINPUT_GAMEPAD_B; g_in.yPulse--; }
         WheelTrack();
-        // the right stick flicked up / down: the previous / next weapon, once per flick (not while the wheel is open)
-        int dir = StickVertical(rs, g_in.stickDir);
+        // In a first-person cutscene the horizontal stick must reach the camera even during a diagonal flick.
+        // In gameplay a vertical flick selects the previous / next weapon once (unless the wheel is open).
+        int dir = CameraSceneOn() ? 0 : StickVertical(rs, g_in.stickDir);
         if (dir != g_in.stickDir) {
             g_in.stickDir = dir;
             if (dir && !WheelIsOpen()) WheelStepWeapon(dir);
@@ -1720,7 +1735,8 @@ static void UpdateInput()
         if (VRRightEmpty()) p.bRightTrigger = 0;   // the gun put away: nothing to fire
         if (g_in.stickDir) p.sThumbRX = 0;   // (held up or down: no turning meanwhile)
         p.sThumbRY = 0;
-        if (g_in.bPulse > 0) { p.wButtons |= XINPUT_GAMEPAD_RIGHT_SHOULDER; g_in.bPulse--; }
+        if (g_in.abilityAt && now - g_in.abilityAt < 150) p.wButtons |= XINPUT_GAMEPAD_RIGHT_SHOULDER;
+        else g_in.abilityAt = 0;
         if (g_in.weaponPulse > 0) { p.wButtons |= XINPUT_GAMEPAD_Y; g_in.weaponPulse--; }
         // the game's equipment (offensive: d-pad left). This game has no grenades: its T.E.C.H. items (the attack
         // drone, the mine layer, ...) are one-use abilities that start at once, nothing is thrown. The left grip
@@ -1805,9 +1821,8 @@ static void UpdateInput()
         bool grip1Down = g_in.grip1Was ? grip1 > 0.4f : grip1 > 0.6f;
         const bool bombR = BombGrip(1, grip1Down && !g_in.grip1Was, grip1Down);
         bool useOk = g_cfg.gripUse && !WheelIsOpen() && WeaponsRobotForm() && !PlantBlocksUse() && !onTurret;
-        // vehicle form: the grips are the steering wheel's (SteeringWheel), no pickup pull
-        const bool driving = g_cfg.steeringWheel && WeaponsVehicleForm();
-        if (!onTurret) UpdateSteeringWheel(gripDown, grip1Down);
+        // Vehicle grips remain available for the transformation gesture.
+        const bool driving = WeaponsVehicleForm();
         // (a free hand pointing at a pickup pulls it instead: pull.cpp)
         bool pulled0 = gripDown && !g_in.gripWas && !twoHand && !bombL && !onTurret && !driving && !g_in.equipHeld && !defense && !WheelIsOpen() && PullGrab(0);
         bool pulled1 = grip1Down && !g_in.grip1Was && !bombR && !onTurret && !driving && !WheelIsOpen() && PullGrab(1);
@@ -1862,7 +1877,7 @@ static void UpdateInput()
             if (g_cfg.dashAlongHead && WeaponsRobotForm()) g_sprintAt = now;
         }
         g_in.rClickWas = rClick;
-        // the transformation (VR_DESIGN: both grips at the chest and sharply down; the left stick click stays): what
+        // Spread both gripped hands sideways from the chest. The left stick click also transforms. What
         // the grips started there - the equipment in the left hand, the two-handed hold - is dropped, not used
         static int transformPulse;
         if (!onTurret && !WheelIsOpen() && TransformGesture(gripDown, grip1Down)) {
@@ -1887,10 +1902,16 @@ static void UpdateInput()
     g_in.menuWas = menu;
     if (g_in.startPulse > 0) { p.wButtons |= XINPUT_GAMEPAD_START; g_in.startPulse--; }
 
-    // the game's rumble on the controllers (re-applied each frame while it lasts)
+    g_boostSteeringAt = gameplay && WeaponsVehicleForm() && p.bLeftTrigger > 30 ? now : 0;
+    float pullY = 0.0f;
+    int grappleHand = GrapplePull(pullY);
+    if (grappleHand >= 0 && pullY < 0.0f) {
+        p.sThumbLX = 0;
+        p.sThumbLY = AxisToShort(pullY);
+    }
     for (int h = 0; h < 2; h++) {
         float a = g_rumble[h];
-        if (a > 0.02f) VRHaptic(h, std::min(a, 1.0f), 0.05f);
+        if (grappleHand < 0 && a > 0.02f) VRHaptic(h, std::min(a, 1.0f), 0.05f);
     }
 
     if (p.wButtons != g_in.logged) {
@@ -1920,7 +1941,7 @@ static int g_nextEye;
 static std::atomic<float> g_aspect{ 16.0f / 9.0f };
 static volatile DWORD g_lastStereoTick;
 
-static bool StereoActive() { return GetTickCount() - g_lastStereoTick < 250; }
+static bool StereoActive() { return CameraInGameplay() && GetTickCount() - g_lastStereoTick < 250; }
 
 static EyeFrame g_pairEyes[2];         // the stereo pair located for this tick's double drawing
 static volatile int g_drawEye = -1;     // the eye the viewport drawing under way is for (-1: none)
@@ -2007,6 +2028,9 @@ static bool LocateEyes(const int* eyes, int count, VREyeView* outs)
         o.px = f.pose.position.x; o.py = f.pose.position.y; o.pz = f.pose.position.z;
         o.qx = f.pose.orientation.x; o.qy = f.pose.orientation.y; o.qz = f.pose.orientation.z; o.qw = f.pose.orientation.w;
         o.renderFovDeg = half * 2.0f * 57.2957795f;
+        o.headX = 0.5f * (views[0].pose.position.x + views[1].pose.position.x);
+        o.headY = 0.5f * (views[0].pose.position.y + views[1].pose.position.y);
+        o.headZ = 0.5f * (views[0].pose.position.z + views[1].pose.position.z);
         for (int h = 0; h < 2; h++) { o.aim[h] = aim[h]; o.grip[h] = grip[h]; }
     }
     if (count == 1) g_lastStereoTick = GetTickCount();
@@ -2620,11 +2644,23 @@ static DWORD g_reticleGameAt;
 static ID3D11Texture2D* g_reticleCut;
 static ID3D11ShaderResourceView* g_reticleCutSrv;
 static UINT g_reticleCutS;
-static const float kReticleCut = 0.6f;
+static const float kReticleCut = 0.2f;
+
+bool VRSniperScopeActive()
+{
+    if (!CameraInGameplay() || CameraSceneOn() || UIMenuCapturesInput() || StoreInUse() ||
+        SettingsIsOpen() || WheelIsOpen() || VRRightEmpty() || !WeaponsRobotForm()) return false;
+    char weapon[96] = {};
+    WeaponsInHandName(weapon, sizeof weapon);
+    XINPUT_GAMEPAD pad = {};
+    return !strcmp(weapon, "TnWeaponSniperRifle") && VRGetPad(pad) && pad.bLeftTrigger > XINPUT_GAMEPAD_TRIGGER_THRESHOLD;
+}
+static bool g_reticleGameScope;
 
 static void UpdateGameReticle(ID3D11ShaderResourceView* hud)
 {
-    if (!hud || g_cfg.reticleStyle != 1) return;
+    bool scope = VRSniperScopeActive();
+    if (!hud || (!scope && g_cfg.reticleStyle != 1)) return;
     ID3D11Resource* r = nullptr;
     hud->GetResource(&r);
     ID3D11Texture2D* tex = nullptr;
@@ -2632,7 +2668,7 @@ static void UpdateGameReticle(ID3D11ShaderResourceView* hud)
     if (!tex) return;
     D3D11_TEXTURE2D_DESC d;
     tex->GetDesc(&d);
-    UINT S = (UINT)(d.Width * kReticleCut) & ~1u;
+    UINT S = (UINT)(d.Width * (scope ? 1.0f : kReticleCut)) & ~1u;
     if (!g_reticleCut || g_reticleCutS != S) {
         SafeRelease(g_reticleCutSrv);
         SafeRelease(g_reticleCut);
@@ -2671,9 +2707,10 @@ static void UpdateGameReticle(ID3D11ShaderResourceView* hud)
         xrWaitSwapchainImage(g_reticleGame.sc, &wi);
         float clear[4] = {};
         imm->ClearRenderTargetView(g_reticleGame.rtvs[idx], clear);
-        xr.blit.Draw(xr.device, imm, g_reticleCutSrv, g_reticleGame.rtvs[idx], C, C, xr.linearize, true);
+        xr.blit.Draw(xr.device, imm, g_reticleCutSrv, g_reticleGame.rtvs[idx], C, C, xr.linearize, true, nullptr, false, false, nullptr, scope);
         XrSwapchainImageReleaseInfo ri = { XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO };
         xrReleaseSwapchainImage(g_reticleGame.sc, &ri);
+        g_reticleGameScope = scope;
         g_reticleGameAt = GetTickCount();
     }
     imm->Release();
@@ -2751,21 +2788,17 @@ static bool MakeDotChain(Chain& c, float r, float g, float b)
 }
 
 // [VR] PlantByHand (plant.cpp finds the det-pack spot - the game's white ghost on the wall - and gives its place here):
-// the det-pack itself floats by the player - ahead, to the left, at the belt - drawn by the mod as a lit box in a
-// pulsing cyan glow (the game's colour for what can be used); a grip squeezed with the hand at it (kBombReach) takes
-// it, it goes with the hand; let go within PlantSnap of the ghost it is planted (plant.cpp holds the use button for
-// the game, the game's own plant plays), let go elsewhere it floats back by the player. The ghost stays on its spot,
-// marked with a dot while the det-pack is in the hand (green once it is near enough).
+// A grip near the placement ghost equips the charge directly in that hand. Moving the charge into PlantSnap
+// commits placement through the game's normal use input. Releasing early returns it to the ready state.
 static std::mutex g_plantMutex;
 static struct { bool on; XrVector3f site; DWORD tick; } g_plantSite;
-static struct { int state; int hand; XrVector3f at; bool placed; bool atSite; bool reach[2]; DWORD tick; } g_bomb;   // state 0 hovers, 1 held
+static struct { int hand; XrVector3f at; bool placed; bool atSite; DWORD tick; } g_bomb = { -1 };
 static volatile LONG g_plantPlaced;
-static const float kBombReach = 0.16f;   // metres from the hand's grip to the det-pack's middle
 
 void VRSetPlantSite(bool on, const float local[3])
 {
     std::lock_guard<std::mutex> lock(g_plantMutex);
-    if (on && !g_plantSite.on) { g_bomb.state = 0; g_bomb.hand = -1; g_bomb.placed = false; g_bomb.tick = 0; }
+    if (on && !g_plantSite.on) { g_bomb.hand = -1; g_bomb.placed = false; g_bomb.tick = 0; }
     g_plantSite.on = on;
     if (on) { g_plantSite.site = { local[0], local[1], local[2] }; g_plantSite.tick = GetTickCount(); }
 }
@@ -2777,19 +2810,90 @@ static float Dist3(const XrVector3f& a, const XrVector3f& b)
     return sqrtf(x * x + y * y + z * z);
 }
 
-// the det-pack's place by the player: 0.32 m ahead, 0.24 m to the left, 0.55 m under the eyes, by the head's yaw
-static bool BombHover(XrTime t, XrVector3f& out)
+// Visual stretch is separate from the raw grip used to request native pull input.
+static std::mutex g_grappleFeedbackMutex;
+static XrVector3f g_grappleOffset{};
+static DWORD g_grappleFeedbackAt;
+
+bool VRGrappleHandOffset(int hand, float offset[3])
 {
-    XrPosef head;
-    if (!LocateSpace(xr.viewSpace, t, head)) return false;
-    const XrQuaternionf& o = head.orientation;
-    float fx = -2 * (o.x * o.z + o.y * o.w), fz = -(1 - 2 * (o.x * o.x + o.y * o.y));   // forward = -Z
-    float l = sqrtf(fx * fx + fz * fz);
-    if (l < 1e-3f) return false;
-    fx /= l; fz /= l;
-    float lx = fz, lz = -fx;   // (left of the heading, y up)
-    out = { head.position.x + fx * 0.32f + lx * 0.24f, head.position.y - 0.55f, head.position.z + fz * 0.32f + lz * 0.24f };
+    std::lock_guard<std::mutex> lock(g_grappleFeedbackMutex);
+    if (hand != 1 || !g_grappleFeedbackAt || GetTickCount() - g_grappleFeedbackAt > 150) return false;
+    offset[0] = g_grappleOffset.x; offset[1] = g_grappleOffset.y; offset[2] = g_grappleOffset.z;
     return true;
+}
+
+static int GrapplePull(float& stickY)
+{
+    static uintptr_t heldMove;
+    static XrVector3f start, axis;
+    static bool pulling;
+    static float stretch;
+    static DWORD lastTick, hapticTick, feedbackLogTick, lastValid;
+    uintptr_t move;
+    float target[3];
+    const DWORD now = GetTickCount();
+    XrPosef grip;
+    XrTime t = g_lastDisplayTime.load();
+    // Pose slots already follow the equipped hand, including SwapHands.
+    const int hand = 1;
+    bool active = CameraInGameplay() && !UIMenuCapturesInput() && !StoreInUse() && !MoviePlaying();
+    bool targetValid = active && CameraGrappleTarget(target, move);
+    bool tracked = targetValid && t && xr.gripSpace[hand] && LocateSpace(xr.gripSpace[hand], t, grip);
+    if (!tracked) {
+        if (!active || !lastValid || now - lastValid > 500) {
+            heldMove = 0; stretch = 0; pulling = false; lastTick = 0; lastValid = 0;
+        }
+        std::lock_guard<std::mutex> lock(g_grappleFeedbackMutex);
+        g_grappleFeedbackAt = 0;
+        return -1;
+    }
+    lastValid = now;
+    if (!heldMove) {
+        start = grip.position;
+        axis = { start.x - target[0], start.y - target[1], start.z - target[2] };
+        float len = sqrtf(axis.x * axis.x + axis.y * axis.y + axis.z * axis.z);
+        if (len < 0.05f) {
+            heldMove = 0; stretch = 0;
+            std::lock_guard<std::mutex> lock(g_grappleFeedbackMutex);
+            g_grappleFeedbackAt = 0;
+            return -1;
+        }
+        axis = { axis.x / len, axis.y / len, axis.z / len };
+        pulling = false; stretch = 0; lastTick = now; hapticTick = now;
+        heldMove = move;
+        VRHaptic(hand, 0.45f, 0.07f);
+        Log("vr: grapple attached; resistant pull with the equipped hand");
+    }
+    float distance = (grip.position.x - start.x) * axis.x + (grip.position.y - start.y) * axis.y +
+                     (grip.position.z - start.z) * axis.z;
+    bool pull = distance > (pulling ? 0.10f : 0.18f);
+    if (pull != pulling) Log("vr: grapple pull %s (%.2f m)", pull ? "started" : "released", distance);
+    pulling = pull;
+    if (pulling) stickY = -1.0f;
+    // A bounded spring keeps the virtual hand towards the hook under load.
+    // Native gameplay still decides when the object yields and the move ends.
+    float desired = fminf(fmaxf(distance - 0.025f, 0.0f) * 0.65f, 0.22f);
+    float dt = fminf((now - lastTick) * 0.001f, 0.05f);
+    stretch += (desired - stretch) * (1.0f - expf(-dt / 0.06f));
+    lastTick = now;
+    {
+        std::lock_guard<std::mutex> lock(g_grappleFeedbackMutex);
+        g_grappleOffset = { -axis.x * stretch, -axis.y * stretch, -axis.z * stretch };
+        g_grappleFeedbackAt = now;
+    }
+    if (now - hapticTick >= 40 && stretch > 0.003f) {
+        float load = stretch / 0.22f;
+        float native = std::max(g_rumble[0].load(), g_rumble[1].load());
+        float pulse = 0.85f + 0.15f * sinf(now * 0.075f);
+        VRHaptic(hand, fminf(1.0f, std::max(native, (0.12f + load * 0.65f) * pulse)), 0.055f);
+        hapticTick = now;
+        if (now - feedbackLogTick > 500) {
+            Log("vr: grapple tension %.3f m, haptic %.2f", stretch, fminf(1.0f, std::max(native, (0.12f + load * 0.65f) * pulse)));
+            feedbackLogTick = now;
+        }
+    }
+    return hand;
 }
 
 // VR input thread, each hand each frame: true while the det-pack is in this hand or was just taken or let go by it
@@ -2799,59 +2903,39 @@ static bool BombGrip(int h, bool pressed, bool down)
     XrTime t = g_lastDisplayTime.load();
     std::lock_guard<std::mutex> lock(g_plantMutex);
     if (!g_cfg.plantByHand || !g_plantSite.on || GetTickCount() - g_plantSite.tick > 400 || g_bomb.placed || !t) {
-        if (h == 0) { g_bomb.state = 0; g_bomb.hand = -1; g_bomb.tick = 0; }
-        g_bomb.reach[h] = false;
+        g_bomb.hand = -1;
         return false;
     }
-    DWORD now = GetTickCount();
     XrPosef grip;
     bool gripOk = xr.gripSpace[h] && LocateSpace(xr.gripSpace[h], t, grip);
-    if (h == 0 || !g_bomb.tick) {   // (once per frame: the left hand's call)
-        XrVector3f want;
-        if (g_bomb.state == 0 && BombHover(t, want)) {
-            float dt = g_bomb.tick ? fminf((now - g_bomb.tick) / 1000.0f, 0.1f) : 0.0f;
-            if (!g_bomb.tick) g_bomb.at = want;
-            float k = 1.0f - expf(-dt / 0.2f);
-            g_bomb.at = { g_bomb.at.x + (want.x - g_bomb.at.x) * k, g_bomb.at.y + (want.y - g_bomb.at.y) * k, g_bomb.at.z + (want.z - g_bomb.at.z) * k };
-            if (!g_bomb.tick) Log("vr: the det-pack spot is near - the det-pack floats by the player");
-        }
-        g_bomb.tick = now;
-    }
-    if (g_bomb.state == 0) {
-        bool reach = gripOk && Dist3(grip.position, g_bomb.at) < kBombReach;
-        if (reach && !g_bomb.reach[h]) VRHaptic(h, 0.15f, 0.03f);
-        g_bomb.reach[h] = reach;
-        if (pressed && reach) {
-            g_bomb.state = 1;
-            g_bomb.hand = h;
-            g_bomb.atSite = false;
-            VRHaptic(h, 0.45f, 0.05f);
-            Log("vr: the det-pack taken in the %s hand", h ? "right" : "left");
-            return true;
-        }
-        if (pressed && gripOk) Log("vr: a grip %.2f m from the det-pack (it takes %.2f)", Dist3(grip.position, g_bomb.at), kBombReach);
-        return false;
+    if (g_bomb.hand < 0) {
+        if (!pressed || !gripOk || Dist3(grip.position, g_plantSite.site) > 1.4f) return false;
+        g_bomb.hand = h;
+        g_bomb.atSite = false;
+        VRHaptic(h, 0.45f, 0.05f);
+        Log("vr: the det-pack taken in the %s hand", h ? "right" : "left");
     }
     if (g_bomb.hand != h) return false;
     if (gripOk) {
         XrVector3f f = QRot(grip.orientation, { 0.0f, -0.01f, -0.05f });
         g_bomb.at = { grip.position.x + f.x, grip.position.y + f.y, grip.position.z + f.z };
+        g_bomb.tick = GetTickCount();
     }
     float d = Dist3(g_bomb.at, g_plantSite.site);
-    bool atSite = d < g_cfg.plantSnap;
+    bool atSite = gripOk && d < g_cfg.plantSnap;
     if (atSite && !g_bomb.atSite) VRHaptic(h, 0.3f, 0.04f);
     g_bomb.atSite = atSite;
-    if (down) return true;
     if (atSite) {
         g_bomb.placed = true;
         InterlockedExchange(&g_plantPlaced, 1);
         VRHaptic(h, 0.7f, 0.1f);
         Log("vr: the det-pack put on its spot (%.2f m off) - planting", d);
+    } else if (down) {
+        return true;
     } else {
         VRHaptic(h, 0.2f, 0.03f);
-        Log("vr: the det-pack let go %.2f m from its spot - back by the player", d);
+        Log("vr: the det-pack let go %.2f m from its spot", d);
     }
-    g_bomb.state = 0;
     g_bomb.hand = -1;
     return true;
 }
@@ -2861,40 +2945,55 @@ static bool BombGrip(int h, bool pressed, bool down)
 // back - from the lever towards the player, flat - for LeverPull metres is the stick held all the way back. A tick
 // in the hand at each quarter of the way.
 static std::mutex g_leverMutex;
-static struct { bool on; XrVector3f at; DWORD tick; } g_leverSite;
-static struct { int hand; XrVector3f start, axis; int quarter; } g_lever = { -1 };
+static struct { uintptr_t lever; XrVector3f at; DWORD tick; bool socket; } g_leverSite;
+static struct { int hand; uintptr_t lever; XrVector3f start, axis; float progress; DWORD tick; int quarter; } g_lever = { -1 };
 
-void VRSetLever(bool on, const float local[3])
+void VRSetLever(uintptr_t lever, const float local[3], bool socket)
 {
     std::lock_guard<std::mutex> lock(g_leverMutex);
-    g_leverSite.on = on;
-    if (on) { g_leverSite.at = { local[0], local[1], local[2] }; g_leverSite.tick = GetTickCount(); }
+    g_leverSite = { lever, { local[0], local[1], local[2] }, GetTickCount(), socket };
+}
+
+bool VRLeverTarget(uintptr_t lever, int& hand, float& progress)
+{
+    std::lock_guard<std::mutex> lock(g_leverMutex);
+    if (g_lever.hand < 0 || g_lever.lever != lever || g_leverSite.lever != lever || GetTickCount() - g_lever.tick > 200)
+        return false;
+    hand = g_lever.hand;
+    progress = g_lever.progress;
+    return true;
 }
 
 // VR input thread: true while a held lever is pulled by a hand (stickY: the left stick, -1 all the way back .. 0)
 static bool LeverPull(bool down0, bool down1, float& stickY)
 {
     XrTime t = g_lastDisplayTime.load();
-    bool on;
-    XrVector3f at;
-    {
-        std::lock_guard<std::mutex> lock(g_leverMutex);
-        on = g_leverSite.on && GetTickCount() - g_leverSite.tick < 400;
-        at = g_leverSite.at;
-    }
+    std::lock_guard<std::mutex> lock(g_leverMutex);
+    bool on = g_leverSite.lever && GetTickCount() - g_leverSite.tick < 250;
+    XrVector3f at = g_leverSite.at;
     if (!g_cfg.leverByHand || !on || !t) {
         if (g_lever.hand >= 0) Log("vr: the lever let go");
         g_lever.hand = -1;
         return false;
     }
-    if (g_lever.hand >= 0 && !(g_lever.hand ? down1 : down0)) { Log("vr: the lever let go by the hand"); g_lever.hand = -1; }
+    if (g_lever.hand >= 0 && (g_lever.lever != g_leverSite.lever || !(g_lever.hand ? down1 : down0))) {
+        Log("vr: the lever let go by the hand");
+        g_lever.hand = -1;
+    }
     if (g_lever.hand < 0) {
-        int h = down1 ? 1 : down0 ? 0 : -1;
-        XrPosef grip, head;
-        if (h < 0 || !xr.gripSpace[h] || !LocateSpace(xr.gripSpace[h], t, grip) || !LocateSpace(xr.viewSpace, t, head)) return false;
+        int h = -1;
+        XrPosef grip, head, candidate;
+        float nearest = 0.0f;
+        for (int i = 0; i < 2; ++i) {
+            if (!(i ? down1 : down0) || !xr.gripSpace[i] || !LocateSpace(xr.gripSpace[i], t, candidate)) continue;
+            float distance = Dist3(at, candidate.position);
+            if (h < 0 || distance < nearest) { h = i; grip = candidate; nearest = distance; }
+        }
+        if (h < 0 || !LocateSpace(xr.viewSpace, t, head)) return false;
         float ax = head.position.x - at.x, az = head.position.z - at.z, l = sqrtf(ax * ax + az * az);
         if (l < 0.05f) return false;
         g_lever.hand = h;
+        g_lever.lever = g_leverSite.lever;
         g_lever.start = grip.position;
         g_lever.axis = { ax / l, 0.0f, az / l };
         g_lever.quarter = 0;
@@ -2910,7 +3009,10 @@ static bool LeverPull(bool down0, bool down1, float& stickY)
     int q = (int)(k * 4.0f);
     if (q > g_lever.quarter) { VRHaptic(g_lever.hand, 0.15f + 0.1f * q, 0.03f); Log("vr: the lever pulled %.2f m (%d/4)", d, q); }
     g_lever.quarter = q;
-    stickY = -k;
+    g_lever.progress = k;
+    g_lever.tick = GetTickCount();
+    // The native input is a threshold. LeverUpdate limits the native travel to the hand's setpoint.
+    stickY = k > 0.0f ? -1.0f : 0.0f;
     return true;
 }
 
@@ -3121,117 +3223,64 @@ static int BuildTurretGrips(const XrPosef& head, XrCompositionLayerQuad* q, int 
     return k;
 }
 
-// [VR] SteeringWheel (VR_DESIGN: in a vehicle both grips in front = a wheel, the shots where the head looks): in
-// vehicle form both grips squeezed with both hands in front of the chest (0.05 - 0.7 m under the eyes, 0.15 - 0.75 m
-// out flat, 0.2 - 0.9 m apart) hold a wheel. Its turn is the tilt of the line between the hands from where it was
-// taken (3 deg dead), WheelTurn degrees = a full lock; camera.cpp turns the vehicle's aim by it (a full lock 90 deg/s,
-// the game steers a vehicle towards its aim) at the head's pitch. A tick in the hand at each quarter of the lock.
-static std::atomic<float> g_wheelSteer{ 0.0f };
-static std::atomic<DWORD> g_wheelAt{ 0 };
-
-bool VRSteeringWheel(float& steer)
-{
-    if (GetTickCount() - g_wheelAt.load() > 250) return false;
-    steer = g_wheelSteer.load();
-    return true;
-}
-
-// + = the right hand above the left (turned left), radians; flat about the line between the hands
-static float WheelAngle(const XrPosef g[2])
-{
-    float dx = g[1].position.x - g[0].position.x, dz = g[1].position.z - g[0].position.z;
-    return atan2f(g[1].position.y - g[0].position.y, sqrtf(dx * dx + dz * dz));
-}
-
-static bool UpdateSteeringWheel(bool down0, bool down1)
-{
-    static bool held;
-    static float base;
-    static int notch;
-    XrTime t = g_lastDisplayTime.load();
-    XrPosef head, g[2];
-    bool ok = g_cfg.steeringWheel && WeaponsVehicleForm() && !WheelIsOpen() && down0 && down1 && t && xr.gripSpace[0] && xr.gripSpace[1] &&
-              LocateSpace(xr.viewSpace, t, head) && LocateSpace(xr.gripSpace[0], t, g[0]) && LocateSpace(xr.gripSpace[1], t, g[1]);
-    if (!ok) {
-        if (held) { held = false; Log("vr: steering wheel let go"); }
-        return false;
-    }
-    if (!held) {
-        float sx = g[1].position.x - g[0].position.x, sy = g[1].position.y - g[0].position.y, sz = g[1].position.z - g[0].position.z;
-        float sep = sqrtf(sx * sx + sy * sy + sz * sz);
-        bool front = sep > 0.2f && sep < 0.9f;
-        for (int h = 0; h < 2; h++) {
-            float drop = head.position.y - g[h].position.y;
-            float dx = g[h].position.x - head.position.x, dz = g[h].position.z - head.position.z, flat = sqrtf(dx * dx + dz * dz);
-            front = front && drop > 0.05f && drop < 0.7f && flat > 0.15f && flat < 0.75f;
-        }
-        if (!front) return false;
-        held = true;
-        base = WheelAngle(g);
-        notch = 0;
-        VRHaptic(0, 0.35f, 0.04f);
-        VRHaptic(1, 0.35f, 0.04f);
-        Log("vr: steering wheel taken (hands %.2f m apart)", sep);
-    }
-    const float dead = 3.0f * 0.0174533f;
-    float a = WheelAngle(g) - base;
-    a = a > dead ? a - dead : a < -dead ? a + dead : 0.0f;
-    float s = -a / (g_cfg.wheelTurn * 0.0174533f);
-    s = s > 1.0f ? 1.0f : s < -1.0f ? -1.0f : s;
-    int n = (int)(s * 4.0f);
-    if (n != notch) { VRHaptic(s > 0.0f ? 1 : 0, 0.15f, 0.015f); notch = n; }
-    g_wheelSteer = s;
-    g_wheelAt = GetTickCount();
-    return true;
-}
-
-// [VR] TransformGesture: both grips squeezed, both hands at the chest (0.1 - 0.6 m under the eyes, within 0.45 m
-// flat), then both thrown down at least 0.2 m within 0.3 s - the game's transform (the left stick click). Measured
-// against the head, so a crouch is no throw. Once per 1.5 s.
+// [VR] TransformGesture (user, round 3: "squeeze both grips in front of the chest and spread the hands apart"): both
+// grips squeezed with the hands together in front of the chest (0.1 - 0.6 m under the eyes, within 0.6 m flat, under
+// 0.35 m apart), then spread at least 0.35 m further apart within 0.4 s (to 0.6 m or more) - the game's transform
+// (the left stick click). Once per 1.5 s; a grip let go starts it again.
 static bool TransformGesture(bool down0, bool down1)
 {
-    static struct { DWORD at; float drop[2]; bool chest; } ring[64];
+    static struct { DWORD at; float side[2]; bool chest; } ring[64];
     static int n, head_;
     static DWORD firedAt;
-    if (!g_cfg.transformGesture) return false;
+    static bool fired;
+    if (!g_cfg.transformGesture || !down0 || !down1) { n = 0; fired = false; return false; }
+    if (fired) return false;
     DWORD now = GetTickCount();
     XrTime t = g_lastDisplayTime.load();
     XrPosef head, g[2];
-    if (!down0 || !down1 || !t || !LocateSpace(xr.viewSpace, t, head) || !xr.gripSpace[0] || !xr.gripSpace[1] ||
+    if (!t || !LocateSpace(xr.viewSpace, t, head) || !xr.gripSpace[0] || !xr.gripSpace[1] ||
         !LocateSpace(xr.gripSpace[0], t, g[0]) || !LocateSpace(xr.gripSpace[1], t, g[1])) {
         n = 0;   // (a grip let go: the gesture starts again)
         return false;
     }
     auto& s = ring[head_];
     s.at = now;
-    s.chest = true;
+    float sx = g[1].position.x - g[0].position.x, sy = g[1].position.y - g[0].position.y, sz = g[1].position.z - g[0].position.z;
+    s.chest = sx * sx + sy * sy + sz * sz < 0.35f * 0.35f;
+    XrVector3f lateral = QRot(head.orientation, { 1, 0, 0 });
+    float flat = sqrtf(lateral.x * lateral.x + lateral.z * lateral.z);
+    if (flat < 0.1f) { n = 0; return false; }
     for (int h = 0; h < 2; h++) {
         float dx = g[h].position.x - head.position.x, dz = g[h].position.z - head.position.z;
-        s.drop[h] = head.position.y - g[h].position.y;
-        s.chest = s.chest && s.drop[h] > 0.1f && s.drop[h] < 0.6f && dx * dx + dz * dz < 0.45f * 0.45f;
+        float drop = head.position.y - g[h].position.y;
+        s.side[h] = (dx * lateral.x + dz * lateral.z) / flat;
+        float forward = (dx * lateral.z - dz * lateral.x) / flat;
+        s.chest = s.chest && drop > 0.1f && drop < 0.6f && forward > 0.1f && dx * dx + dz * dz < 0.6f * 0.6f;
     }
     int cur = head_;
     head_ = (head_ + 1) % 64;
     if (n < 64) n++;
     if (now - firedAt < 1500) return false;
-    // a sample at the chest 0.3 s back or less, with both hands at least 0.2 m lower now
+    // a sample with the hands together at the chest 0.4 s back or less, the hands at least 0.35 m further apart now
     for (int i = 1; i < n; i++) {
         const auto& o = ring[(cur - i + 64) % 64];
-        if (now - o.at > 300) break;
-        if (o.chest && s.drop[0] - o.drop[0] > 0.2f && s.drop[1] - o.drop[1] > 0.2f) {
+        if (now - o.at > 400) break;
+        float left = o.side[0] - s.side[0], right = s.side[1] - o.side[1];
+        if (o.chest && left > 0.10f && right > 0.10f && left + right > 0.35f && s.side[1] - s.side[0] > 0.6f) {
             firedAt = now;
+            fired = true;
             n = 0;
             VRHaptic(0, 0.6f, 0.08f);
             VRHaptic(1, 0.6f, 0.08f);
-            Log("vr: transform gesture (hands down %.2f / %.2f m in %u ms) -> transform", s.drop[0] - o.drop[0], s.drop[1] - o.drop[1], now - o.at);
+            Log("vr: transform gesture (hands spread %.2f m in %u ms) -> transform", left + right, now - o.at);
             return true;
         }
     }
     return false;
 }
 
-// the det-pack's picture: a dark metal box with two straps and a red light, a light edge, in a cyan glow
 static Chain g_bombChain;
+
 static bool MakeBombChain(Chain& c)
 {
     const UINT S = 128;
@@ -3239,7 +3288,7 @@ static bool MakeBombChain(Chain& c)
     std::vector<uint32_t> px(S * S);
     bool rgba = xr.format == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB || xr.format == DXGI_FORMAT_R8G8B8A8_UNORM;
     auto clamp01 = [](float v) { return v < 0.0f ? 0.0f : v > 1.0f ? 1.0f : v; };
-    const float hx = 30.0f, hy = 21.0f, rr = 7.0f;
+    const float hx = 48.0f, hy = 16.0f, rr = 9.0f;
     for (UINT y = 0; y < S; y++)
         for (UINT x = 0; x < S; x++) {
             float X = x + 0.5f - S / 2.0f, Y = y + 0.5f - S / 2.0f;
@@ -3249,12 +3298,9 @@ static bool MakeBombChain(Chain& c)
             float glow = out > 0.0f ? 0.85f * expf(-out / 7.0f) : 0.0f;   // (premultiplied alpha)
             float r = 0.2f * glow, g = 0.85f * glow, b = 1.0f * glow, a = glow;
             if (inside > 0.0f) {
-                float shade = 0.30f + 0.12f * (1.0f - (Y + hy) / (2 * hy));   // lighter on top
+                float shade = 0.23f + 0.30f * sqrtf(fmaxf(0.0f, 1.0f - Y * Y / (hy * hy)));
                 float cr = shade, cg = shade * 1.02f, cb = shade * 1.08f;
-                if (fabsf(fabsf(X) - 13.0f) < 2.5f) { cr *= 0.45f; cg *= 0.45f; cb *= 0.45f; }   // the straps
-                float ld = sqrtf((X - 19.0f) * (X - 19.0f) + (Y + 9.0f) * (Y + 9.0f));
-                float lamp = clamp01(5.5f - ld);
-                cr += (1.0f - cr) * lamp; cg += (0.25f - cg) * lamp; cb += (0.1f - cb) * lamp;
+                if (fabsf(fabsf(X) - 26.0f) < 6.0f) { cr *= 1.18f; cg *= 0.35f; cb *= 1.55f; }
                 float edge = clamp01(1.0f - fabsf(out + 1.5f) / 1.5f);   // a light cyan edge
                 cr += (0.7f - cr) * edge; cg += (0.97f - cg) * edge; cb += (1.0f - cb) * edge;
                 r = r * (1 - inside) + cr * inside; g = g * (1 - inside) + cg * inside; b = b * (1 - inside) + cb * inside;
@@ -3270,12 +3316,13 @@ static Chain g_plantDot[2];   // the ghost's spot: cyan, green once the det-pack
 static int BuildPlantMarks(const XrPosef& head, XrCompositionLayerQuad* q, int max)
 {
     XrVector3f at, site;
-    bool held, atSite, reach;
+    bool atSite;
     {
         std::lock_guard<std::mutex> lock(g_plantMutex);
-        if (!g_cfg.plantByHand || !g_plantSite.on || GetTickCount() - g_plantSite.tick > 400 || g_bomb.placed || !g_bomb.tick) return 0;
+        if (!g_cfg.plantByHand || !g_plantSite.on || GetTickCount() - g_plantSite.tick > 400 ||
+            g_bomb.placed || g_bomb.hand < 0 || GetTickCount() - g_bomb.tick > 200) return 0;
         at = g_bomb.at; site = g_plantSite.site;
-        held = g_bomb.state == 1; atSite = g_bomb.atSite; reach = g_bomb.reach[0] || g_bomb.reach[1];
+        atSite = g_bomb.atSite;
     }
     if (!g_bombChain.sc && !MakeBombChain(g_bombChain)) { g_cfg.plantByHand = 0; return 0; }
     if (!g_plantDot[0].sc && (!MakeDotChain(g_plantDot[0], 0.3f, 0.8f, 1.0f) || !MakeDotChain(g_plantDot[1], 0.35f, 1.0f, 0.45f))) return 0;
@@ -3293,12 +3340,9 @@ static int BuildPlantMarks(const XrPosef& head, XrCompositionLayerQuad* q, int m
         l.pose.position = p;
         l.size = { size, size };
     };
-    if (held) {
-        float ds = Dist3(site, head.position);
-        add(g_plantDot[atSite ? 1 : 0], 64, site, std::max(ds * 0.04f, 0.02f) * (atSite ? 1.5f : 1.0f) * (1.0f + 0.15f * sinf(GetTickCount() * 0.0094f)));
-    }
-    float pulse = 1.0f + 0.08f * sinf(GetTickCount() * 0.006f);
-    add(g_bombChain, 128, at, 0.17f * (reach && !held ? 1.2f : 1.0f) * (held ? 1.0f : pulse));
+    float ds = Dist3(site, head.position);
+    add(g_plantDot[atSite ? 1 : 0], 64, site, std::max(ds * 0.04f, 0.02f) * (atSite ? 1.5f : 1.0f));
+    add(g_bombChain, 128, at, 0.17f);
     return k;
 }
 
@@ -3320,6 +3364,82 @@ static bool UploadChain(Chain& c, UINT S, const std::vector<uint32_t>& px)
         }
     }
     return true;
+}
+
+// Crossed, double-sided arrow fins: the tip follows the physical left aim ray.
+// Four small quads keep the direction readable from above and from either side.
+static int BuildBoostArrow(XrTime time, XrCompositionLayerQuad (&marks)[4])
+{
+    if (!VRVehicleBoostSteering() || !WeaponsVehicleForm() || !CameraOwnsTurning() ||
+        CameraSceneOn() || UIMenuCapturesInput() || StoreInUse() || SettingsIsOpen() || WheelIsOpen()) return 0;
+    const int hand = VRHandsSwapped() ? 1 : 0;
+    XrPosef aim;
+    if (!time || !xr.aimSpace[hand] || !LocateSpace(xr.aimSpace[hand], time, aim)) return 0;
+    static Chain arrow;
+    static bool ready;
+    const UINT S = 128;
+    if (!ready) {
+        if (!arrow.sc && !CreateChain(arrow, S, S)) return 0;
+        std::vector<uint32_t> pixels(S * S);
+        const bool rgba = xr.format == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB || xr.format == DXGI_FORMAT_R8G8B8A8_UNORM;
+        for (UINT y = 0; y < S; ++y) for (UINT x = 0; x < S; ++x) {
+            float across = fabsf((x + 0.5f) / S * 2.0f - 1.0f);
+            float along = (y + 0.5f) / S; // texture top is the forward tip
+            float halfWidth = along < 0.38f ? along / 0.38f * 0.90f : 0.19f;
+            float edge = fminf(halfWidth - across, fminf(along, 0.96f - along) * 2.0f);
+            float alpha = fminf(fmaxf(edge * S * 0.5f, 0.0f), 1.0f) * 0.55f;
+            uint32_t r = (uint32_t)(30 * alpha), g = (uint32_t)(160 * alpha), b = (uint32_t)(255 * alpha);
+            pixels[y * S + x] = (rgba ? r | g << 8 | b << 16 : b | g << 8 | r << 16) | ((uint32_t)(255 * alpha) << 24);
+        }
+        if (!UploadChain(arrow, S, pixels)) return 0;
+        ready = true;
+    }
+    XrVector3f offset = QRot(aim.orientation, { 0, 0, -0.20f });
+    for (int i = 0; i < 4; ++i) {
+        auto& q = marks[i];
+        q = { XR_TYPE_COMPOSITION_LAYER_QUAD };
+        q.layerFlags = XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT;
+        q.space = xr.localSpace;
+        q.eyeVisibility = XR_EYE_VISIBILITY_BOTH;
+        q.subImage.swapchain = arrow.sc;
+        q.subImage.imageRect.extent = { S, S };
+        // Rotate the texture's +Y tip onto controller -Z, then cross the fins.
+        XrQuaternionf roll = i < 2 ? XrQuaternionf{0, 0, 0, 1} : XrQuaternionf{0, 0, 0.70710678f, 0.70710678f};
+        q.pose.orientation = QMul(aim.orientation, QMul(roll, {-0.70710678f, 0, 0, 0.70710678f}));
+        if (i & 1) q.pose.orientation = QMul(q.pose.orientation, {0, 1, 0, 0});
+        q.pose.position = { aim.position.x + offset.x, aim.position.y + offset.y, aim.position.z + offset.z };
+        q.size = { 0.10f, 0.32f };
+    }
+    return 4;
+}
+
+static int BuildEquipmentMarks(const XrPosef& head, XrCompositionLayerQuad (&marks)[2])
+{
+    if (!g_cfg.throwGesture || !g_cfg.grenadeGrab || !WeaponsRobotForm() || !CameraOwnsTurning() ||
+        CameraSceneOn() || CameraSpecialMove() || UIMenuCapturesInput() || StoreInUse() || SettingsIsOpen() ||
+        WheelIsOpen() || g_in.equipHeld) return 0;
+    unsigned slots = WeaponsEquipmentSlots();
+    if (!slots) return 0;
+    static Chain icons[2];
+    XrVector3f f = QRot(head.orientation, { 0, 0, -1 });
+    float yaw = atan2f(-f.x, -f.z);
+    XrQuaternionf heading = { 0, sinf(yaw * 0.5f), 0, cosf(yaw * 0.5f) };
+    int count = 0;
+    for (int slot = 0; slot < 2; slot++) {
+        if (!(slots & (1u << slot))) continue;
+        if (!icons[slot].sc && !MakeDotChain(icons[slot], slot ? 0.25f : 1.0f, slot ? 0.78f : 0.58f, slot ? 1.0f : 0.15f)) continue;
+        XrVector3f offset = QRot(heading, { -0.20f, slot ? -0.15f : -0.46f, slot ? -0.25f : -0.30f });
+        XrCompositionLayerQuad& q = marks[count++];
+        q = { XR_TYPE_COMPOSITION_LAYER_QUAD };
+        q.layerFlags = XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT;
+        q.space = xr.localSpace;
+        q.eyeVisibility = XR_EYE_VISIBILITY_BOTH;
+        q.subImage.swapchain = icons[slot].sc;
+        q.subImage.imageRect.extent = { 64, 64 };
+        q.pose = { heading, { head.position.x + offset.x, head.position.y + offset.y, head.position.z + offset.z } };
+        q.size = { 0.055f, 0.055f };
+    }
+    return count;
 }
 
 static bool BuildPullMark(const XrPosef& head, XrCompositionLayerQuad& q)
@@ -3417,8 +3537,9 @@ static bool BuildReticle(XrCompositionLayerQuad& q)
     // a vehicle's or a turret's shots: the reticle on the point they go to (camera.cpp), the gun hand empty or not
     float pt[3];
     XrPosef head;
+    bool scope = VRSniperScopeActive();
     bool point = CameraReticlePoint(pt) && LocateSpace(xr.viewSpace, g_lastDisplayTime.load(), head);
-    if (!g_cfg.reticle || g_cfg.aimMode != 1 || g_wheel.open || !CameraOwnsTurning() || (!point && VRRightEmpty())) return false;   // first person, a gun in hand
+    if ((!g_cfg.reticle && !scope) || g_cfg.aimMode != 1 || g_wheel.open || !CameraOwnsTurning() || (!point && VRRightEmpty())) return false;   // first person, a gun in hand
     int pitch, yaw;
     if (!CameraAimRotation(pitch, yaw)) return false;   // (the game aims with the controller just now)
     VRHandPose a;
@@ -3457,7 +3578,8 @@ static bool BuildReticle(XrCompositionLayerQuad& q)
     q.layerFlags = XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT;
     q.space = xr.localSpace;
     q.eyeVisibility = XR_EYE_VISIBILITY_BOTH;
-    bool game = g_cfg.reticleStyle == 1 && g_reticleGame.sc && GetTickCount() - g_reticleGameAt < 300;
+    bool game = (scope || g_cfg.reticleStyle == 1) && scope == g_reticleGameScope && g_reticleGame.sc && GetTickCount() - g_reticleGameAt < 300;
+    if (scope && !game) return false;
     const Chain& rc = game ? g_reticleGame : g_reticle;
     q.subImage.swapchain = rc.sc;
     q.subImage.imageRect = { { 0, 0 }, { (int32_t)rc.width, (int32_t)rc.height } };
@@ -3467,6 +3589,7 @@ static bool BuildReticle(XrCompositionLayerQuad& q)
     q.size = { size, size };
     // the game's crosshair at its own angular size (x ReticleSize): the cut is kReticleCut of the view's width
     if (game) q.size.width = q.size.height = d * kReticleCut * 2.0f * tanf(g_pairEyes[0].fov.angleRight) * g_cfg.reticleSize;
+    if (scope) q.size = {0.55f * d, 0.55f * d};
     return true;
 }
 
@@ -3503,7 +3626,12 @@ static const SettingItem kSettings[] = {
     { L"VR", L"CutsceneFirstPerson", L"\x0421\x0446\x0435\x043D\x044B \x043E\x0442 \x043F\x0435\x0440\x0432\x043E\x0433\x043E \x043B\x0438\x0446\x0430", L"Scenes in first person", 1, 1, 0, 1 },
     { L"VR", L"VehicleHeadAim", L"\x041C\x0430\x0448\x0438\x043D\x0430: \x043F\x0440\x0438\x0446\x0435\x043B \x0432\x0437\x0433\x043B\x044F\x0434\x043E\x043C", L"Vehicle: aim with your gaze", 0, 1, 0, 1 },
     { L"VR", L"VehicleWorldScale", L"\x041C\x0430\x0448\x0438\x043D\x0430: \x043C\x0430\x0441\x0448\x0442\x0430\x0431 \x043C\x0438\x0440\x0430 (\x043C\x0435\x043D\x044C\x0448\x0435 = \x0431\x044B\x0441\x0442\x0440\x0435\x0435)", L"Vehicle: world scale (less = faster)", 140, 10, 0, 300 },
-    { L"VR", L"VehicleViewFollow", L"\x041C\x0430\x0448\x0438\x043D\x0430: \x0432\x0438\x0434 \x0437\x0430 \x043C\x0430\x0448\x0438\x043D\x043E\x0439, \x0441 (0 \x043D\x0435\x0442)", L"Vehicle: view follows, s (0 off)", 0, 0.25f, 0, 3 },
+    { L"VR", L"VehicleEyeHeight", L"\x041C\x0430\x0448\x0438\x043D\x0430: \x0432\x044B\x0441\x043E\x0442\x0430 \x0433\x043B\x0430\x0437", L"Vehicle: eye height", 154.6557f, 10, 0, 600 },
+    { L"VR", L"VehicleEyeForward", L"\x041C\x0430\x0448\x0438\x043D\x0430: \x0433\x043B\x0430\x0437\x0430 \x0432\x043F\x0435\x0440\x0451\x0434", L"Vehicle: eyes forward", 20.9122f, 10, -300, 300 },
+    { L"VR", L"ChaseHeight", L"\x0412\x0438\x0434 \x0441\x0437\x0430\x0434\x0438: \x0432\x044B\x0441\x043E\x0442\x0430", L"Chase camera: height", 358.5327f, 25, 0, 1500 },
+    { L"VR", L"ChaseDistance", L"\x0412\x0438\x0434 \x0441\x0437\x0430\x0434\x0438: \x0440\x0430\x0441\x0441\x0442\x043E\x044F\x043D\x0438\x0435", L"Chase camera: distance", 651.1461f, 25, 100, 2500 },
+    { L"VR", L"VehicleHeadLeash", L"\x041C\x0430\x0448\x0438\x043D\x0430: \x0433\x043E\x043B\x043E\x0432\x0430 \x043E\x0442 \x0441\x0438\x0434\x0435\x043D\x044C\x044F, \x043C (-1 \x043D\x0435\x0442)", L"Vehicle: head leash, m (-1 off)", 0.15f, 0.05f, -1, 1 },
+    { L"VR", L"VehicleViewFollow", L"\x041C\x0430\x0448\x0438\x043D\x0430: \x0432\x0438\x0434 \x0437\x0430 \x043C\x0430\x0448\x0438\x043D\x043E\x0439, \x0441 (0 \x043D\x0435\x0442)", L"Vehicle: view follows, s (0 off)", 0.3f, 0.1f, 0, 3 },
     { L"VR", L"Reticle", L"\x041A\x043E\x043B\x044C\x0446\x043E \x043F\x0440\x0438\x0446\x0435\x043B\x0430", L"Aim ring", 1, 1, 0, 1 },
     { L"VR", L"ReticleSize", L"\x0420\x0430\x0437\x043C\x0435\x0440 \x043F\x0440\x0438\x0446\x0435\x043B\x0430 \x0438\x0433\x0440\x044B", L"Game crosshair size", 0.3f, 0.05f, 0.1f, 3 },
     { L"VR", L"NearClip", L"\x0411\x043B\x0438\x0436\x043D\x044F\x044F \x0433\x0440\x0430\x043D\x0438\x0446\x0430 \x0432\x0438\x0434\x0438\x043C\x043E\x0441\x0442\x0438", L"Near clipping distance", 30, 5, 1, 100 },
@@ -3523,8 +3651,6 @@ static const SettingItem kSettings[] = {
     { L"Input", L"GrenadeGrab", L"\x041B\x0435\x0432\x044B\x0439 \x0433\x0440\x0438\x043F \x0443 \x0442\x0435\x043B\x0430 / \x0433\x043E\x043B\x043E\x0432\x044B", L"Left grip at the body / head", 1, 1, 0, 1 },
     { L"Input", L"ZoneHaptics", L"\x0412\x0438\x0431\x0440\x0430\x0446\x0438\x044F \x0443 \x0437\x043E\x043D \x0441\x043D\x0430\x0440\x044F\x0436\x0435\x043D\x0438\x044F", L"Buzz at the equipment zones", 1, 1, 0, 1 },
     { L"Input", L"TransformGesture", L"\x0422\x0440\x0430\x043D\x0441\x0444\x043E\x0440\x043C\x0430\x0446\x0438\x044F \x0436\x0435\x0441\x0442\x043E\x043C", L"Transform by gesture", 1, 1, 0, 1 },
-    { L"Input", L"SteeringWheel", L"\x0420\x0443\x043B\x044C \x0432 \x043C\x0430\x0448\x0438\x043D\x0435 (\x043E\x0431\x0430 \x0433\x0440\x0438\x043F\x0430)", L"Steering wheel (both grips)", 1, 1, 0, 1 },
-    { L"Input", L"WheelTurn", L"\x0420\x0443\x043B\x044C: \x043F\x043E\x0432\x043E\x0440\x043E\x0442 \x0434\x043E \x0443\x043F\x043E\x0440\x0430, \x0433\x0440\x0430\x0434.", L"Wheel: degrees to full lock", 90, 10, 20, 180 },
     { L"Input", L"TurretGrips", L"\x0422\x0443\x0440\x0435\x043B\x044C \x0440\x0443\x043A\x0430\x043C\x0438", L"Turret by hand", 1, 1, 0, 1 },
     { L"Input", L"LeverByHand", L"\x0420\x044B\x0447\x0430\x0433 \x0440\x0443\x043A\x043E\x0439", L"Lever by hand", 1, 1, 0, 1 },
     { L"Input", L"GripUse", L"\x0413\x0440\x0438\x043F = \x0434\x0435\x0439\x0441\x0442\x0432\x0438\x0435 (\x0432\x0437\x044F\x0442\x044C, \x0440\x044B\x0447\x0430\x0433)", L"Grip = use (take, lever)", 1, 1, 0, 1 },
@@ -4004,7 +4130,7 @@ static void PresentFrame(ID3D11Texture2D* bb)
         proj.space = xr.localSpace;
         proj.viewCount = 2;
         proj.views = g_eyeViews;
-        const XrCompositionLayerBaseHeader* layers[20] = { (const XrCompositionLayerBaseHeader*)&proj };
+        const XrCompositionLayerBaseHeader* layers[24] = { (const XrCompositionLayerBaseHeader*)&proj };
         uint32_t count = 1;
         XrCompositionLayerQuad hud;
         XrPosef head = g_eyeViews[0].pose;   // (between the eyes, the left eye's turn)
@@ -4018,8 +4144,12 @@ static void PresentFrame(ID3D11Texture2D* bb)
         for (int i = 0, k = BuildGripMarks(head, gripMarks, 6); i < k; i++) layers[count++] = (const XrCompositionLayerBaseHeader*)&gripMarks[i];
         XrCompositionLayerQuad plantMarks[2];
         for (int i = 0, k = BuildPlantMarks(head, plantMarks, 2); i < k; i++) layers[count++] = (const XrCompositionLayerBaseHeader*)&plantMarks[i];
+        XrCompositionLayerQuad equipmentMarks[2];
+        for (int i = 0, k = BuildEquipmentMarks(head, equipmentMarks); i < k; i++) layers[count++] = (const XrCompositionLayerBaseHeader*)&equipmentMarks[i];
         XrCompositionLayerQuad turretGrips[2];
         for (int i = 0, k = BuildTurretGrips(head, turretGrips, 2); i < k; i++) layers[count++] = (const XrCompositionLayerBaseHeader*)&turretGrips[i];
+        XrCompositionLayerQuad boostArrow[4];
+        for (int i = 0, k = BuildBoostArrow(fs.predictedDisplayTime, boostArrow); i < k; ++i) layers[count++] = (const XrCompositionLayerBaseHeader*)&boostArrow[i];
         XrCompositionLayerQuad wheel;
         XrCompositionLayerQuad reticle;
         if (BuildReticle(reticle)) layers[count++] = (const XrCompositionLayerBaseHeader*)&reticle;
@@ -4061,6 +4191,13 @@ static void PresentFrame(ID3D11Texture2D* bb)
     if (XR_FAILED(r) && GetTickCount() - logged > 2000) { logged = GetTickCount(); Log("vr: xrEndFrame failed %d", (int)r); }
 }
 
+static void ClearStereoImages()
+{
+    std::lock_guard<std::mutex> lock(g_stereoMutex);
+    g_pending.clear();
+    g_eyeHave[0] = g_eyeHave[1] = false;
+}
+
 static void VRFrame(IDXGISwapChain* sc)
 {
     if (xr.failed) return;
@@ -4080,6 +4217,11 @@ static void VRFrame(IDXGISwapChain* sc)
     PollEvents();
     if (!xr.running) return;
     UpdateInput();
+    DXGI_SWAP_CHAIN_DESC desc = {};
+    static bool wasMinimized;
+    bool minimized = SUCCEEDED(sc->GetDesc(&desc)) && desc.OutputWindow && IsIconic(desc.OutputWindow);
+    if (minimized != wasMinimized) ClearStereoImages();
+    wasMinimized = minimized;
     ID3D11Texture2D* bb = nullptr;
     if (FAILED(sc->GetBuffer(0, __uuidof(ID3D11Texture2D), (void**)&bb))) return;
     D3D11_TEXTURE2D_DESC bd;

@@ -74,7 +74,7 @@ static void RouteTurning(XINPUT_GAMEPAD& g)
         float sx, sy;
         if (CameraSceneStick(sx, sy)) { g.sThumbRX = (SHORT)(sx * 32767.0f); g.sThumbRY = (SHORT)(sy * 32767.0f); }
     }
-    float d = CameraMoveYawDelta();
+    float d = LeverInteractionActive() ? 0.0f : CameraMoveYawDelta();
     if (d != 0.0f && (g.sThumbLX || g.sThumbLY)) {
         float x = g.sThumbLX, y = g.sThumbLY, c = cosf(d), s = sinf(d);
         auto clampS = [](float v) { return (SHORT)(v > 32767.0f ? 32767 : v < -32768.0f ? -32768 : v); };

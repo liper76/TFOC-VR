@@ -105,6 +105,49 @@ volatile long g_pressNext;         // a "next weapon" press wanted by the game t
 DWORD g_seenAt;
 bool g_formsKnown;                 // TnPawn._CurrentForm / _RobotForm read
 volatile bool g_robot;             // the pawn is in robot form (TnPawn._CurrentForm is its _RobotForm)
+std::mutex g_equipmentMutex;
+uintptr_t g_equipmentPawn;
+DWORD g_equipmentTick;
+unsigned g_equipmentSlots;
+
+unsigned ReadEquipmentSlots(uintptr_t pawn)
+{
+    static const int manager = PropOffset("TransGame.TnPawn.AbilityManager");
+    static const int abilities = PropOffset("TransGame.TnAbilityManager.Abilities");
+    static const int managerOwner = PropOffset("TransGame.TnAbilityManager.OwnerPawn");
+    static const int owner = PropOffset("TransGame.TnAbility.OwnerPawn");
+    static const int resource = PropOffset("TransGame.TnAbility.CurrentResource");
+    static const int resourceData = PropOffset("TransGame.TnAbility.CurrentResourceData");
+    static const int required = PropOffset("TransGame.TnAbility.AbilityResourceData.ResourceRequired");
+    if (manager <= 0 || abilities <= 0 || managerOwner <= 0 || owner <= 0 || resource <= 0 ||
+        resourceData <= 0 || required < 0) return 0;
+
+    uintptr_t m = ReadU32(pawn + manager);
+    if (!m || ReadU32(m + managerOwner) != pawn) return 0;
+    uintptr_t data = ReadU32(m + abilities);
+    unsigned count = ReadU32(m + abilities + 4);
+    unsigned capacity = ReadU32(m + abilities + 8);
+    if (!data || count > capacity || capacity > 64) return 0;
+
+    // TnPlayerController.DPadLeft / DPadRight pass ability indices 2 / 3.
+    unsigned slots = 0;
+    for (unsigned slot = 0; slot < 2; ++slot) {
+        unsigned index = 2 + slot;
+        if (index >= count) break;
+        uintptr_t ability = ReadU32(data + index * sizeof(uint32_t));
+        if (!ability || ReadU32(ability + owner) != pawn) continue;
+
+        bool readCurrent, readRequired;
+        uint32_t currentBits = ReadU32(ability + resource, &readCurrent);
+        uint32_t requiredBits = ReadU32(ability + resourceData + required, &readRequired);
+        float current, minimum;
+        memcpy(&current, &currentBits, sizeof current);
+        memcpy(&minimum, &requiredBits, sizeof minimum);
+        if (readCurrent && readRequired && current > 0 && minimum >= 0 && current >= minimum)
+            slots |= 1u << slot;
+    }
+    return slots;
+}
 
 // The weapon in hand: Pawn.Weapon, or (it can stay empty in this game) the robot form's
 // TnRobotForm._ArmAttachmentManager._CurrentWeapon - the gun the body code sees in the hand.
@@ -313,6 +356,13 @@ void WeaponsUpdate(uintptr_t pawn)
     g_formsKnown = curForm > 0 && robotForm > 0 && ReadU32(pawn + robotForm);
     if (robot != g_robot) Log("weapons: %s form", robot ? "robot" : "vehicle");
     g_robot = robot;
+    unsigned equipment = robot ? ReadEquipmentSlots(pawn) : 0;
+    {
+        std::lock_guard<std::mutex> lock(g_equipmentMutex);
+        g_equipmentSlots = equipment;
+        g_equipmentPawn = pawn;
+        g_equipmentTick = now;
+    }
     TransformUpdate(pawn, robot, robotForm > 0 ? ReadU32(pawn + robotForm) : 0, now);
     UpdateList(pawn);
     UpdateSwitch(pawn, now);
@@ -342,6 +392,12 @@ void WeaponsSelect(int index) { g_wantIndex = index; }
 
 // robot form in first person (first person runs: the list is fresh)
 bool WeaponsRobotForm() { return g_robot && GetTickCount() - g_seenAt < 500; }
+
+unsigned WeaponsEquipmentSlots()
+{
+    std::lock_guard<std::mutex> lock(g_equipmentMutex);
+    return GetTickCount() - g_equipmentTick < 250 && g_equipmentPawn == CameraFirstPersonPawn() ? g_equipmentSlots : 0;
+}
 
 // The gun in hand is a mounted turret's weapon (TnWeaponMountedHeavyIonBlaster...): such a turret turns with the
 // pawn's rotation (TnMountableTurretBase.DesiredAimRotation), not with the player controller's.
