@@ -1724,9 +1724,8 @@ static void UpdateInput()
         }
         if (g_in.yPulse > 0) { p.wButtons |= XINPUT_GAMEPAD_B; g_in.yPulse--; }
         WheelTrack();
-        // In a first-person cutscene the horizontal stick must reach the camera even during a diagonal flick.
-        // In gameplay a vertical flick selects the previous / next weapon once (unless the wheel is open).
-        int dir = CameraSceneOn() ? 0 : StickVertical(rs, g_in.stickDir);
+        // the right stick flicked up / down: the previous / next weapon, once per flick (not while the wheel is open)
+        int dir = StickVertical(rs, g_in.stickDir);
         if (dir != g_in.stickDir) {
             g_in.stickDir = dir;
             if (dir && !WheelIsOpen()) WheelStepWeapon(dir);
@@ -1941,7 +1940,7 @@ static int g_nextEye;
 static std::atomic<float> g_aspect{ 16.0f / 9.0f };
 static volatile DWORD g_lastStereoTick;
 
-static bool StereoActive() { return CameraInGameplay() && GetTickCount() - g_lastStereoTick < 250; }
+static bool StereoActive() { return GetTickCount() - g_lastStereoTick < 250; }
 
 static EyeFrame g_pairEyes[2];         // the stereo pair located for this tick's double drawing
 static volatile int g_drawEye = -1;     // the eye the viewport drawing under way is for (-1: none)

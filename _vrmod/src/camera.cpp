@@ -905,7 +905,6 @@ static bool FirstPerson(uintptr_t cam, TPOV* pov, const VREyeView& eye)
     } else if (g_scene) {
         g_scene = false;
         g_sceneFrames = 0;
-        leftAt = 0;
         Log("camera: scripted view over");
     }
     if (!pawn || (ReadU32(cam + g_fp.viewTarget) != pawn && !scene && !leverView)) {
@@ -959,10 +958,9 @@ static bool FirstPerson(uintptr_t cam, TPOV* pov, const VREyeView& eye)
     bool boneOk = scene && g_cfg.cutsceneFollowBody && BodyBoneYawDelta(g_scenePuppet, &boneD);
     if (boneOk && eye.eye == 0) {
         float e = remainderf(boneD - boneFollow, 65536.0f);
-        if (g_sceneAlign) { boneFollow = boneD; boneFollowing = false; boneCalm = 0; e = 0.0f; }
+        if (g_sceneAlign) { boneFollow = boneD; boneFollowing = false; e = 0.0f; }
         if (fabsf(e) > 8192.0f && !boneFollowing) {
             boneFollowing = true;
-            boneCalm = 0;
             Log("camera: the scene turns the body %.0f deg - the view follows", e * 360.0f / 65536.0f);
         }
         if (boneFollowing) {
@@ -990,6 +988,7 @@ static bool FirstPerson(uintptr_t cam, TPOV* pov, const VREyeView& eye)
         return turn;
     };
     static float sceneTurn;   // the player's own turn in a scene (UU), on top of the line-up
+    if (!scene) sceneTurn = 0.0f;
     if (scene && pawnYawOk) {
         if (g_sceneAlign && eye.eye == 0) {
             int hp, hy, hr;
@@ -1660,7 +1659,6 @@ static void __fastcall HookFillCameraCache(void* self, void* edx, TPOV* pov)
                 bool first = FirstPerson(cam, &l, eye);
                 if (first) FirstPerson(cam, &r, eye2);
                 else { ApplyHead(&l, eye); ApplyHead(&r, eye2); }
-                Vec3 anchor = first ? g_base : Vec3{pov->x, pov->y, pov->z};
                 g_headPov = l;
                 *pov = l;
                 g_pairPov[0] = l;
@@ -1673,18 +1671,11 @@ static void __fastcall HookFillCameraCache(void* self, void* edx, TPOV* pov)
         } else if (VRBeginGameFrame(eye)) {
             g_singleEye = eye.eye;   // (StereoPerFrame=0: one eye this frame)
             VRSetDrawEye(g_singleEye);   // kept for the whole frame: the HUD is drawn outside the viewport draw here
-            Vec3 anchor = {pov->x, pov->y, pov->z};
-            Mat3 frame = RotatorToMat(g_cfg.keepStickPitch ? pov->pitch : 0, pov->yaw, 0);
             if (!FirstPerson(cam, pov, eye)) ApplyHead(pov, eye);
-            else { anchor = g_base; frame = RotatorToMat(0, (int)g_bodyYaw, 0); }
-            g_headPov = *pov;
+            g_headPov = *pov;   // (HookSetFromPOV: the robot faces the head)
         }
     } else {
         g_aimValid = false;
-        g_gameplayTick = 0;
-        g_fpTick = 0;
-        g_pairReady = false;
-        g_pairCam = nullptr;
         g_singleEye = -1;
         VRSetDrawEye(-1);   // (menus, cutscenes: no eye drawing)
     }

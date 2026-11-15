@@ -129,6 +129,16 @@ The user's answers (poll, 2026-11-15; the headset log of 2026-11-14 20:23-20:38 
 6. Vehicles: the head steers, not the right controller; under boost the left controller (the arrow).
 7. Vehicle seat calibration: no numbers - move yourself relative to the vehicle with the grips, then save.
 
+- **Scenes as before the other AI** (item 3; user: "don't test the Jazz scene, restore how scenes worked from the
+  backup"): the scene parts of the other AI's first-person scene round (`backup/before_codex_20261114_011241` ->
+  `before_lever_20261114_014753`) are rolled back to `before_codex`: `leftAt` is no longer cleared when the scripted
+  view ends (back in a scene within 3 s keeps the line-up again, no new jump), no `boneCalm` resets, `sceneTurn`
+  cleared out of a scene again, the menu-camera branch no longer zeroes `g_gameplayTick` / `g_fpTick` / the pair,
+  `StereoActive()` is the stereo tick only (not `CameraInGameplay()`), and the right stick's flick picks weapons in
+  scenes too (vr.cpp). Kept: the scene lock on the head's middle (`eye.headX`, the same idea), the lever's view, the
+  grapple by hand, the turret, vehicle steering, B = the ability in a cinematic (Vortex), the robot facing the head
+  (`HookSetFromPOV`, a later round). The Jazz scene not tested (as asked); MockXR smoke only: first person, the pair drawn.
+
 - **The lever: the tilt is the hand's, no lean** (item 2): the "inside the lever" was the LeverReach lean (the eyes
   moved 0.9 m towards the crossbar) - gone, with `CameraLeverLean` / `CameraUnleanedBase` / `LeverReach`. Reaching
   out (0.2 m ahead) takes the crossbar; its angle is the hand's about a pivot LeverRadius (0.35 m) under the hand,
