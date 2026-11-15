@@ -1,5 +1,6 @@
 // The game's interactive pull owns the lever's cancellation and completion. While the player holds the crossbar (a
-// grip squeezed at it, vr.cpp), the lever turns as far as the hand moves it (see LeverUpdate).
+// grip squeezed with the hand reached out to it, vr.cpp), the lever is tilted as the hand is about a pivot under it
+// (LeverRadius; see LeverUpdate).
 #include "common.h"
 #include "vrmath.h"
 #include <atomic>
@@ -33,8 +34,6 @@ std::atomic<uintptr_t> g_current;
 int g_hand = -1;
 float g_handle[3], g_axes[3][3];
 DWORD g_handleAt;
-float g_lean[3];   // the eyes' lean wanted (world, flat): LeverLean
-bool g_leanOk;
 
 // the crossbar's path over the pull about the hinge, in the mesh's own axes and units: its angle from straight up
 // (degrees, + towards the player) and its distance from the hinge. Read off the lever at OBJ06 at each quarter's middle
@@ -44,7 +43,6 @@ const float kPathAngle[] = { -24.3f, -21.7f, -13.9f, -1.2f, 28.7f, 52.0f, 63.6f 
 const float kPathRadius[] = { 178.5f, 179.0f, 179.2f, 178.8f, 176.8f, 172.8f, 171.0f };
 const int kPathN = sizeof kPathT / sizeof kPathT[0];
 const float kBarHalf = 70.0f;    // world units: the hand takes the crossbar within this of its middle (inside the uprights)
-const float kReachEnd = 0.25f;   // metres: the crossbar pulled all the way is this far ahead of the eyes (LeanAt)
 
 uintptr_t ArrayItem(uintptr_t owner, int offset, int index, int limit)
 {
@@ -153,29 +151,71 @@ void BarAt(const Bar& b, float t, float along, float out[3])
     for (int k = 0; k < 3; k++) out[k] = b.hinge[k] + lx * b.x[k] + lz * b.z[k] + along * b.side[k];
 }
 
-// [VR] LeverReach: the eyes' lean at travel t (world, flat). The game stands the robot over a metre from the crossbar
-// (its long arms reach it): the eyes lean towards the lever until the crossbar is LeverReach ahead of where the player
-// stands (`from`: the eyes' base with no lean; the pawn's place, 0.24 m behind the eyes, put it 0.26 m ahead) as taken
-// .. kReachEnd pulled all the way - the robot leans in to take it and comes back with it, so the hand pulls it a
-// player's length (about 0.25 m back and 0.3 m down), not the robot's metre.
-void LeanAt(const Bar& b, const float pawn[3], float t, float out[3])
+// the crossbar's angle at travel t (degrees from straight up, + towards the player)
+float PathAngle(float t)
 {
-    out[0] = out[1] = out[2] = 0.0f;
-    float from[3];
-    if (!CameraUnleanedBase(from)) memcpy(from, pawn, sizeof from);
-    pawn = from;
-    float dx = b.hinge[0] - pawn[0], dy = b.hinge[1] - pawn[1], l = sqrtf(dx * dx + dy * dy);
-    if (l < 1.0f || g_cfg.leverReach <= 0.0f) return;
-    dx /= l;
-    dy /= l;
-    float at[3];
-    BarAt(b, t, 0.0f, at);
     t = t < 0.0f ? 0.0f : t > 1.0f ? 1.0f : t;
-    float ahead = (at[0] - pawn[0]) * dx + (at[1] - pawn[1]) * dy;
-    float reach = (g_cfg.leverReach + (kReachEnd - g_cfg.leverReach) * t) * CameraWorldScale();
-    float lean = fmaxf(ahead - reach, 0.0f);
-    out[0] = dx * lean;
-    out[1] = dy * lean;
+    int i = 0;
+    while (i < kPathN - 2 && t > kPathT[i + 1]) i++;
+    float f = (t - kPathT[i]) / (kPathT[i + 1] - kPathT[i]);
+    return kPathAngle[i] + f * (kPathAngle[i + 1] - kPathAngle[i]);
+}
+
+// the travel that puts the crossbar at that angle (the path's angle only grows with the travel)
+float PathTravel(float angle)
+{
+    if (angle <= kPathAngle[0]) return 0.0f;
+    for (int i = 0; i < kPathN - 1; i++)
+        if (angle <= kPathAngle[i + 1])
+            return kPathT[i] + (angle - kPathAngle[i]) / (kPathAngle[i + 1] - kPathAngle[i]) * (kPathT[i + 1] - kPathT[i]);
+    return 1.0f;
+}
+
+// a world direction's angle about the hinge (degrees from straight up, + towards the player) and its length across
+// the hinge (its part along the hinge left out); false if the mesh's axes are not there
+bool AngleOf(const Bar& b, const float d[3], float& angle, float& across)
+{
+    float lx = 0.0f, lz = 0.0f, nx = 0.0f, nz = 0.0f;
+    for (int i = 0; i < 3; i++) {
+        lx += d[i] * b.x[i];
+        lz += d[i] * b.z[i];
+        nx += b.x[i] * b.x[i];
+        nz += b.z[i] * b.z[i];
+    }
+    if (nx < 1e-6f || nz < 1e-6f) return false;
+    lx /= sqrtf(nx);
+    lz /= sqrtf(nz);
+    across = sqrtf(lx * lx + lz * lz);
+    angle = atan2f(-lx, lz) * 57.29578f;
+    return true;
+}
+
+// the unit world direction from the hinge at that angle (across the hinge)
+void DirAt(const Bar& b, float angle, float out[3])
+{
+    float a = angle * 0.01745329f, nx = 0.0f, nz = 0.0f;
+    for (int i = 0; i < 3; i++) {
+        nx += b.x[i] * b.x[i];
+        nz += b.z[i] * b.z[i];
+    }
+    nx = fmaxf(sqrtf(nx), 1e-6f);
+    nz = fmaxf(sqrtf(nz), 1e-6f);
+    for (int i = 0; i < 3; i++) out[i] = -sinf(a) * b.x[i] / nx + cosf(a) * b.z[i] / nz;
+}
+
+// the hand's way over the pull about its pivot (headset local space, metres): for the tests
+void LogWay(const Bar& b, const float pawn[3], const float pivot[3], float arm)
+{
+    char way[256];
+    int n = 0;
+    for (int q = 1; q <= 4 && n < (int)sizeof way - 48; q++) {
+        float t = q * 0.25f, dir[3], w[3], v[3];
+        DirAt(b, PathAngle(t), dir);
+        for (int i = 0; i < 3; i++) w[i] = pawn[i] + pivot[i] + arm * dir[i];
+        if (CameraWorldToVR(w, v)) n += snprintf(way + n, sizeof way - n, " %.2f at %.2f %.2f %.2f;", t, v[0], v[1], v[2]);
+    }
+    way[n] = 0;
+    Log("lever: the hand's way:%s", way);
 }
 
 bool ReadProgress(uintptr_t pull, float& progress)
@@ -206,21 +246,22 @@ void SetTravel(uintptr_t pull, float value)
         if (animator) WriteProcessMemory(GetCurrentProcess(), (void*)(animator + desired), &value, sizeof value, nullptr);
 }
 
-// [VR] the lever turns as far as the hand moves it (user, 2026-11-15: "the hand disappears, is not on the handle, the
-// handle does not follow the hand"; HANDOFF item 12: the hand stays where it took it, a heavy lever moves slowly).
-// Held: the travel is the one that puts the crossbar (where the hand took it along it) nearest the hand - its place on
-// its own arc (BarAt) less the eyes' lean then (LeanAt), against the hand's place in the room (the lean taken out of it,
-// so the lean following the travel does not feed back) and where on the crossbar it took it. The lever goes there at
-// most 1.5x its own pace with the stick (2x that back): a heavy lever lags the hand, the robot's hand stays on the
-// crossbar. Near the end (0.9) the game finishes the pull itself (the stick held back).
+// [VR] the lever is tilted as the hand is (user, 2026-11-15: "the lever's tilt must match the controller exactly";
+// and "I spawn inside the lever" - the eyes had leaned 0.9 m to the crossbar, over its hinge: no lean now, the player
+// stays where the game stood the robot, over a metre from the crossbar, and the robot's long arm holds it). Taken, the
+// hand turns about a pivot LeverRadius under it - along the lever as it stood then, so taking it does not move it -
+// and the lever takes the hand's angle about that pivot (in the plane across its hinge), at once: a quarter turn of
+// the hand is a quarter turn of the lever. Pushed on past the lever's start, the pivot slides along with the hand
+// (back from there the lever moves at once - no dead way); the hand under the pivot (past 120 deg either way) keeps
+// the lever where it is. Near the end (0.9) the game finishes the pull itself (the stick held back).
 struct Hold {
     uintptr_t lever;
     int hand;
     float along;       // where on the crossbar the hand took it (world units from its middle)
-    float offset[3];   // the crossbar (less the lean) less the hand's place in the room, when taken
+    float pivot[3];    // what the hand turns about (world units from the pawn's place, as CameraHandPose's)
     float travel;      // the travel set (the game's own runs on between)
     bool finishing;    // the hand at the end: the game finishes the pull (the stick held back)
-    DWORD at;
+    DWORD slid;        // when the pivot last slid with the hand (0: its way logged since)
 };
 Hold g_hold = { 0, -1 };
 std::atomic<bool> g_push;
@@ -245,7 +286,6 @@ void Scan()
 void Off()
 {
     g_hold.hand = -1;
-    g_leanOk = false;
     g_push = false;
     g_heldProgress = -1.0f;
     if (!g_current) return;
@@ -267,12 +307,6 @@ bool LeverHandPose(int hand, float world[3], float axes[3][3])
 }
 
 bool LeverInteractionActive() { return g_current.load() != 0; }
-bool LeverLean(float world[3])
-{
-    if (!g_current.load() || !g_leanOk) return false;
-    memcpy(world, g_lean, sizeof g_lean);
-    return true;
-}
 bool LeverWantsPush() { return g_push.load(); }
 float LeverHeldProgress() { return g_heldProgress.load(); }
 
@@ -300,13 +334,9 @@ void LeverUpdate(uintptr_t pawn)
         bool known = ReadBar(lever, bar);
         float progress = -1.0f;
         bool progressOk = ReadProgress(pull, progress);
-        bool holding = g_hold.hand >= 0 && g_hold.lever == lever.actor;
         float ws = CameraWorldScale();
 
-        // the eyes lean to the crossbar (at the travel set while held: the game's own runs on between)
-        g_leanOk = known && progressOk;
-        if (g_leanOk) LeanAt(bar, p, holding ? g_hold.travel : progress, g_lean);
-        // the crossbar's two ends for the grip (vr.cpp: a squeezed hand that comes near it takes it)
+        // the crossbar's two ends for the grip (vr.cpp: a squeezed hand reached out towards it takes it)
         float ends[2][3], local[2][3];
         for (int e = 0; e < 2; e++)
             for (int i = 0; i < 3; i++) ends[e][i] = known ? bar.bar[i] + (e ? kBarHalf : -kBarHalf) * bar.side[i] : at[i];
@@ -332,13 +362,12 @@ void LeverUpdate(uintptr_t pawn)
                 ahead = ((bar.bar[0] - p[0] - hr[0]) * fx + (bar.bar[1] - p[1] - hr[1]) * fy) / fl / ws;
                 below = (p[2] + hr[2] - bar.bar[2]) / ws;
             }
-            Log("lever: pull %.2f, crossbar %.0f %.0f %.0f%s (model off %.0f uu; %.2f m ahead of the eyes, %.2f m under), "
-                "lean %.2f m; held by %d%s", progress, bar.bar[0], bar.bar[1], bar.bar[2], known ? "" : " (not bound)",
+            Log("lever: pull %.2f, crossbar %.0f %.0f %.0f%s (model off %.0f uu; %.2f m ahead of the eyes, %.2f m under); "
+                "held by %d%s", progress, bar.bar[0], bar.bar[1], bar.bar[2], known ? "" : " (not bound)",
                 known && progressOk ? sqrtf((model[0] - bar.bar[0]) * (model[0] - bar.bar[0]) +
                                             (model[1] - bar.bar[1]) * (model[1] - bar.bar[1]) +
                                             (model[2] - bar.bar[2]) * (model[2] - bar.bar[2])) : -1.0f,
-                ahead, below, g_leanOk ? sqrtf(g_lean[0] * g_lean[0] + g_lean[1] * g_lean[1]) / ws : 0.0f,
-                held ? hand : -1, held && !handOk ? " (no hand pose)" : "");
+                ahead, below, held ? hand : -1, held && !handOk ? " (no hand pose)" : "");
         }
         if (!held || !known || !handOk || !progressOk) {
             if (g_hold.hand >= 0) Log("lever: let go at %.2f", progress);
@@ -347,11 +376,7 @@ void LeverUpdate(uintptr_t pawn)
             g_push = held;   // (no crossbar or no hand pose: the stick back pulls it at the game's speed, as before)
             return;
         }
-        // the hand's place in the room: in the world less the eyes' lean now (the hands go with the eyes)
-        float lean[3], room[3];
-        CameraLeverLean(lean);
-        for (int i = 0; i < 3; i++) room[i] = p[i] + rel[i] - lean[i];
-        float b[3], l[3];
+        float arm = fmaxf(g_cfg.leverRadius, 0.1f) * ws, dir[3];
         if (g_hold.lever != lever.actor || g_hold.hand != hand) {
             g_hold.lever = lever.actor;
             g_hold.hand = hand;
@@ -360,56 +385,41 @@ void LeverUpdate(uintptr_t pawn)
             g_hold.along = s < -kBarHalf ? -kBarHalf : s > kBarHalf ? kBarHalf : s;
             g_hold.travel = progress;
             g_hold.finishing = false;
-            g_hold.at = now;
-            BarAt(bar, progress, g_hold.along, b);
-            LeanAt(bar, p, progress, l);
-            for (int i = 0; i < 3; i++) g_hold.offset[i] = b[i] - l[i] - room[i];
-            Log("lever: taken by the %s hand %.2f m from the crossbar, %.2f m along it, at %.2f (%.1f s for all of it)",
-                hand ? "right" : "left", sqrtf(g_hold.offset[0] * g_hold.offset[0] + g_hold.offset[1] * g_hold.offset[1] +
-                                               g_hold.offset[2] * g_hold.offset[2]) / ws,
-                g_hold.along / ws, progress, PullDuration(pull));
-            // the hand's way (headset local space, metres; the lean does not change it): for the tests
-            char way[256];
-            int n = 0;
-            for (int q = 1; q <= 4 && n < (int)sizeof way - 48; q++) {
-                float t = q * 0.25f, w[3], v[3];
-                BarAt(bar, t, g_hold.along, b);
-                LeanAt(bar, p, t, l);
-                for (int i = 0; i < 3; i++) w[i] = b[i] - l[i] - g_hold.offset[i] + lean[i];
-                if (CameraWorldToVR(w, v)) n += snprintf(way + n, sizeof way - n, " %.2f at %.2f %.2f %.2f;", t, v[0], v[1], v[2]);
-            }
-            way[n] = 0;
-            Log("lever: the hand's way:%s", way);
+            g_hold.slid = 0;
+            DirAt(bar, PathAngle(progress), dir);
+            for (int i = 0; i < 3; i++) g_hold.pivot[i] = rel[i] - arm * dir[i];
+            Log("lever: taken by the %s hand %.2f m along the crossbar at %.2f (%.0f deg) - it turns about a point "
+                "%.2f m under the hand (%.1f s for all of it)", hand ? "right" : "left", g_hold.along / ws, progress,
+                PathAngle(progress), arm / ws, PullDuration(pull));
+            LogWay(bar, p, g_hold.pivot, arm);
         }
-        // the travel that puts the crossbar nearest the hand
-        float want = 0.0f, nearest = 1e30f;
-        for (int k = 0; k <= 100; k++) {
-            float t = k * 0.01f, d = 0.0f;
-            BarAt(bar, t, g_hold.along, b);
-            LeanAt(bar, p, t, l);
-            for (int i = 0; i < 3; i++) {
-                float e = b[i] - l[i] - g_hold.offset[i] - room[i];
-                d += e * e;
+        // the travel that tilts the crossbar as the hand is about the pivot (kept while the hand is at or under it)
+        float d[3], angle = 0.0f, across = 0.0f, want = g_hold.travel;
+        for (int i = 0; i < 3; i++) d[i] = rel[i] - g_hold.pivot[i];
+        if (AngleOf(bar, d, angle, across) && across > 0.05f * ws && fabsf(angle) <= 120.0f) {
+            want = PathTravel(angle);
+            if (angle < kPathAngle[0] && !g_hold.finishing) {   // (past the start: the pivot slides with the hand)
+                DirAt(bar, kPathAngle[0], dir);
+                for (int i = 0; i < 3; i++) g_hold.pivot[i] = rel[i] - arm * dir[i];
+                if (!g_hold.slid) Log("lever: the hand past the start (%.1f deg) - the pivot slides with it", angle);
+                g_hold.slid = now | 1;
             }
-            if (d < nearest) { nearest = d; want = t; }
         }
-        float dur = PullDuration(pull), dt = fminf((now - g_hold.at) / 1000.0f, 0.1f);
-        g_hold.at = now;
-        float up = 1.5f / dur * dt, down = 3.0f / dur * dt, move = want - g_hold.travel;
-        float next = g_hold.travel + (move > up ? up : move < -down ? -down : move);
-        if (!g_hold.finishing && want >= 0.9f && next >= 0.85f) {
+        if (g_hold.slid && now - g_hold.slid > 300) {   // (the slide over: the hand's way from where it stopped)
+            g_hold.slid = 0;
+            LogWay(bar, p, g_hold.pivot, arm);
+        }
+        if (!g_hold.finishing && want >= 0.9f) {
             g_hold.finishing = true;
-            Log("lever: the hand at the end (%.2f) - the game finishes it", next);
+            Log("lever: the hand at the end (%.2f) - the game finishes it", want);
         }
+        // (the stick back all the time: the game's own decay between the writes would shake it)
+        g_push = true;
         if (g_hold.finishing) {
-            g_hold.travel = fmaxf(progress, next);
-            g_push = true;
+            g_hold.travel = fmaxf(progress, want);
         } else {
-            g_hold.travel = next;
-            SetTravel(pull, next);
-            // (the stick back while the hand is not going back: the game's own decay between the writes would
-            // shake it)
-            g_push = want > next - 0.01f;
+            g_hold.travel = want;
+            SetTravel(pull, want);
         }
         g_heldProgress = g_hold.travel;
         // the robot's hand on the crossbar as drawn, where along it the hand took it, turned as the controller is
@@ -418,8 +428,8 @@ void LeverUpdate(uintptr_t pawn)
         g_hand = hand;
         g_handleAt = now;
         if (tell)
-            Log("lever: the hand %.2f m from the crossbar's way, wants %.2f -> %.2f%s", sqrtf(nearest) / ws, want,
-                g_hold.travel, g_hold.finishing ? " (the game finishes it)" : "");
+            Log("lever: the hand at %.1f deg about the pivot (%.2f m from it), wants %.2f -> %.2f%s", angle, across / ws,
+                want, g_hold.travel, g_hold.finishing ? " (the game finishes it)" : "");
         return;
     }
     Off();

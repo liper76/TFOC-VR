@@ -2949,27 +2949,18 @@ static bool BombGrip(int h, bool pressed, bool down)
 }
 
 // [VR] LeverByHand (lever.cpp: a lever the game holds - the player put in front of it, the gun away - its place here).
-// The game pulls it with the left stick held back; here a grip squeezed at its crossbar is the hand on the lever and
-// lever.cpp turns it with the hand (the stick back only to keep it or to finish). A tick in the hand at each quarter
-// of the way.
+// The game pulls it with the left stick held back; here a grip squeezed with the hand reached out towards its crossbar
+// is the hand on the lever and lever.cpp tilts it with the hand (the stick back only to keep it or to finish). A tick
+// in the hand at each quarter of the way.
 static std::mutex g_leverMutex;
 static struct { uintptr_t lever; XrVector3f a, b; DWORD tick; bool socket; } g_leverSite;   // (socket: the crossbar known)
-static struct { int hand; uintptr_t lever; XrVector3f start, axis; float progress; DWORD tick; int quarter; } g_lever = { -1 };
+static struct { int hand; uintptr_t lever; float progress; DWORD tick; int quarter; } g_lever = { -1 };
+static const float kLeverTakeAhead = 0.2f;   // metres: a squeezed hand this far ahead of the head (flat, to the crossbar) takes it
 
 void VRSetLever(uintptr_t lever, const float a[3], const float b[3], bool bar)
 {
     std::lock_guard<std::mutex> lock(g_leverMutex);
     g_leverSite = { lever, { a[0], a[1], a[2] }, { b[0], b[1], b[2] }, GetTickCount(), bar };
-}
-
-// the point of segment a-b nearest p
-static XrVector3f NearestOnSegment(const XrVector3f& a, const XrVector3f& b, const XrVector3f& p)
-{
-    XrVector3f d = { b.x - a.x, b.y - a.y, b.z - a.z };
-    float l2 = d.x * d.x + d.y * d.y + d.z * d.z;
-    float t = l2 > 1e-6f ? ((p.x - a.x) * d.x + (p.y - a.y) * d.y + (p.z - a.z) * d.z) / l2 : 0.0f;
-    t = t < 0.0f ? 0.0f : t > 1.0f ? 1.0f : t;
-    return { a.x + d.x * t, a.y + d.y * t, a.z + d.z * t };
 }
 
 bool VRLeverHand(uintptr_t lever, int& hand)
@@ -2986,9 +2977,6 @@ bool VRLeverHand(uintptr_t lever, int& hand)
 static bool LeverPull(bool down0, bool down1, float& stickY)
 {
     XrTime t = g_lastDisplayTime.load();
-    static bool wasDown[2];
-    const bool fresh[2] = { down0 && !wasDown[0], down1 && !wasDown[1] };   // (squeezed this frame)
-    wasDown[0] = down0; wasDown[1] = down1;
     std::lock_guard<std::mutex> lock(g_leverMutex);
     bool on = g_leverSite.lever && GetTickCount() - g_leverSite.tick < 600;
     XrVector3f at = { 0.5f * (g_leverSite.a.x + g_leverSite.b.x), 0.5f * (g_leverSite.a.y + g_leverSite.b.y),
@@ -3003,34 +2991,34 @@ static bool LeverPull(bool down0, bool down1, float& stickY)
         g_lever.hand = -1;
     }
     if (g_lever.hand < 0) {
+        // the crossbar is over a metre away (the game stands the robot there; its long arm holds it - the player is
+        // not moved to it): a squeezed hand reached out towards it (kLeverTakeAhead ahead of the head, flat) takes
+        // it - the one farthest out (the crossbar not known: any squeezed grip, as before)
+        XrPosef head, candidate;
+        if (!LocateSpace(xr.viewSpace, t, head)) return false;
+        float fx = at.x - head.position.x, fz = at.z - head.position.z, l = sqrtf(fx * fx + fz * fz);
+        if (l < 0.05f) return false;
+        fx /= l;
+        fz /= l;
         int h = -1;
-        XrPosef grip, head, candidate;
-        float nearest = 0.0f, reach = 0.0f;
+        float out = 0.0f;
         for (int i = 0; i < 2; ++i) {
             if (!(i ? down1 : down0) || !xr.gripSpace[i] || !LocateSpace(xr.gripSpace[i], t, candidate)) continue;
-            XrVector3f on = NearestOnSegment(g_leverSite.a, g_leverSite.b, candidate.position);
-            float distance = Dist3(on, candidate.position);
-            if (h < 0 || distance < nearest) { h = i; grip = candidate; nearest = distance; at = on; reach = fresh[i] ? 0.25f : 0.12f; }
+            float ahead = (candidate.position.x - head.position.x) * fx + (candidate.position.z - head.position.z) * fz;
+            if (h < 0 || ahead > out) { h = i; out = ahead; }
         }
-        if (h < 0 || !LocateSpace(xr.viewSpace, t, head)) return false;
-        // the crossbar known: the hand takes it there (the view leans to it: LeverReach) and is held where it took it -
-        // a grip squeezed within 0.25 m of it, or one held on (from taking the lever) that comes within 0.12 m;
-        // else any squeezed grip, as before
-        if (g_leverSite.socket && nearest > reach) {
+        if (h < 0) return false;
+        if (g_leverSite.socket && out < kLeverTakeAhead) {
             static DWORD told;
             if (GetTickCount() - told > 1000) {
                 told = GetTickCount();
-                Log("vr: the lever's crossbar %.2f m from the %s hand (at %.2f %.2f %.2f) - reach for it", nearest,
-                    h ? "right" : "left", at.x, at.y, at.z);
+                Log("vr: the lever's crossbar %.1f m ahead, the %s hand %.2f m out - reach out to it", l,
+                    h ? "right" : "left", out);
             }
             return false;
         }
-        float ax = head.position.x - at.x, az = head.position.z - at.z, l = sqrtf(ax * ax + az * az);
-        if (l < 0.05f) return false;
         g_lever.hand = h;
         g_lever.lever = g_leverSite.lever;
-        g_lever.start = grip.position;
-        g_lever.axis = { ax / l, 0.0f, az / l };
         g_lever.quarter = 0;
         VRHaptic(h, 0.4f, 0.05f);
         Log("vr: the lever in the %s hand (%.1f m ahead) - pull it back", h ? "right" : "left", l);

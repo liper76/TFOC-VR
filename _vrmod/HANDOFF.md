@@ -54,34 +54,39 @@ The user's answers (poll, 2026-11-15; the headset log of 2026-11-14 20:23-20:38 
   them), along the turret's rotation; the muzzle flash fires. The ion blaster hits instantly (no projectile actor),
   so the path itself is not seen in MockXR - headset check: the beam out of the barrels, not out of the hand.
 - **The lever by hand** (user: "the hand disappears, it is not on the handle, the handle does not follow the hand")
-  - lever.cpp (rewritten), vr.cpp `LeverPull`, camera.cpp lean / lever view. `[Input] LeverPull` is gone.
+  - lever.cpp (rewritten), vr.cpp `LeverPull`, camera.cpp lever view. `[Input] LeverPull` is gone. (Taking and the
+    tilt redone after the evening feedback, item 2 below: no lean, the tilt follows the hand about a pivot.)
   - The crossbar: AP_InteractLever_SKEL bone C_Robo04_XT is the hinge (still), C_Robo05_XT the crossbar's middle (the
     only bone the pull moves); mesh local Y along the crossbar, -X towards the player. Its path over the pull (angle
     from straight up, distance from the hinge) is a 7-point table measured at OBJ06 (`kPathT/kPathAngle/kPathRadius`;
     it eases in: -24.3 deg at 0..0.05, -13.9 at 0.25, 63.6 at the end). The model matches the live bone within 1 uu.
   - Taking it: the grip (use, X) takes the lever natively; vr.cpp then gets the crossbar as a segment (its ends 70 uu
-    either side of the middle, `VRSetLever(lever, a, b, bar)`). A grip squeezed within 0.25 m of it, or one held on
-    from the native take that comes within 0.12 m, takes the crossbar where the hand is on it (log `lever: taken by
-    the ... hand`); until then `vr: the lever's crossbar N m from the ... hand (at x y z) - reach for it`.
-  - Lean (`[Input] LeverReach`, 0.5): the game stands the robot over a metre from the crossbar. The eyes lean flat
-    towards it until the crossbar is LeverReach ahead of where the player stands (the eyes' base with no lean,
-    camera.cpp `CameraUnleanedBase`; the pawn's place put it 0.26 m ahead) as taken, 0.25 m pulled all the way;
-    glided (0.2 s), out when let go. No head calibration and no wall stop for the hands while leaned / at a lever.
-  - Held: the travel is the one that puts the crossbar (where the hand took it) nearest the hand (101 samples of the
-    path, the lean taken out of the hand's place so it does not feed back). The lever goes there at most 1.5x its own
-    pace with the stick (`_InputDuration`, 2 s at OBJ06; 3x back): a heavy lever lags the hand. From 0.9 the game
-    finishes the pull itself (the stick held back). The robot's hand IK holds the crossbar (`LeverHandPose`).
+    either side of the middle, `VRSetLever(lever, a, b, bar)`). The game stands the robot 1.4 m from the crossbar
+    (its long arm reaches it); the player is not moved. A squeezed grip reached out towards it (`kLeverTakeAhead`
+    0.2 m ahead of the head, flat, along the head -> crossbar line; the farthest-out hand) takes it (log `lever: taken
+    by the ... hand ... it turns about a point N m under the hand`); until then `vr: the lever's crossbar N m ahead,
+    the ... hand N m out - reach out to it`.
+  - Held: the tilt follows the hand (`[Input] LeverRadius`, 0.35 m). Taken, a pivot is set LeverRadius from the hand
+    along the crossbar's direction from its hinge at the current travel; the lever's angle is then the hand's angle
+    about that pivot in the plane across the hinge (`AngleOf`, mesh X/Z), mapped back to the travel through the path
+    table (`PathTravel`), set at once - no rate limit. Pushed on past the lever's start the pivot slides with the hand
+    (no dead way back); the hand under the pivot (over 120 deg either way) or nearer than 5 cm to it keeps the lever
+    where it is. From 0.9 the game finishes the pull itself (the stick held back). The robot's hand IK holds the
+    crossbar (`LeverHandPose`). No head calibration at a lever (`LeverInteractionActive`).
   - The lever's own scripted view (~1.5 s after the take) is kept in first person (log `camera: the lever's scripted
     view kept in first person`) - it had hidden the hands like a scene.
-  - Log every 500 ms while held: `lever: pull ... (model off N uu; X m ahead of the eyes, Y m under), lean ...`.
-  - Test: `C:/tmp_vr/lever_test.sh` (OBJ06, TnInteractLever_4173; the right hand to the crossbar where the log
-    says, then along `the hand's way` to a quarter, a half, back, all the way).
-  - MockXR OBJ06 (2026-11-15): taken by the right hand (the grip held on from the native take) 0.08 m from the
-    crossbar - 0.50 m ahead of the eyes, 0.29 m under, model off 1 uu; the hand along the logged way: 0.25 -> 0.25,
-    0.50 -> 0.51, back to 0.25, then all the way -> from 0.89 the game finished it, the interaction ended, the lean
-    went out. The dumps show the robot's fingers on the crossbar at the take and at the half. After the finish the
-    game's own end animation takes the crossbar past the table (model off up to 78 uu); the hand goes with the live
-    bone. Headset: the feel of the lean (0.9 m flat towards the lever at OBJ06) and other levers' meshes.
+  - Log every 500 ms while held: `lever: pull ... (model off N uu; X m ahead of the eyes, Y m under)` and `lever: the
+    hand at A deg about the pivot (D m from it), wants T`; at the take and after a slide `lever: the hand's way: 0.25
+    at x y z; ...` (headset local metres).
+  - Test: `C:/tmp_vr/lever_angle_test.sh` (OBJ06, TnInteractLever_4173; the hand at the side first - not taken -
+    then reached out, then along `the hand's way` to a quarter, a half, back, all the way; `NODUMP=1` skips dumps).
+  - MockXR OBJ06 (2026-11-15, evening): the hand at the side (0.10 m out) - not taken; reached out to 0.45 m ahead -
+    taken, the pivot slid with the hand to the start; the crossbar stays 1.41 m ahead of the eyes, 0.29 m under. The
+    hand along the logged way (0.25 at 0.20 -0.28 -0.39 ... 1.00 at 0.20 -0.46 0.01): -13.9 deg -> 0.25 (pull
+    0.26), 14.2 deg -> 0.50 (0.51), back -> 0.25, all the way -> from 0.91 the game finished it, the interaction
+    ended. The dumps: the robot's hand on the crossbar, the view in front of the lever (not in it). After the finish
+    the game's own end animation takes the crossbar past the table (model off up to 76 uu); the hand goes with the
+    live bone. Headset: the arc's feel (LeverRadius) and other levers' meshes.
 - **Boost steers to the arrow** (user: "wrong way"; wanted: the vehicle goes where the arrow points)
   - camera.cpp vehicle branch, `boostSteer` (LT held in vehicle form): the arrow's forward (the physical left
     controller's aim, through the body's yaw: `Mul(body, ...)`) is a world yaw; `g_vehicleSteer` = (the arrow's yaw -
@@ -123,6 +128,11 @@ The user's answers (poll, 2026-11-15; the headset log of 2026-11-14 20:23-20:38 
 5. Weapon calibration must not end without a confirmation - only when everything is set.
 6. Vehicles: the head steers, not the right controller; under boost the left controller (the arrow).
 7. Vehicle seat calibration: no numbers - move yourself relative to the vehicle with the grips, then save.
+
+- **The lever: the tilt is the hand's, no lean** (item 2): the "inside the lever" was the LeverReach lean (the eyes
+  moved 0.9 m towards the crossbar) - gone, with `CameraLeverLean` / `CameraUnleanedBase` / `LeverReach`. Reaching
+  out (0.2 m ahead) takes the crossbar; its angle is the hand's about a pivot LeverRadius (0.35 m) under the hand,
+  at once, no rate limit (see "The lever by hand" above).
 
 - **The car steers by the head, the arrow under boost** (items 1, 6):
   - Cause 1 (the right controller steered): in vehicle form `HookPlayerViewPoint` gave every non-render caller the
