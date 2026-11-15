@@ -62,6 +62,21 @@ The user's answers (poll, 2026-11-15; the headset log of 2026-11-14 20:23-20:38 
     copied to `BinariesVR/tfocvr_headset.log` - the MockXR runs no longer wipe the last headset session's log.
   - debug `drawlog <s>`: the full numbers each 2nd frame (eyes, robot, hands, grip targets in the pawn's axes).
     Test `C:/tmp_vr/walk_check.sh` (L03b, VR stick 4 ways), `walk_offset_vr.sh` (drawlog).
+- **The gun rigid in the hand** (user, 2026-11-15: "the gun sometimes points along the aim, sometimes not - it
+  moves; tie the model to the hand, nothing may move it"). Cause: the gun's body (the arm's `_Cloud` pieces) is
+  placed from a frozen shape on the weapon bone (b0db7fe), and a frozen shape the game's pose kept 15 deg off for 1 s
+  was taken again - the walking / running poses turn the body 22-27 deg against the weapon bone and the blades, so
+  each walk re-froze it (MockXR L03b: `taken again` 3 times in 5 s, 37 of 38 pieces). Now (body.cpp
+  `FreezeGunShape`): the shape is taken only standing still (`PawnMoving`: the pawn's Velocity under 40 uu/s), 0.6 s
+  after the draw, the pose still for 3 frames, and is then **final** - nothing the game's pose does takes it again.
+  Walking on from the draw: after 2.5 s a provisional shape, taken once more at the first still stand. The one
+  retake left is b0db7fe's guard against a fold-out freeze: in the first 5 s after a freeze, once, standing still,
+  not fine-aiming, most pieces 15 deg off for 1 s. The final shapes are kept per robot mesh, gun class and hand
+  (16): a gun drawn again unfolds live and takes its kept shape after 0.6 s (`gun: the kept shape again`). Logs:
+  `gun: shape frozen from the game's still pose (... ) - final` / `- provisional, taken again standing still`.
+  MockXR (2026-11-16) `C:/tmp_vr/gun_rigid_test.sh` (L03b rifle) and `gun_rigid_test2.sh` (chapter II, BurstRifle):
+  one final freeze 0.8 / 1.0 s after the draw, none again over four walks and LT. Not exercised: the kept shape on a
+  redraw (both saves have one gun). Headset: the gun the same along the aim walking and standing.
 - **Turret shots from the barrel, along the barrel** - weapons.cpp `WeaponsTurretMuzzle`, camera.cpp turret branch.
   The turret's (and its gun's) skeletal mesh sockets are scanned once per turret (log `weapons: muzzle scan:`); the
   best named ones (muzzle 3 > barrel / fire / flash / tip 2, at least 2) are averaged in world space (SpaceBases

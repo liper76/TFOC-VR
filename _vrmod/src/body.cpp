@@ -864,6 +864,15 @@ static float MatAngleDeg(const Mat3& a, const Mat3& b)
 // The gun's shape, frozen: the pieces as the game posed them once, while that pose held still and the gun was not
 // fine-aiming. The game animates the weapon mesh (FineAimPose on LT, idle, recoil); a gun rebuilt on the live pose every
 // frame tilted with it - that was the gun turning up ~20 degrees on LT. Frozen per weapon and hand.
+// [VR] The gun rigid in the hand (user, 2026-11-15: "the gun sometimes points along the aim, sometimes not - it moves;
+// tie the model to the hand, nothing else may move it"): the game's walking and running poses turn the gun's body 20-27
+// deg against the weapon bone, and a shape that pose kept off for 1 s was taken again - each start and stop of a walk
+// turned the gun (MockXR L03b: 3 times in 5 s). Now the shape is taken standing still only (the pawn's Velocity under
+// 40 uu/s) and is then final: nothing the game's pose does takes it again. (Walking on after the draw: after 2.5 s a
+// provisional shape from whatever pose, taken once more at the first still stand.) The final shapes are kept per robot
+// mesh, gun class and hand: a gun drawn again unfolds live as ever and takes its kept shape after the fold-out (0.6 s).
+// The one retake left (b0db7fe's guard against a shape frozen in the fold-out): in the first 5 s after a freeze, once,
+// standing still and not fine-aiming, if most pieces stay 15 deg off for 1 s.
 GunPiece g_gunShape[64];
 int g_gunShapeN;
 static uint32_t g_gunShapeWeapon;
@@ -871,63 +880,108 @@ static int g_gunShapeSide = -1;
 static GunPiece g_gunShapePrev[64];
 static int g_gunShapePrevN;
 static int g_gunShapeHeld;
-static DWORD g_gunShapeSince, g_gunShapeOffSince;
+static bool g_gunShapeFinal, g_gunShapeRetaken;
+static DWORD g_gunShapeSince, g_gunShapeFrozenAt, g_gunShapeOffSince;
+static struct GunShapeKept { uintptr_t mesh; char key[64]; int side, n; GunPiece p[64]; } g_gunShapeKept[16];
+static int g_gunShapeKeptN, g_gunShapeKeptAt = -1;
 
-// Take the frozen shape once the game's pose has been still (under 2 deg a frame, a real controller's aim offset and
-// sway move it every frame) for 3 frames - not in the first 0.6 s after a switch (the arm still folds out into the gun:
-// that shape was kept for good, the body then pointed off the blades), and after 2.5 s whatever the pose (not while
-// fine-aiming). A frozen shape the game's hip pose stays 15 deg off for 1 s is taken again. Until frozen the live
-// pieces are placed (PlaceGunPieces), so the body never rides on the forearm.
-static void FreezeGunShape(bool fine, uint32_t weapon, int side)
+static void FreezeGunShape(bool fine, uint32_t weapon, int side, bool moving)
 {
     DWORD now = GetTickCount();
     if (g_gunShapeWeapon != weapon || g_gunShapeSide != side) {
         g_gunShapeWeapon = weapon;
         g_gunShapeSide = side;
         g_gunShapeN = g_gunShapePrevN = g_gunShapeHeld = 0;
+        g_gunShapeFinal = g_gunShapeRetaken = false;
         g_gunShapeSince = now;
         g_gunShapeOffSince = 0;
+        char key[200];
+        GunKey(weapon, key, sizeof key);
+        g_gunShapeKeptAt = -1;
+        for (int i = 0; i < g_gunShapeKeptN; i++) {
+            const GunShapeKept& k = g_gunShapeKept[i];
+            if (k.mesh == g_sk.mesh && k.side == side && !strncmp(k.key, key, sizeof k.key - 1)) g_gunShapeKeptAt = i;
+        }
+        if (g_gunShapeKeptAt < 0) {   // (a new one: the oldest slot when all are taken)
+            static int next;
+            g_gunShapeKeptAt = g_gunShapeKeptN < 16 ? g_gunShapeKeptN++ : (next++ % 16);
+            GunShapeKept& k = g_gunShapeKept[g_gunShapeKeptAt];
+            k.mesh = g_sk.mesh;
+            k.side = side;
+            k.n = 0;
+            strncpy_s(k.key, key, _TRUNCATE);
+        }
         return;
     }
     if (fine || g_gunPieceN < 8) { g_gunShapeOffSince = 0; return; }
-    if (g_gunShapeN) {
-        // (most pieces off: the whole gun - a fold-out frozen; a few: a part the idle animation turns, kept)
+    if (g_gunShapeFinal) {
+        if (moving || g_gunShapeRetaken || now - g_gunShapeFrozenAt > 5000 || g_gunShapeN != g_gunPieceN) {
+            g_gunShapeOffSince = 0;
+            return;
+        }
         float off = 0;
         int offN = 0;
-        for (int j = 0; j < g_gunShapeN && j < g_gunPieceN; j++) {
+        for (int j = 0; j < g_gunShapeN; j++) {
             float d = MatAngleDeg(g_gunShape[j].rot, g_gunPiece[j].rot);
             off = fmaxf(off, d);
             offN += d > 15.0f;
         }
-        static DWORD toldFew;
-        if (offN && offN * 2 <= g_gunShapeN && now - toldFew > 10000) {
-            toldFew = now;
-            Log("gun: %d of %d pieces moved off the frozen shape (up to %.0f deg) - kept", offN, g_gunShapeN, off);
-        }
-        if (offN * 2 <= g_gunShapeN || g_gunShapeN != g_gunPieceN) { g_gunShapeOffSince = 0; return; }
+        if (offN * 2 <= g_gunShapeN) { g_gunShapeOffSince = 0; return; }
         if (!g_gunShapeOffSince) { g_gunShapeOffSince = now; return; }
         if (now - g_gunShapeOffSince < 1000) return;
-        Log("gun: the game's pose has been off the frozen shape for 1 s (%d of %d pieces, up to %.0f deg) - taken again",
-            offN, g_gunShapeN, off);
+        Log("gun: standing still, the game's pose has been off the new shape for 1 s (%d of %d pieces, up to %.0f deg)"
+            " - taken again, once", offN, g_gunShapeN, off);
         g_gunShapeN = g_gunShapePrevN = g_gunShapeHeld = 0;
+        g_gunShapeFinal = false;
+        g_gunShapeRetaken = true;
         g_gunShapeSince = now - 600;
         g_gunShapeOffSince = 0;
+    }
+    DWORD age = now - g_gunShapeSince;
+    GunShapeKept* kept = g_gunShapeKeptAt >= 0 ? &g_gunShapeKept[g_gunShapeKeptAt] : nullptr;
+    if (kept && kept->n == g_gunPieceN && age >= 600 && !g_gunShapeRetaken) {   // (drawn again: its shape as first taken, after the fold-out)
+        bool same = true;
+        for (int j = 0; j < kept->n; j++) same = same && kept->p[j].bone == g_gunPiece[j].bone;
+        if (same) {
+            memcpy(g_gunShape, kept->p, sizeof(GunPiece) * kept->n);
+            g_gunShapeN = kept->n;
+            g_gunShapeFinal = true;
+            g_gunShapeFrozenAt = now;
+            Log("gun: the kept shape again (%s, %s hand, %d pieces)", kept->key, side ? "right" : "left", kept->n);
+            return;
+        }
     }
     float worst = 0;
     if (g_gunShapePrevN == g_gunPieceN)
         for (int j = 0; j < g_gunPieceN; j++) worst = fmaxf(worst, MatAngleDeg(g_gunShapePrev[j].rot, g_gunPiece[j].rot));
-    g_gunShapeHeld = (g_gunShapePrevN == g_gunPieceN && worst < 2.0f) ? g_gunShapeHeld + 1 : 0;
+    g_gunShapeHeld = (g_gunShapePrevN == g_gunPieceN && worst < 2.0f && !moving) ? g_gunShapeHeld + 1 : 0;
     memcpy(g_gunShapePrev, g_gunPiece, sizeof(GunPiece) * g_gunPieceN);
     g_gunShapePrevN = g_gunPieceN;
-    DWORD age = now - g_gunShapeSince;
-    bool late = age > 2500;
-    if (age < 600 || (g_gunShapeHeld < 3 && !late)) return;
+    bool still = g_gunShapeHeld >= 3;
+    bool late = age > 2500 && !g_gunShapeN;   // (walking on: a provisional one, taken again at the first stand)
+    if (age < 600 || (!still && !late)) return;
     memcpy(g_gunShape, g_gunPiece, sizeof(GunPiece) * g_gunPieceN);
     g_gunShapeN = g_gunPieceN;
+    g_gunShapeFinal = still;
+    g_gunShapeFrozenAt = now;
+    if (still && kept) {
+        memcpy(kept->p, g_gunPiece, sizeof(GunPiece) * g_gunPieceN);
+        kept->n = g_gunPieceN;
+    }
     float ext = 0;
     for (int j = 0; j < g_gunShapeN; j++) ext = fmaxf(ext, Len(g_gunShape[j].pos));
-    Log("gun: shape frozen from the game's %s pose (%d pieces, %.1f s after the draw, out to %.0f uu)",
-        late && g_gunShapeHeld < 3 ? "moving" : "still", g_gunShapeN, age / 1000.0f, ext);
+    Log("gun: shape frozen from the game's %s pose (%d pieces, %.1f s after the draw, out to %.0f uu)%s",
+        still ? "still" : moving ? "walking" : "moving", g_gunShapeN, age / 1000.0f, ext,
+        still ? " - final" : " - provisional, taken again standing still");
+}
+
+static bool PawnMoving(uintptr_t pawn)   // (walking, running, falling: over 40 uu/s)
+{
+    static int velOff = PropOffset("Engine.Actor.Velocity");
+    if (velOff <= 0 || !pawn) return false;
+    float v[3];
+    for (int i = 0; i < 3; i++) { uint32_t u = ReadU32(pawn + velOff + i * 4); memcpy(&v[i], &u, 4); }
+    return isfinite(v[0]) && v[0] * v[0] + v[1] * v[1] + v[2] * v[2] > 40.0f * 40.0f;
 }
 
 // how far the game's live animation of the gun is from the frozen shape (while fine-aiming, at most every 2 s)
@@ -1291,7 +1345,7 @@ void ArmsIK(uintptr_t comp, float* a, int n)
         }
         if (gunHand) {
             TakeGunPieces(a, n, A.elbow, A.hand, A.weapon);
-            FreezeGunShape(fine, weapon, gunSide);
+            FreezeGunShape(fine, weapon, gunSide, PawnMoving(pawn));
             GunShapeDiag(fine);
         }
         if (g_cfg.armFit && ws > 1.0f) {
