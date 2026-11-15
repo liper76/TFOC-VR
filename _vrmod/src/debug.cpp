@@ -18,6 +18,8 @@
 //   props <obj> [filter]                    an object's field values (all classes)    what <hex> [n]   the object(s) there
 //   triggers <m> [filter]                   Kismet events that can still fire, by their actor's distance (where to go)
 //   god <0|1>                               test runs: keeps the player's health at its value when turned on
+//   tech [fill]                             the T.E.C.H. abilities (d-pad left / right): class, resource, required;
+//                                           fill: each one's resource set to what it needs (a write: test runs)
 // The exe is ASLR-relocated: hex addresses are absolute; "exe+<hex>" is accepted too.
 #include "common.h"
 #include <stdio.h>
@@ -379,8 +381,8 @@ static void State()
     Log("state: pawn %08X %s (%s)", (unsigned)pawn, path, cn);
     Log("state: at %.0f %.0f %.0f, pawn yaw %.1f, body yaw %.1f, health %.0f", p[0], p[1], p[2],
         (float)(yaw & 0xFFFF) * 360.0f / 65536.0f, CameraBodyYawDeg(), hp);
-    Log("state: first person %d, scene %d, menu has the pad %d, in hand \"%s\", aim hits %.1f m", CameraFirstPersonPawn() != 0,
-        CameraSceneOn(), UIMenuCapturesInput(), hand, CameraAimHitMeters());
+    Log("state: first person %d, scene %d, menu has the pad %d, in hand \"%s\", aim hits %.1f m, T.E.C.H. %u (1 offensive, 2 defensive)",
+        CameraFirstPersonPawn() != 0, CameraSceneOn(), UIMenuCapturesInput(), hand, CameraAimHitMeters(), WeaponsEquipmentSlots());
     static int descOff = PropOffset("TransGame.SeqAct_TnSetCurrentObjective.Description");
     static int actOff = PropOffset("Engine.SequenceOp.ActivateCount");
     uintptr_t oc = FindObject("SeqAct_TnSetCurrentObjective", FindObject("Class"));
@@ -629,6 +631,40 @@ static void What(uintptr_t a, int n)
         if (o) { ObjName(ObjClass(o), cn, sizeof cn); ObjPath(o, path, sizeof path); }
         Log("what: %08X %s %s", (unsigned)o, cn, o ? path : "null");
     }
+}
+
+// "tech [fill]": the pawn's abilities 2 / 3 (TnPlayerController.DPadLeft / DPadRight), their resource and what
+// they need; fill sets the resource to that (at least 1) so a test has both T.E.C.H. items.
+static void Tech(bool fill)
+{
+    static const int manager = PropOffset("TransGame.TnPawn.AbilityManager");
+    static const int abilities = PropOffset("TransGame.TnAbilityManager.Abilities");
+    static const int resource = PropOffset("TransGame.TnAbility.CurrentResource");
+    static const int resourceData = PropOffset("TransGame.TnAbility.CurrentResourceData");
+    static const int required = PropOffset("TransGame.TnAbility.AbilityResourceData.ResourceRequired");
+    uintptr_t pawn = CameraFirstPersonPawn();
+    if (!pawn || manager <= 0 || abilities <= 0 || resource <= 0 || resourceData <= 0 || required < 0) {
+        Log("tech: no pawn / offsets"); return;
+    }
+    uintptr_t m = ReadU32(pawn + manager), data = m ? ReadU32(m + abilities) : 0;
+    unsigned count = m ? ReadU32(m + abilities + 4) : 0;
+    Log("tech: manager %08X, %u abilities", (unsigned)m, count);
+    for (unsigned i = 0; data && i < count && i < 8; i++) {
+        uintptr_t a = ReadU32(data + i * 4);
+        char cn[96] = "-", an[96] = "-";
+        if (a) { ObjName(ObjClass(a), cn, sizeof cn); ObjName(a, an, sizeof an); }
+        uint32_t cb = a ? ReadU32(a + resource) : 0, rb = a ? ReadU32(a + resourceData + required) : 0;
+        float cur, req;
+        memcpy(&cur, &cb, 4); memcpy(&req, &rb, 4);
+        Log("tech: [%u] %08X %s (%s): resource %.2f, needs %.2f", i, (unsigned)a, cn, an, cur, req);
+        if (fill && a && (i == 2 || i == 3) && cur < std::max(req, 1.0f)) {
+            float f = std::max(req, 1.0f);
+            SIZE_T put = 0;
+            bool ok = WriteProcessMemory(GetCurrentProcess(), (LPVOID)(a + resource), &f, 4, &put) && put == 4;
+            Log("tech: [%u] resource -> %.2f %s", i, f, ok ? "" : "FAILED");
+        }
+    }
+    Log("tech: slots %u (1 offensive, 2 defensive)", WeaponsEquipmentSlots());
 }
 
 // "props <obj> [filter]": an object's property values, its class's own first, then the parents'. The fields of a
@@ -1082,6 +1118,12 @@ static void RunLine(const char* line)
         ListObjects(a, v > 0 ? (int)v : 20);
     } else if (!strncmp(line, "markers", 7)) {
         ListMarkers();
+    } else if (sscanf_s(line, "boostlead %f", &v) == 1) {   // boostlead <s>: BoostSteerLead now (a test)
+        g_cfg.boostSteerLead = v;
+        Log("boostlead: %.2f s", v);
+        v = 0;
+    } else if (!strncmp(line, "tech", 4)) {   // tech [fill]: the T.E.C.H. abilities (fill: give both)
+        Tech(strstr(line, "fill") != nullptr);
     } else if (sscanf_s(line, "props %255s %31s", a, 256u, cmd, 32u) >= 1) {   // props <obj> [filter]: its field values
         Props(ActorArg(a), cmd);
     } else if (sscanf_s(line, "what %255s %f", a, 256u, &v) >= 1) {   // what <hex> [n]: the object there / n pointers
@@ -1178,6 +1220,12 @@ static void RunLine(const char* line)
     } else if (sscanf_s(line, "vpsub %x", &u) == 1) {   // GetCameraViewPoint from this return rva -> the aim
         void CameraDebugViewPointSub(uint32_t rva);
         CameraDebugViewPointSub(u);
+    } else if (sscanf_s(line, "vpsteer %x", &u) == 1) {   // GetPlayerViewPoint from this return rva -> the steering aim
+        void CameraDebugSteerCaller(uint32_t rva);
+        CameraDebugSteerCaller(u);
+    } else if (!strncmp(line, "vpcallers", 9)) {   // vpcallers [reset]: the view point callers so far
+        void CameraDebugCallers(bool reset);
+        CameraDebugCallers(strstr(line, "reset") != nullptr);
     } else if (!strncmp(line, "headstack ", 10)) {   // headstack <slot> <ret> [<rva> ...]: that stack -> the head
         void CameraDebugHeadStack(int i, const uint32_t sig[4]);
         int slot = 0;

@@ -114,6 +114,39 @@ The user's answers (poll, 2026-11-15; the headset log of 2026-11-14 20:23-20:38 
     0.24 m, the destructible came down (SeqAct_TnActivateDestructible). Headset: when the stick is wanted again,
     those two lines in `tfocvr.log` say which condition failed (and which scene came before).
 
+### Headset feedback 2026-11-15 (evening) - the list
+1. Boost: the car sometimes does not turn to the left controller's arrow at once - "sometimes a very big delay".
+2. Lever: its tilt must match the controller exactly; starting it puts the player inside the lever.
+3. L03b: before Jazz takes the sniper rifle the scene does not start, movement is off - a jump and a dash start it
+   (the user suspects the other AI's first-person scene fix; backups in `backup/`).
+4. The gun sometimes points along the aim, sometimes elsewhere.
+5. Weapon calibration must not end without a confirmation - only when everything is set.
+6. Vehicles: the head steers, not the right controller; under boost the left controller (the arrow).
+7. Vehicle seat calibration: no numbers - move yourself relative to the vehicle with the grips, then save.
+
+- **The car steers by the head, the arrow under boost** (items 1, 6):
+  - Cause 1 (the right controller steered): in vehicle form `HookPlayerViewPoint` gave every non-render caller the
+    right hand's shot (`g_vehicleShot`). One of them, `+376A6A` (the PC function exe+376A30), writes the view point
+    back into PC.Rotation after `SetFromPOV` - and the car (not boosting) heads along PC.Rotation, at once. So the car
+    went where the right hand pointed; the gaze aim (`g_aimPov`) was overwritten every frame. Now that caller gets
+    the steering aim (`g_pvpSteer = 0x376A6A`; `vpsteer <rva>` changes it, `vpcallers [reset]` lists the callers -
+    in vehicle form only +376A6A and +659843 ask). The shots still go from the right hand (the targeting view
+    point `kTargetingViewPointRet` gives `g_vehicleShot`).
+  - Cause 2 (the delay): the nitro lasts its `NitroDuration` (5 s, `TnAbilityCarNitro`) and stops on hits, not as
+    long as LT is held; the mod took LT for the nitro - it pinned the aim to the car's own yaw and fed the right
+    stick (ignored without the nitro), so after the nitro the car did not turn at all (the user's log: 11 s of LT,
+    1.5 s at steer +1 -> 2 deg). weapons.cpp reads `TnCarForm._Boosting` (+1F4 mask 2; `weapons: nitro on/off`);
+    `WeaponsNitro()`: only with the nitro on the stick steers and the aim is pinned; else the car steers natively to
+    the aim = the arrow's way.
+  - The boost steer leads the car's own turn: `BoostSteerLead=0.25` (s; `boostlead <s>` debug) - the steer aims at
+    the heading that far ahead at the car's yaw rate (filtered ~80 ms), so it straightens out before it overshoots.
+  - `VehicleHeadAim` is gone from the menu and the default ini (an old ini's line is ignored): the head always steers.
+  - Test `C:/tmp_vr/steer_test.sh` (the Jazz save `--from saves_20261115_192057`, facing 218 from 54806 87434).
+    MockXR (2026-11-15): (A) the head ahead, the right controller 45 deg left: yaw 218 throughout (was 173 at once);
+    (B) the head 45 deg left: 173 at once; (S) standing, firing with the right hand 45 deg left: the shot traces
+    (flags 228bf) 45 deg off the steering aim, i.e. along the hand; (C) LT, the arrow 45 deg left: 218 -> 208 ->
+    194 -> 188 -> 186 under the nitro, 173 when it went off; (D) after `tech fill` the same. Headset: the feel.
+
 
 ## Headset feedback round 3 (2026-11-13) - the list (status in the sections below as they are done)
 1. Transform gesture: both grips squeezed in front of the chest, then the hands spread apart sideways (not thrown down).
@@ -201,7 +234,7 @@ Backup before this round: `_vrmod/backup/before_headset_fixes_20261114_194633`. 
 This supersedes the wheel and exact-controller-follow grapple behavior described below.
 - Boost direction indicator: a translucent blue arrow (32 cm long, 10 cm wide, 55% opacity) appears at the physical left aim pose while boosting. Crossed double-sided fins keep it visible from above and either side. Hidden without tracking, outside vehicle gameplay, or in menus/settings. Build and quaternion direction checks passed; headset appearance has not been checked. Backup: `_vrmod/backup/before_boost_arrow_20261114_150154`.
 - The virtual steering wheel is removed, including its grip capture, trigger remapping, hologram, and settings. The weapon selection wheel remains.
-- While holding vehicle boost (LT / left trigger in the usual layout), the physical left controller supplies the steering direction. The view follows vehicle yaw (`VehicleViewFollow=0.3`). Outside boost the existing VehicleHeadAim setting still applies. Shots and reticle keep the equipped-hand direction during boost; the existing projectile-weapon limitation remains.
+- (Superseded 2026-11-15: no view follow, the head always steers outside boost - see "Headset feedback 2026-11-15".) While holding vehicle boost (LT / left trigger in the usual layout), the physical left controller supplies the steering direction. The view follows vehicle yaw (`VehicleViewFollow=0.3`). Outside boost the existing VehicleHeadAim setting still applies. Shots and reticle keep the equipped-hand direction during boost; the existing projectile-weapon limitation remains.
 - Jazz's environment grapple now applies a spring-like visual resistance towards the hook to the equipped hand's IK. Raw controller travel still drives the native pull input, independently of the visual offset. Beyond 2.5 cm slack, 65% of the pull becomes hand/controller separation, capped at 22 cm and smoothed over 60 ms. The native interaction controls completion; this is simulated tension, not a measurement of native object mass.
 - Attaching gives a short pulse; sustained tension supplies its own load-dependent vibration and preserves stronger native rumble. Feedback clears on menu, target loss, tracking loss, and completion. Hand roles already account for SwapHands, so the grapple always uses pose slot 1.
 - Pre-edit backup: `_vrmod/backup/before_grapple_steering_20261114_145047` (mod, BinariesVR and saves). Build and all four existing shell-tool suites passed. MockXR in `L03b_CutAndRun` confirmed B attach to `TnEnvironmentGrappleActor_11706`, a 0.38 m pull, visual-offset requests rising from 0.049 to 0.220 m and haptic amplitudes 0.24 to 0.77. Native completion `SeqAct_Interp_14878` ran and cinematic mode ended. MockXR's haptic API is a no-op, so this confirms command generation, not tactile output.

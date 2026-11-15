@@ -145,7 +145,8 @@ struct Config {
     int   vehicleRoofClamp = 1;     // the vehicle's eyes / chase pivot come down under a low roof (narrow tunnels)
     int   chaseCollide = 1;         // the chase camera stops at walls and ceilings (pulled in towards the vehicle)
     int   chaseAutoFirstPerson = 1; // ... and goes to the driver's seat while it is pulled in under 40% of its distance
-    int   vehicleHeadAim = 0;       // vehicle form: 0 = aim (and steer) with the right controller, 1 = where the head looks
+    int   vehicleHeadAim = 0;       // (no longer used: in vehicle form the head steers, the right controller shoots)
+    float boostSteerLead = 0.25f;   // vehicle boost: seconds of the vehicle's own turn counted ahead when it steers to the arrow
     float vehicleEyeHeight = 154.6557f;  // vehicle form: eye height above the pawn origin
     float vehicleEyeForward = 20.9122f; // vehicle form: eye offset forward (negative = behind)
     int   cameraMode = 1;       // 0 = third person (game camera), 1 = first person (at the pawn's eyes)
@@ -338,6 +339,7 @@ bool WeaponsWantPress();               // VR input: a "next weapon" press is wan
 float WeaponsBodyWeight();               // weapons.cpp: how much of the first-person body edits apply (0 vehicle .. 1 robot; fades in a transformation)
 bool WeaponsTransforming();              // weapons.cpp: a transformation is playing
 bool WeaponsVehicleForm();               // weapons.cpp: vehicle form in first person
+bool WeaponsNitro();                     // weapons.cpp: the car's nitro is on (TnCarForm._Boosting; true if not known)
 bool WeaponsMountedTurret(uintptr_t pawn); // weapons.cpp: the gun in hand is a fixed turret's (the turret turns with the pawn)
 bool WeaponsTurretAim(uintptr_t pawn, int& pitch, int& yaw); // weapons.cpp: where the mounted turret points
 bool WeaponsTurretMuzzle(uintptr_t pawn, float out[3]);      // weapons.cpp: the mounted turret's barrel tips (their middle)

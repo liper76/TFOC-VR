@@ -106,6 +106,7 @@ volatile long g_pressNext;         // a "next weapon" press wanted by the game t
 DWORD g_seenAt;
 bool g_formsKnown;                 // TnPawn._CurrentForm / _RobotForm read
 volatile bool g_robot;             // the pawn is in robot form (TnPawn._CurrentForm is its _RobotForm)
+static volatile int g_nitro = -1;  // the car's nitro is on (TnCarForm._Boosting); -1 = not known (no car form / field)
 std::mutex g_equipmentMutex;
 uintptr_t g_equipmentPawn;
 DWORD g_equipmentTick;
@@ -357,6 +358,25 @@ void WeaponsUpdate(uintptr_t pawn)
     g_formsKnown = curForm > 0 && robotForm > 0 && ReadU32(pawn + robotForm);
     if (robot != g_robot) Log("weapons: %s form", robot ? "robot" : "vehicle");
     g_robot = robot;
+    // [VR] the nitro (user, 2026-11-15: "the car sometimes does not turn"): the boost lasts its NitroDuration (5 s),
+    // not as long as the left trigger is held - held on, the car was steered as if boosting and did not turn
+    static int boostOff = -2;
+    static uint32_t boostMask;
+    static uintptr_t carForm;
+    if (boostOff == -2) {
+        boostOff = PropOffset("TransGame.TnCarForm._Boosting", &boostMask);
+        carForm = FindObject("TransGame.TnCarForm");
+        Log("weapons: TnCarForm._Boosting +%X mask %X, class %08X", boostOff, boostMask, (unsigned)carForm);
+    }
+    int nitro = -1;
+    if (!robot && boostOff > 0 && boostMask && carForm && curForm > 0) {
+        uintptr_t form = ReadU32(pawn + curForm);
+        bool ok = false;
+        uint32_t bits = form && IsA(form, carForm) ? ReadU32(form + boostOff, &ok) : 0;
+        if (ok) nitro = (bits & boostMask) ? 1 : 0;
+    }
+    if (nitro != g_nitro && (nitro >= 0 || g_nitro > 0)) Log("weapons: nitro %s", nitro > 0 ? "on" : nitro == 0 ? "off" : "not known");
+    g_nitro = nitro;
     unsigned equipment = robot ? ReadEquipmentSlots(pawn) : 0;
     {
         std::lock_guard<std::mutex> lock(g_equipmentMutex);
@@ -607,6 +627,8 @@ bool WeaponsIsTurretPart(uintptr_t pawn, uintptr_t actor)
 }
 // vehicle form in first person (the forms were told apart)
 bool WeaponsVehicleForm() { return g_formsKnown && !g_robot && GetTickCount() - g_seenAt < 500; }
+// the car's nitro is on (or, not known, the left trigger is taken for it)
+bool WeaponsNitro() { return WeaponsVehicleForm() && g_nitro != 0; }
 
 // vr.cpp: the class of the weapon in hand (its grip section); returns a number that changes with it
 int WeaponsInHandName(char* out, int n)

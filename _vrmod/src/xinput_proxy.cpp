@@ -69,8 +69,9 @@ static void RouteTurning(XINPUT_GAMEPAD& g)
             g.sThumbRX = (SHORT)(g_turretStickX * 32767.0f);
             g.sThumbRY = (SHORT)(g_turretStickY * 32767.0f);
         }
-        // a boosting vehicle (left trigger) steers with the right stick only, not towards the aim: steer towards it
-        if (g.bLeftTrigger > 30 && WeaponsVehicleForm()) g.sThumbRX = (SHORT)(CameraVehicleSteer() * 32767.0f);
+        // a boosting vehicle (left trigger, the nitro on) steers with the right stick only, not towards the aim:
+        // steer towards it (the nitro over, the trigger still held: the car steers to its aim, the arrow's way)
+        if (g.bLeftTrigger > 30 && WeaponsVehicleForm() && WeaponsNitro()) g.sThumbRX = (SHORT)(CameraVehicleSteer() * 32767.0f);
         float sx, sy;
         if (CameraSceneStick(sx, sy)) { g.sThumbRX = (SHORT)(sx * 32767.0f); g.sThumbRY = (SHORT)(sy * 32767.0f); }
     }

@@ -1352,7 +1352,8 @@ static bool FirstPerson(uintptr_t cam, TPOV* pov, const VREyeView& eye)
     if (scene) {
         g_moveYawDelta = 0.0f;
     } else if (vehicle) {
-        // vehicle form: the vehicle drives towards its aim - the right controller's, or the gaze's (VehicleHeadAim=1).
+        // vehicle form: the vehicle drives where the head looks (the gaze; the right controller only shoots), under
+        // boost (left trigger) where the arrow over the left controller points.
         // The aim ray starts at the hand (or the eyes) in the view; with the chase camera that is behind the vehicle,
         // so the shots start at the vehicle's top and go to the point 50 m along the ray.
         const int leftHand = VRHandsSwapped() ? 1 : 0; // physical left controller
@@ -1389,7 +1390,9 @@ static bool FirstPerson(uintptr_t cam, TPOV* pov, const VREyeView& eye)
         if (boostSteer) {
             // Boost turns only through synthetic stick input; never feed hand pitch/yaw into native vehicle pose.
             aim.pitch = 0;
-            aim.yaw = pawnYawOk ? pawnYaw : (int)g_bodyYaw;
+            // [VR] the nitro over (or not on yet) with the trigger held: the car steers itself to its aim - the
+            // arrow's way (pinned to its own heading it did not turn at all: "sometimes a very big delay")
+            if (WeaponsNitro()) aim.yaw = pawnYawOk ? pawnYaw : (int)g_bodyYaw;
         }
         aim.x = o.x; aim.y = o.y; aim.z = o.z;
         g_aimPov = aim;
@@ -1431,7 +1434,25 @@ static bool FirstPerson(uintptr_t cam, TPOV* pov, const VREyeView& eye)
                 // the player but not along the room's forward axis). Turns until its heading is the arrow's, then
                 // goes straight; full stick at 25 degrees off, as the gaze steering.
                 Vec3 forward = Mul(body, XrRotToUE(QuatToMat(steering.qx, steering.qy, steering.qz, steering.qw))).col(0);
-                float off = remainderf(atan2f(forward.y, forward.x) - vyaw * kUURotToRad, 6.2831853f);
+                // [VR] boost lag (user, 2026-11-15: "sometimes a very big delay"): the car answers a steer change
+                // ~0.5 s late (its yaw inertia, the tyres) - steering until the heading met the arrow, it turned on
+                // past it and swung back and forth. The steer aims at where the heading will be BoostSteerLead s on at
+                // the vehicle's own yaw rate (filtered over ~80 ms), so it counter-steers before the overshoot.
+                static LARGE_INTEGER rateAt;
+                static int rateYaw;
+                static float rate;   // rad/s, + = turning right (yaw up)
+                LARGE_INTEGER nowQ, freqQ;
+                QueryPerformanceCounter(&nowQ); QueryPerformanceFrequency(&freqQ);
+                float rdt = rateAt.QuadPart ? (float)(nowQ.QuadPart - rateAt.QuadPart) / (float)freqQ.QuadPart : 1.0f;
+                if (rdt > 0.005f) {
+                    if (rdt < 0.25f) {
+                        float r = (short)(uint16_t)((vyaw - rateYaw) & 0xFFFF) * kUURotToRad / rdt;
+                        rate += (r - rate) * fminf(rdt / 0.08f, 1.0f);
+                    } else rate = 0.0f;
+                    rateAt = nowQ; rateYaw = vyaw;
+                }
+                float ahead = rate * fminf(fmaxf(g_cfg.boostSteerLead, 0.0f), 1.5f);
+                float off = remainderf(atan2f(forward.y, forward.x) - vyaw * kUURotToRad - ahead, 6.2831853f);
                 static float lastSide = 1.0f;
                 // straight back is ambiguous: keep the side the turn began on, never flip across 180 degrees
                 if (fabsf(off) < 2.9670597f) lastSide = off > 0 ? 1.0f : -1.0f;
@@ -1441,9 +1462,9 @@ static bool FirstPerson(uintptr_t cam, TPOV* pov, const VREyeView& eye)
                 static DWORD told;
                 if (GetTickCount() - told > 500) {
                     told = GetTickCount();
-                    Log("camera: boost - the arrow %.0f deg, the vehicle %.0f deg: %.0f deg off, steer %.2f",
+                    Log("camera: boost - the arrow %.0f deg, the vehicle %.0f deg turning %.0f deg/s (%.0f deg ahead): %.0f deg off, steer %.2f",
                         atan2f(forward.y, forward.x) * 57.29578f, (short)(uint16_t)(vyaw & 0xFFFF) * kUURotToRad * 57.29578f,
-                        off * 57.29578f, (float)g_vehicleSteer);
+                        rate * 57.29578f, ahead * 57.29578f, off * 57.29578f, (float)g_vehicleSteer);
                 }
             } else g_vehicleSteer = fminf(fmaxf(err * kUURotToRad / (25.0f * 0.0174533f), -1.0f), 1.0f);
             g_vehicleTick = GetTickCount();
@@ -1795,6 +1816,27 @@ static void NoteCaller(CallerTable& t, const uint32_t* sp)
 
 static volatile uint32_t g_vpSub;   // debug: this caller (return address rva) gets the aim
 void CameraDebugViewPointSub(uint32_t rva) { g_vpSub = rva; Log("camera: GetCameraViewPoint from +%X gets the aim", rva); }
+// GetPlayerViewPoint from this return rva gets the steering aim (g_aimPov) in vehicle form, not the right hand's shot:
+// +376A6A is the PC function exe+376A30, which writes the view point back into PC.Rotation - the car drives along
+// it (user, 2026-11-15: "the head must steer, not the right controller"; MockXR: the car went where the right hand
+// pointed and ignored the head). `vpsteer <rva>` changes it (debug).
+static volatile uint32_t g_pvpSteer = 0x376A6A;
+void CameraDebugSteerCaller(uint32_t rva) { g_pvpSteer = rva; Log("camera: GetPlayerViewPoint from +%X gets the steering aim", rva); }
+// debug: the view point callers so far (reset: forget them, to see who asks from now on)
+void CameraDebugCallers(bool reset)
+{
+    AcquireSRWLockExclusive(&g_callerLock);
+    for (CallerTable* t : { &g_cvpCallers, &g_pvpCallers }) {
+        if (reset) { t->n = 0; continue; }
+        Log("camera: %s callers (%ld):", t->name, t->n);
+        for (long i = 0; i < t->n; i++) {
+            const Caller& c = t->c[i];
+            Log("  ret +%X  <- +%X <- +%X <- +%X  x%ld  thread %lu", c.sig[0], c.sig[1], c.sig[2], c.sig[3], c.n, c.tid);
+        }
+    }
+    ReleaseSRWLockExclusive(&g_callerLock);
+    if (reset) Log("camera: view point callers forgotten");
+}
 
 static void __fastcall HookGetViewPoint(void* self, void* edx, float* loc, int* rot)
 {
@@ -1877,7 +1919,8 @@ static void __fastcall HookPlayerViewPoint(void* self, void* edx, float* loc, in
         loc[0] = g_headPov.x; loc[1] = g_headPov.y; loc[2] = g_headPov.z;
         rot[0] = g_headPov.pitch; rot[1] = g_headPov.yaw; rot[2] = g_headPov.roll;
     } else if (!WeaponsMountedTurret(g_playerPawn) && !g_scene && !g_special) {
-        const TPOV& shot = g_vehicleShotValid ? g_vehicleShot : g_aimPov;
+        bool steer = g_pvpSteer && (uint32_t)(uintptr_t)_ReturnAddress() - (uint32_t)g_exeLo == g_pvpSteer;
+        const TPOV& shot = g_vehicleShotValid && !steer ? g_vehicleShot : g_aimPov;
         loc[0] = shot.x; loc[1] = shot.y; loc[2] = shot.z;
         rot[0] = shot.pitch; rot[1] = shot.yaw; rot[2] = 0;
     }

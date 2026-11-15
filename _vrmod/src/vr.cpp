@@ -3656,7 +3656,6 @@ static const SettingItem kSettings[] = {
     { L"VR", L"CrouchLegs", L"\x041F\x0440\x0438\x0441\x0435\x0434\x0430\x043D\x0438\x0435\x0020\x0441\x0433\x0438\x0431\x0430\x0435\x0442\x0020\x043D\x043E\x0433\x0438", L"Crouching bends the legs", 1, 1, 0, 1 },
     { L"VR", L"VehicleCamera", L"\x041C\x0430\x0448\x0438\x043D\x0430: \x0432\x0438\x0434 \x043E\x0442 3-\x0433\x043E \x043B\x0438\x0446\x0430 (\x0441\x0437\x0430\x0434\x0438)", L"Vehicle: third-person view (behind)", 1, 1, 0, 1 },
     { L"VR", L"CutsceneFirstPerson", L"\x0421\x0446\x0435\x043D\x044B \x043E\x0442 \x043F\x0435\x0440\x0432\x043E\x0433\x043E \x043B\x0438\x0446\x0430", L"Scenes in first person", 1, 1, 0, 1 },
-    { L"VR", L"VehicleHeadAim", L"\x041C\x0430\x0448\x0438\x043D\x0430: \x043F\x0440\x0438\x0446\x0435\x043B \x0432\x0437\x0433\x043B\x044F\x0434\x043E\x043C", L"Vehicle: aim with your gaze", 0, 1, 0, 1 },
     { L"VR", L"VehicleWorldScale", L"\x041C\x0430\x0448\x0438\x043D\x0430: \x043C\x0430\x0441\x0448\x0442\x0430\x0431 \x043C\x0438\x0440\x0430 (\x043C\x0435\x043D\x044C\x0448\x0435 = \x0431\x044B\x0441\x0442\x0440\x0435\x0435)", L"Vehicle: world scale (less = faster)", 140, 10, 0, 300 },
     { L"VR", L"VehicleEyeHeight", L"\x041C\x0430\x0448\x0438\x043D\x0430: \x0432\x044B\x0441\x043E\x0442\x0430 \x0433\x043B\x0430\x0437", L"Vehicle: eye height", 154.6557f, 10, 0, 600 },
     { L"VR", L"VehicleEyeForward", L"\x041C\x0430\x0448\x0438\x043D\x0430: \x0433\x043B\x0430\x0437\x0430 \x0432\x043F\x0435\x0440\x0451\x0434", L"Vehicle: eyes forward", 20.9122f, 10, -300, 300 },
