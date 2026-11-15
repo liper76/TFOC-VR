@@ -225,6 +225,36 @@ The user's answers (poll, 2026-11-15; the headset log of 2026-11-14 20:23-20:38 
     hand: a plain forearm (Jazz's dark one as the left arm, Optimus' red one with the fist), the same in two dumps
     (no transform cycle); slot 0 -> the gun transforms back. Headset: other characters, a left-handed gun.
 
+- **Weapon calibration: marks you move, then a confirmation** (item 5; user, 2026-11-16: "I liked it better when we
+  placed markers - place them, confirm, done; now you have to put the hand there yourself and it does not always
+  land right"; look at other VR games). Others: FRIK (Fallout 4 VR) moves and turns the weapon's offset with the
+  sticks and saves only on a save - leaving discards
+  ([guide](https://github.com/rollingrock/Fallout-4-VR-Body/blob/main/docs/weapon-adjustment-guide.md)); UEVR
+  attaches the weapon to the other hand to move it, then a save, with fine sliders
+  ([docs](https://praydog.github.io/uevr-docs/usage/adding_6dof.html)). Now (vr.cpp `GripCalibToggle` /
+  `GripCalibUpdate` / `GripCalibSave` / `GripCalibUndo`, `BuildGripMarks`):
+  - Menu + B (or the menu's "Adjust the weapon's grip"): the gun stays live in the hand, drawn with the grip as it is
+    being set (`g_calib.edit` / `fore`: `GripFor` / `ForegripFor` give them while adjusting; nothing frozen).
+  - 6 marks: orange - the grip (where the game's hand holds it); white - the muzzle 0.40 m along the barrel and two
+    small dots between; green - the front grip; blue - the controller. What the left grip would take is yellow and
+    bigger (held: bigger still).
+  - The left grip (a new squeeze; a mark within 7 cm, else the barrel within 12 cm) takes and moves while held: the
+    muzzle - the barrel turns about the grip towards the hand; the grip - shifted, not turned; the front grip - moved
+    on the gun; the barrel - the whole gun goes and turns with the hand. The sticks (nothing held): the right one
+    turns left-right / up-down, the left one rolls about the barrel, 25 deg/s.
+  - A saves (`[Weapon.<class>] GunGrip`, `Foregrip` once the front grip was moved; in use at once), Y goes back to
+    how it started, B or Menu + B cancels: nothing is written without A. Nothing reaches the game meanwhile
+    (triggers, sticks, A, X, Y, stick clicks); the grips stay off for use / turret / melee until both are let go.
+  - Log: `vr: grip adjustment marks (LOCAL m): ...` (once), `vr: grip adjustment: the left grip takes <what> (<d> cm
+    from it)`, `... <what> let go - turn ... shift ... front grip ...`, `saved (A)`, `cancelled - nothing saved`.
+    Debug: `calib` = Menu + B, `calibok` = A, `calibok 3` = Y.
+  - Tests `C:/tmp_vr/calib_test.sh`, `calib_test_front.sh` (L03b, the ini backed up and put back; the pose file
+    written through a rename - MockXR read a half-written one and the grip "let go"). MockXR (2026-11-16): the muzzle
+    10 cm right -> 14.0 deg (atan 0.1/0.4); the grip 5 cm down -> shift y -0.050; the barrel, the hand 3 cm up and
+    turned 20 deg -> the gun 20 deg on, about the hand; the front grip 3 cm right, 5 cm on -> 0.030 0 -0.300; the
+    right stick 1 s -> 26 deg; Y -> 0; A -> `[Weapon.TnWeaponAssaultRifle] GunGrip=0,-0.1222,0,0.9925,...`; B after
+    a move -> the ini unchanged. Headset: the feel, the marks' look.
+
 
 ## Headset feedback round 3 (2026-11-13) - the list (status in the sections below as they are done)
 1. Transform gesture: both grips squeezed in front of the chest, then the hands spread apart sideways (not thrown down).
@@ -463,7 +493,7 @@ This supersedes the wheel and exact-controller-follow grapple behavior described
   - `UploadChain` is shared with `MakeDotChain`.
   - Windows `near` is a macro: don't use it as a name.
 
-### Grip adjustment marks (vr.cpp `BuildGripMarks`)
+### Grip adjustment marks (vr.cpp `BuildGripMarks`) - superseded 2026-11-16: marks you move, see "Weapon calibration"
 
 Headset feedback: TWFC-VR showed the front-grip zone and the real hand while the grip was adjusted; here the gun
 and the game's hand freeze (Menu + B) and the real hand was placed blind. Now, while adjusting, compositor dots over

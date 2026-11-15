@@ -1261,7 +1261,7 @@ static void RunLine(const char* line)
         ms = 0;
     } else if (sscanf_s(line, "pull %f", &v) == 1) {   // 1 list, 2 pull the nearest, 4 log the aim, 5 flick
         PullDebug((int)v);
-    } else if (sscanf_s(line, "calibok %f", &v) == 1) {   // the grip adjustment: the trigger (1: the left grip on the gun)
+    } else if (sscanf_s(line, "calibok %f", &v) == 1) {   // the grip adjustment: A, saves (3: Y, back to how it was)
         VRDebugCalib(1, (int)v);
     } else if (!strncmp(line, "calib", 5)) {   // the grip adjustment: Menu + B
         VRDebugCalib(0, 0);

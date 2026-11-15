@@ -379,7 +379,7 @@ bool VRTurretGripAim(int& pitch, int& yaw);   // vr.cpp: the aim the held turret
 bool PlantWantInteract();              // a det-pack was put on its spot: hold the interact button (X)               // a pulled pickup arrived: hold the interact button (X)
 bool PullMarkWorld(float centre[3], float& radius);   // the pickup a squeeze would pull (world, Unreal units)
 void PullDebug(int what);
-void VRDebugCalib(int confirm, int left);   // vr.cpp, debug: the grip adjustment (Menu + B / the trigger)
+void VRDebugCalib(int confirm, int left);   // vr.cpp, debug: the grip adjustment (Menu + B / A, 3: Y)
 bool StoreInUse();                     // pull.cpp: the player is at a Teletraan-1 store (its menu)              // debug "pull <n>"
 void VRSetPullMark(bool on, const float local[3], float radiusM);   // vr.cpp: the dot on that pickup (LOCAL space)       // vr.cpp, debug "settings <1|0>": open / close the VR settings menu
 
