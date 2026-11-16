@@ -40,6 +40,12 @@ struct Config {
     float reticleDistance = 8.0f;   // metres
     float reticleSize = 0.2963f;       // the ring's size (x the default, ~3 degrees; the game's crosshair: x its own size)
     int   reticleStyle = 1;         // 1 = the game's own crosshair on the VR reticle, 0 = a plain ring
+    int   scope = 1;                // the sniper's LT: a magnifying lens on the gun (0: the game's scope picture instead)
+    float scopeZoom = 4.0f;         // the lens' magnification until the game's own zoom has been seen
+    float scopeSize = 0.07f;        // the lens' diameter (m)
+    float scopeForward = 0.10f;     // its place: metres ahead of the gun's aim point ([Weapon.<class>] Scope: its own)
+    float scopeUp = 0.05f;          //   and above the barrel
+    int   scopeHideGun = 1;         // the gun's model shrunk away while the lens shows (it covers the aim in the eye image)
     float beltOffset[3] = { -0.1463f, -0.5878f, 0.0817f };   // grenade pouch from the eyes: right, up, forward (m)
     int   rightViewState = 1;      // stereo per frame: the right eye keeps its own scene view state (motion blur, occlusion)
     int   stereoPerFrame = 1;      // stereo: each game frame is drawn twice, once per eye (0 = one eye per frame, alternating)
@@ -275,6 +281,7 @@ float CameraHeadDrop();                  // first person: how far (Unreal units)
 bool CameraAimRotation(int& pitch, int& yaw);   // the controller aim (first person)
 bool CameraReticlePoint(float local[3]);          // vehicle / turret: where the shots go, headset LOCAL space (m)
 float CameraAimHitMeters();                     // how far the controller's ray hits something (metres; 0 = unknown)
+bool CameraGameZoom(float& magnification);                // the game zooms (the sniper's LT): how much (its FOVs' tangent ratio)
 
 // body.cpp
 void BodyInstallHooks();                 // after MH_Initialize, once the engine scan is done
@@ -396,4 +403,7 @@ void VRSetPullMark(bool on, const float local[3], float radiusM);   // vr.cpp: t
 
 bool VRVehicleBoostSteering(); // true while vehicle boost steering is active
 bool VRGrappleHandOffset(int hand, float offset[3]); // local tracking-space visual offset for grapple tension
-bool VRSniperScopeActive(); // sniper LT: native scope drawn on the weapon-directed layer
+bool VRSniperScopeActive(); // the sniper rifle in hand, LT held (gameplay)
+bool VRNativeScope();
+void VRDebugScopeAnyWeapon(bool on);
+bool VRScopeHidesGun();   // the lens shows and ScopeHideGun: the gun's model is shrunk away (body.cpp)   // debug: the sniper's LT lens with any gun       // ... with Scope=0: the game's scope picture drawn on the weapon-directed layer

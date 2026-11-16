@@ -537,7 +537,7 @@ void __fastcall HookDisplay(void* view, void* edx)
     if (minimal && !g_cfg.hudPrompts)
         for (int i : { cHint1, cHint2 }) panelHidden.push_back(i);
     pass(kHudPanel, panelHidden);
-    if (VRSniperScopeActive())
+    if (VRNativeScope())
         pass(kHudReticle, { cMarkers, cModal, cTopLeft, cBottomLeft, cTopRight, cBottomRight, cMidCenter,
                             cHudFirst, cTopCenter, cMidLeft, cMidRight, cBottomCenter, cGlowRight, cGlowLeft, cHudLast });
     else if (g_cfg.reticleStyle == 1 && player)

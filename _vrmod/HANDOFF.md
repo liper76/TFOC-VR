@@ -25,6 +25,7 @@ The user's answers (poll, 2026-11-15; the headset log of 2026-11-14 20:23-20:38 
   throwing it (as slot 1 works now). The head zone goes. Done 2026-11-16 (MockXR): "T.E.C.H. belt pockets".
 - The grapple: in one mission, after skipping the Cliffjumper scene, the grapple wants the stick, not the hand.
 - The sniper: a TWFC-style zoom lens (a round magnified cut of the eye image around the aim, only under LT).
+  Done 2026-11-16 (MockXR, with another gun standing in for the sniper): "The sniper's lens".
 - Combaticons first-person cutscenes: the camera should fly through the scene (the game's own fly-by), but it
   sticks to one of the characters - out of the body, facing the wrong way. Fix scene by scene.
 - Not confirmed yet: the det-pack in the hand, the empty arm's forearm.
@@ -329,6 +330,29 @@ The user's answers (poll, 2026-11-15; the headset log of 2026-11-14 20:23-20:38 
   "offensive equipment used (hand moved 0.47 m)", the right one -> "defensive equipment used", taken and let go in
   place -> "equipment put back"; `tech fake 2`: the left pocket takes nothing. Headset: with a bought item - does it
   show in the right pocket (the [4] / [5] order), and the pockets' place on the body.
+- **The sniper's lens** (the wish list: "a TWFC-style zoom lens, only under LT"; it supersedes "Scope lens: removed"):
+  the sniper rifle in hand and LT held (`VRSniperScopeActive`), `[VR] Scope=1`: a round lens on the gun shows the part
+  of the right eye's image around where the shot lands (the aim ray's hit point, `CameraAimHitMeters`, else 50 m out),
+  cut into its own 512 px chain (vr.cpp `UpdateScope`, from `StorePairEye` / `TakeEyeImage` for eye 1) and drawn
+  round with a thin crosshair and a black rim (the blit shader's `scope` branch) on a quad at the gun (`BuildScope`):
+  `ScopeUp` 0.05 m above and `ScopeForward` 0.10 m ahead of the aim point, `ScopeSize` 0.07 m across (or
+  `[Weapon.<class>] Scope=right,up,forward,size`), facing back along the barrel, kept upright to the head. It
+  magnifies as much as the game's own zoom does: camera.cpp keeps the game's FOV from before VR replaces it - the
+  normal one while the lens is not wanted, the zoomed one under LT, each once it has settled (the game eases into its
+  zoom) - and `CameraGameZoom` gives the ratio of their tangents; the lens shows its angle from the eye divided by
+  that (the last zoom seen; `ScopeZoom` 4 before the first). `ScopeHideGun=1`: the gun's model is shrunk away while
+  the lens shows (`VRScopeHidesGun` -> body.cpp `SizeGun`, as for the empty hand), as the game hides it in its own
+  scope view - held at the eye, the model covers the aim in the eye image (MockXR: the first cut showed the back of
+  the gun). `Scope=0`: the game's scope picture on the reticle layer as before (`VRNativeScope`). Debug `scopeany 1`:
+  any gun counts as the sniper rifle (no test save owns one; `TnWeaponSniper_8530` in L03b is an enemy sniper's).
+  MockXR, L03b (Jazz, the assault rifle with `scopeany 1`, `C:/tmp_vr/lens_test.sh`): LT -> "scope lens shown",
+  the game's FOV 80 -> 55 ("the game zooms ... x1.61"), the cut at 0.500 0.500 of the right eye, 0.044 of its width
+  across (the lens 38 cm from the eye), "the gun hidden for the lens" and back on release; the scene behind the gun
+  in the cut; a 240 ms dump hitch (the pad stale, LT seemingly let go) no longer resets the normal FOV; RT under the
+  lens: the shots on the aim ray ("moved to the hand", along aim 1.000). MockXR's dumps hold only the eye images, not
+  the quad layers: the lens' place on the gun is not seen. Headset: its place and size on the sniper rifle, the
+  sniper's own zoom (not seen yet), the sharpness (a cut of the eye image - a few dozen pixels magnified), whether
+  the hidden gun is wanted.
 
 
 ## Headset feedback round 3 (2026-11-13) - the list (status in the sections below as they are done)
@@ -1613,10 +1637,11 @@ USER32 via the Steam overlay). `engine.cpp` reads through ReadProcessMemory on i
   unknown - check the "grenades: new projectile <class>" log once equipment is bought at Teletraan. Not ported: the
   belt model (a grenade shown at the belt).
 
-## Scope lens: removed
+## Scope lens: removed (superseded 2026-11-16)
 
-- The lens over a sniper gun (TWFC-VR's Scope / ScopeWeapons) was ported and then removed (2026-11-04): the user does
-  not want it (it was off in the old mod). Do not bring it back; the game's own scope HUD (scopeManager_mc) stays hidden.
+- The lens over a sniper gun (TWFC-VR's Scope / ScopeWeapons) was ported and then removed (2026-11-04): the user did
+  not want it then (it was off in the old mod). Superseded: the user's wish list of 2026-11-15 asks for it, only under
+  LT - see "The sniper's lens" (2026-11-16).
 
 ## Subtitles on the HUD panel (2026-11-05)
 

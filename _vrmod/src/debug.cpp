@@ -17,6 +17,7 @@
 //   ops <text> [max]                        Kismet ops by name / class / comment / remote event name     opsof <actor>   the ops using it
 //   props <obj> [filter]                    an object's field values (all classes)    what <hex> [n]   the object(s) there
 //   triggers <m> [filter]                   Kismet events that can still fire, by their actor's distance (where to go)
+//   scopeany <0|1>                          the sniper's LT lens with any gun (the test saves own no sniper rifle)
 //   god <0|1>                               test runs: keeps the player's health at its value when turned on
 //   tech [fill]                             the T.E.C.H. abilities (d-pad left / right): class, resource, required;
 //                                           fill: each one's resource set to what it needs (a write: test runs)
@@ -1259,6 +1260,8 @@ static void RunLine(const char* line)
         extern int g_shotMove;
         g_shotMove = (int)v;
         Log("debug: shotmove %d", g_shotMove);
+    } else if (sscanf_s(line, "scopeany %f", &v) == 1) {   // scopeany <0|1>: the sniper's LT lens with any gun
+        VRDebugScopeAnyWeapon(v != 0);
     } else if (sscanf_s(line, "pairsame %f", &v) == 1) {
         CameraDebugPairSame((int)v);
     } else if (sscanf_s(line, "hidebones %f %f", &v, &ms) == 2) {

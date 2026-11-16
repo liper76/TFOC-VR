@@ -80,6 +80,12 @@ void LoadConfig()
     g_cfg.cutsceneLockHead = (int)IniFloat(ini, L"VR", L"CutsceneLockHead", (float)g_cfg.cutsceneLockHead);
     g_cfg.reticleSize = IniFloat(ini, L"VR", L"ReticleSize", g_cfg.reticleSize);
     g_cfg.reticleStyle = (int)IniFloat(ini, L"VR", L"ReticleStyle", (float)g_cfg.reticleStyle);
+    g_cfg.scope = (int)IniFloat(ini, L"VR", L"Scope", (float)g_cfg.scope);
+    g_cfg.scopeZoom = IniFloat(ini, L"VR", L"ScopeZoom", g_cfg.scopeZoom);
+    g_cfg.scopeSize = IniFloat(ini, L"VR", L"ScopeSize", g_cfg.scopeSize);
+    g_cfg.scopeForward = IniFloat(ini, L"VR", L"ScopeForward", g_cfg.scopeForward);
+    g_cfg.scopeUp = IniFloat(ini, L"VR", L"ScopeUp", g_cfg.scopeUp);
+    g_cfg.scopeHideGun = (int)IniFloat(ini, L"VR", L"ScopeHideGun", (float)g_cfg.scopeHideGun);
     g_cfg.hudMarkersInEyes = (int)IniFloat(ini, L"HUD", L"MarkersInEyes", (float)g_cfg.hudMarkersInEyes);
     {
         wchar_t b[96];

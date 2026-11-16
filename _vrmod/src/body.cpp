@@ -1158,7 +1158,14 @@ void ArmsIK(uintptr_t comp, float* a, int n)
     }
     if (putAway) putAwaySide = gunSide;
     ShowFreeArm(aam, putAwaySide, putAway, weapon && gunSide == putAwaySide);
-    SizeGun(weapon, putAway ? 0.001f : 1.0f);   // (put away: shrunk away; held: its size is on its bones, PlaceGunPieces)
+    // the sniper's lens (vr.cpp): the gun held at the eye covers the aim in the eye image the lens is cut from
+    const bool lensHides = weapon && gunCtl == 1 && VRScopeHidesGun();
+    static bool lensHidWas;
+    if (lensHides != lensHidWas) {
+        lensHidWas = lensHides;
+        Log("body: the gun %s for the lens", lensHides ? "hidden" : "back");
+    }
+    SizeGun(weapon, putAway || lensHides ? 0.001f : 1.0f);   // (put away: shrunk away; held: its size is on its bones, PlaceGunPieces)
     g_rightGun = weapon && gunCtl == 1;
     g_rightGunAt = GetTickCount();
     if (putAway) weapon = 0;

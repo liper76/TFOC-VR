@@ -642,6 +642,13 @@ static void UpdateAimHit(uintptr_t pawn, const Vec3& o, const Vec3& dir)
 }
 float CameraAimHitMeters() { return GetTickCount() - g_aimHitTick < 250 ? g_aimHitMeters : 0.0f; }
 
+// the game's own FOV in first-person play (VR draws with the headset's): narrowed by its zoom under the sniper's LT.
+// The normal one is taken while the lens is not wanted, the zoom once the FOV has settled (the game eases into it):
+// how much it magnifies, the ratio of the two FOVs' tangents.
+static volatile float g_gameFov, g_normalFov, g_gameZoom;
+static volatile DWORD g_gameFovTick;
+bool CameraGameZoom(float& magnification) { magnification = g_gameZoom; return GetTickCount() - g_gameFovTick < 250 && g_gameZoom > 1.15f; }
+
 // The player's shots (debug "shotdbg 1" logs them): the game traces a hitscan shot with the world's line check
 // (UWorld::SingleLineCheck, what Actor.Trace calls) by the pawn. A long trace of the player's pawn that starts near
 // the pawn and runs along the aim starts at the gun hand's aim origin instead (TWFC-VR's turret shot start, for every
@@ -1394,6 +1401,26 @@ static bool FirstPerson(uintptr_t cam, TPOV* pov, const VREyeView& eye)
 
     Mat3 body = RotatorToMat(0, (int)g_bodyYaw & 0xFFFF, 0);
     TPOV gamePov = *pov;   // (the game's own camera)
+    // the game zooms (the sniper's LT) by narrowing its FOV - VR keeps the headset's, so the zoom is noted here and
+    // shown in the scope lens instead (vr.cpp)
+    if (eye.eye == 0 && !scene && !vehicle) {
+        static float fovWas;
+        static int still;
+        float fov = gamePov.fov;
+        still = fabsf(fov - fovWas) < 0.05f ? still + 1 : 0;
+        fovWas = fov;
+        g_gameFov = fov;
+        g_gameFovTick = GetTickCount();
+        if (!VRSniperScopeActive()) { if (still >= 6) g_normalFov = fov; g_gameZoom = 0.0f; }   // (settled: a hitch can drop LT mid-zoom)
+        else if (still >= 6 && fov > 0.5f && fov < g_normalFov && g_normalFov < 170.0f)
+            g_gameZoom = tanf(g_normalFov * 0.5f * 0.0174533f) / tanf(fov * 0.5f * 0.0174533f);
+        bool zoomed = g_gameZoom > 1.15f;
+        static bool zoomedWas;
+        if (zoomed != zoomedWas) {
+            zoomedWas = zoomed;
+            Log("camera: the game %s (its FOV %.1f, normal %.1f: x%.2f)", zoomed ? "zooms" : "zooms out", fov, g_normalFov, g_gameZoom);
+        }
+    }
     MatToRotator(Mul(body, XrRotToUE(QuatToMat(eye.qx, eye.qy, eye.qz, eye.qw))), pov->pitch, pov->yaw, pov->roll);
     if (scene && eye.eye == 0) { g_sceneLookPawn = pawn; TPOV h = *pov; h.x = base.x; h.y = base.y; h.z = base.z; SceneLook(cam, gamePov, h); }
     else if (!scene) g_sceneLook.on = false;
