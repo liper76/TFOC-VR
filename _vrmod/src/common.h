@@ -150,6 +150,7 @@ struct Config {
     float chaseHeight = 358.5327f;     // chase camera: height above the vehicle origin
     float vehicleWorldScale = 140.0f; // vehicle form: Unreal units per metre (0 = WorldScale); smaller = the drive feels faster
     float vehicleHeadLeash = 0.15f; // vehicle form: the head may lean this far (m) from the seat; walking in the room drags the seat along
+    int vehicleSeatOnMesh = 1;      // vehicle form: the seat rides on the vehicle's body (its tilt): 0 off, 1 flying forms, 2 all
     float vehicleViewFollow = 0.3f; // (unused since 2026-11-15: no view follow in a vehicle - the steering aims at world directions)
     int   vehicleRoofClamp = 1;     // the vehicle's eyes / chase pivot come down under a low roof (narrow tunnels)
     int   chaseCollide = 1;         // the chase camera stops at walls and ceilings (pulled in towards the vehicle)
@@ -360,6 +361,9 @@ void WeaponsSelect(int index);         // switch to a weapon of the list (the ga
 bool WeaponsWantPress();               // VR input: a "next weapon" press is wanted now (taken once)
 float WeaponsBodyWeight();               // weapons.cpp: how much of the first-person body edits apply (0 vehicle .. 1 robot; fades in a transformation)
 bool WeaponsTransforming();              // weapons.cpp: a transformation is playing
+bool CameraVehicleSeatNow(float rel[3]);  // camera.cpp: the driver's seat in use, from the pawn (world axes, uu)
+bool BodyVehicleSeatShift(float out[3]);  // body.cpp: the seat's move with the vehicle's tilt (world axes, uu)
+bool BodyVehicleSeatDefault(float v[3]);  // body.cpp: this vehicle's own seat when the ini has none (forward up right)
 bool WeaponsVehicleForm();               // weapons.cpp: vehicle form in first person
 bool WeaponsNitro();                     // weapons.cpp: the car's nitro is on (TnCarForm._Boosting; true if not known)
 bool WeaponsMountedTurret(uintptr_t pawn); // weapons.cpp: the gun in hand is a fixed turret's (the turret turns with the pawn)

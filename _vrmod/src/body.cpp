@@ -165,6 +165,28 @@ static uintptr_t PlayerCharPackage(uintptr_t rc)
     return 0;
 }
 
+// The vehicle form is its own actor with its own SkeletalMeshComponent (e.g. TnPlaneForm_xxx.SkeletalMeshComponent_xxx),
+// not the robot's mesh folded up: TnPawn._CurrentForm while it is not the _RobotForm.
+static volatile uintptr_t g_vehComp;
+static uintptr_t FindVehicleComp(uintptr_t pawn)
+{
+    static int curOff = -2, robotOff;
+    static uintptr_t smc;
+    if (curOff == -2) {
+        curOff = PropOffset("TransGame.TnPawn._CurrentForm");
+        robotOff = PropOffset("TransGame.TnPawn._RobotForm");
+        smc = FindObject("Engine.SkeletalMeshComponent");
+    }
+    if (curOff <= 0 || robotOff <= 0 || !smc || !g_off.ready || !pawn) return 0;
+    uintptr_t form = ReadU32(pawn + curOff);
+    if (!IsObject(form) || form == ReadU32(pawn + robotOff)) return 0;
+    for (int o = 0x3C; o < 0x400; o += 4) {
+        uintptr_t r = ReadU32(form + o);
+        if (IsObject(r) && ObjOuter(r) == form && IsA(r, smc) && ReadU32(r + g_off.spaceBases + 4) > 0) return r;
+    }
+    return 0;
+}
+
 static uintptr_t FindRobotComp(uintptr_t pawn)
 {
     static int formOff = -2;
@@ -214,6 +236,15 @@ static DWORD WINAPI SolidBodyThread(LPVOID)
         bool want = fp != 0;
         uintptr_t pp = fp ? fp : CameraPlayerPawn();   // (a scripted scene: its head is needed before first person)
         uintptr_t rc = pp ? FindRobotComp(pp) : 0;
+        {
+            uintptr_t vc = fp && WeaponsVehicleForm() ? FindVehicleComp(fp) : 0;
+            if (vc != g_vehComp) {
+                char nm[200] = "-";
+                if (vc) ObjPath(vc, nm, sizeof nm);
+                Log("body: vehicle mesh %08X %s", (unsigned)vc, nm);
+                g_vehComp = vc;
+            }
+        }
         if (rc != g_robotComp) {
             char nm[200] = "-";
             if (rc) ObjPath(rc, nm, sizeof nm);
@@ -346,9 +377,19 @@ done:
     memcpy(g_foreseenPos, l2w + 12, sizeof g_foreseenPos);
 }
 // at the draw (camera.cpp HookViewportDraw, once a frame): the frame the robot is drawn with, and how well the pose foresaw it
+static struct { uintptr_t comp; float l2w[16], loc[3]; int yaw; bool ok; } g_vehDrawn;
 void BodyNoteDrawn(uintptr_t pawn)
 {
     static int l2wOff = PropOffset("Engine.PrimitiveComponent.LocalToWorld");
+    {
+        uintptr_t vc = g_vehComp;
+        g_vehDrawn.ok = false;
+        if (l2wOff > 0 && vc && ReadPawnPlace(pawn, g_vehDrawn.loc, &g_vehDrawn.yaw)) {
+            for (int i = 0; i < 16; i++) { uint32_t u = ReadU32(vc + l2wOff + i * 4); memcpy(&g_vehDrawn.l2w[i], &u, 4); }
+            g_vehDrawn.comp = vc;
+            g_vehDrawn.ok = true;
+        }
+    }
     uintptr_t comp = g_robotComp;
     g_drawnFrame.ok = false;
     if (l2wOff <= 0 || !comp || !ReadPawnPlace(pawn, g_drawnFrame.loc, &g_drawnFrame.yaw)) { g_foreseenComp = 0; return; }
@@ -1861,6 +1902,157 @@ void NoteHead(uintptr_t comp, const float* a, int n)
     g_headTick = GetTickCount();
 }
 
+// [VR] VehicleSeatOnMesh (user, 2026-11-16: "the helicopter's or the plane's model keeps flying into the camera or
+// covering the view when I move my head"; then: "don't work with the mesh - move the camera to a better place and fix
+// it relative to a fitting part of the mesh"). The vehicle form is its own mesh (g_vehComp) and it tilts in flight (the
+// Vortex helicopter: 5 deg nose down hovering, 9 flying forward, rolled 8 in a turn) while the seat stood on the pawn's
+// place and yaw alone - the rotor and the body swung into the eyes. Now the seat rides on the vehicle's body bone
+// (C_Body_XB, else the root's first child): its place and turn against the pawn are taken once the transform is over
+// and again while the vehicle stands still (hovering), and the seat moves as the bone has moved and turned from there.
+// Only the place follows - the view's horizon stays level. The vehicle's frame is foreseen as the robot's is.
+// the vehicle mesh's skeleton (parents, names; kept apart from the robot's g_sk)
+static struct { uintptr_t mesh; int n; int parent[512]; char name[512][40]; char meshName[64]; } g_vsk;
+static bool ResolveVehicleSkeleton(uintptr_t mesh)
+{
+    if (g_vsk.mesh == mesh) return g_vsk.n > 0;
+    g_vsk.mesh = mesh;
+    g_vsk.n = 0;
+    int idx = (int)ReadU32(mesh + kMeshRefIndex);
+    uintptr_t table = ReadU32((uintptr_t)g_exe + kRefTableRva);
+    if (idx < 0 || !table) return false;
+    uintptr_t bones = ReadU32(table + idx * 0x20 + 8);
+    int n = (int)ReadU32(table + idx * 0x20 + 12);
+    if (!bones || n <= 0 || n > 512) return false;
+    for (int i = 0; i < n; i++) {
+        uintptr_t b = bones + i * kBoneSize;
+        g_vsk.parent[i] = (int)ReadU32(b + kBoneParent);
+        if (g_vsk.parent[i] >= i) g_vsk.parent[i] = -1;
+        if (!FNameStr(ReadU32(b + kBoneName), g_vsk.name[i], sizeof g_vsk.name[i])) strcpy_s(g_vsk.name[i], "?");
+    }
+    g_vsk.n = n;
+    char nm[160] = "?";
+    ObjPath(mesh, nm, sizeof nm);
+    ObjName(mesh, g_vsk.meshName, sizeof g_vsk.meshName);
+    Log("body: the vehicle mesh %s: %d bones", nm, n);
+    return true;
+}
+// the vehicle's frame as it will be drawn (as BodyCompFrameNow: the compose still holds the frame drawn last)
+static void VehicleFrameNow(uintptr_t comp, float l2w[16])
+{
+    float loc[3];
+    int yaw;
+    if (!g_vehDrawn.ok || comp != g_vehDrawn.comp || !ReadPawnPlace(CameraFirstPersonPawn(), loc, &yaw)) return;
+    for (int i = 0; i < 15; i++)
+        if (fabsf(l2w[i] - g_vehDrawn.l2w[i]) > 1e-3f) return;
+    float d[3] = { loc[0] - g_vehDrawn.loc[0], loc[1] - g_vehDrawn.loc[1], loc[2] - g_vehDrawn.loc[2] };
+    if (d[0] * d[0] + d[1] * d[1] + d[2] * d[2] > 400.0f * 400.0f) return;
+    float t = (float)(short)(uint16_t)(yaw - g_vehDrawn.yaw) * (6.2831853f / 65536.0f);
+    float c = cosf(t), s = sinf(t);
+    auto turn = [c, s](float* v) { float x = v[0], y = v[1]; v[0] = x * c - y * s; v[1] = x * s + y * c; };
+    turn(l2w); turn(l2w + 4); turn(l2w + 8);
+    float p[3] = { l2w[12] - g_vehDrawn.loc[0], l2w[13] - g_vehDrawn.loc[1], l2w[14] - g_vehDrawn.loc[2] };
+    turn(p);
+    for (int i = 0; i < 3; i++) l2w[12 + i] = loc[i] + p[i];
+}
+static Mat3 L2WRot(const float* m)   // a LocalToWorld's axes (rows of the FMatrix), unscaled, as Mat3 columns
+{
+    Mat3 r;
+    for (int c = 0; c < 3; c++) {
+        Vec3 v = Nrm(Vec3{ m[c * 4], m[c * 4 + 1], m[c * 4 + 2] });
+        r.m[0][c] = v.x; r.m[1][c] = v.y; r.m[2][c] = v.z;
+    }
+    return r;
+}
+static Mat3 Orthonormal(const Mat3& r)
+{
+    Vec3 x = Nrm(r.col(0)), z = Nrm(Cross(x, r.col(1))), y = Cross(z, x);
+    Mat3 o;
+    o.m[0][0] = x.x; o.m[1][0] = x.y; o.m[2][0] = x.z;
+    o.m[0][1] = y.x; o.m[1][1] = y.y; o.m[2][1] = y.z;
+    o.m[0][2] = z.x; o.m[1][2] = z.y; o.m[2][2] = z.z;
+    return o;
+}
+static struct { uintptr_t mesh; int bone; bool rest; Mat3 rot; Vec3 pos; DWORD settleAt, at; } g_seatRest;
+static struct { float shift[3]; DWORD tick; } g_seatShift;
+static void VehicleSeatCompose(uintptr_t comp, const float* a, int n)
+{
+    static int l2wOff = PropOffset("Engine.PrimitiveComponent.LocalToWorld");
+    static uintptr_t planeCls = FindObject("TransGame.TnPlaneForm");
+    if (g_seatRest.mesh != g_vsk.mesh) {
+        g_seatRest.mesh = g_vsk.mesh;
+        g_seatRest.rest = false;
+        g_seatRest.bone = n > 1 ? 1 : 0;
+        for (int i = 0; i < n; i++) if (!strcmp(g_vsk.name[i], "C_Body_XB")) { g_seatRest.bone = i; break; }
+        Log("body: the seat rides on the vehicle's bone %d %s", g_seatRest.bone, g_seatRest.bone < n ? g_vsk.name[g_seatRest.bone] : "?");
+    }
+    uintptr_t pawn = CameraFirstPersonPawn();
+    uintptr_t form = ObjOuter(comp);
+    int mode = g_cfg.vehicleSeatOnMesh;
+    float seat[3], loc[3];
+    int yaw;
+    bool on = mode > 0 && (mode >= 2 || (planeCls && form && IsA(form, planeCls))) && l2wOff > 0 && n == g_vsk.n &&
+              g_seatRest.bone < n && !CameraSceneOn() && CameraVehicleSeatNow(seat) && ReadPawnPlace(pawn, loc, &yaw);
+    DWORD now = GetTickCount();
+    if (!on || WeaponsTransforming()) { g_seatRest.rest = false; g_seatRest.settleAt = 0; return; }
+    // the vehicle's frame and the pawn's place as read together at the last draw (what the eyes saw); the compose's
+    // own read (foreseen) is the fallback
+    float m[16], mc[16];
+    for (int i = 0; i < 16; i++) { uint32_t u = ReadU32(comp + l2wOff + i * 4); memcpy(&mc[i], &u, 4); }
+    VehicleFrameNow(comp, mc);
+    float locNow[3] = { loc[0], loc[1], loc[2] };
+    bool drawn = g_vehDrawn.ok && g_vehDrawn.comp == comp;
+    if (drawn) { memcpy(m, g_vehDrawn.l2w, sizeof m); memcpy(loc, g_vehDrawn.loc, sizeof loc); yaw = g_vehDrawn.yaw; }
+    else memcpy(m, mc, sizeof m);
+    const float* ba = a + g_seatRest.bone * 8;
+    Vec3 pw = { ba[4] * m[0] + ba[5] * m[4] + ba[6] * m[8] + m[12], ba[4] * m[1] + ba[5] * m[5] + ba[6] * m[9] + m[13],
+                ba[4] * m[2] + ba[5] * m[6] + ba[6] * m[10] + m[14] };
+    Mat3 ry = RotatorToMat(0, yaw, 0), ryT = Tr(ry);
+    Mat3 rr = Mul(ryT, Mul(L2WRot(m), BoneRot(ba)));   // the bone's turn in the pawn's yaw frame
+    Vec3 pr = Mul(ryT, Vec3{ pw.x - loc[0], pw.y - loc[1], pw.z - loc[2] });
+    Vec3 sy = Mul(ryT, Vec3{ seat[0], seat[1], seat[2] });   // the seat (forward right up from the pawn)
+    bool still = !PawnMoving(pawn);
+    if (!g_seatRest.rest) {
+        if (!g_seatRest.settleAt) g_seatRest.settleAt = now;
+        if (now - g_seatRest.settleAt < 400) return;
+        g_seatRest.rot = rr;
+        g_seatRest.pos = pr;
+        g_seatRest.rest = true;
+        g_seatRest.at = now;
+        float rel[3], ax[3][3];
+        Vec3 ey = { 0, 0, 0 };
+        if (CameraHeadPose(rel, ax)) ey = Mul(ryT, Vec3{ rel[0], rel[1], rel[2] });
+        Log("body: the seat's rest on the vehicle taken (%s): the bone %.0f %.0f %.0f from the pawn (forward right up), the seat "
+            "%.0f %.0f %.0f, the eyes %.0f %.0f %.0f", still ? "standing still" : "moving - again once still", pr.x, pr.y, pr.z,
+            sy.x, sy.y, sy.z, ey.x, ey.y, ey.z);
+    } else if (still) {
+        float dt = (now - g_seatRest.at) * 0.001f;
+        float k = 1.0f - expf(-(dt < 0.1f ? dt : 0.1f) / 0.5f);
+        g_seatRest.pos = Add(g_seatRest.pos, Scl(Sub(pr, g_seatRest.pos), k));
+        Mat3 bl;
+        for (int r = 0; r < 3; r++) for (int c = 0; c < 3; c++) bl.m[r][c] = g_seatRest.rot.m[r][c] + (rr.m[r][c] - g_seatRest.rot.m[r][c]) * k;
+        g_seatRest.rot = Orthonormal(bl);
+    }
+    g_seatRest.at = now;
+    Mat3 t = Mul(rr, Tr(g_seatRest.rot));   // the bone's turn since its rest
+    Vec3 sh = Sub(Add(pr, Mul(t, Sub(sy, g_seatRest.pos))), sy);
+    if (Len(sh) > 300.0f) return;   // (something is off: no move)
+    Vec3 sw = Mul(ry, sh);
+    g_seatShift.shift[0] = sw.x; g_seatShift.shift[1] = sw.y; g_seatShift.shift[2] = sw.z;
+    g_seatShift.tick = now;
+    static DWORD told;
+    if (Len(sh) > 8.0f && now - told > 4000) {
+        told = now;
+        int pp, py, pro;
+        MatToRotator(t, pp, py, pro);
+        Vec3 od = Mul(ryT, Vec3{ m[12] - loc[0], m[13] - loc[1], m[14] - loc[2] });
+        Vec3 oc = Mul(ryT, Vec3{ mc[12] - locNow[0], mc[13] - locNow[1], mc[14] - locNow[2] });
+        Log("body: the seat moves with the vehicle %.0f %.0f %.0f uu (forward right up; its body turned %.0f pitch %.0f roll; "
+            "the mesh's origin from the pawn %.0f %.0f %.0f as drawn%s, %.0f %.0f %.0f as read now)",
+            sh.x, sh.y, sh.z, (short)(uint16_t)pp * (360.0f / 65536.0f), (short)(uint16_t)pro * (360.0f / 65536.0f),
+            od.x, od.y, od.z, drawn ? "" : " (none)", oc.x, oc.y, oc.z);
+    }
+}
+
 // The robot mesh's yaw in the world (its LocalToWorld's X axis, Unreal rotation units): camera.cpp turns a puppet's
 // mesh yaw into a pawn-like yaw with the pawn's own mesh - pawn yaw difference.
 float g_robotMeshYaw;
@@ -2083,6 +2275,13 @@ void __fastcall HookCompose(void* comp, void* edx, float arg)
         if (a) NotePuppet((uintptr_t)comp, a, n);
         return;
     }
+    if (g_vehComp && (uintptr_t)comp == g_vehComp) {
+        uintptr_t vm = ReadU32((uintptr_t)comp + g_off.skelMesh);
+        float* va = (float*)ReadU32((uintptr_t)comp + g_off.spaceBases);
+        int vn = (int)ReadU32((uintptr_t)comp + g_off.spaceBases + 4);
+        if (vm && va && CameraFirstPersonPawn() && ResolveVehicleSkeleton(vm)) VehicleSeatCompose((uintptr_t)comp, va, vn);
+        return;
+    }
     if (!g_robotComp || (uintptr_t)comp != g_robotComp) return;
     uintptr_t mesh = ReadU32((uintptr_t)comp + g_off.skelMesh);
     if (!mesh || !ResolveSkeleton(mesh)) return;
@@ -2161,6 +2360,26 @@ void __fastcall HookCompose(void* comp, void* edx, float arg)
 }
 
 void BodyDebugGunSkel(uintptr_t weapon) { GunSkelLog(weapon); }
+
+// [VR] VehicleSeatOnMesh: the seat's move with the vehicle (world axes, uu) - camera.cpp adds it to the seat
+bool BodyVehicleSeatShift(float out[3])
+{
+    if (GetTickCount() - g_seatShift.tick > 250) return false;
+    memcpy(out, g_seatShift.shift, sizeof g_seatShift.shift);
+    return true;
+}
+// a vehicle's own seat when the ini has none for its form (forward, up, right uu from the pawn along its yaw): the
+// Vortex helicopter's eyes sat behind its mast and over the rotor's disc (the pawn's place is behind the mast) - now
+// over the nose's top, in front of the mast and well under the disc (MockXR: 250 forward / 88 up had a blade over the
+// top third of a hover; at 300 / 70 a hover is clean, looking down shows the nose's tip, the blades pass only over
+// the top of the view in fast flight, when the disc tips forward with the body, and a 30 cm lean back stays over the
+// hull)
+bool BodyVehicleSeatDefault(float v[3])
+{
+    if (g_cfg.vehicleSeatOnMesh <= 0 || !g_vsk.n || !g_vehComp) return false;
+    if (!strcmp(g_vsk.meshName, "VH_Vortex_SKEL")) { v[0] = 300.0f; v[1] = 70.0f; v[2] = 17.0f; return true; }
+    return false;
+}
 
 // The walk check (user, 2026-11-15: "pushing the stick, the hands are a little ahead of the controllers and the body
 // goes ahead of you - forward, back, left and right alike"; MockXR shows none): at each pair's draw, after the eyes'

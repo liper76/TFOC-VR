@@ -254,6 +254,15 @@ static float g_turnInput;             // right stick x, from the XInput proxy
 static float g_bodyYaw;               // our own body yaw (rotator units)
 static bool g_bodyInit;
 static Vec3 g_vehRef;                 // VehicleHeadLeash: the head's flat room offset taken off the vehicle's seat (body axes, m)
+static struct { float rel[3]; DWORD tick; } g_seatPoint;   // VehicleSeatOnMesh: the seat from the pawn (world, uu)
+static Vec3 g_seatShiftLast;          // ... its last move with the vehicle (world, uu)
+static float g_seatShiftW;            // ... glided in / out (0..1)
+bool CameraVehicleSeatNow(float rel[3])
+{
+    if (GetTickCount() - g_seatPoint.tick > 250) return false;
+    memcpy(rel, g_seatPoint.rel, sizeof g_seatPoint.rel);
+    return true;
+}
 static float g_turnDt;                // time since the body was last turned (it turns on left-eye frames)
 static LARGE_INTEGER g_lastFrame;
 static float g_headDrop;              // the head below its start height (Unreal units), first person
@@ -487,6 +496,7 @@ static void VehicleViewNow(int which, float out[3])
     std::lock_guard<std::mutex> lock(g_vvMutex);
     if (g_vv.editing && g_vv.which == which) { memcpy(out, g_vv.edit, 3 * sizeof(float)); return; }
     if (g_vv.own[which]) { memcpy(out, g_vv.v[which], 3 * sizeof(float)); return; }
+    if (!which && BodyVehicleSeatDefault(out)) return;   // (the vehicle's own seat: the Vortex helicopter's over its nose)
     out[0] = which ? -g_cfg.chaseDistance : g_cfg.vehicleEyeForward;
     out[1] = which ? g_cfg.chaseHeight : g_cfg.vehicleEyeHeight;
     out[2] = 0.0f;
@@ -1406,6 +1416,28 @@ static bool FirstPerson(uintptr_t cam, TPOV* pov, const VREyeView& eye)
             }
         }
         Vec3 want = { loc[0] + cosf(oy) * of - sinf(oy) * g_baseSide, loc[1] + sinf(oy) * of + cosf(oy) * g_baseSide, loc[2] + ou };
+        // [VR] VehicleSeatOnMesh: the seat rides on the vehicle's body (body.cpp VehicleSeatCompose), glided in and out
+        if (eye.eye == 0) {
+            bool seatOn = vehicle && !chase && !viewEdit;
+            if (seatOn) {
+                g_seatPoint.rel[0] = want.x - loc[0]; g_seatPoint.rel[1] = want.y - loc[1]; g_seatPoint.rel[2] = want.z - loc[2];
+                g_seatPoint.tick = GetTickCount();
+            }
+            float sh[3];
+            bool have = seatOn && BodyVehicleSeatShift(sh);
+            if (have) g_seatShiftLast = Vec3{ sh[0], sh[1], sh[2] };
+            g_seatShiftW += ((have ? 1.0f : 0.0f) - g_seatShiftW) * (1.0f - expf(-pdt / 0.3f));
+            if (g_seatShiftW < 0.002f) g_seatShiftW = 0.0f;
+            if (g_seatShiftW > 0.998f) g_seatShiftW = 1.0f;
+            static bool toldSeat;
+            if (seatOn && !toldSeat && g_baseFwd == forward && g_baseUp == height) {
+                toldSeat = true;
+                Log("camera: the seat base %.0f forward, %.0f right, %.0f up from the pawn; the head %.0f %.0f %.0f uu from the room's start",
+                    g_baseFwd, g_baseSide, g_baseUp, headMid.x * kWorldScale, headMid.y * kWorldScale, headMid.z * kWorldScale);
+            }
+            if (!seatOn) toldSeat = false;
+        }
+        want = CAdd(want, CScl(g_seatShiftLast, g_seatShiftW));
         // [VR] VehicleHeadLeash (round 3: walking in the room walked you off the vehicle): the head's flat room offset
         // past the leash is taken off the eye base (g_vehRef, body axes, m - made below from the head's middle)
         want = CSub(want, Mul(RotatorToMat(0, (int)g_bodyYaw & 0xFFFF, 0), CScl(g_vehRef, kWorldScale)));

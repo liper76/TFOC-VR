@@ -3,7 +3,9 @@
 ## Session 2026-11-16: the user's list (status here as each is done)
 1. Scenes from the head: "in some scenes the camera's direction does not match the position and direction of the
    character's head". Done (MockXR): "Scenes: the robot's face and eyes".
-2. The helicopter / plane view: the model flies into the camera or covers the view when the head moves.
+2. The helicopter / plane view: the model flies into the camera or covers the view when the head moves. Done
+   (MockXR): "The seat on the vehicle's body". The user's advice: "don't work with the mesh, move the camera and fix
+   it at a better place, relative to a fitting part of the mesh".
 3. The Teletraan: the upgrades menu opened, but buying an upgrade did not work.
 4. The Teletraan's screen on the Teletraan itself, the world staying (and the game's pause menu); at most a slight dim.
 5. Wall bombs: today only a button. Wanted: near the spot the game's translucent marker of where it goes, the game's
@@ -35,6 +37,28 @@
   from the pawn, the play eyes (MockXR's head at 0) 21 back and 28 lower than the robot's own. Headset: whether the
   scenes now look where the head looks, whether following its turns is too much (CutsceneFollowAngle higher) or
   too little, the eye height in scenes vs play (CutsceneEyes=0 for the play height).
+- **The seat on the vehicle's body** (item 2). Why the model flew into the eyes: the seat was a point off the pawn's
+  place and yaw, but the drawn vehicle moves on its own - MockXR, the Vortex helicopter (`TR_Vortex_VEH_p.VH_Vortex_SKEL`,
+  75 bones, its own actor and mesh component; the form is a `TnPlaneForm`): its body bone `C_Body_XB` (bone 1, 158
+  forward / 16 right / -30 up from the pawn at rest) goes 110-130 uu forward and pitches -13 deg in forward flight,
+  56 back / +9 in backward flight, and the whole vehicle tips to where you look (looking down: -23 deg pitch, the
+  seat 118 lower). Now (`[VR] VehicleSeatOnMesh=1`, new; 0 off, 1 flying forms, 2 every vehicle): body.cpp
+  `VehicleSeatCompose` (in the vehicle mesh's compose) takes the seat's rest on that bone 400 ms after the vehicle
+  settles ("the seat's rest on the vehicle taken ..."; refined while standing still), then each frame moves the seat
+  as the bone moves it, position only (`BodyVehicleSeatShift`, world uu; off in scenes, transformations, the chase
+  view and the seat's hand edit) - the eyes ride on the drawn hull, the horizon stays level. The vehicle's frame and
+  the pawn's place are the ones read at the last draw (`g_vehDrawn`: the mesh origin from the pawn was the same
+  168 / 12 / -145 drawn and read now, no frame lead). camera.cpp adds the shift to the seat, glided in and out over
+  0.3 s ("camera: the seat base ..."), before the head leash. The Vortex's own seat (`BodyVehicleSeatDefault`, when
+  the ini has no `[Vehicle.<form>]` seat): 300 forward, 70 up, 17 right - over the nose's top, in front of the mast,
+  well under the rotor's disc (blades at 133-141 up). MockXR eye dumps (`C:/tmp_vr/fly_seat.sh`): 250 / 88 had a
+  blade over the top third of a hover; 300 / 70: a hover clean, looking down 40 deg shows the nose's tip, looking up
+  the rotor overhead, head 15 cm down and 30 cm back still over the hull, forward flight: a blade over the top of the
+  view when the disc tips forward with the body (dumps freeze the rotor; in the headset the blades sweep there).
+  The old `VehicleHideNear` (hiding the parts near the eyes) is gone. Menu + B still moves the seat by hand (saved
+  per form; the body's move is added to an own seat too). Not checked: the jets (another chapter), the Vortex's
+  blade sweep in motion. Headset: whether the hull still comes into the eyes in flight, turns and dives; whether
+  the blades at the top in fast flight bother (Menu + B lower / forward); the horizon level while the hull tips.
 
 ## Session 2026-11-15: where things stand, the user's answers, the plan
 The other AI's last round (2026-11-14 20:39, deployed 20:40, backup `backup/before_regressions_20261114_203904`) was
