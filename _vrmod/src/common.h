@@ -82,6 +82,7 @@ struct Config {
     int   cutsceneLockHead = 1;     // first-person scenes: walking round the room does not move the eyes out of the head
     float cutsceneTurnTime = 0.5f;  // ... the view turns to the scene's direction over this long (seconds; 0 = at once)
     int   cutsceneFirstPerson = 1;  // scripted views with the player's robot near: from its head
+    char  cutsceneGameCamera[200] = "L04";   // ... but not where the level's or the scene's package starts so (a comma list)
     int   cutscenes3D = 1;          // 1 = in-engine cutscenes in 3D around you (0 = on the virtual screen)
     int   grenadeBelt = 1;          // a grenade is seen on the belt (where they are taken from) while there are any
     float grenadeScale = 0.5f;      // size of the grenade on the belt and in the hand (1 = the game's thrown one)

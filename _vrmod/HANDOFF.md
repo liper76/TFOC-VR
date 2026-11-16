@@ -28,6 +28,7 @@ The user's answers (poll, 2026-11-15; the headset log of 2026-11-14 20:23-20:38 
   Done 2026-11-16 (MockXR, with another gun standing in for the sniper): "The sniper's lens".
 - Combaticons first-person cutscenes: the camera should fly through the scene (the game's own fly-by), but it
   sticks to one of the characters - out of the body, facing the wrong way. Fix scene by scene.
+  Done 2026-11-16 (MockXR, the L04a opening): "The Combaticons' scenes: the game's camera".
 - Not confirmed yet: the det-pack in the hand, the empty arm's forearm.
 - Order: walking -> turret -> lever -> boost -> grapple after the skip -> T.E.C.H. pockets -> sniper lens ->
   cutscenes.
@@ -353,6 +354,26 @@ The user's answers (poll, 2026-11-15; the headset log of 2026-11-14 20:23-20:38 
   the quad layers: the lens' place on the gun is not seen. Headset: its place and size on the sniper rifle, the
   sniper's own zoom (not seen yet), the sharpness (a cut of the eye image - a few dozen pixels magnified), whether
   the hidden gun is wanted.
+- **The Combaticons' scenes: the game's camera** (the wish list: "the camera should fly through the scene (the
+  game's own fly-by), but it sticks to one of the characters - out of the body, facing the wrong way"). The cause, in
+  the user's headset log (L04a, the opening): the game's cinematic is a fly-by montage, its view target another
+  CameraActor every second or so (20 cuts in 22 s); the pawn hidden and 220 m away, so each cut went to the player's
+  cinematic puppet (`TnMeshSetActorMAT` with `RB_Vortex_MESHSET`, 9 m from the game's camera) - the eyes in Vortex's
+  head, lined up anew at every cut (body yaw 365, 7, 357, 162, 154, 169, 305 ...). `[VR] CutsceneGameCamera` (camera.cpp
+  `SceneKeepsGameCamera`): a scripted view whose level (the pawn's package, `L04a_BridgeAssault_BASE_m`) or scene (the
+  view target's package, `L04a_Canyon_IntroCine_m` for that montage's CameraActors) starts with one of the listed names
+  (comma separated, any case) is never seen from a robot's head or a puppet - the game's camera, looked round with the
+  head (as a cutscene far from the pawn always was). Default `L04` = the whole Combaticons chapter (L04a / L04b /
+  L04c); no line in an old ini = that default, an empty value = none. Each new scene package is logged ("camera:
+  scripted views in <package> (<view target>, the level <level>): the game's camera (CutsceneGameCamera)" or "from the
+  robot's head when it is near"), so another chapter's broken scene can be listed by its package (scene by scene)
+  without turning off the rest. B in the cinematic (the ability, `CameraCinematic`) and the levers' / stealth kills'
+  views are not affected. MockXR (`C:/tmp_vr/gamecam_test.sh`: chapter VI from the chapter select, the saves backed up
+  and put back): the opening played whole, 14 `SeqAct_Interp`s over 104 s, one "scripted views in
+  L04a_Canyon_IntroCine_m ... the game's camera" and no "seen from the robot's head" (before: a switch at every cut);
+  the eye dump showed the canyon from the game's camera; after it the plane form (`TnWeaponPlaneHeavyMachineGun`).
+  Not seen in MockXR: L04a's later scenes, L04b, L04c (covered by the level's name). Headset: the opening and the
+  later Combaticon scenes, and whether a scene of another chapter should go on the list.
 
 
 ## Headset feedback round 3 (2026-11-13) - the list (status in the sections below as they are done)
@@ -379,6 +400,7 @@ The user's answers (poll, 2026-11-15; the headset log of 2026-11-14 20:23-20:38 
 19. Level UI (rocket lock-on, next-objective markers): smaller, not tied to the head's tilt.
 20. The separate-slot devices work, but need a visual sign that you have them and where to take them from.
 21. The Combaticons start (Vortex) is very bad; a softlock where he must use his ability.
+    (2026-11-16: the scenes - see "The Combaticons' scenes: the game's camera"; the ability: B in a cinematic.)
 22. The bomb: the thermal charge put onto the translucent ghost - it appears in the hand and the hand only moves it
     to that place (the attached charge model: a purple-banded cylinder).
 
@@ -424,6 +446,7 @@ User report overrides earlier MockXR-only success claims. Do not mark these fixe
 5. Purchased/looted T.E.C.H. devices have two slots; only one slot can currently be activated. This is NOT the character ability. Open: test both slot bindings and pickup/store availability.
 6. HIGH: Vortex/Combaticon opening flight tutorial waits for a gamepad ability input during a cinematic, but VR ability button is blocked there; progression softlocks. Earlier airplane deferral is superseded for this bug by the user's explicit priority. Open.
 7. Review Vortex/Combaticon first-person cutscenes; user suggests disabling most first-person animation conversions because nearly all are broken. Open; prefer a chapter/scene-specific treatment over disabling all cinematics globally.
+   (2026-11-16: chapter-specific - `CutsceneGameCamera=L04`; see "The Combaticons' scenes: the game's camera".)
 8. HIGH: mounted turret projectiles originate at the hand, collide with the turret when hand is low, and only fly freely if hand is above it. Must retain native barrel/muzzle origin while controlling aim. Open.
 9. User rejected teleport blink. Camera hold and black-overlay integration REMOVED from source; rebuild/deploy pending as of this entry. The section below is historical, not active behavior. Pure helper/tests remain unused for reference.
 

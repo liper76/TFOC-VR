@@ -985,6 +985,61 @@ static bool SceneHeadWorld(float h[3])
     return true;
 }
 
+// [VR] CutsceneGameCamera: scripted views whose level (the pawn's package) or scene (the view target's package, e.g.
+// a CameraActor of L04a_Canyon_IntroCine) starts with one of these names (a comma list, any case) stay the game's
+// camera + the head - never from a robot's head. Default L04, the Combaticons: their cinematics are fly-bys cut every
+// second or so; from the player's puppet (Vortex) the eyes were 9 m from the game's camera, lined up anew at every
+// cut, turned another way (headset log 2026-11-16, the L04a opening: 20 cuts in 22 s).
+static bool LiveObject(uintptr_t p)
+{
+    if (p < 0x10000 || (p & 3)) return false;
+    bool ok = false;
+    uint32_t idx = ReadU32(p + 0x18, &ok) & 0x3FFFF;   // index + 1 (as body.cpp IsObject)
+    return ok && idx && idx <= ObjCount() && ObjAt(idx - 1) == p;
+}
+static uintptr_t PackageOf(uintptr_t o)
+{
+    for (int k = 0; o && k < 16; k++) {
+        uintptr_t p = ObjOuter(o);
+        if (!p) return o;
+        o = p;
+    }
+    return o;
+}
+static bool NameInList(const char* list, const char* name)
+{
+    if (!name[0]) return false;
+    for (const char* p = list; *p;) {
+        while (*p == ',' || *p == ' ' || *p == ';') p++;
+        const char* e = p;
+        while (*e && *e != ',' && *e != ' ' && *e != ';') e++;
+        if (e > p && !_strnicmp(name, p, e - p)) return true;
+        p = e;
+    }
+    return false;
+}
+static bool SceneKeepsGameCamera(uintptr_t viewTarget, uintptr_t pawn)
+{
+    static uintptr_t vtWas, pawnWas;
+    static bool keep;
+    if (viewTarget == vtWas && pawn == pawnWas) return keep;
+    vtWas = viewTarget;
+    pawnWas = pawn;
+    char scene[96] = "", level[96] = "", vt[96] = "?";
+    if (LiveObject(viewTarget)) { ObjName(PackageOf(viewTarget), scene, sizeof scene); ObjName(viewTarget, vt, sizeof vt); }
+    if (LiveObject(pawn)) ObjName(PackageOf(pawn), level, sizeof level);
+    keep = NameInList(g_cfg.cutsceneGameCamera, scene) || NameInList(g_cfg.cutsceneGameCamera, level);
+    static char logged[96];
+    static bool keepLogged;
+    if (strcmp(logged, scene) || keep != keepLogged) {
+        strcpy_s(logged, scene);
+        keepLogged = keep;
+        Log("camera: scripted views in %s (%s, the level %s): %s", scene, vt, level,
+            keep ? "the game's camera (CutsceneGameCamera)" : "from the robot's head when it is near");
+    }
+    return keep;
+}
+
 // The player's own pawn is the view target: draw from its eyes, aim with the right controller. false = not the
 // player's view (the caller applies the head only).
 static bool FirstPerson(uintptr_t cam, TPOV* pov, const VREyeView& eye)
@@ -1021,9 +1076,10 @@ static bool FirstPerson(uintptr_t cam, TPOV* pov, const VREyeView& eye)
         bool nearCam = fake || dx * dx + dy * dy + dz * dz < 2500.0f * 2500.0f;
         bool shown = hidOff > 0 && hidMask && !(ReadU32(pawn + hidOff) & hidMask);
         g_scenePuppet = false;
-        bool ok = g_cfg.cutsceneFirstPerson && nearCam && shown && SceneHeadWorld(head) && !WeaponsVehicleForm();
+        bool sceneFp = g_cfg.cutsceneFirstPerson && (fake || !SceneKeepsGameCamera(ReadU32(cam + g_fp.viewTarget), pawn));
+        bool ok = sceneFp && nearCam && shown && SceneHeadWorld(head) && !WeaponsVehicleForm();
         // a cinematic with the player's character as a puppet (the pawn far away or hidden): from the puppet's head
-        if (!ok && g_cfg.cutsceneFirstPerson && !fake) {
+        if (!ok && sceneFp && !fake) {
             BodyWantPuppet();
             float at[3] = { pov->x, pov->y, pov->z }, my;
             if (BodyPuppetHead(at, 2500.0f, g_puppetHead, &my)) {

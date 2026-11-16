@@ -73,6 +73,16 @@ void LoadConfig()
     g_cfg.grenadeScale = IniFloat(ini, L"Input", L"GrenadeScale", g_cfg.grenadeScale);
     g_cfg.cutscenes3D = (int)IniFloat(ini, L"VR", L"Cutscenes3D", (float)g_cfg.cutscenes3D);
     g_cfg.cutsceneFirstPerson = (int)IniFloat(ini, L"VR", L"CutsceneFirstPerson", (float)g_cfg.cutsceneFirstPerson);
+    {
+        // CutsceneGameCamera: package name starts (a comma list; empty = none); no line = the default (L04)
+        wchar_t b[200] = {};
+        GetPrivateProfileStringW(L"VR", L"CutsceneGameCamera", L"\x01", b, 200, ini.c_str());
+        if (b[0] != 1) {
+            int i = 0;
+            for (; b[i] && i < (int)sizeof g_cfg.cutsceneGameCamera - 1; i++) g_cfg.cutsceneGameCamera[i] = b[i] < 128 ? (char)b[i] : '?';
+            g_cfg.cutsceneGameCamera[i] = 0;
+        }
+    }
     g_cfg.cutsceneTurnTime = IniFloat(ini, L"VR", L"CutsceneTurnTime", g_cfg.cutsceneTurnTime);
     g_cfg.cutsceneHideChest = (int)IniFloat(ini, L"VR", L"CutsceneHideChest", (float)g_cfg.cutsceneHideChest);
     g_cfg.cutsceneFollowBody = (int)IniFloat(ini, L"VR", L"CutsceneFollowBody", (float)g_cfg.cutsceneFollowBody);
