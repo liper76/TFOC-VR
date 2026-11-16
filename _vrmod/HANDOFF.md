@@ -20,9 +20,83 @@
    (its game model, small); taken out, it stays in the hand; arming and disarming marked by a look, a vibration and
    a sound; thrown -> it activates, seen flying, and vanishes with an animation (not just gone from the hand). Done
    (MockXR): "T.E.C.H. pockets as in Half-Life: Alyx".
-8. A full list of what to check in the headset (the user tests later).
+8. A full list of what to check in the headset (the user tests later). Done: "What to check in the headset" below.
 9. The lever: "no button to start it - walk up in the game and pull it with the hand". Done (MockXR): "The lever
    taken by the hand".
+
+### What to check in the headset (item 8; all of it is MockXR-only so far)
+Everything built since the last headset session (2026-11-15 evening), newest first within each part. Each line:
+what to do -> what should happen; in brackets what to change if it is off. Every real-runtime session's log is kept
+as `BinariesVR/tfocvr_headset.log` (MockXR runs no longer wipe it) - send it with the notes; most lines below have
+a log line of their own (in the sections named). Settings: `BinariesVR/tfocvr.ini` (most also in the settings menu).
+
+Scenes and menus
+1. A first-person scene (any chapter) -> the view looks where the robot's head looks, from its eyes, and follows the
+   head's turns; the eye height like in play (follows too much / too little: `[VR] CutsceneFollowAngle=35` up /
+   down; the play height: `CutsceneEyes=0`). "Scenes: the robot's face and eyes".
+2. The Combaticons' scenes (L04a's opening, its later ones, L04b, L04c) -> the game's own fly-by camera, not stuck to
+   a robot; name any scene of another chapter that should go on that list. "The Combaticons' scenes".
+3. Scenes in general (rolled back to how they worked before the other AI's round) -> no jump when a scene comes back
+   within 3 s, the right stick still picks weapons in scenes. "Scenes as before the other AI".
+4. The Teletraan store -> its screen stands on the console, the frozen world around the head in stereo, readable
+   with no dim (place / size: `[VR] StoreScreenAt=30,0,-25,1.4` = UU before the console, UU right, UU up from the eyes,
+   width m; the old flat screen: `MenuInWorld=0`). The pause menu (Menu) -> the same held world, its panel before
+   the eyes. "Menus in the world".
+5. The store's upgrade view -> the nodes seen, the stick moves through them, A buys the selected node (the game's
+   purchase sound), B back to the list, B again closes the store. "The store's upgrades".
+
+Vehicles
+6. The Vortex helicopter / a jet in flight, turns and dives -> the hull never comes into the eyes, the horizon stays
+   level while the hull tips; the rotor blades at the top in fast flight bother or not (Menu + B in vehicle form: the
+   seat by hand). "The seat on the vehicle's body".
+7. The seat by hand: Menu + B in vehicle form, a grip pulls the world (the hand towards you = you forward), A saves,
+   Y back, B cancels -> 1:1 in direction and speed; the chase camera's adjustment the same (not tried in MockXR).
+   "The vehicle seat by hand".
+8. The jet / helicopter form -> the game at full frame rate (it was 8 fps). "Low fps in the jet / helicopter form".
+9. The car -> steers where the head looks; under boost (LT) it turns to the left controller's blue arrow at once, no
+   delay (the gain: full lock at 25 deg off). "The car steers by the head, the arrow under boost".
+
+Hands, guns, the body
+10. Weapon calibration: Menu + B in robot form (or the menu's "Adjust the weapon's grip") -> the gun hand's grip held
+    keeps the gun still in the room, the hand moved under it and let go takes the grip there (B: the hand's turn
+    too); the orange dot where the hand really is, dots to the white grip point; the left grip moves the green front
+    grip cube; A saves and exits (also while held), Y undoes, Menu + B cancels; nothing ends without A. The feel, the
+    dot's size, the panel's lines fitting, the left-handed gun. "Weapon calibration as in TWFC-VR".
+11. The gun walking and standing -> the same along the aim, always. "The gun rigid in the hand".
+12. Walking with the stick, the head turned in the room -> the hands do not trail or lead the view, the body does not
+    go ahead of you (the walk check lines in the log). "The body ahead of you on the left stick", "Walking lag",
+    "Walking offset, again".
+13. Jumping -> the crosshair whole (its top prong not cut off) and sharp. "The crosshair's top prong cut off in jumps".
+14. The sniper rifle, LT held -> the round zoom lens on the gun: its place and size, the sniper's own zoom, the
+    sharpness, whether the gun should be hidden then. "The sniper's lens".
+15. The weapon wheel's empty hand (slot 0) -> the arm the game draws unarmed, no flicker into the gun and back; other
+    characters, a left-handed gun. "The wheel's empty hand".
+16. A turret -> the shots (and the beam) out of the barrels, along the barrels, not out of the hand. "Turret shots
+    from the barrel".
+
+Levers, grapple, det-packs, T.E.C.H.
+17. A lever: walk up, reach out (0.25 m ahead of the head, the crossbar within 2.4 m) and squeeze -> the game takes
+    it, no button, and that hand holds the crossbar at once; its tilt is the hand's about a point 0.35 m under it
+    (`[Input] LeverRadius`), no lean into the lever; the left hand too, other levers; whether being stood at the
+    lever's spot feels right (the old way: `LeverGrabStart=0`). "The lever taken by the hand", "The lever: the tilt
+    is the hand's", "The lever by hand".
+18. Jazz's grapple after a skipped scene (the Cliffjumper one) -> by hand as ever; if it wants the stick again, the
+    log's grapple lines say which condition failed. "The grapple after a skipped scene".
+19. A wall bomb site -> near it the game's det-pack floats by you, lit, the game's translucent ghost on the wall; take
+    it, it grows to the ghost's size and turn in the hand, let go on the ghost -> planted, the wall blows. Is it
+    noticed, is 0.32 m right (`[Input] PlantBombSize`), with the body turned away. "Det-pack by hand v3".
+20. T.E.C.H. (an item bought in a store - no test save has one): the free hand over the left hip (offensive) / right
+    hip (defensive) pocket -> the item rises out as a hologram with a shimmer and a buzz; take it (left grip) -> it
+    stays in the palm; the left trigger arms it (red, beeps, a buzz) and disarms it; let go armed (a throw) -> the
+    game uses it, the hologram flies, then a flash; let go unarmed -> back into its pocket. Check: the item in the
+    right pocket (the game's slot order is inferred), its kind's name in the log ("weapons: T.E.C.H. ... shown as
+    ..." - is the drone a drone), the size by the belt and in the palm, the throw's flight against where the game's
+    real item lands, the sounds' volume (`[Input] TechSoundVolume=0.5`, `TechSound=0`), the left-handed setup, the
+    pockets' place on the body (`BeltOffset`); the old way with no arming: `TechArm=0`. "T.E.C.H. pockets as in
+    Half-Life: Alyx", "T.E.C.H. belt pockets".
+
+Still open from before: the det-pack in the hand and the empty arm's forearm were never confirmed; the L03b scene
+before Jazz takes the sniper rifle (the user's item 3 of 2026-11-15) was not tested, as asked.
 
 ### Done 2026-11-16
 - **Scenes: the robot's face and eyes** (item 1). Before: a first-person scene looked from the head bone + the play
@@ -150,8 +224,8 @@
     silently. `TechArm=0`: as before (used when let go 0.25 m away or thrown forward), with the same look.
   - Why holograms and not the item's game model: the item meshes are not loaded in every level (none for the drone /
     barrier in Jazz's L03b: debug `smcs [filter] [max]` lists the StaticMeshComponents loaded, with owner and mesh)
-  and the mod cannot create mesh components. Each kind is a 128 px glowing outline drawn by
-    the mod (scan-lined fill, rim, a light): the drone (a round body, two rotor arms, an antenna, an eye), a mine (a
+    and the mod cannot create mesh components. Each kind is a 128 px glowing outline drawn by the mod (scan-lined
+    fill, rim, a light): the drone (a round body, two rotor arms, an antenna, an eye), a mine (a
     disc with eight spikes), a barrier (a hexagonal shield), a sentry (a turret on three legs), anything else a cube.
     The kind comes from the ability's class / archetype / name ("Drone", "Mine", "Sentry" / "Turret", "Barrier" /
     "Shield" / "Wall"), logged once: "weapons: T.E.C.H. offensive item <name> (<class>, <archetype>) - shown as the
