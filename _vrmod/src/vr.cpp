@@ -1184,16 +1184,16 @@ static float QAngleDeg(const XrQuaternionf& a, const XrQuaternionf& b)
 // ini section [Weapon.<class>] (GunGrip, Foregrip), else the global [VR] GunGrip / Foregrip. Foregrip: where the left
 // hand holds the gun's front (relative to the right grip, aim axes) - the two-handed hold is taken there and the barrel
 // lines up with it.
-// Adjusting in the headset - marks placed, then confirmed (user, 2026-11-15: "I liked it better when we placed markers:
-// place them, confirm, and it is done; now you have to put the hand there yourself and it does not always land right";
-// and "it must not end without a confirmation"): hold the menu button and press B (or the VR menu's "Adjust the
-// weapon's grip"). The gun stays in the hand, set as it is being adjusted, and marks over the scene show it
-// (BuildGripMarks). The left grip takes what is at the left hand and moves it while held - the other hand sets the
-// weapon's offset, as in FRIK (Fallout 4 VR) and UEVR: the muzzle mark - where the barrel points (turned about the
-// grip); the grip mark - where the game's hand holds it (shifted, not turned); the front grip mark - where the left
-// hand holds the gun with both; the barrel between - the whole gun, shifted and turned as the left hand goes. The
-// sticks turn it finely (the right one: left-right, up-down; the left one: the roll). A saves it for this weapon, Y
-// goes back to how it was, B (or Menu + B) cancels: nothing is saved without A.
+// Adjusting in the headset as in TWFC-VR (user, 2026-11-16: "I liked the weapon calibration in the old WFC mod"; before:
+// "the old mod showed the two-handed hold's place and where the hand is as you move it against the gun - now it is
+// blind", and "it must not end without a confirmation"): hold the menu button and press B (or the VR menu's "Adjust
+// the weapon's grip"). The gun hand's grip held: the gun stays still where it is (GripApply gives the game the poses
+// frozen at the squeeze) - move the hand under it and let go: the grip is where the hand is now (only the shift, or
+// the hand's turn too after B). An orange dot shows where the hand really is meanwhile, a white one where the game's
+// hand holds the gun (BuildGripMarks). The left grip at the green cube takes the front grip (where the left hand holds
+// the gun with both) and moves it. The sticks turn the gun finely about its grip (the right one: left-right, up-down;
+// the left one: the roll). A saves it for this weapon and ends, Y goes back to how it was, Menu + B cancels: nothing
+// ends it but these (and the gun gone from the hand) - nothing is saved without A.
 static std::mutex g_wgMutex;
 static struct WeaponGrip {
     int version = -1;
@@ -1207,15 +1207,21 @@ static struct GripCalib {
     float edit[7] = { 0, 0, 0, 1, 0, 0, 0 }, start[7] = { 0, 0, 0, 1, 0, 0, 0 };
     float fore[3] = {}, foreStart[3] = {};   // the front grip being set (as kept) - and set at all (else TwoHandReach)
     bool foreSet = false, foreSetStart = false;
-    // what the left grip holds / would take now: 0 nothing, 1 the gun (its barrel), 2 its grip, 3 the muzzle, 4 the
-    // front grip; at the take, in the gun hand's frame: the left hand, the gun's turn, grip point and front grip
+    // what the left grip holds / would take now: 0 nothing, 4 the front grip; at the take, in the gun's frame
+    // (CalibLocate): the left hand and the front grip; grabFrozen: the gun was held still then
     volatile int grab = 0, hover = 0;
-    XrQuaternionf l0q = { 0, 0, 0, 1 }, g0q = { 0, 0, 0, 1 };
-    XrVector3f l0p = {}, s0 = {}, f0 = {};
+    XrVector3f l0p = {}, f0 = {};
+    bool grabFrozen = false;
+    // the gun hand's grip held: the gun still at the poses it had then (adjusted, LOCAL); rotate (B): let go, the hand's
+    // turn is taken too (else only where it is)
+    volatile bool frozen = false;
+    bool rotate = false, holdWas = false;
+    VRHandPose frozenAim = {}, frozenGrip = {};
     bool aWas = false, bWas = false, yWas = false, gripWas = false, turning = false, told = false;
     DWORD turnAt = 0;
 } g_calib;
 static void HintPanelPlace();   // (the instructions panel while adjusting: the settings menu's quad)
+static void HintPanelRedraw();
 
 static int ReadIniFloats(const wchar_t* sec, const wchar_t* key, float* out, int n)
 {
@@ -1318,6 +1324,10 @@ static void GripApply(VRHandPose& aim, VRHandPose& grip)
         Log("vr: gun grip %s (turn %.3f %.3f %.3f %.3f, shift %.3f %.3f %.3f m)", state == 2 ? "being adjusted" : state ? "on" : "off (no gun)",
             g[0], g[1], g[2], g[3], g[4], g[5], g[6]);
     }
+    if (g_calib.active) {
+        std::lock_guard<std::mutex> lock(g_wgMutex);
+        if (g_calib.frozen) { aim = g_calib.frozenAim; grip = g_calib.frozenGrip; return; }   // (held still)
+    }
     if (g_calib.active || GunInRightHand()) GripAdjust(aim, grip);
 }
 
@@ -1337,9 +1347,7 @@ static void WriteIniFloats(const wchar_t* sec, const wchar_t* key, const float* 
     WritePrivateProfileStringW(sec, key, buf, (ModDir() + L"tfocvr.ini").c_str());
 }
 
-static const float kCalibMuzzle = 0.40f;   // the muzzle mark: this far along the barrel from the grip (m)
-static const float kCalibPick = 0.07f;     // a mark this near the left hand is taken (m); the barrel: 0.12
-static const char* const kCalibWhat[] = { "nothing", "the gun", "its grip", "the muzzle", "the front grip" };
+static const float kCalibPick = 0.12f;   // the green cube (the front grip) this near the left hand is taken (m)
 
 static XrVector3f CalAdd(XrVector3f a, XrVector3f b) { return { a.x + b.x, a.y + b.y, a.z + b.z }; }
 static XrVector3f CalSub(XrVector3f a, XrVector3f b) { return { a.x - b.x, a.y - b.y, a.z - b.z }; }
@@ -1349,14 +1357,6 @@ static XrQuaternionf CalAxis(XrVector3f axis, float rad)
     float l = CalLen(axis), s = sinf(rad * 0.5f);
     if (l < 1e-5f) return { 0, 0, 0, 1 };
     return { axis.x / l * s, axis.y / l * s, axis.z / l * s, cosf(rad * 0.5f) };
-}
-static float CalSegDist(XrVector3f p, XrVector3f a, XrVector3f b)   // p from the segment a-b
-{
-    XrVector3f ab = CalSub(b, a), ap = CalSub(p, a);
-    float l2 = ab.x * ab.x + ab.y * ab.y + ab.z * ab.z;
-    float k = l2 > 1e-6f ? (ap.x * ab.x + ap.y * ab.y + ap.z * ab.z) / l2 : 0.0f;
-    k = k < 0 ? 0 : k > 1 ? 1 : k;
-    return CalLen(CalSub(ap, { ab.x * k, ab.y * k, ab.z * k }));
 }
 
 // The gun as it is being set, in the gun hand's own frame (its raw grip at 0, its raw aim axes): the turn gq, the grip
@@ -1378,6 +1378,38 @@ static void CalibGun(const VRHandPose& aim, const VRHandPose& grip, XrQuaternion
         XrVector3f a0 = QRot(QConj({ aim.qx, aim.qy, aim.qz, aim.qw }), { aim.px - grip.px, aim.py - grip.py, aim.pz - grip.pz });
         f = { a0.x, a0.y, a0.z - g_cfg.twoHandReach };
     }
+}
+
+// The gun hand and the gun now (LOCAL): the raw poses, the gun as set in their frame (CalibGun), and the gun itself -
+// its grip point (where the game's hand holds it) and axes (the adjusted aim's), held still while frozen - with the
+// front grip on it
+struct CalibFrame {
+    VRHandPose aim, grip;
+    XrQuaternionf gq, rot;
+    XrVector3f s, f, at, front;
+};
+static bool CalibLocate(CalibFrame& c)
+{
+    XrTime t = g_lastDisplayTime.load();
+    if (!t || !LocateHandPose(xr.aimSpace[1], t, c.aim) || !LocateHandPose(xr.gripSpace[1], t, c.grip)) return false;
+    CalibGun(c.aim, c.grip, c.gq, c.s, c.f);
+    XrQuaternionf rq = { c.aim.qx, c.aim.qy, c.aim.qz, c.aim.qw };
+    bool frozen;
+    VRHandPose fa, fg;
+    {
+        std::lock_guard<std::mutex> lock(g_wgMutex);
+        frozen = g_calib.frozen;
+        fa = g_calib.frozenAim; fg = g_calib.frozenGrip;
+    }
+    if (frozen) {
+        c.at = { fg.px, fg.py, fg.pz };
+        c.rot = { fa.qx, fa.qy, fa.qz, fa.qw };
+    } else {
+        c.at = CalAdd({ c.grip.px, c.grip.py, c.grip.pz }, QRot(rq, c.s));   // (as GripAdjust: the grip shifted)
+        c.rot = QMul(rq, c.gq);
+    }
+    c.front = CalAdd(c.at, QRot(c.rot, c.f));
+    return true;
 }
 
 // the gun set (in CalibGun's terms; f: the front grip too)
@@ -1418,7 +1450,7 @@ static void CalibLogSet(const char* what)
 static bool GripCalibToggle()
 {
     if (g_calib.active) {
-        { std::lock_guard<std::mutex> lock(g_wgMutex); g_calib.active = false; g_calib.grab = 0; }
+        { std::lock_guard<std::mutex> lock(g_wgMutex); g_calib.active = g_calib.frozen = false; g_calib.grab = 0; }
         VRHaptic(1, 0.3f, 0.08f);
         Log("vr: grip adjustment cancelled - nothing saved");
         return false;
@@ -1440,80 +1472,91 @@ static bool GripCalibToggle()
         memcpy(g_calib.foreStart, f, sizeof f);
         g_calib.foreSet = g_calib.foreSetStart = fs;
         g_calib.grab = g_calib.hover = 0;
-        g_calib.aWas = g_calib.bWas = g_calib.yWas = g_calib.gripWas = true;   // (held already: does nothing)
-        g_calib.turning = g_calib.told = false;
+        g_calib.aWas = g_calib.bWas = g_calib.yWas = g_calib.gripWas = g_calib.holdWas = true;   // (held already: nothing)
+        g_calib.turning = g_calib.told = g_calib.frozen = g_calib.rotate = false;
         g_calib.turnAt = 0;
         g_calib.active = true;
     }
     HintPanelPlace();
     VRHaptic(0, 0.5f, 0.1f);
     VRHaptic(1, 0.5f, 0.1f);
-    Log("vr: grip adjustment on - the left grip moves the gun or its marks, the sticks turn it; A saves, Y undoes, B cancels");
+    Log("vr: grip adjustment on - the gun hand's grip held: the gun stays still, the hand moves under it, let go: the "
+        "grip is there; the left grip at the green cube moves the front grip; the sticks turn it; B: the hand's turn "
+        "too; A saves and ends, Y undoes, Menu + B cancels");
     CalibLogSet("from");
     return true;
 }
 
-// UpdateInput, every frame while adjusting: the left grip takes (a new squeeze) and moves what is at the left hand,
-// the sticks turn the gun about its grip (25 degrees a second at full tilt)
-static void GripCalibUpdate(bool squeeze, XrVector2f ls, XrVector2f rs, DWORD now)
+// the gun hand's grip let go (c: located while held still): the grip is where the hand is now - the gun stays where it
+// was held (its grip point; its turn too with rotate, else the hand's turn in it as before)
+static void CalibRelease(const CalibFrame& c)
 {
+    XrQuaternionf iq = QConj({ c.aim.qx, c.aim.qy, c.aim.qz, c.aim.qw });
+    VRHandPose fa, fg;
+    bool rotate = g_calib.rotate;
+    { std::lock_guard<std::mutex> lock(g_wgMutex); fa = g_calib.frozenAim; fg = g_calib.frozenGrip; }
+    XrVector3f s = QRot(iq, { fg.px - c.grip.px, fg.py - c.grip.py, fg.pz - c.grip.pz });
+    XrQuaternionf gq = rotate ? QMul(iq, { fa.qx, fa.qy, fa.qz, fa.qw }) : c.gq;
+    CalibSetGun(gq, s, nullptr);
+    { std::lock_guard<std::mutex> lock(g_wgMutex); g_calib.frozen = false; }
+    VRHaptic(1, 0.35f, 0.04f);
+    char what[96];
+    sprintf_s(what, "the hand moved under the gun %.1f cm%s", CalLen(CalSub(s, c.s)) * 100.0f, rotate ? ", turned too" : "");
+    CalibLogSet(what);
+}
+
+// UpdateInput, every frame while adjusting: hold (the gun hand's grip) holds the gun still - let go, the grip is where
+// the hand is (CalibRelease); squeeze (the left grip, a new squeeze at the green cube) takes the front grip and moves
+// it; the sticks (nothing held) turn the gun about its grip (25 degrees a second at full tilt)
+static void GripCalibUpdate(bool squeeze, bool hold, XrVector2f ls, XrVector2f rs, DWORD now)
+{
+    CalibFrame c;
+    if (!CalibLocate(c)) return;
+    if (hold && !g_calib.holdWas && !g_calib.frozen) {   // a new squeeze: the gun held still as it is now
+        VRHandPose fa = c.aim, fg = c.grip;
+        GripAdjust(fa, fg);
+        { std::lock_guard<std::mutex> lock(g_wgMutex); g_calib.frozenAim = fa; g_calib.frozenGrip = fg; g_calib.frozen = true; }
+        VRHaptic(1, 0.5f, 0.05f);
+        Log("vr: grip adjustment: the gun held still (the gun hand's grip) - move the hand under it and let go%s",
+            g_calib.rotate ? " (its turn taken too)" : "");
+        CalibLocate(c);
+    } else if (!hold && g_calib.frozen) {
+        CalibRelease(c);
+        CalibLocate(c);
+    }
+    g_calib.holdWas = hold;
+    const bool frozen = g_calib.frozen;
+    VRHandPose left;
     XrTime t = g_lastDisplayTime.load();
-    VRHandPose aim, grip, left;
-    if (!t || !LocateHandPose(xr.aimSpace[1], t, aim) || !LocateHandPose(xr.gripSpace[1], t, grip)) return;
     bool haveLeft = LocateHandPose(xr.gripSpace[0], t, left);
-    XrQuaternionf rq = { aim.qx, aim.qy, aim.qz, aim.qw }, iq = QConj(rq);
-    XrQuaternionf gq;
-    XrVector3f s, f;
-    CalibGun(aim, grip, gq, s, f);
-    // the left hand in the gun hand's frame
-    XrVector3f lp = haveLeft ? QRot(iq, { left.px - grip.px, left.py - grip.py, left.pz - grip.pz }) : XrVector3f{};
-    XrQuaternionf lq = haveLeft ? QMul(iq, { left.qx, left.qy, left.qz, left.qw }) : XrQuaternionf{ 0, 0, 0, 1 };
-    XrVector3f muzzle = CalAdd(s, QRot(gq, { 0, 0, -kCalibMuzzle })), front = CalAdd(s, QRot(gq, f));
     if (!g_calib.told) {   // (where the marks are, LOCAL - the log, the tests)
         g_calib.told = true;
-        auto w = [&](XrVector3f v) { XrVector3f o = QRot(rq, v); return XrVector3f{ grip.px + o.x, grip.py + o.y, grip.pz + o.z }; };
-        XrVector3f wg = w(s), wm = w(muzzle), wf = w(front);
-        Log("vr: grip adjustment marks (LOCAL m): grip %.3f %.3f %.3f, muzzle %.3f %.3f %.3f, front grip %.3f %.3f %.3f,"
-            " the controller %.3f %.3f %.3f, the left hand %.3f %.3f %.3f", wg.x, wg.y, wg.z, wm.x, wm.y, wm.z, wf.x, wf.y, wf.z,
-            grip.px, grip.py, grip.pz, left.px, left.py, left.pz);
+        Log("vr: grip adjustment marks (LOCAL m): the grip %.3f %.3f %.3f, front grip %.3f %.3f %.3f, the controller %.3f "
+            "%.3f %.3f, the left hand %.3f %.3f %.3f", c.at.x, c.at.y, c.at.z, c.front.x, c.front.y, c.front.z,
+            c.grip.px, c.grip.py, c.grip.pz, left.px, left.py, left.pz);
     }
-    int hover = 0;
-    float nearest = kCalibPick;
-    if (haveLeft) {
-        const XrVector3f at[3] = { s, muzzle, front };
-        for (int i = 0; i < 3; i++) {
-            float d = CalLen(CalSub(lp, at[i]));
-            if (d < nearest) { nearest = d; hover = 2 + i; }
-        }
-        if (!hover && (nearest = CalSegDist(lp, s, muzzle)) < 0.12f) hover = 1;
-    }
-    if (squeeze && !g_calib.gripWas && haveLeft) {   // a new squeeze: takes what is there
+    // the left hand in the gun's frame (from its grip point, its axes)
+    XrVector3f lg = haveLeft ? QRot(QConj(c.rot), CalSub({ left.px, left.py, left.pz }, c.at)) : XrVector3f{};
+    float nearest = haveLeft ? CalLen(CalSub(lg, c.f)) : 1e9f;
+    int hover = nearest < kCalibPick ? 4 : 0;
+    if (squeeze && !g_calib.gripWas && haveLeft) {   // a new squeeze: takes the front grip if it is there
         g_calib.grab = hover;
-        g_calib.l0q = lq; g_calib.l0p = lp; g_calib.g0q = gq; g_calib.s0 = s; g_calib.f0 = f;
+        g_calib.l0p = lg; g_calib.f0 = c.f; g_calib.grabFrozen = frozen;
         VRHaptic(0, hover ? 0.5f : 0.15f, hover ? 0.05f : 0.02f);
-        if (hover) Log("vr: grip adjustment: the left grip takes %s (%.1f cm from it)", kCalibWhat[hover], nearest * 100.0f);
-        else Log("vr: grip adjustment: the left grip takes nothing (no mark at the hand)");
+        if (hover) Log("vr: grip adjustment: the left grip takes the front grip (%.1f cm from it)", nearest * 100.0f);
+        else Log("vr: grip adjustment: the left grip takes nothing (the green cube %.1f cm away)", nearest * 100.0f);
     } else if (g_calib.grab && (!squeeze || !haveLeft)) {
-        int was = g_calib.grab;
         g_calib.grab = 0;
         VRHaptic(0, 0.25f, 0.03f);
-        char what[64];
-        sprintf_s(what, "%s let go", kCalibWhat[was]);
-        CalibLogSet(what);
+        CalibLogSet("the front grip let go");
     }
     g_calib.gripWas = squeeze;
     const int grab = g_calib.grab;
     g_calib.hover = grab ? grab : hover;
-    if (grab == 1) {   // the gun as a whole: as the left hand turns and goes
-        XrQuaternionf d = QMul(lq, QConj(g_calib.l0q));
-        CalibSetGun(QMul(d, g_calib.g0q), CalAdd(lp, QRot(d, CalSub(g_calib.s0, g_calib.l0p))), nullptr);
-    } else if (grab == 2) {   // its grip: shifted with the hand, not turned
-        CalibSetGun(gq, CalAdd(g_calib.s0, CalSub(lp, g_calib.l0p)), nullptr);
-    } else if (grab == 3) {   // the muzzle: the barrel turned about the grip towards the hand
-        CalibSetGun(QMul(QFromTo(CalSub(g_calib.l0p, s), CalSub(lp, s)), g_calib.g0q), s, nullptr);
-    } else if (grab == 4) {   // the front grip: where the hand is now, on the gun
-        XrVector3f nf = CalAdd(g_calib.f0, QRot(QConj(gq), CalSub(lp, g_calib.l0p)));
-        CalibSetGun(gq, s, &nf);
+    if (grab == 4) {   // the front grip: where the hand goes, on the gun
+        if (g_calib.grabFrozen != frozen) { g_calib.l0p = lg; g_calib.f0 = c.f; g_calib.grabFrozen = frozen; }   // (the gun let go meanwhile)
+        XrVector3f nf = CalAdd(g_calib.f0, CalSub(lg, g_calib.l0p));
+        CalibSetGun(c.gq, c.s, &nf);
     }
     // the sticks (nothing held): the right one turns the barrel left-right / up-down in the hand's axes, the left one
     // rolls the gun about its barrel - all about the grip
@@ -1522,15 +1565,24 @@ static void GripCalibUpdate(bool squeeze, XrVector2f ls, XrVector2f rs, DWORD no
     if (dt > 0.1f) dt = 0.1f;
     auto axis = [](float v) { return fabsf(v) < 0.25f ? 0.0f : (v - (v > 0 ? 0.25f : -0.25f)) / 0.75f; };
     float yaw = -axis(rs.x), pitch = axis(rs.y), roll = axis(ls.x);
-    bool turn = !grab && (yaw != 0 || pitch != 0 || roll != 0);
+    bool turn = !grab && !frozen && (yaw != 0 || pitch != 0 || roll != 0);
     if (turn && dt > 0) {
         const float k = 25.0f * 0.0174533f * dt;
-        XrQuaternionf q = QMul(QMul(CalAxis({ 0, 1, 0 }, yaw * k), CalAxis({ 1, 0, 0 }, pitch * k)), gq);
+        XrQuaternionf q = QMul(QMul(CalAxis({ 0, 1, 0 }, yaw * k), CalAxis({ 1, 0, 0 }, pitch * k)), c.gq);
         q = QMul(CalAxis(QRot(q, { 0, 0, -1 }), roll * k), q);
-        CalibSetGun(q, s, nullptr);
+        CalibSetGun(q, c.s, nullptr);
     }
     if (g_calib.turning && !turn) CalibLogSet("turned by the sticks");
     g_calib.turning = turn;
+}
+
+// B: the hand's turn taken too when the gun hand's grip is let go (or only where it is)
+static void GripCalibRotate()
+{
+    g_calib.rotate = !g_calib.rotate;
+    HintPanelRedraw();
+    VRHaptic(1, g_calib.rotate ? 0.5f : 0.25f, 0.04f);
+    Log("vr: grip adjustment: B - %s", g_calib.rotate ? "the hand's turn taken too when let go" : "only where the hand is when let go");
 }
 
 // Y: back to the grip it started from
@@ -1542,6 +1594,7 @@ static void GripCalibUndo()
         memcpy(g_calib.fore, g_calib.foreStart, sizeof g_calib.fore);
         g_calib.foreSet = g_calib.foreSetStart;
         g_calib.grab = 0;
+        g_calib.frozen = false;
     }
     VRHaptic(1, 0.3f, 0.05f);
     CalibLogSet("back to how it was (Y)");
@@ -1550,6 +1603,11 @@ static void GripCalibUndo()
 // A: the grip as set saved for this weapon ([Weapon.<class>] GunGrip; Foregrip when the front grip was set) and in use
 static void GripCalibSave()
 {
+    if (g_calib.frozen) {   // (A with the gun still held: the hand's place taken first)
+        CalibFrame c;
+        if (CalibLocate(c)) CalibRelease(c);
+        else { std::lock_guard<std::mutex> lock(g_wgMutex); g_calib.frozen = false; }
+    }
     float g[7], f[3];
     bool fs;
     char cls[128];
@@ -1575,7 +1633,7 @@ static void GripCalibSave()
         }
     }
     CalibLogSet("saved (A)");
-    { std::lock_guard<std::mutex> lock(g_wgMutex); g_calib.active = false; g_calib.grab = 0; }
+    { std::lock_guard<std::mutex> lock(g_wgMutex); g_calib.active = g_calib.frozen = false; g_calib.grab = 0; }
     VRHaptic(0, 0.8f, 0.15f);
     VRHaptic(1, 0.8f, 0.15f);
     Log("vr: grip saved in [%ls]%s", sec.c_str(), fs ? " with the front grip" : "");
@@ -1704,10 +1762,10 @@ static void SeatCalibSave()
     VRHaptic(1, 0.8f, 0.15f);
 }
 
-// debug: "calib" = Menu + B, "calibok" = A (saves), "calibok 3" = Y (back to how it was)
+// debug: "calib" = Menu + B, "calibok" = A (saves), "calibok 3" = Y (back to how it was), "calibok 2" = B (the turn too)
 void VRDebugCalib(int confirm, int left)
 {
-    if (confirm) { if (g_calib.active) { if (left == 3) GripCalibUndo(); else GripCalibSave(); } }
+    if (confirm) { if (g_calib.active) { if (left == 3) GripCalibUndo(); else if (left == 2) GripCalibRotate(); else GripCalibSave(); } }
     else GripCalibToggle();
 }
 
@@ -1858,7 +1916,7 @@ static void ApplyHandSwap(bool want)
     g_in.gripWas = g_in.grip1Was = true;
     g_in.use[0] = g_in.use[1] = false;
     g_in.afterMenu = true;
-    if (g_calib.active) { g_calib.active = false; Log("vr: grip adjustment ended (the gun changed hands)"); }
+    if (g_calib.active) { g_calib.active = g_calib.frozen = false; Log("vr: grip adjustment ended (the gun changed hands)"); }
     Log("vr: the gun is in the %s hand: %s", want ? "left" : "right",
         want ? "the controllers swap roles (left trigger fires, right trigger aims)" : "the controllers are back to their own roles");
 }
@@ -1968,8 +2026,8 @@ static void UpdateInput()
         g_in.use[0] = g_in.use[1] = false;
         if (WheelIsOpen()) WheelCloseRight(false);
     } else {
-        // Menu + B: the gun's grip adjustment (on / cancel); while it is on, the left grip, the sticks, A, Y and B
-        // are its own (GripCalibUpdate). In vehicle form: the seat adjustment (SeatCalibUpdate: the grips, A, Y, B).
+        // Menu + B: the gun's grip adjustment (on / cancel); while it is on, the grips, the sticks, A, Y and B are its
+        // own (GripCalibUpdate). In vehicle form: the seat adjustment (SeatCalibUpdate: the grips, A, Y, B).
         if (menuBtn && b && !g_in.menuCombo) {
             if (g_seatCal.active || (!g_calib.active && WeaponsVehicleForm())) SeatCalibToggle();
             else GripCalibToggle();
@@ -1978,19 +2036,20 @@ static void UpdateInput()
         }
         static bool calibHeld;   // (adjusting, and after it until both grips are let go: no use, hold, pull, melee)
         if (g_calib.active) {
-            // the left grip moves the gun or its marks, the sticks turn it, A saves, Y undoes, B cancels; none of
-            // them - nor the triggers, X or the stick clicks - reaches the game meanwhile
+            // the gun hand's grip holds the gun still (the hand moved under it), the left grip moves the front grip,
+            // the sticks turn it, B: the hand's turn too, A saves, Y undoes, Menu + B cancels; none of them - nor the
+            // triggers, X or the stick clicks - reaches the game meanwhile
             if (!GunInRightHand()) {
-                { std::lock_guard<std::mutex> lock(g_wgMutex); g_calib.active = false; g_calib.grab = 0; }
+                { std::lock_guard<std::mutex> lock(g_wgMutex); g_calib.active = g_calib.frozen = false; g_calib.grab = 0; }
                 Log("vr: grip adjustment ended (no gun in hand) - nothing saved");
             }
             bool a = GetBool(xr.btn[kA]);
             if (g_calib.active) {
-                float lg = GetFloat(xr.grip[0]);
-                GripCalibUpdate(g_calib.grab ? lg > 0.4f : lg > 0.6f, ls, rs, now);
+                float lg = GetFloat(xr.grip[0]), rg = GetFloat(xr.grip[1]);
+                GripCalibUpdate(g_calib.grab ? lg > 0.4f : lg > 0.6f, g_calib.frozen ? rg > 0.35f : rg > 0.6f, ls, rs, now);
                 if (a && !g_calib.aWas) GripCalibSave();
                 else if (y && !g_calib.yWas) GripCalibUndo();
-                else if (b && !g_calib.bWas && !menuBtn) GripCalibToggle();
+                else if (b && !g_calib.bWas && !menuBtn) GripCalibRotate();
             }
             g_calib.aWas = a; g_calib.bWas = b; g_calib.yWas = y;
             calibHeld = true;
@@ -4165,40 +4224,34 @@ static bool BuildPullMark(const XrPosef& head, XrCompositionLayerQuad& q)
     return true;
 }
 
-// While the grip is adjusted (Menu + B) marks over the scene show the gun as it is being set (GripCalibUpdate): orange -
-// its grip (where the game's hand holds it); white - its barrel, small dots out to the muzzle mark; green - the front
-// grip (where the left hand holds it with both); blue - the controller (where the hand really is). What the left grip
-// would take (or holds) is yellow and bigger.
-static Chain g_gripMarkChain[5];
+// While the grip is adjusted (Menu + B) marks over the scene show the gun as it is being set (GripCalibUpdate), as
+// TWFC-VR's: green - the front grip (where the left hand holds it with both; yellow and bigger while the left grip
+// would take it or holds it); white - its grip (where the game's hand holds it); while the gun is held still (the gun
+// hand's grip) orange - where the hand really is now, small orange dots from there to the grip.
+static Chain g_gripMarkChain[4];
 
 static int BuildGripMarks(const XrPosef& head, XrCompositionLayerQuad* q, int max)
 {
     if (!g_calib.active || max < 1) return 0;
-    static const float col[5][3] = { { 1.0f, 1.0f, 1.0f }, { 1.0f, 0.55f, 0.12f }, { 0.16f, 0.85f, 0.31f },
-                                     { 0.3f, 0.6f, 1.0f }, { 1.0f, 0.95f, 0.15f } };
-    for (int i = 0; i < 5; i++)
+    static const float col[4][3] = { { 1.0f, 1.0f, 1.0f }, { 1.0f, 0.55f, 0.12f }, { 0.16f, 0.85f, 0.31f },
+                                     { 1.0f, 0.95f, 0.15f } };
+    for (int i = 0; i < 4; i++)
         if (!g_gripMarkChain[i].sc && !MakeDotChain(g_gripMarkChain[i], col[i][0], col[i][1], col[i][2])) return 0;
-    XrTime t = g_lastDisplayTime.load();
-    VRHandPose aim, grip;
-    if (!t || !LocateHandPose(xr.aimSpace[1], t, aim) || !LocateHandPose(xr.gripSpace[1], t, grip)) return 0;
-    XrQuaternionf gq;
-    XrVector3f s, f;
-    CalibGun(aim, grip, gq, s, f);
-    XrQuaternionf rq = { aim.qx, aim.qy, aim.qz, aim.qw };
-    auto world = [&](XrVector3f v) { XrVector3f o = QRot(rq, v); return XrVector3f{ grip.px + o.x, grip.py + o.y, grip.pz + o.z }; };
-    const int hover = g_calib.hover;
-    const float big = g_calib.grab ? 1.5f : 1.3f;
+    CalibFrame c;
+    if (!CalibLocate(c)) return 0;
+    const bool hot = g_calib.hover == 4;
     struct M { XrVector3f at; int chain; float size; } m[6];
     int n = 0;
-    auto mark = [&](XrVector3f local, int chain, float size, bool hot) {
-        m[n++] = { world(local), hot ? 4 : chain, hot ? size * big : size };
-    };
-    m[n++] = { { grip.px, grip.py, grip.pz }, 3, 0.022f };   // the controller (under the rest)
-    mark(CalAdd(s, QRot(gq, { 0, 0, -kCalibMuzzle / 3 })), 0, 0.016f, hover == 1);
-    mark(CalAdd(s, QRot(gq, { 0, 0, -kCalibMuzzle * 2 / 3 })), 0, 0.016f, hover == 1);
-    mark(CalAdd(s, QRot(gq, { 0, 0, -kCalibMuzzle })), 0, 0.04f, hover == 3);
-    mark(CalAdd(s, QRot(gq, f)), 2, 0.045f, hover == 4);
-    mark(s, 1, 0.04f, hover == 2);
+    if (g_calib.frozen) {   // where the hand really is, and the way from there to the gun's grip
+        XrVector3f hand = { c.grip.px, c.grip.py, c.grip.pz }, way = CalSub(c.at, hand);
+        if (CalLen(way) > 0.03f) {
+            m[n++] = { CalAdd(hand, { way.x / 3, way.y / 3, way.z / 3 }), 1, 0.012f };
+            m[n++] = { CalAdd(hand, { way.x * 2 / 3, way.y * 2 / 3, way.z * 2 / 3 }), 1, 0.012f };
+        }
+        m[n++] = { hand, 1, 0.035f };
+    }
+    m[n++] = { c.at, 0, 0.025f };
+    m[n++] = { c.front, hot ? 3 : 2, hot ? (g_calib.grab ? 0.07f : 0.06f) : 0.045f };
     int k = 0;
     for (int i = 0; i < n && k < max; i++) {
         float dx = m[i].at.x - head.position.x, dy = m[i].at.y - head.position.y, dz = m[i].at.z - head.position.z;
@@ -4443,6 +4496,8 @@ static void HintPanelPlace()
     g_set.dirty = true;
 }
 
+static void HintPanelRedraw() { g_set.dirty = true; }
+
 static void SettingsOpen()
 {
     if (!PanelPlace(0.9f, -0.12f)) return;
@@ -4661,31 +4716,33 @@ static bool DrawSettings()
             }
         } else if (mode) {   // the instructions (the top kHintH pixels are shown)
             static const wchar_t* const ru[] = {
-                L"\x041E\x0440\x0443\x0436\x0438\x0435 \x0432 \x0440\x0443\x043A\x0435. \x041B\x0435\x0432\x044B\x0439 \x0433\x0440\x0438\x043F \x0431\x0435\x0440\x0451\x0442 \x0438 \x0434\x0432\x0438\x0433\x0430\x0435\x0442:",
-                L"\x0431\x0435\x043B\x0443\x044E \x0442\x043E\x0447\x043A\x0443 \x2014 \x043A\x0443\x0434\x0430 \x0441\x043C\x043E\x0442\x0440\x0438\x0442 \x0441\x0442\x0432\x043E\x043B",
-                L"\x043E\x0440\x0430\x043D\x0436\x0435\x0432\x0443\x044E \x2014 \x0440\x0443\x043A\x043E\x044F\x0442\x044C: \x0441\x0434\x0432\x0438\x0433 \x0431\x0435\x0437 \x043F\x043E\x0432\x043E\x0440\x043E\x0442\x0430",
-                L"\x0437\x0435\x043B\x0451\x043D\x0443\x044E \x2014 \x043F\x0435\x0440\x0435\x0434\x043D\x0438\x0439 \x0445\x0432\x0430\x0442 \x043B\x0435\x0432\x043E\x0439 \x0440\x0443\x043A\x0438",
-                L"\x0441\x0442\x0432\x043E\x043B \x043C\x0435\x0436\x0434\x0443 \x043D\x0438\x043C\x0438 \x2014 \x0432\x0441\x0451 \x043E\x0440\x0443\x0436\x0438\x0435 \x0446\x0435\x043B\x0438\x043A\x043E\x043C",
-                L"\x0421\x0438\x043D\x044F\x044F \x2014 \x0432\x0430\x0448 \x043A\x043E\x043D\x0442\x0440\x043E\x043B\x043B\x0435\x0440. \x0421\x0442\x0438\x043A\x0438 \x2014 \x0442\x043E\x0447\x043D\x044B\x0439 \x043F\x043E\x0432\x043E\x0440\x043E\x0442",
-                L"Y \x2014 \x0432\x0435\x0440\x043D\x0443\x0442\x044C \x043A\x0430\x043A \x0431\x044B\x043B\x043E, B \x2014 \x043E\x0442\x043C\x0435\x043D\x0430",
-                L"A \x2014 \x0441\x043E\x0445\x0440\x0430\x043D\x0438\x0442\x044C (\x0431\x0435\x0437 A \x043D\x0438\x0447\x0435\x0433\x043E \x043D\x0435 \x0441\x043E\x0445\x0440\x0430\x043D\x0438\x0442\x0441\x044F)",
+                L"\x041F\x0440\x0430\x0432\x044B\x0439 \x0433\x0440\x0438\x043F: \x0434\x0435\x0440\x0436\x0438\x0442\x0435 \x2014 \x043E\x0440\x0443\x0436\x0438\x0435 \x0441\x0442\x043E\x0438\x0442 \x043D\x0430 \x043C\x0435\x0441\x0442\x0435,",
+                L"\x043F\x0435\x0440\x0435\x0434\x0432\x0438\x043D\x044C\x0442\x0435 \x0440\x0443\x043A\x0443 \x043F\x043E\x0434 \x043D\x0438\x043C \x0438 \x043E\x0442\x043F\x0443\x0441\x0442\x0438\x0442\x0435 \x2014 \x0445\x0432\x0430\x0442 \x0442\x0430\x043C",
+                L"\x041E\x0440\x0430\x043D\x0436\x0435\x0432\x0430\x044F \x0442\x043E\x0447\x043A\x0430 \x2014 \x0433\x0434\x0435 \x0432\x0430\x0448\x0430 \x0440\x0443\x043A\x0430 \x0441\x0435\x0439\x0447\x0430\x0441, \x0431\x0435\x043B\x0430\x044F \x2014 \x0445\x0432\x0430\x0442",
+                L"\x041B\x0435\x0432\x044B\x0439 \x0433\x0440\x0438\x043F \x0443 \x0437\x0435\x043B\x0451\x043D\x043E\x0433\x043E \x043A\x0443\x0431\x0438\x043A\x0430 \x2014 \x043F\x0435\x0440\x0435\x0434\x043D\x0438\x0439 \x0445\x0432\x0430\x0442",
+                nullptr,
+                L"\x0421\x0442\x0438\x043A\x0438 \x2014 \x0442\x043E\x0447\x043D\x044B\x0439 \x043F\x043E\x0432\x043E\x0440\x043E\x0442",
+                L"Y \x2014 \x0432\x0435\x0440\x043D\x0443\x0442\x044C \x043A\x0430\x043A \x0431\x044B\x043B\x043E, Menu+B \x2014 \x043E\x0442\x043C\x0435\x043D\x0430",
+                L"A \x2014 \x0441\x043E\x0445\x0440\x0430\x043D\x0438\x0442\x044C \x0438 \x0432\x044B\x0439\x0442\x0438 (\x0431\x0435\x0437 A \x043D\x0438\x0447\x0435\x0433\x043E \x043D\x0435 \x0441\x043E\x0445\x0440\x0430\x043D\x0438\x0442\x0441\x044F)",
             };
             static const wchar_t* const en[] = {
-                L"The gun stays in the hand. The left grip moves:",
-                L"the white dot \x2014 where the barrel points",
-                L"orange \x2014 the grip: shifted, not turned",
-                L"green \x2014 the left hand's front grip",
-                L"the barrel between \x2014 the whole gun",
-                L"Blue \x2014 your controller. Sticks \x2014 fine turn",
-                L"Y \x2014 back to how it was, B \x2014 cancel",
-                L"A \x2014 save (nothing is saved without A)",
+                L"Right grip: hold \x2014 the gun stays where it is,",
+                L"move your hand under it and let go \x2014 the grip is there",
+                L"Orange dot \x2014 where your hand is now, white \x2014 the grip",
+                L"Left grip at the green cube \x2014 the front grip",
+                nullptr,
+                L"Sticks \x2014 fine turn",
+                L"Y \x2014 back to how it was, Menu+B \x2014 cancel",
+                L"A \x2014 save and exit (nothing is saved without A)",
             };
             static const COLORREF col[] = { RGB(255, 214, 150), RGB(245, 245, 245), RGB(255, 170, 90), RGB(140, 235, 160),
                                             RGB(255, 240, 90), RGB(130, 175, 255), RGB(150, 222, 245), RGB(255, 214, 150) };
+            const bool rot = g_calib.rotate;   // (B: the line redrawn as it changes - HintPanelRedraw)
             for (int i = 0; i < 8; i++) {
                 SetTextColor(dc, col[i]);
                 RECT rl = { 22, y, (LONG)kSetW - 22, y + 26 };
-                DrawTextW(dc, Tr(ru[i], en[i]), -1, &rl, DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS);
+                const wchar_t* line = i == 4 ? Tr(rot ? L"B \x2014 \x043F\x043E\x0432\x043E\x0440\x043E\x0442 \x0440\x0443\x043A\x0438 \x0442\x043E\x0436\x0435: \x0412\x041A\x041B" : L"B \x2014 \x043F\x043E\x0432\x043E\x0440\x043E\x0442 \x0440\x0443\x043A\x0438 \x0442\x043E\x0436\x0435: \x0412\x042B\x041A\x041B (\x0442\x043E\x043B\x044C\x043A\x043E \x0441\x0434\x0432\x0438\x0433)", rot ? L"B \x2014 the hand's turn too: ON" : L"B \x2014 the hand's turn too: OFF (shift only)") : Tr(ru[i], en[i]);
+                DrawTextW(dc, line, -1, &rl, DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS);
                 y += kMenuRowH;
             }
         }

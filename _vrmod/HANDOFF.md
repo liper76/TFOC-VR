@@ -14,7 +14,8 @@
    bomb on the belt; take it from the belt into the hand, carry it into the marker, and it is planted in place.
    (Later: "only near the site, maybe not on the belt, seen and lit so the player knows what to do".) Done (MockXR):
    "Det-pack by hand v3" (in "Video feedback: the belt, ..." below).
-6. The gun calibration as in the old WFC mod (`C:\Games\Transformers - War for Cybertron`).
+6. The gun calibration as in the old WFC mod (`C:\Games\Transformers - War for Cybertron`). Done (MockXR): "Weapon
+   calibration as in TWFC-VR".
 7. T.E.C.H. pockets as in Half-Life: Alyx: the hand over a pocket -> a smooth animation shows the item / ability in it
    (its game model, small); taken out, it stays in the hand; arming and disarming marked by a look, a vibration and
    a sound; thrown -> it activates, seen flying, and vanishes with an animation (not just gone from the hand).
@@ -353,7 +354,47 @@ The user's answers (poll, 2026-11-15; the headset log of 2026-11-14 20:23-20:38 
     hand: a plain forearm (Jazz's dark one as the left arm, Optimus' red one with the fist), the same in two dumps
     (no transform cycle); slot 0 -> the gun transforms back. Headset: other characters, a left-handed gun.
 
-- **Weapon calibration: marks you move, then a confirmation** (item 5; user, 2026-11-16: "I liked it better when we
+- **Weapon calibration as in TWFC-VR** (item 6 of the 2026-11-16 list; supersedes "marks you move" below; user: "I
+  liked the weapon calibration in the old WFC mod", and before: "the old mod showed the two-handed hold's place and
+  where the hand is as you move it against the gun - now it is blind", "it must not end without a confirmation").
+  TWFC-VR's way (its `GripCalib`: the right grip held freezes the gun, release takes the hand's place) in vr.cpp
+  `GripCalibUpdate` / `CalibRelease` / `CalibLocate` / `GripCalibRotate`, `GripApply`, `BuildGripMarks`:
+  - Menu + B (or the menu's "Adjust the weapon's grip") as before. The gun hand's grip held (0.6 on, 0.35 off): the gun
+    stays still in the room - `GripApply` gives the game the adjusted poses frozen at the squeeze (`g_calib.frozenAim`
+    / `frozenGrip`, under `g_wgMutex`); move the hand under it and let go: `s = inv(rawAim.q) * (frozenGrip.pos -
+    rawGrip.pos)` - the gun's grip point stays where it was held; its turn stays the hand's as before, or with B on
+    (`g_calib.rotate`, "the hand's turn too") `gq = inv(rawAim.q) * frozenAim.q` - the gun keeps its held turn too.
+  - Marks (`BuildGripMarks`, up to 5): green - the front grip (yellow and bigger at the left hand / held), white - the
+    grip point (where the game's hand holds the gun); while held still orange - where the hand really is now (the raw
+    controller), two small orange dots from it to the grip point. The muzzle / barrel / blue marks are gone.
+  - The left grip (a new squeeze within 12 cm of the green cube, in the gun's frame) takes the front grip and moves it
+    on the gun, also while the gun is held still (re-based when that changes). The sticks turn it finely (nothing
+    held, not held still), as before.
+  - B: the turn too ON / OFF (the panel's line redrawn, `HintPanelRedraw`); A saves and ends (with the gun still held:
+    the hand's place taken first); Y back to how it started (and not held still); Menu + B cancels. B no longer
+    cancels; nothing ends it but A, Menu + B, the gun gone from the hand or the hands swapped. The panel: 8 lines
+    (the right grip held, the orange / white dots, the green cube, B ON / OFF, the sticks, Y / Menu + B, "A - save and
+    exit (nothing is saved without A)").
+  - Log: `vr: grip adjustment marks (LOCAL m): the grip ..., front grip ..., the controller ..., the left hand ...`
+    (once), `the gun held still (the gun hand's grip) ...`, `the hand moved under the gun N cm[, turned too] - turn
+    ... shift ...`, `B - the hand's turn taken too ... / only where the hand is ...`, `the left grip takes the front
+    grip (N cm from it)` / `takes nothing (the green cube N cm away)`, `the front grip let go - ...`, `saved (A)`,
+    `cancelled - nothing saved`. Debug: `calib`, `calibok` (A), `calibok 2` (B), `calibok 3` (Y).
+  - Test `C:/tmp_vr/calib4_test.sh` (`--from saves_20261115_192057`, Jazz, TnWeaponAssaultRifle; the ini and
+    headset backed up and put back). MockXR (2026-11-16): the green cube taken (0.0 cm), 5 cm on -> front grip
+    0 0 -0.300; away from it -> takes nothing (42.4 cm); held, the hand 8 cm right, let go -> shift -0.080 0 0; B ->
+    the turn too (not cancelled); held, the hand turned 20 deg -> turn 20.0 deg, shift -0.075 0 -0.027; the sticks do
+    nothing while held, the right stick 1 s -> 47 deg; Y -> 0; held, 5 cm down, A while held -> the move taken,
+    `[Weapon.TnWeaponAssaultRifle] GunGrip=0,0,0,1,0,0.0500,0`; Menu + B while held -> cancelled, the ini unchanged;
+    nothing reached the game meanwhile. The quads at the dump (mockxr.log, held, the hand 8 cm right): orange 0.04 at
+    the controller (0.23), the dots 0.01 at 0.20 / 0.18, white 0.03 at the held grip (0.15), green 0.05 at the front
+    grip, the panel 0.64; the reticle follows the held gun. (MockXR's eye dumps hold no quads.) Two exceptions while
+    loading (TFOC.exe+98D71F, +15432C) are in the earlier runs' logs too.
+  - Headset: the feel of holding the gun still and moving the hand under it, the orange dot's size, the panel's
+    lines fitting, the turn too (B), the left-handed gun.
+
+- **Weapon calibration: marks you move, then a confirmation** - superseded the same day by "Weapon calibration as in
+  TWFC-VR" above (item 5; user, 2026-11-16: "I liked it better when we
   placed markers - place them, confirm, done; now you have to put the hand there yourself and it does not always
   land right"; look at other VR games). Others: FRIK (Fallout 4 VR) moves and turns the weapon's offset with the
   sticks and saves only on a save - leaving discards
