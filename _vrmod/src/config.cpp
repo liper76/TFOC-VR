@@ -117,6 +117,15 @@ void LoadConfig()
     g_cfg.plantByHand = (int)IniFloat(ini, L"Input", L"PlantByHand", (float)g_cfg.plantByHand);
     g_cfg.plantNear = IniFloat(ini, L"Input", L"PlantNear", g_cfg.plantNear);
     g_cfg.plantSnap = IniFloat(ini, L"Input", L"PlantSnap", g_cfg.plantSnap);
+    g_cfg.plantReach = IniFloat(ini, L"Input", L"PlantReach", g_cfg.plantReach);
+    g_cfg.plantGameMesh = (int)IniFloat(ini, L"Input", L"PlantGameMesh", (float)g_cfg.plantGameMesh);
+    g_cfg.plantBombSize = IniFloat(ini, L"Input", L"PlantBombSize", g_cfg.plantBombSize);
+    {
+        wchar_t b[96];
+        GetPrivateProfileStringW(L"Input", L"PlantBombAt", L"", b, 96, ini.c_str());
+        float o[3];
+        if (swscanf_s(b, L"%f,%f,%f", &o[0], &o[1], &o[2]) == 3) memcpy(g_cfg.plantBombAt, o, sizeof(o));
+    }
     g_cfg.transformGesture = (int)IniFloat(ini, L"Input", L"TransformGesture", (float)g_cfg.transformGesture);
     g_cfg.turretGrips = (int)IniFloat(ini, L"Input", L"TurretGrips", (float)g_cfg.turretGrips);
     g_cfg.leverByHand = (int)IniFloat(ini, L"Input", L"LeverByHand", (float)g_cfg.leverByHand);

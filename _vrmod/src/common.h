@@ -70,6 +70,10 @@ struct Config {
     float leverNear = 3.5f;        // metres: a lever this near, the gun away = the lever is held
     float leverRadius = 0.35f;     // metres: a lever taken - the hand tilts it about a point this far under the hand
     float plantSnap = 0.5f;        // metres from the ghost to commit placement
+    float plantBombAt[3] = { -0.20f, -0.36f, 0.42f };   // the det-pack floating by the player: right, up, forward from the eyes (m)
+    float plantReach = 0.22f;      // metres: a grip this near the floating det-pack takes it
+    int   plantGameMesh = 1;       // the det-pack drawn with the game's own mesh (0: the mod's flat picture)
+    float plantBombSize = 0.32f;   // metres across: the game's det-pack by the player (never bigger than its own; its own at the ghost)
     int   gripUse = 1;              // a free hand's grip away from the body = the game's use button (X)
     int   zoneHaptics = 1;         // a light buzz when the free hand comes to an equipment zone (chest / belt, head)
     int   grenadeGrab = 1;         // grenades taken from the body with the left hand, armed, thrown (replaces the gesture)
@@ -398,6 +402,9 @@ bool PlantBlocksUse();                 // a det-pack spot is near: no plain grip
 void VRSetPlantSite(bool on, const float local[3]);   // vr.cpp: the det-pack spot (headset local space, metres)
 bool VRPlantPlaced();                  // vr.cpp: the det-pack reached its spot (once)
 bool CameraWorldToVR(const float w[3], float local[3]);   // camera.cpp: a world point in the headset's local space
+bool CameraVRToWorld(const float local[3], float w[3], bool point = true);   // camera.cpp: the other way (point = false: a direction)
+bool VRPlantBomb(float at[3], float fwd[3], float up[3], int* hand);   // vr.cpp: where the det-pack is (local space), held by hand (-1: floating)
+void VRSetPlantBomb(float radius, bool gameMesh);   // vr.cpp: the det-pack's size (m) and whether the game's own mesh is drawn
 bool CameraHeldPair();                 // camera.cpp: a menu paused the game, its frozen world drawn in stereo ([VR] MenuInWorld)
 bool CameraStoreScreen(float w[3]);    // camera.cpp: where the store's screen stands in that world (Unreal units)
 bool StoreInUseAt(float loc[3], int& yaw);   // pull.cpp: the store in use - its place (Unreal units) and its turn (65536 = 360 deg)

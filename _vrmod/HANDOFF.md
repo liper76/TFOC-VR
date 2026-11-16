@@ -597,7 +597,7 @@ This supersedes the wheel and exact-controller-follow grapple behavior described
 | 19. Smaller upright mission markers | Scales marker clip art around its anchor and compensates for eye roll. Rocket-lock display still needs checking. |
 | 20. Equipment slot indicators | MockXR submitted the belt marker with slot 2 charged and slot 3 absent. The shoulder marker still needs a loaded defensive device. |
 | 21. Vortex ability softlock | Deferred per user. |
-| 22. Det-pack in hand | Direct equip near the ghost and snap placement implemented with a procedural purple-banded charge. Live placement and likeness to the reference still need checking. |
+| 22. Det-pack in hand | 2026-11-16: the game's own det-pack (PlantGameMesh=1) floats by the player near the site, grows to the ghost's size and turn in the hand, put on the ghost the game plants it (MockXR L03a; see "Det-pack by hand v3"). Headset feel still to check. |
 
 - Both grips at the chest, then both hands outward, sends the same Transform input as the left stick click. MockXR in `L03b_CutAndRun` confirmed robot → car → robot. The earlier `L04a_BridgeAssault` run confirmed plane → robot and that lowering both hands did not trigger it. The aircraft tutorial was set aside.
 - A vehicle's wheel can be held with either hand or both. The free trigger fires with one hand on the wheel, the wheel has a cyan OpenXR layer, and the view follows vehicle yaw while it is held. The vehicle eye offsets and chase settings are in the VR settings menu. For tested hitscan traces, steering and firing use separate directions. MockXR saw left-hand steering, right-hand fire and the camera following the turn on Vortex's machine gun. Projectile weapons and headset appearance remain unverified.
@@ -715,6 +715,36 @@ This supersedes the wheel and exact-controller-follow grapple behavior described
   - `BuildPlantMarks`: a procedural 128² det-pack (dark box, straps, red light, cyan glow), pulsing, larger when a hand is at it. While held, a dot shows on the ghost (cyan, green within snap).
   - `UploadChain` is shared with `MakeDotChain`.
   - Windows `near` is a macro: don't use it as a name.
+- **Det-pack by hand v3, the game's own det-pack (2026-11-16, `[Input] PlantGameMesh=1`, PlantBombSize=0.32,
+  PlantBombAt, PlantReach=0.22, PlantSnap=0.5):** the user wants the game's det-pack, visible and highlighted,
+  appearing only near the site, carried onto the game's translucent ghost.
+  - The det-pack shown is the site's BaseMesh (+0x2E4, AP_DetPack_SKEL skeletal, hidden by the game till planted; owner
+    +0x3C = the site). Only that component is moved: absolute translation and rotation bits (+0x120 /4000 /8000),
+    Translation +0x190, Rotation +0x19C, Scale +0x1A8, then ActorMoveTo on the site's own spot. Shown = HiddenGame
+    (+0x11C/4) cleared; hidden again = HiddenGame set **and** bNeedsReattach (+0x38/2) - without that it stays
+    drawn (SceneInfo +0x60 stays non-zero). The flat picture of v2 is the fallback (PlantGameMesh=0).
+  - Size and turn: by the player it is shrunk to PlantBombSize m across (the det-pack is ~0.65 m; its Bounds +0x44
+    are loose, ~1.9x2.7x1.1 m, so the size is a constant), turned with the head; on the last 0.6 m to the ghost it
+    grows to the ghost's size (ghost L2W row length / own row length, x1.00 here) and turns to the ghost's turn
+    (yaw -16384). Let go within PlantSnap: put on the ghost exactly, X held for the game; when the ghost goes (the
+    game planted) its fields go back as the game had them, shown; ghost still there 4.5 s on -> hidden again.
+  - **The ghost hangs on the det-pack** (AttachedMeshes +0x2E8 [0], StaticMeshComponent, its own fields 0 0 0 /
+    0 0 0, absolute 00321825 - most likely on a bone or socket of the skeletal BaseMesh): moving the BaseMesh moved
+    the ghost too, which put every earlier "spot" 1.5 m off. Its L2W (+0x70, origin 12795 42838 11295, yaw -16384)
+    is read once, on the fresh show; while the det-pack is the player's the ghost is pinned there (abs T/R/S bits,
+    Translation = that origin, Rotation = that turn, `PinGhost` before each ActorMoveTo); `PutBack` restores its
+    fields. Log: "plant: the ghost (... StaticMeshComponent) at ..., its own fields ..., absolute ...", every 3 s
+    "... its spot local ...; the ghost at ... x1.00".
+  - `CameraVRToWorld` (camera.cpp) is the inverse of CameraWorldToVR; the hand's local place -> world.
+  - MockXR L03a (saves_20261112_012159, tests C:/tmp_vr/bomb_v7.sh, reference bomb_v10.sh): the ghost stays at
+    12795 42838 11295 while carried; held on it the det-pack is at 12794 42838 11295 x1.00 turned -16309 and covers
+    the ghost exactly; let go -> "put on the ghost" -> "planted by the game" 1.8 s later (the pawn walks to the
+    site's spot) -> OBJ33, the wall blows. The beige triangles on the rock just after the plant are the game's own:
+    the same with PlantGameMesh=0 (the mod never touching the det-pack).
+  - Headset: is it noticed by the belt (no glow of its own on the real mesh; the ring of BuildPlantMarks pulses
+    about it); is 0.32 m right; does it feel right growing in the hand; the facing check with the body turned away.
+  - Test note: LoadConfig keeps a value when its key is absent, so a test sets keys back explicitly
+    (PlantSnap=0.5), not by restoring the ini mid-run.
 
 ### Grip adjustment marks (vr.cpp `BuildGripMarks`) - superseded 2026-11-16: marks you move, see "Weapon calibration"
 

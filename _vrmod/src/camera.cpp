@@ -610,6 +610,21 @@ bool CameraWorldToVR(const float w[3], float local[3])
     return true;
 }
 
+// The other way (plant.cpp: the det-pack shown by the player): a point of the headset's local space in the world, and
+// with point = false a direction (no base, no scale)
+bool CameraVRToWorld(const float local[3], float w[3], bool point)
+{
+    if ((GetTickCount() - g_fpTick >= 250 && !g_held) || g_scene) return false;
+    Mat3 body = RotatorToMat(0, (int)g_bodyYaw & 0xFFFF, 0);
+    float s = point ? kWorldScale : 1.0f;
+    Vec3 u = { -local[2] * s, local[0] * s, local[1] * s };   // (OpenXR -> UE x fwd, y right, z up)
+    Vec3 o = point ? g_base : Vec3{ 0, 0, 0 };
+    w[0] = o.x + body.m[0][0] * u.x + body.m[0][1] * u.y + body.m[0][2] * u.z;
+    w[1] = o.y + body.m[1][0] * u.x + body.m[1][1] * u.y + body.m[1][2] * u.z;
+    w[2] = o.z + body.m[2][0] * u.x + body.m[2][1] * u.y + body.m[2][2] * u.z;
+    return true;
+}
+
 
 static void PullMarkToVR()
 {
