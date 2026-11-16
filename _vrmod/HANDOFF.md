@@ -255,6 +255,26 @@ The user's answers (poll, 2026-11-15; the headset log of 2026-11-14 20:23-20:38 
     right stick 1 s -> 26 deg; Y -> 0; A -> `[Weapon.TnWeaponAssaultRifle] GunGrip=0,-0.1222,0,0.9925,...`; B after
     a move -> the ini unchanged. Headset: the feel, the marks' look.
 
+- **The body ahead of you on the left stick, found** (user, 2026-11-16: "the body goes ahead of you only when the
+  left stick moves the character, any way - not the hands, not walking in the room; it did not before the Boneworks
+  body"). Cause (camera.cpp eye base / body.cpp `TurnBodyToHead`): the eyes sit `FirstPersonEyeForward` (30 uu, 15 cm)
+  ahead of the pawn along the ROOM's forward (`g_bodyYaw`, the right stick's turn), the robot's head as far ahead along
+  the body's own facing. BodyFacesHead turned the skeleton to the head about the pawn's location: a head turned θ in
+  the room (the player not facing the play area's forward) left the body 15 (1 - cos θ) cm ahead of the eyes and
+  15 sin θ cm aside, and walking - the body squares up to the head at once, standing it lags up to 50 deg - brought it
+  out whichever way the stick pointed (MockXR, head 60 deg: the pelvis -17 -12 cm from the eyes in the head's axes
+  against -24.6 0 at 0 deg; `eye-pawn 7.5 13.0` = exactly 15 (1 - cos 60), 15 sin 60). Before BodyFacesHead the body
+  faced the aim, which walking does not turn. Now:
+  - `TurnBodyToHead` slides the turned skeleton by `fwd (dir(room yaw) - dir(body yaw))` (`CameraEyeForward`: the
+    camera's `g_bodyYaw`, `g_baseFwd`): the head's upright line is the eyes' again, the body turns about it as a body
+    turns under its head. MockXR head 60 deg: the pelvis -24.1 -1.1 standing, -24.6 1.1 walking forward, -24.9 1.5
+    back (log `body: turned to the head's way: -60 deg from the aim's, slid 30.0 uu under the eyes`).
+  - `LegsUnderHead` (body.cpp, before the turn): the game's walk / run poses carry the pelvis ~7 cm ahead (-25 ->
+    -17.7 cm from the eyes, MockXR); walking, the pelvis is held where it stood (all bones moved back, 60 uu at most,
+    flat; standing it glides to the pose in 0.4 s); the strides still play. `[VR] LegsUnderHead=1` switches both.
+  - debug `drawlog` now gives the body in the HEAD's axes ("ahead of you" = where you look); the walk check keeps
+    the pawn's. Test `C:/tmp_vr/walk_hips.sh` (`HEADYAW=60`). Headset: walking with the head turned in the room.
+
 
 ## Headset feedback round 3 (2026-11-13) - the list (status in the sections below as they are done)
 1. Transform gesture: both grips squeezed in front of the chest, then the hands spread apart sideways (not thrown down).

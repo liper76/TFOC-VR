@@ -449,6 +449,14 @@ bool CameraHeadYaw(float* uu)
     return true;
 }
 float CameraHeadDrop() { return GetTickCount() - g_fpTick < 250 ? g_headDrop : 0.0f; }
+// first person: the eyes' forward offset from the pawn (uu) and the world yaw it is laid along (the room's forward)
+bool CameraEyeForward(float* yawUU, float* fwd)
+{
+    if (GetTickCount() - g_fpTick >= 250 || g_scene || !g_baseInit) return false;
+    *yawUU = g_bodyYaw;
+    *fwd = g_baseFwd;
+    return true;
+}
 uintptr_t CameraFirstPersonPawn() { return GetTickCount() - g_fpTick < 250 ? g_fpPawn : 0; }
 
 // The pickup a squeeze of the grip would pull (pull.cpp): its place in the headset's LOCAL space for the dot (vr.cpp)

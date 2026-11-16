@@ -129,6 +129,7 @@ struct Config {
     float handScale = 0.65f;         // first person: size of the robot's hands
     float weaponScale = 0.65f;       // first person: size of the held weapon
     int   crouchLegs = 1;            // first person: crouching for real lowers the body and bends its legs
+    int   legsUnderHead = 1;         // first person: walking keeps the pelvis where it stands under the eyes (no lean ahead)
     float muzzleFlashScale = 0.35f; // first person: size of the weapon's muzzle flash effects
     int   english = 1;              // the mod's own text: 1 English, 0 Russian ([General] Language=auto|en|ru)
     int   bodyFollowHead = 1;       // first person: the body stays under the head when you walk around the room
@@ -268,6 +269,7 @@ bool BodyRobotMeshYaw(float* yaw);       // the pawn's robot mesh yaw (Unreal un
 float CameraVehicleSteer();              // vehicle form: right stick x (-1..1) that turns it towards the aim
 float CameraWorldScale();                // Unreal units per metre now (vehicle form: VehicleWorldScale)
 bool CameraHeadPose(float rel[3], float axes[3][3]);   // first person: the middle of the eyes, world offset from the pawn, axes fwd/right/up
+bool CameraEyeForward(float* yawUU, float* fwd);   // first person: the eyes' forward offset from the pawn and its yaw
 bool CameraHeadYaw(float* uu);            // first person: the head's world yaw (Unreal rotator units) this frame
 float CameraHeadDrop();                  // first person: how far (Unreal units) the head is below its start height
 bool CameraAimRotation(int& pitch, int& yaw);   // the controller aim (first person)

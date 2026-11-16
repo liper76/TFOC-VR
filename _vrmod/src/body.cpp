@@ -624,6 +624,7 @@ int g_gunActorN;
 
 // The held gun's mesh components: HmWeapon._WeaponMeshes holds TnWeaponMesh objects (not actors), each drawing its
 // HmAnimatedMesh (HmWeaponMesh.AnimatedMesh, skinned on the robot's own bones through UseParentAnimComponent)
+static uintptr_t g_poseWeapon;   // the gun in hand as the last pose saw it (debug drawlog)
 int GunMeshComps(uintptr_t weapon, uintptr_t* out, int max)
 {
     static int meshesOff = -2, animOff, meshOff;
@@ -1139,6 +1140,7 @@ void ArmsIK(uintptr_t comp, float* a, int n)
     uintptr_t form = ObjOuter(comp);
     uint32_t aam = aamOff > 0 && form ? ReadU32(form + aamOff) : 0;
     uint32_t weapon = aam && curOff > 0 ? ReadU32(aam + curOff) : 0;
+    g_poseWeapon = weapon;
     int gunSide = aam && handedOff > 0 && (ReadU32(aam + handedOff) & 0xFF) == 1 ? 0 : 1;
     g_gunSideSeen = gunSide;
     g_gunSideAt = GetTickCount();
@@ -1621,6 +1623,68 @@ void Crouch(uintptr_t comp, float* a, int n)
     }
 }
 
+// ---- [VR] LegsUnderHead: the legs stay under the eyes while walking (user, 2026-11-16: "the body goes ahead of you
+// when the left stick moves the robot - not when you move your hands or yourself; it did not before the Boneworks
+// body"). The eyes ride the pawn's capsule; the game's walk and run poses carry the pelvis - and the legs and the belt
+// with it - ahead of where it stands (aside on a strafe), so the lower body strode out in front of the eyes (MockXR
+// L03b: the belt came into view looking down). As in Boneworks the body's root stays under the head: while the pawn
+// moves, the skeleton is shifted level so the pelvis keeps the place it has standing still (learnt standing, in the
+// component's frame, before the body is turned to the head); the strides still play about it. ----
+static float g_legsShift[3];   // this frame's shift (component space; debug drawlog)
+
+static void LegsUnderHead(uintptr_t comp, float* a, int n)
+{
+    static uintptr_t mesh;
+    static int hips = -1;
+    static Vec3 ref;
+    static bool refOk;
+    static DWORD at;
+    g_legsShift[0] = g_legsShift[1] = g_legsShift[2] = 0.0f;
+    if (mesh != g_sk.mesh) {
+        mesh = g_sk.mesh;
+        refOk = false;
+        hips = FindBone("C_Spine00_Hips_XB");
+        int thigh = FindBone("L_Leg01_Thigh_XB");
+        if (hips < 0 && thigh >= 0) hips = g_sk.parent[thigh];
+        Log("body: legs under the head: pelvis bone %d", hips);
+    }
+    DWORD now = GetTickCount();
+    float dt = at && now - at < 500 ? (now - at) / 1000.0f : 0.0f;
+    at = now;
+    uintptr_t pawn = CameraFirstPersonPawn();
+    if (!g_cfg.legsUnderHead || g_cfg.showBody <= 0 || hips < 0 || hips >= n || !pawn || CameraSceneOn() ||
+        CameraSpecialMove() || WeaponsMountedTurret(pawn)) { refOk = false; return; }
+    static int l2wOff = -2;
+    if (l2wOff == -2) l2wOff = PropOffset("Engine.PrimitiveComponent.LocalToWorld");
+    if (l2wOff <= 0) return;
+    float l2w[12];
+    for (int i = 0; i < 12; i++) { uint32_t u = ReadU32(comp + l2wOff + i * 4); memcpy(&l2w[i], &u, 4); }
+    Vec3 rx = V3(l2w), ry = V3(l2w + 4), rz = V3(l2w + 8);
+    float scale = Len(rx);
+    if (scale < 1e-4f) return;
+    Vec3 up = Mul(Tr(FromCols(Nrm(rx), Nrm(ry), Nrm(rz))), Vec3{ 0, 0, 1 });
+    Vec3 p = V3(a + hips * 8 + 4);
+    bool moving = PawnMoving(pawn);
+    if (!refOk) { ref = p; refOk = true; }
+    if (!moving) ref = Add(ref, Scl(Sub(p, ref), 1.0f - expf(-dt / 0.4f)));   // (standing: it follows the idle pose)
+    Vec3 d = Sub(ref, p);
+    d = Sub(d, Scl(up, Dot(d, up)));   // (level only: the strides' bob stays)
+    float len = Len(d), most = 60.0f / scale;
+    if (len < 0.05f) return;
+    if (len > most) d = Scl(d, most / len);
+    for (int i = 0; i < n; i++) {
+        float* b = a + i * 8;
+        b[4] += d.x; b[5] += d.y; b[6] += d.z;
+    }
+    g_legsShift[0] = d.x; g_legsShift[1] = d.y; g_legsShift[2] = d.z;
+    static DWORD told;
+    if (moving && now - told > 3000) {
+        told = now;
+        Log("body: legs under the head: the pelvis held %.1f uu back to where it stands (component %.1f %.1f)",
+            Len(d) * scale, d.x, d.y);
+    }
+}
+
 // ---- the melee attack unseen: the game's attack animation swings the whole body (the torso turns, the legs
 // step); in first person the body keeps the pose it had just before the punch while the attack plays (the arms stay on
 // the controllers anyway). The attack: from the punch (vr.cpp) until TnMeleeManager._AttackCompleted, at least
@@ -1788,23 +1852,40 @@ static void TurnBodyToHead(uintptr_t comp, float* a, int n)
     // persist and turn the legs away from the headset.  Pawn yaw is the stable
     // aim basis the unmodified skeleton follows.
     float turn = WrapUU(bodyYaw - (float)pawnYaw);
-    if (fabsf(turn) < 1.0f) return;
+    // [VR] The body under the eyes (user, 2026-11-16: "the body goes ahead of you when the left stick moves the
+    // character, any way - not the hands, not walking in the room; it did not before the Boneworks body"): the eyes sit
+    // EyeForward ahead of the pawn along the room's forward (camera.cpp's body yaw), the robot's head as far ahead along
+    // its own facing. Turned about the pawn, a head turned θ in the room left the body 15 (1 - cos θ) cm ahead of the
+    // eyes and 15 sin θ cm aside (MockXR, θ 60: 7.5 ahead, 13 aside), and walking - the body squares up to the head at
+    // once - brought it out whichever way the stick pointed. The turned skeleton slides so its head's upright line is
+    // the eyes' again: it turns about that line, as a body turns under its head.
+    Vec3 slide = { 0, 0, 0 };
+    float roomYaw, fwd;
+    if (g_cfg.legsUnderHead && CameraEyeForward(&roomYaw, &fwd)) {
+        const float r = 6.2831853f / 65536.0f;
+        slide = { fwd * (cosf(roomYaw * r) - cosf(bodyYaw * r)), fwd * (sinf(roomYaw * r) - sinf(bodyYaw * r)), 0.0f };
+    }
+    if (fabsf(turn) < 1.0f && Len(slide) < 0.05f) return;
     g_bodyTurn = turn;
     CompFrame cf;
     cf.rot = FromCols(Nrm(rx), Nrm(ry), Nrm(rz));
     cf.scale = scale;
     cf.pos = V3(l2w + 12);
+    Vec3 slideC = Scl(DirToComp(cf, slide), 1.0f / scale);
     // the world turn about the pawn's upright line, in component space
     Mat3 t = Mul(Mul(Tr(cf.rot), RotatorToMat(0, (int)turn & 0xFFFF, 0)), cf.rot);
     Vec3 piv = ToComp(cf, { loc[0], loc[1], loc[2] });
     for (int i = 0; i < n; i++) {
         float* b = a + i * 8;
-        Vec3 p = Add(piv, Mul(t, Sub(V3(b + 4), piv)));
+        Vec3 p = Add(Add(piv, Mul(t, Sub(V3(b + 4), piv))), slideC);
         SetBoneRot(b, Mul(t, BoneRot(b)));
         b[4] = p.x; b[5] = p.y; b[6] = p.z;
     }
     static DWORD told;
-    if (now - told > 10000) { told = now; Log("body: turned to the head's way: %.0f deg from the aim's", turn / deg); }
+    if (now - told > 10000) {
+        told = now;
+        Log("body: turned to the head's way: %.0f deg from the aim's, slid %.1f uu under the eyes", turn / deg, Len(slide));
+    }
 }
 // the pawn's pelvis yaw as play has it (low-passed out of scenes), now; the chosen puppet's
 static float g_boneYawCal, g_pawnBoneYaw, g_puppetBoneYaw;
@@ -1965,6 +2046,7 @@ void __fastcall HookCompose(void* comp, void* edx, float arg)
         if (i != r) for (int k = 4; k < 7; k++) b[k] = t[k] + (b[k] - t[k]) * 0.01f;
         b[7] *= 0.01f;
     }
+    LegsUnderHead((uintptr_t)comp, a, n);
     TurnBodyToHead((uintptr_t)comp, a, n);
     Crouch((uintptr_t)comp, a, n);
     ArmsIK((uintptr_t)comp, a, n);
@@ -2034,7 +2116,9 @@ void BodyDrawLog(const float eye[3], const float latch[3], bool latched, bool de
     const float* a = (const float*)ReadU32(comp + g_off.spaceBases);
     int n = (int)ReadU32(comp + g_off.spaceBases + 4);
     float t = (float)yaw * (6.2831853f / 65536.0f), c = cosf(t), s = sinf(t), k = 100.0f / CameraWorldScale();
-    auto local = [&](const float* w, const float* o, float* out) {   // w - o in the pawn's axes, cm
+    float hy;   // (debug: the head's axes - "ahead of you" is where you look; the walk check keeps the pawn's)
+    if (debug && CameraHeadYaw(&hy)) { t = hy * (6.2831853f / 65536.0f); c = cosf(t); s = sinf(t); }
+    auto local = [&](const float* w, const float* o, float* out) {   // w - o in the pawn's (debug: the head's) axes, cm
         float d[3] = { w[0] - o[0], w[1] - o[1], w[2] - o[2] };
         out[0] = (d[0] * c + d[1] * s) * k;
         out[1] = (-d[0] * s + d[1] * c) * k;
@@ -2070,15 +2154,56 @@ void BodyDrawLog(const float eye[3], const float latch[3], bool latched, bool de
         float d[3] = { hrel[0] - head[0], hrel[1] - head[1], hrel[2] - head[2] };
         local(d, zero, want);
     }
-    float rs[3] = {}, ls[3] = {}, th[3] = {}, w2[3];
+    float rs[3] = {}, ls[3] = {}, th[3] = {}, an[3] = {}, pv[3] = {}, w2[3];
     if (bone(g_arm[1].shoulder, w)) local(w, eye, rs);
     if (bone(g_arm[0].shoulder, w)) local(w, eye, ls);
-    if (bone(g_leg[0].thigh, w) && bone(g_leg[1].thigh, w2)) {
+    // (by name: g_leg is only looked up once the player crouches)
+    static int thL = -2, thR, anL, anR, hips;
+    static uintptr_t legMesh;
+    if (thL == -2 || legMesh != g_sk.mesh) {
+        legMesh = g_sk.mesh;
+        thL = FindBone("L_Leg01_Thigh_XB"); thR = FindBone("R_Leg01_Thigh_XB");
+        anL = FindBone("L_Leg03_Ankle_XB"); anR = FindBone("R_Leg03_Ankle_XB");
+        hips = FindBone("C_Spine00_Hips_XB");
+    }
+    if (bone(thL, w) && bone(thR, w2)) {
         for (int i = 0; i < 3; i++) w[i] = 0.5f * (w[i] + w2[i]);
         local(w, eye, th);
     }
-    Log("drawlog: shoulders r %.1f %.1f %.1f l %.1f %.1f %.1f | hips %.1f %.1f %.1f", rs[0], rs[1], rs[2], ls[0], ls[1],
-        ls[2], th[0], th[1], th[2]);
+    if (bone(anL, w) && bone(anR, w2)) {
+        for (int i = 0; i < 3; i++) w[i] = 0.5f * (w[i] + w2[i]);
+        local(w, eye, an);
+    }
+    if (bone(hips, w)) local(w, eye, pv);
+    {   // the other meshes drawn with the robot (the gun's, the form's attachments): their origin against the robot's
+        static int attOff = PropOffset("TransGame.TnTransformerForm._MeshAttachments");
+        static uint32_t hidMask;
+        static int hidOff = PropOffset("Engine.PrimitiveComponent.HiddenGame", &hidMask);
+        uintptr_t list[24];
+        int ln = GunMeshComps(g_poseWeapon, list, 8), gn = ln;
+        uintptr_t form = ObjOuter(comp);
+        if (form && attOff > 0) {
+            uintptr_t data = ReadU32(form + attOff);
+            uint32_t na = ReadU32(form + attOff + 4);
+            for (uint32_t i = 0; data && i < na && i < 32 && ln < 24; i++) {
+                uintptr_t c = ReadU32(data + i * 4);
+                if (IsObject(c) && c != comp && !(hidOff > 0 && (ReadU32(c + hidOff) & hidMask))) list[ln++] = c;
+            }
+        }
+        char buf[900];
+        int at = 0;
+        for (int i = 0; i < ln && at < (int)sizeof buf - 40; i++) {
+            float o[3], d[3];
+            for (int r = 0; r < 3; r++) { uint32_t u = ReadU32(list[i] + l2wOff + (12 + r) * 4); memcpy(&o[r], &u, 4); }
+            local(o, m + 12, d);
+            at += sprintf_s(buf + at, sizeof buf - at, " %s%.1f,%.1f,%.1f", i == gn ? "| att " : "", d[0], d[1], d[2]);
+        }
+        Log("drawlog: other meshes - robot (gun %d):%s", gn, ln ? buf : " none");
+    }
+    float myaw = atan2f(m[1], m[0]) * 57.29578f - t * 57.29578f;   // the mesh's yaw against the head's
+    Log("drawlog: shoulders r %.1f %.1f %.1f l %.1f %.1f %.1f | pelvis %.1f %.1f %.1f thighs %.1f %.1f %.1f ankles "
+        "%.1f %.1f %.1f | mesh yaw %.1f", rs[0], rs[1], rs[2], ls[0], ls[1], ls[2], pv[0], pv[1], pv[2], th[0], th[1],
+        th[2], an[0], an[1], an[2], remainderf(myaw, 360.0f));
     Log("drawlog: step %.1f %.1f | eye-pawn %.1f %.1f %.1f | latch%s %.1f %.1f | robot-eye %.1f %.1f %.1f | "
         "rhand-eye %.1f %.1f %.1f | rgrip-eye %.1f %.1f %.1f want %.1f %.1f %.1f | lhand-eye %.1f %.1f %.1f",
         step[0], step[1], e[0], e[1], e[2], latched ? "" : "(off)", lt[0], lt[1], rob[0], rob[1], rob[2],
