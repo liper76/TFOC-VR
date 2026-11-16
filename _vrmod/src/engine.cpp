@@ -10,6 +10,7 @@
 #include <algorithm>
 #include <string>
 #include <unordered_map>
+#include <mutex>
 
 static uintptr_t g_imgLo, g_imgHi;          // the exe image
 static uintptr_t g_dataLo, g_dataHi;        // its .data section (with the zero-filled part)
@@ -291,17 +292,45 @@ static uintptr_t FindObjectScan(const char* path, uintptr_t cls)
 
 // UStruct::SuperField is not decoded yet, so walk the archetypes of the class default objects instead:
 // Default__X has Default__<parent of X> as its archetype.
+// [VR] Each step's Default__ lookup goes through all objects (~100000 in a level, a few ms each): a class not the one
+// asked for walked its whole parent chain that way at every call. weapons.cpp asks every frame whether the vehicle
+// form is the car's (the nitro): the plane's and the helicopter's forms are not, and their chains took ~100 ms a frame
+// (user, 2026-11-16: "very low fps in the jet form"; headset log: 8 game frames a second, "slow mod step weapons
+// 104 ms" all the time in vehicle form). Now each class's parent is looked up once and kept (with the class's name,
+// checked at each use: an address taken over by another object is looked up again).
+static std::mutex g_parentMutex;
+static std::unordered_map<uintptr_t, std::pair<uint32_t, uintptr_t>> g_parentOf;   // class -> (its FName, its parent)
+
+static uintptr_t ClassParent(uintptr_t c)
+{
+    bool ok = false;
+    uint32_t name = U32(c + kOffName, &ok);
+    if (!ok) return 0;
+    {
+        std::lock_guard<std::mutex> lock(g_parentMutex);
+        auto it = g_parentOf.find(c);
+        if (it != g_parentOf.end() && it->second.first == name) return it->second.second;
+    }
+    char n[256], d[300];
+    if (!ObjName(c, n, sizeof n)) return 0;
+    sprintf_s(d, "Default__%s", n);
+    uintptr_t def = FindObject(d, c);
+    uintptr_t arch = def ? ObjArchetype(def) : 0;
+    uintptr_t parent = arch ? ObjClass(arch) : 0;
+    std::lock_guard<std::mutex> lock(g_parentMutex);
+    if (g_parentOf.size() > 4096) g_parentOf.clear();
+    g_parentOf[c] = { name, parent };
+    return parent;
+}
+
 bool IsA(uintptr_t o, uintptr_t cls)
 {
     uintptr_t c = ObjClass(o);
     for (int g = 0; c && g < 64; g++) {
         if (c == cls) return true;
-        char n[256], d[300];
-        if (!ObjName(c, n, sizeof n)) return false;
-        sprintf_s(d, "Default__%s", n);
-        uintptr_t def = FindObject(d, c);
-        uintptr_t arch = def ? ObjArchetype(def) : 0;
-        c = arch ? ObjClass(arch) : 0;
+        uintptr_t p = ClassParent(c);
+        if (p == c) return false;
+        c = p;
     }
     return false;
 }

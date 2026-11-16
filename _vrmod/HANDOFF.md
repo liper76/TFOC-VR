@@ -283,6 +283,15 @@ The user's answers (poll, 2026-11-15; the headset log of 2026-11-14 20:23-20:38 
   2392 standing, up to 165 in jumps, the cut's edge at 239 - wider-spread guns go past it. Now 0.4 (out to 0.2 of the
   width), the reticle chain 1024 px (was 768); the quad's size follows `kReticleCut`, so the crosshair keeps its
   angular size (MockXR: the quad 3.70 m at 11.9 m, was half). Headset: the crosshair whole in jumps, still sharp.
+- **Low fps in the jet / helicopter form** (user, 2026-11-16: "in the aircraft form the game runs at very low FPS";
+  headset log: 8 game frames a second, `slow mod step weapons 104 ms` all the time in vehicle form). engine.cpp `IsA`
+  walked the class chain one parent at a time, each step a `FindObject("Default__<class>")` over all objects; weapons.cpp
+  asks every frame whether the vehicle form is the car's (`IsA(form, carForm)`, the nitro), and the plane's and the
+  helicopter's forms are not, so their whole chains were walked every frame. Now each class's parent is looked up once
+  and kept (`ClassParent`, keyed by the class's address and checked against its FName at each use). MockXR, the user's
+  L04a save (Vortex, `C:/tmp_vr/jet_fps.sh`): before, weapons 107-114 ms a frame, 8.1 game fps in the helicopter form;
+  now 81-83 game fps in both forms, no slow steps (one 203 ms step at the first transformation into the robot:
+  `ReadEquipmentSlots`' first property lookups). The other `IsA` users (body.cpp, camera.cpp) gain from the same cache.
 
 
 ## Headset feedback round 3 (2026-11-13) - the list (status in the sections below as they are done)
