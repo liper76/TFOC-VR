@@ -580,6 +580,43 @@ bool GfxStoreCall(const char* fn)
 
 bool GfxCloseStore() { return GfxStoreCall("_global.buttonCloseStore"); }
 
+// The store's two views (the movie's storeContainer_mc.ViewMode): "shell" (the item list) and "upgrade" (X: a weapon's
+// upgrade nodes, the first one focused, the stick moves the focus; the movie's own buttons there are A = buy the node,
+// Back = back to the list)
+namespace { const char kStoreBox[] = "_root.shellAnchor_mc.shell_mc.storeContainer_mc"; }
+bool GfxStoreUpgradeView()
+{
+    void* view = FindDrawnStoreView();
+    if (!view) return false;
+    GFxValue v = {};
+    bool up = CallGet(view, (std::string(kStoreBox) + ".ViewMode").c_str(), &v) && Str(v) && !strcmp(Str(v), "upgrade");
+    Release(v);
+    return up;
+}
+// A in the upgrade view: the selected node bought (the movie's buttonUpgradeSelectedNode) only while it can be - its
+// upgradeStatus 0 (1 bought already, 2 locked behind the node before it): the movie's buy looks only at the money (too
+// little: it flashes the credits) and would buy a locked node or the same one again
+bool GfxStoreBuyNode()
+{
+    void* view = FindDrawnStoreView();
+    if (!view) { Log("gfx: store: no drawn movie for the node buy"); return false; }
+    const std::string node = std::string(kStoreBox) + ".SelectedUpgradeNode";
+    GFxValue s = {}, id = {}, price = {};
+    CallGet(view, (node + ".upgradeStatus").c_str(), &s);
+    CallGet(view, (node + ".upgradeId").c_str(), &id);
+    CallGet(view, (node + ".upgradePurchasePrice").c_str(), &price);
+    int status = (s.type & 0xF) == 3 ? (int)s.n : -1;
+    char what[96];
+    _snprintf_s(what, _TRUNCATE, "%s (%g credits)", Str(id) ? Str(id) : "?", (price.type & 0xF) == 3 ? price.n : -1.0);
+    Release(s); Release(id); Release(price);
+    if (status == 0) {
+        Log("gfx: store: buying the node %s", what);
+        return GfxStoreCall("_global.buttonUpgradeSelectedNode");
+    }
+    Log("gfx: store: the node %s is %s", what, status == 1 ? "bought already" : status == 2 ? "locked" : "not selected");
+    return false;
+}
+
 void GfxQueue(const char* line)
 {
     std::lock_guard<std::mutex> g(g_lock);

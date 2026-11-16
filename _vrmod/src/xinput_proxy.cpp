@@ -95,8 +95,9 @@ static DWORD Merged(PFN_GetState fn, DWORD user, XINPUT_STATE* st)
     if (DebugGetPad(v)) MergePad(st->Gamepad, v);
     RouteTurning(st->Gamepad);
     // The store is a PC menu here (mouse-click hint buttons, mouse and keys blocked in VR; of the pad it takes only
-    // the d-pad / stick and A = next page): the buttons press its own functions (gfx.cpp). A = buy / equip the item,
-    // X = upgrade, Y / the bumpers (the grips) = next page, B = close.
+    // the d-pad / stick and A = next page): the buttons press its own functions (gfx.cpp). The item list: A = buy /
+    // equip the item, X = its upgrades, Y / the bumpers (the grips) = next page, B = close. The upgrades (the stick
+    // picks a node): A = buy the node, B = back to the list.
     static WORD storeWas;
     static DWORD storeSince;
     static bool storeB;   // B closed the store: not the game's B (change handedness) until let go
@@ -105,11 +106,17 @@ static DWORD Merged(PFN_GetState fn, DWORD user, XINPUT_STATE* st)
         WORD now = st->Gamepad.wButtons, down = now & ~storeWas;
         storeWas = now;
         if (GetTickCount() - storeSince < 700) down = 0;   // (the grip that opened it is a bumper now: no page turn)
-        if (down & XINPUT_GAMEPAD_A) GfxStoreCall("_global.buttonEquipSelectedItem");
-        if (down & XINPUT_GAMEPAD_X) GfxStoreCall("_global.buttonUpgradeSelectedItem");
-        if (down & (XINPUT_GAMEPAD_Y | XINPUT_GAMEPAD_LEFT_SHOULDER | XINPUT_GAMEPAD_RIGHT_SHOULDER))
-            GfxStoreCall("_global.cycleStoreItems");
-        if (down & XINPUT_GAMEPAD_B) GfxCloseStore();
+        const bool upgrades = down && GfxStoreUpgradeView();
+        if (upgrades) {
+            if (down & XINPUT_GAMEPAD_A) GfxStoreBuyNode();
+            if (down & XINPUT_GAMEPAD_B) GfxStoreCall("_global.buttonBack");
+        } else {
+            if (down & XINPUT_GAMEPAD_A) GfxStoreCall("_global.buttonEquipSelectedItem");
+            if (down & XINPUT_GAMEPAD_X) GfxStoreCall("_global.buttonUpgradeSelectedItem");
+            if (down & (XINPUT_GAMEPAD_Y | XINPUT_GAMEPAD_LEFT_SHOULDER | XINPUT_GAMEPAD_RIGHT_SHOULDER))
+                GfxStoreCall("_global.cycleStoreItems");
+            if (down & XINPUT_GAMEPAD_B) GfxCloseStore();
+        }
         if (now & XINPUT_GAMEPAD_B) storeB = true;
         st->Gamepad.wButtons &= ~(XINPUT_GAMEPAD_A | XINPUT_GAMEPAD_B | XINPUT_GAMEPAD_X | XINPUT_GAMEPAD_Y |
                                   XINPUT_GAMEPAD_LEFT_SHOULDER | XINPUT_GAMEPAD_RIGHT_SHOULDER);

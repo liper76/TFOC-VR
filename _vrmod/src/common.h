@@ -355,6 +355,8 @@ void MovieSkip();                      // jump the playing skippable movie to it
 void InputBlockInstall();              // inputblock.cpp: no DirectInput mouse/keyboard while it is
 bool GfxStoreCall(const char* fn);    // gfx.cpp: a button function of the store movie (game thread)
 bool GfxCloseStore();                  // gfx.cpp: the store menu's Close (game thread)
+bool GfxStoreUpgradeView();            // gfx.cpp: the store shows a weapon's upgrade nodes (game thread)
+bool GfxStoreBuyNode();                // gfx.cpp: buys the selected upgrade node if it can be bought (game thread)
 DWORD VRMeleeAt();                      // vr.cpp: GetTickCount of the last melee punch (0: none yet)
 void WeaponsGetList(WeaponList& out);  // any thread (empty when first person is not running)
 void WeaponsSelect(int index);         // switch to a weapon of the list (the game's "next weapon" until it is in hand)

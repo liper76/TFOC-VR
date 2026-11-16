@@ -16,7 +16,7 @@ you (subtitles on the same panel), menus and movies on a virtual screen, the rig
 offers the empty hand, which puts the gun away until a weapon is chosen or the right stick is flicked), the two-handed
 hold with a virtual stock (`Gunstock`: 0 off, 1 at the shoulder, 2 at the front hand) and physical aim without a button
 (`PhysicalAim`: the gun raised to the face with both hands makes the mod hold LT), the Teletraan-1 store with the plain
-pad buttons, melee by a punch of the left hand (the body holds its pose while the attack plays: the attack animation is
+pad buttons (a weapon's upgrades: X, the stick picks a node, A buys it, B back to the list), melee by a punch of the left hand (the body holds its pose while the attack plays: the attack animation is
 not seen), pulling pickups to a free hand with its grip (checked on an ammo crate and a health pickup), the offensive
 equipment (grenades) thrown from the left grip at the body, the defensive one from the left grip at the head, the grips
 as the use button, sizes of the arms, legs, hands and the weapon (VR settings menu), crouching for real (the body goes

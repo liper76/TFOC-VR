@@ -6,7 +6,8 @@
 2. The helicopter / plane view: the model flies into the camera or covers the view when the head moves. Done
    (MockXR): "The seat on the vehicle's body". The user's advice: "don't work with the mesh, move the camera and fix
    it at a better place, relative to a fitting part of the mesh".
-3. The Teletraan: the upgrades menu opened, but buying an upgrade did not work.
+3. The Teletraan: the upgrades menu opened, but buying an upgrade did not work. Done (MockXR): "The store's
+   upgrades".
 4. The Teletraan's screen on the Teletraan itself, the world staying (and the game's pause menu); at most a slight dim.
 5. Wall bombs: today only a button. Wanted: near the spot the game's translucent marker of where it goes, the game's
    bomb on the belt; take it from the belt into the hand, carry it into the marker, and it is planted in place.
@@ -59,6 +60,22 @@
   per form; the body's move is added to an own seat too). Not checked: the jets (another chapter), the Vortex's
   blade sweep in motion. Headset: whether the hull still comes into the eyes in flight, turns and dives; whether
   the blades at the top in fast flight bother (Menu + B lower / forward); the horizon level while the hull tips.
+- **The store's upgrades** (item 3). Why it failed: X opened the upgrade view, but the mod's store buttons stayed
+  the item list's - A called `buttonEquipSelectedItem` (nothing for a node), B closed the whole store. The store
+  movie's ActionScript (dumped from the running game's memory, read-only: `C:/tmp_vr/gfxdump.py <pid> <dir> <word>`,
+  then `as2dis.py`; the movie is not in `UI_GFxStore_p.xxx`, that has only its textures) has two views,
+  `_root.shellAnchor_mc.shell_mc.storeContainer_mc.ViewMode` = "shell" / "upgrade"; in the upgrade view the first
+  node is focused, the stick moves the focus (`SelectedUpgradeNode`: `upgradeId`, `upgradeStatus` 0 can be bought /
+  1 bought / 2 locked behind the node before it, `upgradePurchasePrice`), its own buttons are A =
+  `buttonUpgradeSelectedNode`, Back = `buttonBack`. Its buy looks only at the money (too little: the credits flash)
+  - it would buy a locked node or the same one again. Now (`xinput_proxy.cpp` `Merged`, gfx.cpp
+  `GfxStoreUpgradeView` / `GfxStoreBuyNode`): in the upgrade view A buys the selected node only with status 0
+  ("gfx: store: buying the node X (N credits)", else "... is bought already / locked"), B goes back to the list, X
+  and Y / grips do nothing; the item list is as before. MockXR (`C:/tmp_vr/store_up5.sh`, the chapter II save
+  `saves_20261111_120236`, `TnInteractStore_1865`, VR buttons through vrpose): X -> "upgrade", the first node
+  `AssaultRifleReserveAmmo` (1600); A bought it (credits 2175 -> 575, status 1); A again: "bought already"; the stick
+  down to `AssaultRifleMeleeDamage` (locked, 8000), A: "locked", no money gone; B -> "shell"; B closed the store.
+  Headset: the upgrade view's nodes seen and moved through with the stick, the purchase sound, B back then B close.
 
 ## Session 2026-11-15: where things stand, the user's answers, the plan
 The other AI's last round (2026-11-14 20:39, deployed 20:40, backup `backup/before_regressions_20261114_203904`) was
