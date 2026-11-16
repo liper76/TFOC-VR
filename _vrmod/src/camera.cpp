@@ -313,6 +313,7 @@ static Vec3 CAdd(Vec3 a, Vec3 b) { return { a.x + b.x, a.y + b.y, a.z + b.z }; }
 static Vec3 CSub(Vec3 a, Vec3 b) { return { a.x - b.x, a.y - b.y, a.z - b.z }; }
 static Vec3 CScl(Vec3 a, float k) { return { a.x * k, a.y * k, a.z * k }; }
 static float g_baseFwd, g_baseUp;      // the eye base on the pawn, gliding when it changes (transforming)
+static float g_baseSide;               // ... and aside (a vehicle's own seat / chase camera set by hand)
 static bool g_baseInit, g_chaseValid;
 static Vec3 g_base, g_basePawn;        // the eye base (world) of this pair, and the pawn location it was made at
 static volatile float g_vehicleSteer;  // vehicle form: right stick x that turns the vehicle towards the aim
@@ -427,6 +428,128 @@ bool CameraHandPose(int hand, float rel[3], float axes[3][3])
 }
 
 float CameraWorldScale() { return kWorldScale; }
+
+// [VR] The vehicle view by hand (headset feedback 2026-11-15, item 7: "vehicle seat calibration: no numbers - move
+// yourself relative to the vehicle with the grips, then save"): the driver's seat and the chase camera's place are kept
+// per vehicle form ([Vehicle.<form>] Seat / Chase = forward up right, uu from the vehicle's origin along the body's yaw;
+// <form> = the form's class with its archetype, weapons.cpp); a form with none set uses the global VehicleEyeForward /
+// VehicleEyeHeight and ChaseDistance / ChaseHeight. vr.cpp's seat adjustment (Menu + B in vehicle form) moves the one
+// in view live and saves it.
+static std::mutex g_vvMutex;
+static struct VehicleView {
+    int version = -1;          // WeaponsVehicleFormName's
+    char form[160] = "";
+    bool own[2] = {};          // [0] the seat, [1] the chase camera: this form's own
+    float v[2][3] = {};
+    bool editing = false;
+    int which = 0;             // the one being set
+    float edit[3] = {};
+} g_vv;
+static volatile bool g_vvChaseNow;   // the chase camera in view (the last vehicle frame)
+
+static std::wstring VehicleSection(const char* form)
+{
+    std::wstring s = L"Vehicle.";
+    for (const char* c = form; *c; c++) s += (wchar_t)(unsigned char)*c;
+    return s;
+}
+
+// each frame: this form's own views read when the form changes
+static void VehicleViewRefresh()
+{
+    char f[160];
+    int ver = WeaponsVehicleFormName(f, sizeof f);
+    std::lock_guard<std::mutex> lock(g_vvMutex);
+    if (ver == g_vv.version) return;
+    g_vv.version = ver;
+    strcpy_s(g_vv.form, f);
+    g_vv.own[0] = g_vv.own[1] = false;
+    if (g_vv.editing) { g_vv.editing = false; Log("camera: the vehicle view adjustment ended (the form changed) - nothing saved"); }
+    if (!f[0]) return;
+    std::wstring sec = VehicleSection(f), ini = ModDir() + L"tfocvr.ini";
+    static const wchar_t* const key[2] = { L"Seat", L"Chase" };
+    for (int i = 0; i < 2; i++) {
+        wchar_t b[128] = {};
+        GetPrivateProfileStringW(sec.c_str(), key[i], L"", b, 128, ini.c_str());
+        float x, y, z;
+        if (swscanf_s(b, L"%f %f %f", &x, &y, &z) == 3 && isfinite(x) && isfinite(y) && isfinite(z)) {
+            g_vv.v[i][0] = x; g_vv.v[i][1] = y; g_vv.v[i][2] = z;
+            g_vv.own[i] = true;
+        }
+    }
+    Log("camera: vehicle form %s - the seat %s, the chase camera %s", f, g_vv.own[0] ? "its own" : "the global one",
+        g_vv.own[1] ? "its own" : "the global one");
+}
+
+// the view in use: [0] the seat, [1] the chase camera (forward, up, right uu)
+static void VehicleViewNow(int which, float out[3])
+{
+    std::lock_guard<std::mutex> lock(g_vvMutex);
+    if (g_vv.editing && g_vv.which == which) { memcpy(out, g_vv.edit, 3 * sizeof(float)); return; }
+    if (g_vv.own[which]) { memcpy(out, g_vv.v[which], 3 * sizeof(float)); return; }
+    out[0] = which ? -g_cfg.chaseDistance : g_cfg.vehicleEyeForward;
+    out[1] = which ? g_cfg.chaseHeight : g_cfg.vehicleEyeHeight;
+    out[2] = 0.0f;
+}
+static bool VehicleViewEditing() { std::lock_guard<std::mutex> lock(g_vvMutex); return g_vv.editing; }
+
+bool CameraVehicleViewBegin(float v[3], int* chase, char* form, int n)
+{
+    if (!WeaponsVehicleForm() || GetTickCount() - g_fpTick > 250) return false;
+    VehicleViewRefresh();
+    int which = g_vvChaseNow ? 1 : 0;
+    VehicleViewNow(which, v);
+    std::lock_guard<std::mutex> lock(g_vvMutex);
+    if (!g_vv.form[0]) return false;
+    g_vv.which = which;
+    memcpy(g_vv.edit, v, sizeof g_vv.edit);
+    g_vv.editing = true;
+    *chase = which;
+    strcpy_s(form, n, g_vv.form);
+    return true;
+}
+
+void CameraVehicleViewSet(const float v[3])
+{
+    std::lock_guard<std::mutex> lock(g_vvMutex);
+    if (g_vv.editing) memcpy(g_vv.edit, v, sizeof g_vv.edit);
+}
+
+void CameraVehicleViewEnd(bool save)
+{
+    float e[3];
+    int which;
+    char form[160];
+    {
+        std::lock_guard<std::mutex> lock(g_vvMutex);
+        if (!g_vv.editing) return;
+        g_vv.editing = false;
+        memcpy(e, g_vv.edit, sizeof e);
+        which = g_vv.which;
+        strcpy_s(form, g_vv.form);
+        if (save && form[0]) { memcpy(g_vv.v[which], e, sizeof e); g_vv.own[which] = true; }
+    }
+    if (!save || !form[0]) return;
+    wchar_t b[96];
+    swprintf_s(b, L"%.1f %.1f %.1f", e[0], e[1], e[2]);
+    WritePrivateProfileStringW(VehicleSection(form).c_str(), which ? L"Chase" : L"Seat", b, (ModDir() + L"tfocvr.ini").c_str());
+    Log("camera: the vehicle %s saved in [Vehicle.%s]: %ls (forward up right uu)", which ? "chase camera" : "seat", form, b);
+}
+
+bool CameraVehicleViewReset()
+{
+    char form[160];
+    {
+        std::lock_guard<std::mutex> lock(g_vvMutex);
+        if (!g_vv.form[0] || !WeaponsVehicleForm()) return false;
+        strcpy_s(form, g_vv.form);
+        g_vv.own[0] = g_vv.own[1] = false;
+        g_vv.editing = false;
+    }
+    WritePrivateProfileStringW(VehicleSection(form).c_str(), nullptr, nullptr, (ModDir() + L"tfocvr.ini").c_str());
+    Log("camera: the vehicle view reset for [Vehicle.%s] - the global seat and chase camera again", form);
+    return true;
+}
 // the head (the middle of the eyes) for the arms' shoulders (body.cpp): world offset from the pawn, axes[0..2] = fwd/right/up
 bool CameraHeadPose(float rel[3], float axes[3][3])
 {
@@ -1045,6 +1168,11 @@ static bool FirstPerson(uintptr_t cam, TPOV* pov, const VREyeView& eye)
     // the vehicle steers towards the aim). Transforming glides the eyes there (about half a second); the chase camera
     // catches up with the vehicle smoothly. Made on the left eye; the right eye of the pair follows any pawn motion.
     bool vehicle = !scene && WeaponsVehicleForm();
+    if (eye.eye == 0) VehicleViewRefresh();
+    float seatV[3], chaseV[3];   // (this vehicle's seat and chase camera: forward, up, right uu)
+    VehicleViewNow(0, seatV);
+    VehicleViewNow(1, chaseV);
+    const bool viewEdit = vehicle && VehicleViewEditing();   // (being set by hand: no glide)
     Vec3 headMid = XrToUE({ eye.headX, eye.headY, eye.headZ });
     if (eye.eye == 0) {
         static bool leashWas;
@@ -1076,13 +1204,14 @@ static bool FirstPerson(uintptr_t cam, TPOV* pov, const VREyeView& eye)
     }
     if (!chaseWanted) chaseBlocked = false;
     bool chase = chaseWanted && !(g_cfg.chaseAutoFirstPerson && chaseBlocked);
+    if (eye.eye == 0 && vehicle) g_vvChaseNow = chase;
     // [VR] VehicleRoofClamp: the seat's eyes and the chase camera's pivot sit VehicleEyeHeight (1.5 m) over the
     // vehicle's middle - in a narrow car-sized tunnel that is in or above the roof: the chase trace started inside the
     // rock and missed it, the eyes outside the tunnel, the car hidden. Traced up from the vehicle's middle: on a hit
     // both come down under it (at once; up again gliding).
     static float roofUp = -1.0f;
     if (eye.eye == 0) {
-        float full = g_cfg.vehicleEyeHeight, up = full;
+        float full = seatV[1], up = full;
         if (vehicle && g_cfg.vehicleRoofClamp && full > 40.0f) {
             float ra[3] = { loc[0], loc[1], loc[2] + 10.0f }, rb[3] = { loc[0], loc[1], loc[2] + full + 30.0f }, rt = 1.0f;
             if (WorldWallHit(pawn, ra, rb, &rt)) up = fminf(full, fmaxf(10.0f + rt * (full + 20.0f) - 30.0f, 30.0f));
@@ -1101,7 +1230,7 @@ static bool FirstPerson(uintptr_t cam, TPOV* pov, const VREyeView& eye)
             if (fabsf(up - roofUp) < 0.5f) roofUp = up;
         }
     }
-    float vehEye = roofUp >= 0.0f ? fminf(roofUp, g_cfg.vehicleEyeHeight) : g_cfg.vehicleEyeHeight;
+    float vehEye = roofUp >= 0.0f ? fminf(roofUp, seatV[1]) : seatV[1];
     // [VR] FollowSpecialMoves: a stealth kill (the use button behind an enemy) plays in the game's cinematic mode with
     // the pawn still the view target; its animation carries the robot's head away from the pawn's place - the eyes
     // stayed there, the arms on the controllers fought the animation. Now the eyes go with the animated head bone (+ the
@@ -1120,19 +1249,22 @@ static bool FirstPerson(uintptr_t cam, TPOV* pov, const VREyeView& eye)
         g_baseInit = false;
         g_chaseValid = false;
     } else if (eye.eye == 0 || !g_baseInit) {
-        float height = chase ? g_cfg.chaseHeight : vehicle ? vehEye : g_eyeUp;
+        float height = chase ? chaseV[1] : vehicle ? vehEye : g_eyeUp;
         // on a mounted turret the eyes go up ([VR] TurretEyeUp, metres) to see over it: at the robot's eye height the
         // turret's body filled the view (the game's own turret camera sits above and behind)
         if (!vehicle && !scene && WeaponsMountedTurret(pawn)) height += g_cfg.turretEyeUp * kWorldScale;
-        float forward = chase ? -g_cfg.chaseDistance : vehicle ? g_cfg.vehicleEyeForward : g_eyeForward;
+        float forward = chase ? chaseV[0] : vehicle ? seatV[0] : g_eyeForward;
+        float side = chase ? chaseV[2] : vehicle ? seatV[2] : 0.0f;
         float pdt = g_pairDraw ? dt : dt * 2.0f;
-        if (!g_baseInit) { g_baseFwd = forward; g_baseUp = height; }
-        // (slower while the transform plays: a 0.12 s glide was a jump in the headset)
-        float kb = 1.0f - expf(-pdt / (WeaponsTransforming() ? 0.3f : 0.12f));
+        if (!g_baseInit) { g_baseFwd = forward; g_baseUp = height; g_baseSide = side; }
+        // (slower while the transform plays: a 0.12 s glide was a jump in the headset; none while set by hand)
+        float kb = viewEdit ? 1.0f : 1.0f - expf(-pdt / (WeaponsTransforming() ? 0.3f : 0.12f));
         g_baseFwd += (forward - g_baseFwd) * kb;
         g_baseUp += (height - g_baseUp) * kb;
+        g_baseSide += (side - g_baseSide) * kb;
         if (fabsf(forward - g_baseFwd) < 0.5f) g_baseFwd = forward;
         if (fabsf(height - g_baseUp) < 0.5f) g_baseUp = height;
+        if (fabsf(side - g_baseSide) < 0.5f) g_baseSide = side;
         // On a mounted turret the robot sits on the gun's back end and turns with it (the pawn's yaw is the gun's):
         // the eyes' forward offset turns with the pawn, or the turned robot's shoulder came into the eyes.
         static float seat;   // 0..1, glides in and out
@@ -1151,7 +1283,7 @@ static bool FirstPerson(uintptr_t cam, TPOV* pov, const VREyeView& eye)
                 ou = g_baseFwd * sinf(pp) + g_baseUp * cosf(pp);
             }
         }
-        Vec3 want = { loc[0] + cosf(oy) * of, loc[1] + sinf(oy) * of, loc[2] + ou };
+        Vec3 want = { loc[0] + cosf(oy) * of - sinf(oy) * g_baseSide, loc[1] + sinf(oy) * of + cosf(oy) * g_baseSide, loc[2] + ou };
         // [VR] VehicleHeadLeash (round 3: walking in the room walked you off the vehicle): the head's flat room offset
         // past the leash is taken off the eye base (g_vehRef, body axes, m - made below from the head's middle)
         want = CSub(want, Mul(RotatorToMat(0, (int)g_bodyYaw & 0xFFFF, 0), CScl(g_vehRef, kWorldScale)));
@@ -1172,8 +1304,8 @@ static bool FirstPerson(uintptr_t cam, TPOV* pov, const VREyeView& eye)
         bool pulled = false;
         if (chaseWanted && g_cfg.chaseCollide && eye.eye == 0) {
             Vec3 piv = { loc[0], loc[1], loc[2] + vehEye };
-            float cy = yr, cf = -g_cfg.chaseDistance, cu = g_cfg.chaseHeight;   // (the full chase point, even from the seat)
-            Vec3 full = { loc[0] + cosf(cy) * cf, loc[1] + sinf(cy) * cf, loc[2] + cu };
+            float cy = yr, cf = chaseV[0], cu = chaseV[1], cs = chaseV[2];   // (the full chase point, even from the seat)
+            Vec3 full = { loc[0] + cosf(cy) * cf - sinf(cy) * cs, loc[1] + sinf(cy) * cf + cosf(cy) * cs, loc[2] + cu };
             Vec3 dv = CSub(full, piv);
             float len = sqrtf(dv.x * dv.x + dv.y * dv.y + dv.z * dv.z), t = 1.0f;
             float pa[3] = { piv.x, piv.y, piv.z }, pb[3] = { full.x, full.y, full.z };
@@ -1197,7 +1329,7 @@ static bool FirstPerson(uintptr_t cam, TPOV* pov, const VREyeView& eye)
                 if (nowc - told > 5000) { told = nowc; Log("camera: the chase camera pulled in to %.0f%% (a wall or ceiling)", clear * 100.0f); }
             }
         }
-        if (chase && g_chaseValid && g_baseInit) {
+        if (chase && g_chaseValid && g_baseInit && !viewEdit) {
             float k = 1.0f - expf(-pdt / 0.15f);
             Vec3 piv = { loc[0], loc[1], loc[2] + vehEye };
             Vec3 gw = CSub(g_base, piv), ww = CSub(want, piv);
@@ -1213,6 +1345,16 @@ static bool FirstPerson(uintptr_t cam, TPOV* pov, const VREyeView& eye)
     }
     g_basePawn = { loc[0], loc[1], loc[2] };
     base = g_base;
+    if (viewEdit && eye.eye == 0) {   // (the adjustment's log: the eyes' base from the vehicle, in the body's axes)
+        static DWORD told;
+        DWORD n = GetTickCount();
+        if (n - told > 500) {
+            told = n;
+            float dx = base.x - loc[0], dy = base.y - loc[1];
+            Log("camera: the vehicle %s being set: the eyes' base %.1f forward, %.1f right, %.1f up uu from the vehicle (scale %.0f uu/m)",
+                chase ? "chase camera" : "seat", dx * cosf(yr) + dy * sinf(yr), -dx * sinf(yr) + dy * cosf(yr), base.z - loc[2], kWorldScale);
+        }
+    }
     // Follow the live move on this pawn. Map grapple templates also contain a pull object.
     static bool grapple;
     if (eye.eye == 0) {
@@ -1382,7 +1524,7 @@ static bool FirstPerson(uintptr_t cam, TPOV* pov, const VREyeView& eye)
             }
             Vec3 shotO = chase ? o : handO;
             float depth = CameraAimHitMeters() * kWorldScale;
-            Vec3 shotDir = chase && depth > g_cfg.chaseDistance ? CSub(CAdd(handO, CScl(handDir, depth)), shotO) : handDir;
+            Vec3 shotDir = chase && depth > -chaseV[0] ? CSub(CAdd(handO, CScl(handDir, depth)), shotO) : handDir;
             g_vehicleShot = aim;
             g_vehicleShot.x = shotO.x; g_vehicleShot.y = shotO.y; g_vehicleShot.z = shotO.z;
             g_vehicleShot.pitch = (int)(atan2f(shotDir.z, sqrtf(shotDir.x * shotDir.x + shotDir.y * shotDir.y)) / kUURotToRad) & 0xFFFF;

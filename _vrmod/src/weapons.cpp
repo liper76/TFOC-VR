@@ -249,6 +249,8 @@ void UpdateSwitch(uintptr_t pawn, DWORD now)
 static std::mutex g_handMutex;
 static char g_handName[128];     // the class of the weapon in hand ("" none)
 static int g_handVersion;        // changes with it
+static char g_formName[160];     // the vehicle form ("<class>" or "<class>.<archetype>"; "" in robot form)
+static int g_formVersion;        // changes with it
 
 // ---- the muzzle flash: a particle effect right at the gun's muzzle, in front of the eyes ----
 // The flash is a HmParticleSystemComponent spawned under the pawn by its HmParticleEffectManagerComponent (it is in
@@ -377,6 +379,26 @@ void WeaponsUpdate(uintptr_t pawn)
     }
     if (nitro != g_nitro && (nitro >= 0 || g_nitro > 0)) Log("weapons: nitro %s", nitro > 0 ? "on" : nitro == 0 ? "off" : "not known");
     g_nitro = nitro;
+    {   // the vehicle form's name (camera.cpp: its own seat and chase camera)
+        static uintptr_t formOf = 1;
+        uintptr_t form = !robot && curForm > 0 ? ReadU32(pawn + curForm) : 0;
+        if (form != formOf) {
+            formOf = form;
+            char cls[96] = "", arch[96] = "", name[160] = "";
+            if (form) {
+                ClassName(form, cls, sizeof cls);
+                uintptr_t a = ObjArchetype(form);
+                if (a && ObjName(a, arch, sizeof arch) && strncmp(arch, "Default__", 9)) sprintf_s(name, "%s.%s", cls, arch);
+                else strcpy_s(name, cls);
+            }
+            {
+                std::lock_guard<std::mutex> lock(g_handMutex);
+                strcpy_s(g_formName, name);
+                g_formVersion++;
+            }
+            if (form) Log("weapons: the vehicle form is %s (class %s, archetype %s)", name, cls, arch[0] ? arch : "?");
+        }
+    }
     unsigned equipment = robot ? ReadEquipmentSlots(pawn) : 0;
     {
         std::lock_guard<std::mutex> lock(g_equipmentMutex);
@@ -636,6 +658,14 @@ int WeaponsInHandName(char* out, int n)
     std::lock_guard<std::mutex> lock(g_handMutex);
     strcpy_s(out, n, g_handName);
     return g_handVersion;
+}
+
+// camera.cpp: the vehicle form's name ("" in robot form); returns a number that changes with it
+int WeaponsVehicleFormName(char* out, int n)
+{
+    std::lock_guard<std::mutex> lock(g_handMutex);
+    strcpy_s(out, n, g_formName);
+    return g_formVersion;
 }
 
 bool WeaponsWantPress() { return InterlockedExchange(&g_pressNext, 0) != 0; }

@@ -322,6 +322,13 @@ bool GrenadeWantPress();               // ... the game's equipment button, once
 bool VRTwoHanded();                    // vr.cpp: the left hand holds the right hand's gun too
 bool VRRightEmpty();                   // vr.cpp: the wheel's "empty hand" (the gun put away), robot form
 int WeaponsInHandName(char* out, int n);   // weapons.cpp: the class in hand ("" none); a number that changes with it
+int WeaponsVehicleFormName(char* out, int n);   // weapons.cpp: the vehicle form's name ("" robot); changes with it
+// camera.cpp: the vehicle view (the seat, or the chase camera when that is in view) set by hand - vr.cpp's seat
+// adjustment. v = forward, up, right (uu from the vehicle's origin, along the body's yaw).
+bool CameraVehicleViewBegin(float v[3], int* chase, char* form, int n);   // false: not in vehicle form
+void CameraVehicleViewSet(const float v[3]);
+void CameraVehicleViewEnd(bool save);   // save: this form's own ([Vehicle.<form>] Seat / Chase), in use at once
+bool CameraVehicleViewReset();          // this form's own seat and chase camera removed (the global ones again)
 unsigned WeaponsEquipmentSlots();         // bit 0 offensive, bit 1 defensive
 bool VRSprinting();
 bool CameraSceneStick(float& x, float& y);   // camera.cpp: a scripted view that looks around - the right stick for the head                    // vr.cpp: run / dash held or just let go (the aim yields to the head)

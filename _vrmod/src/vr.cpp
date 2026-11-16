@@ -1576,6 +1576,115 @@ static bool GripReset()
     return true;
 }
 
+// [VR] The vehicle seat by hand (headset feedback 2026-11-15, item 7: "vehicle seat calibration: no numbers - move
+// yourself relative to the vehicle with the grips, then save"). Menu + B in vehicle form (or the settings menu's "Adjust
+// the vehicle seat"): the vehicle stands (nothing reaches the game), a grip squeezed takes hold of the world and pulls it -
+// the hand pulled towards you moves you forward, down moves you up, sideways aside (the eyes' base on the vehicle goes
+// against the hand, so the world point in the hand stays in it). It sets the view in use: the driver's seat, or the
+// chase camera when that is on. A saves it for this vehicle form (camera.cpp: [Vehicle.<form>] Seat / Chase), Y goes
+// back to how it was, B cancels; nothing is saved without A.
+static struct SeatCalib {
+    volatile bool active = false;
+    int which = 0;                                   // 0 the driver's seat, 1 the chase camera
+    float start[3] = {}, edit[3] = {}, e0[3] = {};   // forward up right uu: as it started, now, at the take
+    int hand = -1;                                   // the grip holding the world (0 left, 1 right), -1 none
+    XrVector3f h0 = {};                              // that hand at the take (LOCAL, m)
+    bool aWas = false, bWas = false, yWas = false, gripWas[2] = {};
+    char form[160] = "";
+} g_seatCal;
+
+static void SeatCalibLog(const char* what)
+{
+    Log("vr: seat adjustment - %s: the %s %.1f forward, %.1f up, %.1f right uu (%s)", what,
+        g_seatCal.which ? "chase camera" : "seat", g_seatCal.edit[0], g_seatCal.edit[1], g_seatCal.edit[2], g_seatCal.form);
+}
+
+static bool SeatCalibToggle()
+{
+    if (g_seatCal.active) {
+        g_seatCal.active = false;
+        CameraVehicleViewEnd(false);
+        VRHaptic(1, 0.3f, 0.08f);
+        Log("vr: seat adjustment cancelled - nothing saved");
+        return false;
+    }
+    float v[3];
+    int chase = 0;
+    if (!g_lastDisplayTime.load() || !CameraVehicleViewBegin(v, &chase, g_seatCal.form, sizeof g_seatCal.form)) {
+        VRHaptic(1, 0.2f, 0.25f);
+        Log("vr: seat adjustment not started (not in vehicle form in first person)");
+        return false;
+    }
+    g_seatCal.which = chase;
+    memcpy(g_seatCal.start, v, sizeof v);
+    memcpy(g_seatCal.edit, v, sizeof v);
+    g_seatCal.hand = -1;
+    g_seatCal.aWas = g_seatCal.bWas = g_seatCal.yWas = true;   // (held already: does nothing)
+    g_seatCal.gripWas[0] = g_seatCal.gripWas[1] = true;
+    g_seatCal.active = true;
+    HintPanelPlace();
+    VRHaptic(0, 0.5f, 0.1f);
+    VRHaptic(1, 0.5f, 0.1f);
+    Log("vr: seat adjustment on (the %s of %s) - a grip pulls the world; A saves, Y undoes, B cancels",
+        chase ? "chase camera" : "driver's seat", g_seatCal.form);
+    SeatCalibLog("from");
+    return true;
+}
+
+// UpdateInput, every frame while adjusting: a new squeeze of either grip (the other let go) takes hold of the world
+static void SeatCalibUpdate(float lg, float rg)
+{
+    XrTime t = g_lastDisplayTime.load();
+    const float g[2] = { lg, rg };
+    for (int h = 0; h < 2; h++) {
+        bool sq = g[h] > (g_seatCal.hand == h ? 0.4f : 0.6f);
+        if (sq && !g_seatCal.gripWas[h] && g_seatCal.hand < 0) {
+            VRHandPose p;
+            if (t && LocateHandPose(xr.gripSpace[h], t, p)) {
+                g_seatCal.hand = h;
+                g_seatCal.h0 = { p.px, p.py, p.pz };
+                memcpy(g_seatCal.e0, g_seatCal.edit, sizeof g_seatCal.e0);
+                VRHaptic(h, 0.4f, 0.05f);
+                SeatCalibLog(h ? "the right grip took the world" : "the left grip took the world");
+            }
+        } else if (g_seatCal.hand == h && !sq) {
+            g_seatCal.hand = -1;
+            VRHaptic(h, 0.25f, 0.04f);
+            SeatCalibLog("let go");
+        }
+        g_seatCal.gripWas[h] = sq;
+    }
+    VRHandPose p;
+    if (g_seatCal.hand < 0 || !t || !LocateHandPose(xr.gripSpace[g_seatCal.hand], t, p)) return;
+    // the eyes against the hand (LOCAL = the body's axes: forward -z, right x, up y), in the vehicle's uu
+    const float s = CameraWorldScale();
+    const float dx = p.px - g_seatCal.h0.x, dy = p.py - g_seatCal.h0.y, dz = p.pz - g_seatCal.h0.z;
+    float e[3] = { g_seatCal.e0[0] + dz * s, g_seatCal.e0[1] - dy * s, g_seatCal.e0[2] - dx * s };
+    static const float lo[2][3] = { { -400, 0, -300 }, { -2500, -200, -800 } };
+    static const float hi[2][3] = { { 400, 600, 300 }, { -50, 1500, 800 } };
+    for (int i = 0; i < 3; i++) e[i] = fminf(fmaxf(e[i], lo[g_seatCal.which][i]), hi[g_seatCal.which][i]);
+    memcpy(g_seatCal.edit, e, sizeof e);
+    CameraVehicleViewSet(e);
+}
+
+static void SeatCalibUndo()
+{
+    memcpy(g_seatCal.edit, g_seatCal.start, sizeof g_seatCal.edit);
+    g_seatCal.hand = -1;
+    CameraVehicleViewSet(g_seatCal.edit);
+    VRHaptic(0, 0.4f, 0.06f);
+    SeatCalibLog("back to how it was");
+}
+
+static void SeatCalibSave()
+{
+    SeatCalibLog("saved");
+    g_seatCal.active = false;
+    CameraVehicleViewEnd(true);
+    VRHaptic(0, 0.8f, 0.15f);
+    VRHaptic(1, 0.8f, 0.15f);
+}
+
 // debug: "calib" = Menu + B, "calibok" = A (saves), "calibok 3" = Y (back to how it was)
 void VRDebugCalib(int confirm, int left)
 {
@@ -1841,9 +1950,10 @@ static void UpdateInput()
         if (WheelIsOpen()) WheelCloseRight(false);
     } else {
         // Menu + B: the gun's grip adjustment (on / cancel); while it is on, the left grip, the sticks, A, Y and B
-        // are its own (GripCalibUpdate)
+        // are its own (GripCalibUpdate). In vehicle form: the seat adjustment (SeatCalibUpdate: the grips, A, Y, B).
         if (menuBtn && b && !g_in.menuCombo) {
-            GripCalibToggle();
+            if (g_seatCal.active || (!g_calib.active && WeaponsVehicleForm())) SeatCalibToggle();
+            else GripCalibToggle();
             g_in.menuCombo = true;
             g_in.bAt = now; g_in.bHeld = true;   // (this B is no ability, no wheel)
         }
@@ -1871,6 +1981,29 @@ static void UpdateInput()
             y = lClick = rClick = false;
             if (b) { g_in.bAt = now; g_in.bHeld = true; }   // (no ability, no wheel)
             if (!g_calib.active) g_in.afterMenu = true;   // (the saving A is no jump, a trigger still pulled no shot)
+        } else if (g_seatCal.active) {
+            // the grips pull the world, A saves, Y undoes, B cancels; nothing reaches the game meanwhile (the vehicle
+            // stands)
+            if (!WeaponsVehicleForm()) {
+                g_seatCal.active = false;
+                CameraVehicleViewEnd(false);
+                Log("vr: seat adjustment ended (out of vehicle form) - nothing saved");
+            }
+            bool a = GetBool(xr.btn[kA]);
+            if (g_seatCal.active) {
+                SeatCalibUpdate(GetFloat(xr.grip[0]), GetFloat(xr.grip[1]));
+                if (a && !g_seatCal.aWas) SeatCalibSave();
+                else if (y && !g_seatCal.yWas) SeatCalibUndo();
+                else if (b && !g_seatCal.bWas && !menuBtn) SeatCalibToggle();
+            }
+            g_seatCal.aWas = a; g_seatCal.bWas = b; g_seatCal.yWas = y;
+            calibHeld = true;
+            p.bRightTrigger = p.bLeftTrigger = 0;
+            p.sThumbLX = p.sThumbLY = p.sThumbRX = p.sThumbRY = 0;
+            p.wButtons &= ~(XINPUT_GAMEPAD_A | XINPUT_GAMEPAD_X);
+            y = lClick = rClick = false;
+            if (b) { g_in.bAt = now; g_in.bHeld = true; }   // (no ability, no wheel)
+            if (!g_seatCal.active) g_in.afterMenu = true;   // (the saving A is no jump)
         } else if (calibHeld && GetFloat(xr.grip[0]) < 0.3f && GetFloat(xr.grip[1]) < 0.3f) {
             calibHeld = false;
         }
@@ -3843,10 +3976,8 @@ static const SettingItem kSettings[] = {
     { L"VR", L"VehicleCamera", L"\x041C\x0430\x0448\x0438\x043D\x0430: \x0432\x0438\x0434 \x043E\x0442 3-\x0433\x043E \x043B\x0438\x0446\x0430 (\x0441\x0437\x0430\x0434\x0438)", L"Vehicle: third-person view (behind)", 1, 1, 0, 1 },
     { L"VR", L"CutsceneFirstPerson", L"\x0421\x0446\x0435\x043D\x044B \x043E\x0442 \x043F\x0435\x0440\x0432\x043E\x0433\x043E \x043B\x0438\x0446\x0430", L"Scenes in first person", 1, 1, 0, 1 },
     { L"VR", L"VehicleWorldScale", L"\x041C\x0430\x0448\x0438\x043D\x0430: \x043C\x0430\x0441\x0448\x0442\x0430\x0431 \x043C\x0438\x0440\x0430 (\x043C\x0435\x043D\x044C\x0448\x0435 = \x0431\x044B\x0441\x0442\x0440\x0435\x0435)", L"Vehicle: world scale (less = faster)", 140, 10, 0, 300 },
-    { L"VR", L"VehicleEyeHeight", L"\x041C\x0430\x0448\x0438\x043D\x0430: \x0432\x044B\x0441\x043E\x0442\x0430 \x0433\x043B\x0430\x0437", L"Vehicle: eye height", 154.6557f, 10, 0, 600 },
-    { L"VR", L"VehicleEyeForward", L"\x041C\x0430\x0448\x0438\x043D\x0430: \x0433\x043B\x0430\x0437\x0430 \x0432\x043F\x0435\x0440\x0451\x0434", L"Vehicle: eyes forward", 20.9122f, 10, -300, 300 },
-    { L"VR", L"ChaseHeight", L"\x0412\x0438\x0434 \x0441\x0437\x0430\x0434\x0438: \x0432\x044B\x0441\x043E\x0442\x0430", L"Chase camera: height", 358.5327f, 25, 0, 1500 },
-    { L"VR", L"ChaseDistance", L"\x0412\x0438\x0434 \x0441\x0437\x0430\x0434\x0438: \x0440\x0430\x0441\x0441\x0442\x043E\x044F\x043D\x0438\x0435", L"Chase camera: distance", 651.1461f, 25, 100, 2500 },
+    { nullptr, L"@seat", L"\x041D\x0430\x0441\x0442\x0440\x043E\x0438\x0442\x044C \x043C\x0435\x0441\x0442\x043E \x0432 \x0442\x0440\x0430\x043D\x0441\x043F\x043E\x0440\x0442\x0435", L"Adjust the vehicle seat", 0, 0, 0, 0 },
+    { nullptr, L"@seatreset", L"\x0421\x0431\x0440\x043E\x0441\x0438\x0442\x044C \x043C\x0435\x0441\x0442\x043E \x044D\x0442\x043E\x0433\x043E \x0442\x0440\x0430\x043D\x0441\x043F\x043E\x0440\x0442\x0430", L"Reset this vehicle's seat", 0, 0, 0, 0 },
     { L"VR", L"VehicleHeadLeash", L"\x041C\x0430\x0448\x0438\x043D\x0430: \x0433\x043E\x043B\x043E\x0432\x0430 \x043E\x0442 \x0441\x0438\x0434\x0435\x043D\x044C\x044F, \x043C (-1 \x043D\x0435\x0442)", L"Vehicle: head leash, m (-1 off)", 0.15f, 0.05f, -1, 1 },
     { L"VR", L"Reticle", L"\x041A\x043E\x043B\x044C\x0446\x043E \x043F\x0440\x0438\x0446\x0435\x043B\x0430", L"Aim ring", 1, 1, 0, 1 },
     { L"VR", L"ReticleSize", L"\x0420\x0430\x0437\x043C\x0435\x0440 \x043F\x0440\x0438\x0446\x0435\x043B\x0430 \x0438\x0433\x0440\x044B", L"Game crosshair size", 0.3f, 0.05f, 0.1f, 3 },
@@ -3990,6 +4121,24 @@ static void SettingChange(int i, int dir)
             g_in.afterMenu = true;
             GripCalibToggle();
             return;
+        } else if (!wcscmp(it.key, L"@seat")) {   // the vehicle seat adjustment (Menu + B in vehicle form)
+            if (!WeaponsVehicleForm()) {
+                g_set.note = L"\x0421\x043D\x0430\x0447\x0430\x043B\x0430 \x043F\x0435\x0440\x0435\x0439\x0434\x0438\x0442\x0435 \x0432 \x0444\x043E\x0440\x043C\x0443 \x0442\x0440\x0430\x043D\x0441\x043F\x043E\x0440\x0442\x0430";
+                g_set.noteEn = L"Transform into the vehicle first";
+                g_set.noteAt = GetTickCount();
+                VRHaptic(1, 0.2f, 0.25f);
+                Log("vr: menu: seat adjustment - not in vehicle form");
+                return;
+            }
+            SettingsClose();
+            g_in.afterMenu = true;
+            SeatCalibToggle();
+            return;
+        } else if (!wcscmp(it.key, L"@seatreset")) {
+            bool ok = CameraVehicleViewReset();
+            g_set.note = ok ? L"\x041C\x0435\x0441\x0442\x043E \x0441\x0431\x0440\x043E\x0448\x0435\x043D\x043E" : L"\x0421\x043D\x0430\x0447\x0430\x043B\x0430 \x043F\x0435\x0440\x0435\x0439\x0434\x0438\x0442\x0435 \x0432 \x0444\x043E\x0440\x043C\x0443 \x0442\x0440\x0430\x043D\x0441\x043F\x043E\x0440\x0442\x0430";
+            g_set.noteEn = ok ? L"Seat reset" : L"Transform into the vehicle first";
+            g_set.noteAt = GetTickCount();
         } else if (!wcscmp(it.key, L"@weaponreset")) {
             bool ok = GripReset();
             g_set.note = ok ? L"\x0425\x0432\x0430\x0442 \x0441\x0431\x0440\x043E\x0448\x0435\x043D" : L"\x041D\x0435\x0442 \x043E\x0440\x0443\x0436\x0438\x044F \x0432 \x0440\x0443\x043A\x0435";
@@ -4078,7 +4227,7 @@ static bool DrawSettings()
     SettingsMenu& m = g_set;
     if (!g_setChain.sc && !CreateChain(g_setChain, kSetW, kSetH)) return false;
     static std::vector<uint32_t> px;
-    int mode = m.open ? 0 : 1;
+    int mode = m.open ? 0 : g_seatCal.active ? 2 : 1;
     if (mode != m.drawn) m.dirty = true;
     if (m.dirty || px.empty()) {
         BITMAPINFO bi = {};
@@ -4102,11 +4251,42 @@ static bool DrawSettings()
         SetBkMode(dc, TRANSPARENT);
         SetTextColor(dc, RGB(255, 147, 51));
         RECT rt = { 18, 12, (LONG)kSetW - 18, 50 };
-        DrawTextW(dc, mode ? Tr(L"\x041D\x0410\x0421\x0422\x0420\x041E\x0419\x041A\x0410 \x0425\x0412\x0410\x0422\x0410", L"GRIP ADJUSTMENT")
-                           : Tr(L"\x041D\x0410\x0421\x0422\x0420\x041E\x0419\x041A\x0418 VR", L"VR SETTINGS"), -1, &rt, DT_LEFT | DT_SINGLELINE);
+        DrawTextW(dc, mode == 2 ? (g_seatCal.which ? Tr(L"\x041D\x0410\x0421\x0422\x0420\x041E\x0419\x041A\x0410 \x0412\x0418\x0414\x0410 \x0421\x0417\x0410\x0414\x0418", L"CHASE CAMERA ADJUSTMENT")
+                                                   : Tr(L"\x041D\x0410\x0421\x0422\x0420\x041E\x0419\x041A\x0410 \x041C\x0415\x0421\x0422\x0410", L"SEAT ADJUSTMENT"))
+                      : mode ? Tr(L"\x041D\x0410\x0421\x0422\x0420\x041E\x0419\x041A\x0410 \x0425\x0412\x0410\x0422\x0410", L"GRIP ADJUSTMENT")
+                      : Tr(L"\x041D\x0410\x0421\x0422\x0420\x041E\x0419\x041A\x0418 VR", L"VR SETTINGS"), -1, &rt, DT_LEFT | DT_SINGLELINE);
         SelectObject(dc, body);
         int y = kMenuTop;
-        if (mode) {   // the instructions (the top kHintH pixels are shown)
+        if (mode == 2) {   // the seat adjustment's instructions
+            static const wchar_t* const ru[] = {
+                L"\x0422\x0440\x0430\x043D\x0441\x043F\x043E\x0440\x0442 \x0441\x0442\x043E\x0438\x0442. \x0421\x043E\x0436\x043C\x0438\x0442\x0435 \x0433\x0440\x0438\x043F \x0438 \x0442\x044F\x043D\x0438\x0442\x0435 \x043C\x0438\x0440:",
+                L"\x043A \x0441\x0435\x0431\x0435 \x2014 \x0432\x044B \x0441\x0434\x0432\x0438\x0433\x0430\x0435\x0442\x0435\x0441\x044C \x0432\x043F\x0435\x0440\x0451\x0434, \x043E\x0442 \x0441\x0435\x0431\x044F \x2014 \x043D\x0430\x0437\x0430\x0434",
+                L"\x0432\x043D\x0438\x0437 \x2014 \x0432\x044B \x0432\x044B\x0448\x0435, \x0432\x0432\x0435\x0440\x0445 \x2014 \x043D\x0438\x0436\x0435",
+                L"\x0432\x0431\x043E\x043A \x2014 \x0441\x0434\x0432\x0438\x0433 \x0432 \x0441\x0442\x043E\x0440\x043E\x043D\x0443",
+                L"\x0417\x0430\x043F\x043E\x043C\x0438\x043D\x0430\x0435\x0442\x0441\x044F \x0434\x043B\x044F \x044D\x0442\x043E\x0439 \x0444\x043E\x0440\x043C\x044B \x0442\x0440\x0430\x043D\x0441\x043F\x043E\x0440\x0442\x0430",
+                L"(\x0432\x0438\x0434 \x0441\x0437\x0430\x0434\x0438 \x2014 \x0442\x0430\x043A \x0436\x0435, \x0438\x0437 \x0432\x0438\x0434\x0430 \x0441\x0437\x0430\x0434\x0438)",
+                L"Y \x2014 \x0432\x0435\x0440\x043D\x0443\x0442\x044C \x043A\x0430\x043A \x0431\x044B\x043B\x043E, B \x2014 \x043E\x0442\x043C\x0435\x043D\x0430",
+                L"A \x2014 \x0441\x043E\x0445\x0440\x0430\x043D\x0438\x0442\x044C (\x0431\x0435\x0437 A \x043D\x0438\x0447\x0435\x0433\x043E \x043D\x0435 \x0441\x043E\x0445\x0440\x0430\x043D\x0438\x0442\x0441\x044F)",
+            };
+            static const wchar_t* const en[] = {
+                L"The vehicle stands. Squeeze a grip, pull the world:",
+                L"towards you \x2014 you move forward, away \x2014 back",
+                L"down \x2014 you go up, up \x2014 you go down",
+                L"sideways \x2014 a side shift",
+                L"Kept for this vehicle form",
+                L"(the chase camera: the same, from the chase view)",
+                L"Y \x2014 back to how it was, B \x2014 cancel",
+                L"A \x2014 save (nothing is saved without A)",
+            };
+            static const COLORREF col[] = { RGB(255, 214, 150), RGB(245, 245, 245), RGB(245, 245, 245), RGB(245, 245, 245),
+                                            RGB(140, 235, 160), RGB(130, 175, 255), RGB(150, 222, 245), RGB(255, 214, 150) };
+            for (int i = 0; i < 8; i++) {
+                SetTextColor(dc, col[i]);
+                RECT rl = { 22, y, (LONG)kSetW - 22, y + 26 };
+                DrawTextW(dc, Tr(ru[i], en[i]), -1, &rl, DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS);
+                y += kMenuRowH;
+            }
+        } else if (mode) {   // the instructions (the top kHintH pixels are shown)
             static const wchar_t* const ru[] = {
                 L"\x041E\x0440\x0443\x0436\x0438\x0435 \x0432 \x0440\x0443\x043A\x0435. \x041B\x0435\x0432\x044B\x0439 \x0433\x0440\x0438\x043F \x0431\x0435\x0440\x0451\x0442 \x0438 \x0434\x0432\x0438\x0433\x0430\x0435\x0442:",
                 L"\x0431\x0435\x043B\x0443\x044E \x0442\x043E\x0447\x043A\x0443 \x2014 \x043A\x0443\x0434\x0430 \x0441\x043C\x043E\x0442\x0440\x0438\x0442 \x0441\x0442\x0432\x043E\x043B",
@@ -4214,7 +4394,7 @@ static bool DrawSettings()
 
 static bool BuildSettings(XrCompositionLayerQuad& q)
 {
-    if (!g_calib.active) g_set.hint = false;
+    if (!g_calib.active && !g_seatCal.active) g_set.hint = false;
     bool hint = !g_set.open && g_set.hint;
     if ((!g_set.open && !hint) || !DrawSettings()) return false;
     const int h = hint ? kMenuTop + 8 * kMenuRowH + 8 : (int)kSetH;   // (the instructions: only the top of the picture)

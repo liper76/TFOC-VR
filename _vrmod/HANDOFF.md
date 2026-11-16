@@ -292,6 +292,23 @@ The user's answers (poll, 2026-11-15; the headset log of 2026-11-14 20:23-20:38 
   L04a save (Vortex, `C:/tmp_vr/jet_fps.sh`): before, weapons 107-114 ms a frame, 8.1 game fps in the helicopter form;
   now 81-83 game fps in both forms, no slow steps (one 203 ms step at the first transformation into the robot:
   `ReadEquipmentSlots`' first property lookups). The other `IsA` users (body.cpp, camera.cpp) gain from the same cache.
+- **The vehicle seat by hand** (item 7: "no numbers - move yourself relative to the vehicle with the grips, then save"):
+  Menu + B in vehicle form (or the settings menu's "Adjust the vehicle seat") starts the seat adjustment for the view in
+  use - the driver's seat, or the chase camera when that is on. The vehicle stands (nothing reaches the game); a grip
+  squeezed (either hand, the other let go) takes hold of the world and pulls it: the eyes' base on the vehicle goes
+  against the hand, so the world point in the hand stays in it - the hand towards you moves you forward, down moves you
+  up, sideways aside (new: a side offset, `g_baseSide`). A saves, Y goes back to how it was, B cancels; nothing is saved
+  without A; out of vehicle form it ends unsaved. The instructions panel ("SEAT ADJUSTMENT" / "CHASE CAMERA ADJUSTMENT")
+  is the grip adjustment's. Kept per vehicle form: weapons.cpp names the form (`WeaponsVehicleFormName`: its class, with
+  the archetype when that is not `Default__`), camera.cpp keeps `[Vehicle.<form>] Seat` / `Chase` = forward up right
+  uu along the vehicle's yaw (chase forward negative), read when the form changes; a form with none uses the global
+  `VehicleEyeForward` / `VehicleEyeHeight` / `ChaseDistance` / `ChaseHeight` (still in the ini, no longer in the menu:
+  their four number rows are now "Adjust the vehicle seat" and "Reset this vehicle's seat"). The roof clamp, the chase
+  collision trace and the chase shots' depth use the form's own values. MockXR, the user's L04a save (Vortex, the
+  helicopter: `TnPlaneForm`; `C:/tmp_vr/seat_test.sh`, the ini backed up and put back): the right grip 0.2 m towards
+  you -> 30 -> 58 forward (scale 140 uu/m: +28); the left grip 0.1 m down and 0.1 m right -> 90 -> 104 up, 0 -> -14
+  right; Y -> 30 / 90 / 0; A -> `[Vehicle.TnPlaneForm] Seat=58.0 90.0 0.0`; again with B -> the ini unchanged.
+  Headset: whether the pull feels right (direction and speed 1:1), the chase camera's adjustment (not in MockXR).
 
 
 ## Headset feedback round 3 (2026-11-13) - the list (status in the sections below as they are done)
