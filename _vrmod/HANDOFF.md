@@ -275,6 +275,15 @@ The user's answers (poll, 2026-11-15; the headset log of 2026-11-14 20:23-20:38 
   - debug `drawlog` now gives the body in the HEAD's axes ("ahead of you" = where you look); the walk check keeps
     the pawn's. Test `C:/tmp_vr/walk_hips.sh` (`HEADYAW=60`). Headset: walking with the head turned in the room.
 
+- **The crosshair's top prong cut off in jumps** (user, 2026-11-16: "when jumping the top of the reticle sometimes
+  leaves the frame"). vr.cpp `UpdateGameReticle` cut `kReticleCut` = 0.2 of the HUD's width around the centre of the
+  crosshair layer for the VR reticle. The game's crosshair is a tripod: the top prong at the full spread radius, the
+  side ones at 0.87 of it across and half of it below, so a spread past 0.1 of the width loses the top prong first.
+  MockXR L03b, the assault rifle (hudwatch, `C:/tmp_vr/jump_reticle.sh` + `reticle_extent.py`): the top prong 135 px of
+  2392 standing, up to 165 in jumps, the cut's edge at 239 - wider-spread guns go past it. Now 0.4 (out to 0.2 of the
+  width), the reticle chain 1024 px (was 768); the quad's size follows `kReticleCut`, so the crosshair keeps its
+  angular size (MockXR: the quad 3.70 m at 11.9 m, was half). Headset: the crosshair whole in jumps, still sharp.
+
 
 ## Headset feedback round 3 (2026-11-13) - the list (status in the sections below as they are done)
 1. Transform gesture: both grips squeezed in front of the chest, then the hands spread apart sideways (not thrown down).

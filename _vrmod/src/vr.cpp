@@ -2843,12 +2843,17 @@ static Chain g_reticle;
 
 // The game's own crosshair: the middle of the HUD's crosshair layer - drawn there for the view centre - cut out
 // (kReticleCut of the HUD's width, square) and shown on the VR reticle instead of the ring.
+// [VR] The cut was 0.2 of the width (user, 2026-11-16: "when jumping the top of the reticle sometimes leaves the
+// frame"): the crosshair is a tripod - its top prong at the full spread radius, the side ones at 0.87 of it and half
+// of it below - and the spread opens in a jump (MockXR L03b, the assault rifle: the top prong from 0.056 to 0.069 of
+// the width out, the cut's edge at 0.1); a wider spread cut the top prong off first. Now 0.4 (the prongs whole out to
+// 0.2 of the width); the quad grows with it, so the crosshair keeps its angular size.
 static Chain g_reticleGame;
 static DWORD g_reticleGameAt;
 static ID3D11Texture2D* g_reticleCut;
 static ID3D11ShaderResourceView* g_reticleCutSrv;
 static UINT g_reticleCutS;
-static const float kReticleCut = 0.2f;
+static const float kReticleCut = 0.4f;
 
 bool VRSniperScopeActive()
 {
@@ -2895,7 +2900,7 @@ static void UpdateGameReticle(ID3D11ShaderResourceView* hud)
         }
         g_reticleCutS = S;
     }
-    const UINT C = 768;   // (~0.7 of the HUD's pixels: its thin lines stay)
+    const UINT C = 1024;   // (the cut's pixels about 1:1 at a 2560 HUD: its thin lines stay)
     if (!g_reticleGame.sc && !CreateChain(g_reticleGame, C, C)) { tex->Release(); return; }
     ID3D11DeviceContext* imm = nullptr;
     xr.device->GetImmediateContext(&imm);
