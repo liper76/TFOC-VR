@@ -18,7 +18,8 @@
    calibration as in TWFC-VR".
 7. T.E.C.H. pockets as in Half-Life: Alyx: the hand over a pocket -> a smooth animation shows the item / ability in it
    (its game model, small); taken out, it stays in the hand; arming and disarming marked by a look, a vibration and
-   a sound; thrown -> it activates, seen flying, and vanishes with an animation (not just gone from the hand).
+   a sound; thrown -> it activates, seen flying, and vanishes with an animation (not just gone from the hand). Done
+   (MockXR): "T.E.C.H. pockets as in Half-Life: Alyx".
 8. A full list of what to check in the headset (the user tests later).
 9. The lever: "no button to start it - walk up in the game and pull it with the hand". Done (MockXR): "The lever
    taken by the hand".
@@ -126,6 +127,50 @@
   no offer, X as ever. (A first try let go of X after 2 s - the pull came at 1.7-2 s and was missed once: now 4 s.)
   Headset: the reach from where you stand (2.4 m, 0.25 m out), whether the take snapping you to the lever's spot
   feels right, the left hand too, other levers.
+- **T.E.C.H. pockets as in Half-Life: Alyx** (item 7; builds on "T.E.C.H. belt pockets" below - the same two pockets,
+  the same left grip to take; `[Input] TechArm=1`, `TechSound=1`, `TechSoundVolume=0.5`, new, all three also in the
+  settings menu after ZoneHaptics). vr.cpp `g_tech` (UpdateInput) and `BuildEquipmentMarks` (the frame), sound.cpp
+  (new). What happens now:
+  - The free hand over a pocket with an item: the item rises out of it in 0.2 s (eased), 4.5 cm up, bobbing and
+    swaying a little, in a cyan ring, the pocket's dot shrinking under it; a soft rising shimmer and (ZoneHaptics) a
+    light buzz - "vr: T.E.C.H. offensive item (drone) shown over the left pocket". The hand away: it sinks in 0.15 s.
+  - Taken (the left grip there): it comes from where it had risen into the palm in 0.12 s and stays there (3.5 cm to
+    the palm's side, 3 cm ahead of the grip; mirrored when the hands are swapped), a thump and a click - "...taken
+    from the left pocket (left hand): the drone - the left trigger arms it".
+  - Armed / disarmed by the left trigger (on at 0.6, off under 0.35; a trigger already squeezed when the grip took it
+    does not arm): armed - the icon red, flashing bigger at first, a red ring pulsing, two rising beeps and a 50 ms
+    buzz (0.5), then a short high beep and a tick every 0.5 s; disarmed - the orange / blue icon in the cyan ring
+    again, two falling beeps and a lighter buzz.
+  - Let go armed: used (the game's own item, as before - d-pad left / right), and the hologram flies off the hand with
+    the hand's speed (12 m/s at most, gravity), spinning and growing, 0.5 s (a whoosh and a chirp), then goes in a
+    flash with a white ring widening, 0.4 s (a pop) - "...used: the drone let go armed (hand moved 0.47 m, 5.1 m/s)
+    - flying, then gone", "vr: T.E.C.H. drone gone (the end of its flight)".
+  - Let go not armed: not used - it goes back into its pocket in 0.25 s, shrinking (a low click) - "vr: equipment put
+    back (let go not armed: back into its pocket)". Transforming does the same; a menu taking the input drops it
+    silently. `TechArm=0`: as before (used when let go 0.25 m away or thrown forward), with the same look.
+  - Why holograms and not the item's game model: the item meshes are not loaded in every level (none for the drone /
+    barrier in Jazz's L03b: debug `smcs [filter] [max]` lists the StaticMeshComponents loaded, with owner and mesh)
+  and the mod cannot create mesh components. Each kind is a 128 px glowing outline drawn by
+    the mod (scan-lined fill, rim, a light): the drone (a round body, two rotor arms, an antenna, an eye), a mine (a
+    disc with eight spikes), a barrier (a hexagonal shield), a sentry (a turret on three legs), anything else a cube.
+    The kind comes from the ability's class / archetype / name ("Drone", "Mine", "Sentry" / "Turret", "Barrier" /
+    "Shield" / "Wall"), logged once: "weapons: T.E.C.H. offensive item <name> (<class>, <archetype>) - shown as the
+    drone". Orange offensive, blue defensive, red armed. sound.cpp: the sounds synthesized once into in-memory WAVs,
+    played by PlaySound on a thread of their own (a new one cuts the one playing).
+  - Each mark is a quad layer (up to 4 for the pockets); the runtime's limit is read now ("vr: headset found: <name>
+    (N layers at most)"), a frame with more leaves the last marks out ("vr: N marks left out ...", 5 s apart).
+  - Debug: `tech fake <bits> [k0 k1]` - the kinds shown for the faked slots (0 cube, 1 drone, 2 mine, 3 barrier,
+    4 sentry).
+  MockXR (L03b, `tech fake 3 1 3`; `C:/tmp_vr/tech_alyx_test.sh`, the look from the per-quad dumps
+  `C:/tmp_vr/tech_look_test.sh`): over the left pocket - the dot 0.04 m, ring 0.09 and drone 0.06 risen 5 cm; taken
+  - ring 0.10 and drone 0.08 at the palm; armed / disarmed / armed - the ring red 0.12-0.13; thrown (5 m/s ahead, 1 up)
+  - the drone 0.10 at 0.85 m out, then at 0.5 s 2.5 m out and 0.7 m down the flash 0.56 and the ring 0.68, gone at
+  0.9 s; the right pocket's barrier taken and let go unarmed - back to the pocket (0.06 shrinking), "put back"; the
+  trigger squeezed before the grip - not armed. The drone, mine, barrier, sentry and cube outlines all read and stand
+  upright. The flash's first core was a speck at 2-3 m: made broader (core 0.22, halo 0.85, 24 rays) - checked in an
+  offline render of the texture, not yet in MockXR. Headset: the look and size by the belt and in the palm, where it
+  sits in the hand, the arm / beep feel and the sounds' volume, the throw's flight against where the game's real
+  item lands, the kinds' names with bought items (no save owns one), the left-handed setup.
 
 ## Session 2026-11-15: where things stand, the user's answers, the plan
 The other AI's last round (2026-11-14 20:39, deployed 20:40, backup `backup/before_regressions_20261114_203904`) was
@@ -497,7 +542,8 @@ The user's answers (poll, 2026-11-15; the headset log of 2026-11-14 20:23-20:38 
   slots 0 (CarNitro no longer counted), a squeeze at the left pocket takes nothing; `tech fake 3`: the left pocket ->
   "offensive equipment used (hand moved 0.47 m)", the right one -> "defensive equipment used", taken and let go in
   place -> "equipment put back"; `tech fake 2`: the left pocket takes nothing. Headset: with a bought item - does it
-  show in the right pocket (the [4] / [5] order), and the pockets' place on the body.
+  show in the right pocket (the [4] / [5] order), and the pockets' place on the body. (2026-11-16: drawn and armed
+  as in Half-Life: Alyx - see "T.E.C.H. pockets as in Half-Life: Alyx".)
 - **The sniper's lens** (the wish list: "a TWFC-style zoom lens, only under LT"; it supersedes "Scope lens: removed"):
   the sniper rifle in hand and LT held (`VRSniperScopeActive`), `[VR] Scope=1`: a round lens on the gun shows the part
   of the right eye's image around where the shot lands (the aim ray's hit point, `CameraAimHitMeters`, else 50 m out),
@@ -730,7 +776,8 @@ This supersedes the wheel and exact-controller-follow grapple behavior described
     arrival. So a grip near an enabled lever with no gun would turn the hand pull into a short step back.
   - (2026-11-15: known now - C_Robo05_XT is the crossbar, C_Robo04_XT the hinge; Socket_FX1 hangs on the hinge bone, so it does not move with the bar.)
 - ZoneHaptics (`[Input]`, on): a light tick in the left hand once per visit to the chest / belt (offensive
-  equipment) or the head (defensive).
+  equipment) or the head (defensive). (2026-11-16: the head zone is gone; it is the buzz as the hand comes to a
+  pocket with an item and the item rises out of it.)
 - No weapon slots on the body (user, VR_DESIGN.md): the gun is the arm transforming; switching stays on the wheel
   and the stick. The left-hip laser pointer stays deferred: FoC has no designator (the Metroplex call is RB).
 - Next in stage 3: doors (if any are hand-held in FoC).

@@ -111,8 +111,37 @@ std::mutex g_equipmentMutex;
 uintptr_t g_equipmentPawn;
 DWORD g_equipmentTick;
 unsigned g_equipmentSlots;
+int g_equipmentKind[2];            // the two T.E.C.H. items' kinds (kTech...; vr.cpp draws each its own hologram)
 
-unsigned ReadEquipmentSlots(uintptr_t pawn)
+// What a T.E.C.H. item is, by its ability's class / archetype / name: the drone, a mine, a barrier or shield, a sentry
+// turret, or something else (a cube). Logged once per ability.
+static int TechKind(uintptr_t ability, unsigned slot)
+{
+    static uintptr_t known[2];
+    static int kinds[2];
+    if (slot < 2 && ability == known[slot]) return kinds[slot];
+    char cls[128] = "", arch[128] = "", name[128] = "";
+    ClassName(ability, cls, sizeof cls);
+    uintptr_t a = ObjArchetype(ability);
+    if (a) ObjName(a, arch, sizeof arch);
+    ObjName(ability, name, sizeof name);
+    auto has = [&](const char* key) {
+        const char* s[3] = { cls, arch, name };
+        for (const char* t : s)
+            for (const char* p = t; *p; p++)
+                if (!_strnicmp(p, key, strlen(key))) return true;
+        return false;
+    };
+    int kind = has("Drone") ? kTechDrone : has("Mine") ? kTechMine : has("Sentry") || has("Turret") ? kTechSentry :
+               has("Barrier") || has("Shield") || has("Wall") ? kTechBarrier : kTechGeneric;
+    if (slot < 2) { known[slot] = ability; kinds[slot] = kind; }
+    static const char* names[kTechKinds] = { "a cube", "the drone", "a mine", "a barrier", "a sentry" };
+    Log("weapons: T.E.C.H. %s item %s (%s, %s) - shown as %s", slot ? "defensive" : "offensive", name, cls,
+        arch[0] ? arch : "-", names[kind]);
+    return kind;
+}
+
+unsigned ReadEquipmentSlots(uintptr_t pawn, int kinds[2])
 {
     static const int manager = PropOffset("TransGame.TnPawn.AbilityManager");
     static const int abilities = PropOffset("TransGame.TnAbilityManager.Abilities");
@@ -141,6 +170,7 @@ unsigned ReadEquipmentSlots(uintptr_t pawn)
         if (index >= count) break;
         uintptr_t ability = ReadU32(data + index * sizeof(uint32_t));
         if (!ability || ReadU32(ability + owner) != pawn) continue;
+        kinds[slot] = TechKind(ability, slot);
 
         bool readCurrent, readRequired;
         uint32_t currentBits = ReadU32(ability + resource, &readCurrent);
@@ -402,10 +432,12 @@ void WeaponsUpdate(uintptr_t pawn)
             if (form) Log("weapons: the vehicle form is %s (class %s, archetype %s)", name, cls, arch[0] ? arch : "?");
         }
     }
-    unsigned equipment = robot ? ReadEquipmentSlots(pawn) : 0;
+    int kinds[2] = { kTechGeneric, kTechGeneric };
+    unsigned equipment = robot ? ReadEquipmentSlots(pawn, kinds) : 0;
     {
         std::lock_guard<std::mutex> lock(g_equipmentMutex);
         g_equipmentSlots = equipment;
+        if (robot) { g_equipmentKind[0] = kinds[0]; g_equipmentKind[1] = kinds[1]; }
         g_equipmentPawn = pawn;
         g_equipmentTick = now;
     }
@@ -439,8 +471,22 @@ void WeaponsSelect(int index) { g_wantIndex = index; }
 // robot form in first person (first person runs: the list is fresh)
 bool WeaponsRobotForm() { return g_robot && GetTickCount() - g_seenAt < 500; }
 
-static volatile unsigned g_equipmentFake;   // debug "tech fake <bits>": these slots taken as full (test runs)
-void WeaponsFakeEquipment(unsigned slots) { g_equipmentFake = slots & 3; }
+static volatile unsigned g_equipmentFake;   // debug "tech fake <bits> [kind kind]": these slots taken as full (test runs)
+static volatile int g_equipmentFakeKind[2] = { -1, -1 };   // ... and shown as these kinds (-1: the real item's)
+void WeaponsFakeEquipment(unsigned slots, int kind0, int kind1)
+{
+    g_equipmentFake = slots & 3;
+    g_equipmentFakeKind[0] = kind0 >= 0 && kind0 < kTechKinds ? kind0 : -1;
+    g_equipmentFakeKind[1] = kind1 >= 0 && kind1 < kTechKinds ? kind1 : -1;
+}
+
+int WeaponsEquipmentKind(int slot)
+{
+    slot &= 1;
+    if (g_equipmentFakeKind[slot] >= 0 && (g_equipmentFake & (1u << slot))) return g_equipmentFakeKind[slot];
+    std::lock_guard<std::mutex> lock(g_equipmentMutex);
+    return g_equipmentKind[slot];
+}
 
 unsigned WeaponsEquipmentSlots()
 {

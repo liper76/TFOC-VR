@@ -619,6 +619,8 @@ static std::wstring Find32BitRuntime(const std::wstring& active64)
 }
 
 // Called on the first Present with the game's D3D11 device (never from DllMain or at startup).
+static uint32_t g_maxLayers;   // the runtime's limit on composition layers (marks beyond it are left out)
+
 static bool InitXR(ID3D11Device* dev)
 {
     g_retryLater = false;
@@ -646,7 +648,8 @@ static bool InitXR(ID3D11Device* dev)
     XR_CHECK(sr);
     XrSystemProperties sp = { XR_TYPE_SYSTEM_PROPERTIES };
     xrGetSystemProperties(xr.instance, xr.system, &sp);
-    Log("vr: headset found: %s", sp.systemName);
+    g_maxLayers = sp.graphicsProperties.maxLayerCount;
+    Log("vr: headset found: %s (%u layers at most)", sp.systemName, g_maxLayers);
 
     PFN_xrGetD3D11GraphicsRequirementsKHR getReq = nullptr;
     XR_CHECK(xrGetInstanceProcAddr(xr.instance, "xrGetD3D11GraphicsRequirementsKHR", (PFN_xrVoidFunction*)&getReq));
@@ -1921,6 +1924,113 @@ static void ApplyHandSwap(bool want)
         want ? "the controllers swap roles (left trigger fires, right trigger aims)" : "the controllers are back to their own roles");
 }
 
+// T.E.C.H. pockets like Half-Life: Alyx (item 7 of the 2026-11-16 list: "the hand over a pocket - a smooth animation
+// shows the item in it; taken out it stays in the hand; armed / disarmed marked by a look, a vibration and a sound;
+// thrown it starts, is seen flying and goes with an animation"). UpdateInput sets the events, BuildEquipmentMarks
+// draws them (both on the present thread). The item is a hologram of its kind (the game's own item models are not
+// loaded in every level - Jazz's has no drone or barrier mesh - and the mod makes no components of its own).
+struct TechState {
+    int hover = -1;            // the pocket the free left hand is over (its item risen out of it)
+    float grow[2] = {};        // how far each pocket's item has risen (0..1, by the frames)
+    XrVector3f shown[2] = {};  // where each risen item was last drawn (local)
+    double shownAt[2] = {};
+    int held = -1;             // the pocket whose item is in the hand
+    int kind = 0;              // its look (kTech...)
+    bool armed = false;
+    bool trigWas = false;      // the left trigger (TechArm)
+    double takenAt = 0, armedAt = 0;
+    DWORD beepAt = 0;
+    XrVector3f from = {};      // the take: the item comes from there into the hand
+    bool fromOk = false;
+    XrVector3f inHand = {};    // where the item in the hand was last drawn
+    double inHandAt = 0;
+    int flyKind = -1;          // let go armed: the item flying (its kind), then gone
+    double flyAt = 0;
+    bool popped = false;
+    XrVector3f flyFrom = {}, flyVel = {};
+    int backSlot = -1, backKind = 0;   // let go unarmed (or transforming): back to its pocket
+    double backAt = 0;
+    XrVector3f backFrom = {};
+} g_tech;
+
+static double TechClock()
+{
+    static LARGE_INTEGER freq;
+    LARGE_INTEGER t;
+    if (!freq.QuadPart) QueryPerformanceFrequency(&freq);
+    QueryPerformanceCounter(&t);
+    return (double)t.QuadPart / (double)freq.QuadPart;
+}
+
+static const char* TechName(int kind)
+{
+    static const char* names[kTechKinds] = { "item", "drone", "mine", "barrier", "sentry" };
+    return kind >= 0 && kind < kTechKinds ? names[kind] : "item";
+}
+
+// taken from pocket slot: it comes out of the pocket (from where it was risen) into the palm
+static void TechTake(int slot)
+{
+    const double t = TechClock();
+    g_tech.held = slot;
+    g_tech.kind = WeaponsEquipmentKind(slot);
+    g_tech.armed = false;
+    g_tech.takenAt = t;
+    g_tech.fromOk = t - g_tech.shownAt[slot] < 0.25;
+    g_tech.from = g_tech.shown[slot];
+    g_tech.grow[slot] = 0.0f;
+    g_tech.hover = -1;
+    g_tech.trigWas = GetFloat(xr.trigger[0]) > 0.35f;   // (a trigger already squeezed with the grip does not arm it)
+    if (g_tech.backSlot == slot) g_tech.backSlot = -1;
+    VRSound(kSndTake);
+}
+
+// let go armed (TechArm=0: thrown): it flies off the hand with the hand's speed (12 m/s at most) and falls, then goes
+static void TechThrow(float& speed)
+{
+    const double t = TechClock();
+    XrVector3f v = {}, p = g_tech.inHand;
+    XrTime time = g_lastDisplayTime.load();
+    XrSpaceVelocity vel = { XR_TYPE_SPACE_VELOCITY };
+    XrSpaceLocation loc = { XR_TYPE_SPACE_LOCATION, &vel };
+    if (time && xr.gripSpace[0] && XR_SUCCEEDED(xrLocateSpace(xr.gripSpace[0], xr.localSpace, time, &loc))) {
+        if (vel.velocityFlags & XR_SPACE_VELOCITY_LINEAR_VALID_BIT) v = vel.linearVelocity;
+        if (t - g_tech.inHandAt > 0.1 && (loc.locationFlags & XR_SPACE_LOCATION_POSITION_VALID_BIT)) p = loc.pose.position;
+    }
+    speed = sqrtf(v.x * v.x + v.y * v.y + v.z * v.z);
+    if (speed > 12.0f) { float k = 12.0f / speed; v.x *= k; v.y *= k; v.z *= k; }
+    g_tech.flyKind = g_tech.kind;
+    g_tech.flyAt = t;
+    g_tech.popped = false;
+    g_tech.flyFrom = p;
+    g_tech.flyVel = v;
+    g_tech.held = -1;
+    g_tech.armed = false;
+    VRSound(kSndThrow);
+}
+
+// let go unarmed or transforming: back into its pocket, shrinking
+static void TechBack()
+{
+    if (g_tech.held < 0) return;
+    const double t = TechClock();
+    g_tech.backSlot = t - g_tech.inHandAt < 0.2 ? g_tech.held : -1;
+    g_tech.backKind = g_tech.kind;
+    g_tech.backAt = t;
+    g_tech.backFrom = g_tech.inHand;
+    g_tech.held = -1;
+    g_tech.armed = false;
+    VRSound(kSndBack);
+}
+
+// a menu took the input: the item silently out of the hand
+static void TechDrop()
+{
+    g_tech.held = -1;
+    g_tech.armed = false;
+    g_tech.hover = -1;
+}
+
 static void UpdateInput()
 {
     if (!xr.running || !xr.actionSet) return;
@@ -1977,7 +2087,7 @@ static void UpdateInput()
         g_in.bAt = 0; g_in.bHeld = false; g_in.abilityAt = 0;
         g_in.yAt = 0; g_in.yHeld = false; g_in.yPulse = 0;
         g_in.stickDir = 0; g_in.weaponPulse = 0; g_in.meleePulse = 0;
-        g_in.equipHeld = false; g_in.equipPulse = 0; g_in.defPulse = 0;
+        g_in.equipHeld = false; g_in.equipPulse = 0; g_in.defPulse = 0; TechDrop();
         g_in.gripWas = GetFloat(xr.grip[0]) > 0.6f;
         g_in.grip1Was = GetFloat(xr.grip[1]) > 0.6f;
         g_in.use[0] = g_in.use[1] = false;
@@ -2020,7 +2130,7 @@ static void UpdateInput()
         g_in.bAt = b ? now : 0; g_in.bHeld = b; g_in.abilityAt = 0;
         g_in.yAt = y ? now : 0; g_in.yHeld = y; g_in.yPulse = 0;
         g_in.stickDir = 0; g_in.weaponPulse = 0; g_in.meleePulse = 0;
-        g_in.equipHeld = false; g_in.equipPulse = 0; g_in.defPulse = 0;
+        g_in.equipHeld = false; g_in.equipPulse = 0; g_in.defPulse = 0; TechDrop();
         g_in.gripWas = GetFloat(xr.grip[0]) > 0.6f;
         g_in.grip1Was = GetFloat(xr.grip[1]) > 0.6f;
         g_in.use[0] = g_in.use[1] = false;
@@ -2182,16 +2292,21 @@ static void UpdateInput()
         bool aimNow = g_cfg.physicalAim && twoHand && g_raised && WeaponsRobotForm() && !WheelIsOpen() && !GrenadeHeld();
         if (aimNow != aimWas) { aimWas = aimNow; Log("vr: physical aim %s", aimNow ? "on (LT held by the mod)" : "off"); }
         if (aimNow) p.bLeftTrigger = 255;
-        // the pockets felt (VR_DESIGN: a buzz when the hand is over a slot): the free hand coming to the left pocket
-        // (the offensive equipment) or the right one (the defensive) - a light tick, once per visit (out 0.3 s first)
-        if (g_cfg.zoneHaptics && g_cfg.throwGesture && g_cfg.grenadeGrab && !twoHand && !onTurret && !g_in.equipHeld && !WheelIsOpen() && WeaponsRobotForm()) {
-            static int zoneWas;
+        // the pockets felt and seen (VR_DESIGN: a buzz when the hand is over a slot; T.E.C.H. like Half-Life: Alyx):
+        // the free hand coming to the left pocket (the offensive item) or the right one (the defensive) - a light tick
+        // and a shimmer, once per visit (out 0.3 s first); the item rises out of it (BuildEquipmentMarks)
+        {
+            const int over = g_cfg.throwGesture && g_cfg.grenadeGrab && !twoHand && !onTurret && !bombL && !g_in.equipHeld &&
+                             !WheelIsOpen() && WeaponsRobotForm() ? LeftPocket() : -1;
             static DWORD outSince;
-            int zone = LeftPocket() + 1;
-            DWORD now = GetTickCount();
-            if (zone && zone != zoneWas && (zoneWas || now - outSince > 300)) VRHaptic(0, zone == 2 ? 0.18f : 0.12f, 0.02f);
-            if (!zone && zoneWas) outSince = now;
-            zoneWas = zone;
+            if (over >= 0 && over != g_tech.hover && (g_tech.hover >= 0 || now - outSince > 300)) {
+                if (g_cfg.zoneHaptics) VRHaptic(0, over ? 0.18f : 0.12f, 0.02f);
+                VRSound(kSndReveal);
+                Log("vr: T.E.C.H. %s item (%s) shown over the %s pocket", over ? "defensive" : "offensive",
+                    TechName(WeaponsEquipmentKind(over)), over ? "right" : "left");
+            }
+            if (over < 0 && g_tech.hover >= 0) outSince = now;
+            g_tech.hover = over;
         }
         const int pocket = g_cfg.throwGesture && gripDown && !g_in.gripWas && !twoHand && !bombL && !onTurret && !WheelIsOpen() &&
                            WeaponsRobotForm() ? LeftPocket() : -1;
@@ -2199,7 +2314,9 @@ static void UpdateInput()
             g_in.equipHeld = true;
             g_in.equipSlot = pocket;
             VRHaptic(0, 0.4f, 0.04f);
-            Log("vr: %s equipment taken from the %s pocket (left hand)", pocket ? "defensive" : "offensive", pocket ? "right" : "left");
+            TechTake(pocket);
+            Log("vr: %s equipment taken from the %s pocket (left hand): the %s%s", pocket ? "defensive" : "offensive",
+                pocket ? "right" : "left", TechName(g_tech.kind), g_cfg.techArm ? " - the left trigger arms it" : "");
             LeftFromHead(g_in.equipAt);
         }
         // Button doubles of the gestures (every game bind has a button): Menu + the left stick left / right = the
@@ -2257,20 +2374,54 @@ static void UpdateInput()
         }
         if (turretX) p.wButtons |= XINPUT_GAMEPAD_X;
         if (g_in.equipHeld) p.bLeftTrigger = 0;   // (no fine aim with the equipment in the hand)
+        // TechArm: the left trigger arms the item in the hand (red, a pulsing red ring, a rising double beep, a buzz;
+        // then a beep and a tick every half second) and disarms it (back to its colour, a falling double beep)
+        if (g_in.equipHeld && g_cfg.techArm) {
+            float lt = GetFloat(xr.trigger[0]);
+            bool down = g_tech.trigWas ? lt > 0.35f : lt > 0.6f;
+            if (down && !g_tech.trigWas) {
+                g_tech.armed = !g_tech.armed;
+                if (g_tech.armed) {
+                    g_tech.armedAt = TechClock();
+                    g_tech.beepAt = now;
+                    VRSound(kSndArm);
+                    VRHaptic(0, 0.5f, 0.05f);
+                } else {
+                    VRSound(kSndDisarm);
+                    VRHaptic(0, 0.25f, 0.03f);
+                }
+                Log("vr: T.E.C.H. %s (%s) %s", TechName(g_tech.kind), g_in.equipSlot ? "defensive" : "offensive",
+                    g_tech.armed ? "armed (the left trigger): let go or thrown it is used" : "disarmed (the left trigger)");
+            }
+            g_tech.trigWas = down;
+            if (g_tech.armed && now - g_tech.beepAt >= 500) {
+                g_tech.beepAt = now;
+                VRSound(kSndBeep);
+                VRHaptic(0, 0.12f, 0.015f);
+            }
+        }
         if (!gripDown && g_in.equipHeld) {
             g_in.equipHeld = false;
             float at[3], moved = 0.0f;
             if (g_cfg.grenadeGrab && LeftFromHead(at))
                 moved = sqrtf((at[0] - g_in.equipAt[0]) * (at[0] - g_in.equipAt[0]) + (at[1] - g_in.equipAt[1]) * (at[1] - g_in.equipAt[1]) +
                               (at[2] - g_in.equipAt[2]) * (at[2] - g_in.equipAt[2]));
-            if (moved > 0.25f || LeftThrow()) {
+            // TechArm: let go armed = used (thrown or dropped), unarmed = back to its pocket; TechArm=0: brought away
+            // from where it was taken (or thrown forward) = used
+            const bool armed = g_tech.armed;
+            if (g_cfg.techArm ? armed : moved > 0.25f || LeftThrow()) {
                 (g_in.equipSlot ? g_in.defPulse : g_in.equipPulse) = 10;
                 g_in.meleeAt = now;   // (the throw is no punch)
                 VRHaptic(0, 0.7f, 0.06f);
-                Log("vr: %s equipment used (hand moved %.2f m)", g_in.equipSlot ? "defensive" : "offensive", moved);
+                const int kind = g_tech.kind;
+                float speed = 0.0f;
+                TechThrow(speed);
+                Log("vr: %s equipment used: the %s %s (hand moved %.2f m, %.1f m/s) - flying, then gone", g_in.equipSlot ?
+                    "defensive" : "offensive", TechName(kind), g_cfg.techArm ? "let go armed" : "thrown", moved, speed);
             } else {
                 VRHaptic(0, 0.2f, 0.03f);
-                Log("vr: equipment put back");
+                TechBack();
+                Log("vr: equipment put back%s", g_cfg.techArm ? " (let go not armed: back into its pocket)" : "");
             }
         }
         g_in.gripWas = gripDown;
@@ -2297,7 +2448,7 @@ static void UpdateInput()
         static int transformPulse;
         if (!onTurret && !WheelIsOpen() && TransformGesture(gripDown, grip1Down)) {
             transformPulse = 8;
-            if (g_in.equipHeld) { g_in.equipHeld = false; Log("vr: the equipment put back (transforming)"); }
+            if (g_in.equipHeld) { g_in.equipHeld = false; TechBack(); Log("vr: the equipment put back (transforming)"); }
             g_twoHand = false;
         }
         if (transformPulse > 0) { p.wButtons |= XINPUT_GAMEPAD_LEFT_THUMB; transformPulse--; }
@@ -4170,31 +4321,266 @@ static int BuildBoostArrow(XrTime time, XrCompositionLayerQuad (&marks)[4])
     return 4;
 }
 
-static int BuildEquipmentMarks(const XrPosef& head, XrCompositionLayerQuad (&marks)[2])
+// ---- the T.E.C.H. holograms (item 7 of the 2026-11-16 list; g_tech above UpdateInput) ----
+// Signed distances (pixels, y up, the texture's middle at 0): < 0 inside.
+static float SdCircle(float x, float y, float cx, float cy, float r) { return hypotf(x - cx, y - cy) - r; }
+static float SdSeg(float x, float y, float ax, float ay, float bx, float by, float w)
 {
-    if (!g_cfg.throwGesture || !g_cfg.grenadeGrab || !WeaponsRobotForm() || !CameraOwnsTurning() ||
-        CameraSceneOn() || CameraSpecialMove() || UIMenuCapturesInput() || StoreInUse() || SettingsIsOpen() ||
-        WheelIsOpen()) return 0;
-    unsigned slots = WeaponsEquipmentSlots();
-    if (!slots) return 0;
-    static Chain icons[2];
-    int count = 0;
-    // a dot at each pocket with an item in it (none for the one in the hand) - orange the offensive, blue the defensive
-    for (int slot = 0; slot < 2; slot++) {
-        if (!(slots & (1u << slot)) || (g_in.equipHeld && g_in.equipSlot == slot)) continue;
-        if (!icons[slot].sc && !MakeDotChain(icons[slot], slot ? 0.25f : 1.0f, slot ? 0.78f : 0.58f, slot ? 1.0f : 0.15f)) continue;
-        XrVector3f at = PocketAt(head, slot);
-        XrCompositionLayerQuad& q = marks[count++];
+    float px = x - ax, py = y - ay, dx = bx - ax, dy = by - ay;
+    float h = (px * dx + py * dy) / (dx * dx + dy * dy);
+    h = h < 0.0f ? 0.0f : h > 1.0f ? 1.0f : h;
+    return hypotf(px - dx * h, py - dy * h) - w;
+}
+static float SdBox(float x, float y, float cx, float cy, float hx, float hy, float r)
+{
+    float qx = fabsf(x - cx) - hx + r, qy = fabsf(y - cy) - hy + r;
+    return hypotf(std::max(qx, 0.0f), std::max(qy, 0.0f)) + std::min(std::max(qx, qy), 0.0f) - r;
+}
+// a regular hexagon, r its inner radius: flat top and bottom, or pointed (the cube's outline)
+static float SdHex(float x, float y, float r, bool pointy)
+{
+    if (pointy) std::swap(x, y);
+    const float kx = -0.866025404f, ky = 0.5f, kz = 0.577350269f;
+    x = fabsf(x); y = fabsf(y);
+    float d = 2.0f * std::min(kx * x + ky * y, 0.0f);
+    x -= d * kx; y -= d * ky;
+    x -= std::max(-kz * r, std::min(x, kz * r)); y -= r;
+    return hypotf(x, y) * (y < 0.0f ? -1.0f : 1.0f);
+}
+
+// The item's shape by its kind: the body (filled, scan-lined, a bright rim), its lines and a bright spot.
+static void TechShape(int kind, float x, float y, float& body, float& line, float& spot)
+{
+    const float kFar = 1e6f;
+    line = spot = kFar;
+    switch (kind) {
+    case kTechDrone: {   // a round body, two arms with rotor rings, an antenna; one eye
+        body = SdCircle(x, y, 0, 6, 22);
+        for (int s = -1; s <= 1; s += 2) {
+            body = std::min(body, SdSeg(x, y, 0, 6, 40.0f * s, -14, 4));
+            body = std::min(body, fabsf(SdCircle(x, y, 40.0f * s, -18, 13)) - 2.5f);
+        }
+        body = std::min(body, std::min(SdSeg(x, y, 0, 26, 0, 40, 2), SdCircle(x, y, 0, 42, 3.5f)));
+        line = SdSeg(x, y, -15, 14, 15, 14, 1.5f);
+        spot = SdCircle(x, y, 0, 3, 7);
+        break;
+    }
+    case kTechMine: {    // a disc with eight spikes; a ring and a light in it
+        body = SdCircle(x, y, 0, 0, 26);
+        for (int i = 0; i < 8; i++) {
+            float a = i * 0.785398163f, c = cosf(a), s = sinf(a);
+            body = std::min(body, SdSeg(x, y, 24 * c, 24 * s, 44 * c, 44 * s, 4));
+        }
+        line = fabsf(SdCircle(x, y, 0, 0, 15)) - 1.5f;
+        spot = SdCircle(x, y, 0, 0, 7);
+        break;
+    }
+    case kTechBarrier:   // a hexagonal shield, two hexagons inside
+        body = SdHex(x, y, 42, false);
+        line = std::min(fabsf(SdHex(x, y, 24, false)) - 1.5f, fabsf(SdHex(x, y, 10, false)) - 1.5f);
+        spot = SdCircle(x, y, 0, 0, 4);
+        break;
+    case kTechSentry: {  // a turret: a head with a barrel on three legs; an eye
+        body = std::min(SdBox(x, y, -4, 10, 24, 15, 6), SdSeg(x, y, 16, 14, 50, 14, 5));
+        body = std::min(body, std::min(SdSeg(x, y, 0, -6, -30, -44, 4), SdSeg(x, y, 0, -6, 30, -44, 4)));
+        body = std::min(body, std::min(SdSeg(x, y, 0, -6, 0, -48, 4), SdCircle(x, y, 0, -6, 8)));
+        line = SdSeg(x, y, -22, 2, 14, 2, 1.5f);
+        spot = SdCircle(x, y, -10, 14, 5);
+        break;
+    }
+    default:             // anything else: a cube (a pointed hexagon, three edges from the middle)
+        body = SdHex(x, y, 40, true);
+        line = std::min(SdSeg(x, y, 0, 0, 0, 46, 1.5f), std::min(SdSeg(x, y, 0, 0, -40, -23, 1.5f), SdSeg(x, y, 0, 0, 40, -23, 1.5f)));
+        spot = SdCircle(x, y, 0, 0, 4);
+        break;
+    }
+}
+
+// A hologram of the item (128 px, premultiplied alpha) in one colour: a glow about it, its body filled see-through
+// with scan lines, a bright rim, its lines and a light
+static bool MakeTechIcon(Chain& c, int kind, float r, float g, float b)
+{
+    const UINT S = 128;
+    if (!CreateChain(c, S, S)) return false;
+    std::vector<uint32_t> px(S * S);
+    bool rgba = xr.format == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB || xr.format == DXGI_FORMAT_R8G8B8A8_UNORM;
+    auto clamp01 = [](float v) { return v < 0.0f ? 0.0f : v > 1.0f ? 1.0f : v; };
+    for (UINT y = 0; y < S; y++)
+        for (UINT x = 0; x < S; x++) {
+            float fx = x + 0.5f - S / 2.0f, fy = S / 2.0f - (y + 0.5f);
+            float body, line, spot;
+            TechShape(kind, fx, fy, body, line, spot);
+            float C[3] = { 0, 0, 0 }, A = 0;
+            auto over = [&](float cr, float cg, float cb, float a) {
+                a = clamp01(a);
+                C[0] = cr * a + C[0] * (1 - a); C[1] = cg * a + C[1] * (1 - a); C[2] = cb * a + C[2] * (1 - a);
+                A = a + A * (1 - a);
+            };
+            const float lr = r + (1 - r) * 0.45f, lg = g + (1 - g) * 0.45f, lb = b + (1 - b) * 0.45f;   // (lighter)
+            if (body > 0) over(r, g, b, 0.55f * expf(-body / 5.0f));
+            over(r * 0.85f, g * 0.85f, b * 0.85f, clamp01(0.5f - body) * 0.55f * ((y >> 1) & 1 ? 0.72f : 1.0f));
+            over(lr, lg, lb, clamp01(1.8f - fabsf(body + 1.4f)));
+            over(lr, lg, lb, clamp01(1.2f - line));
+            over(r + (1 - r) * 0.75f, g + (1 - g) * 0.75f, b + (1 - b) * 0.75f,
+                 clamp01(0.5f - spot) + (spot > 0 ? 0.5f * expf(-spot / 3.0f) : 0.0f));
+            uint32_t R = (uint32_t)(255 * clamp01(C[0])), G = (uint32_t)(255 * clamp01(C[1])), B = (uint32_t)(255 * clamp01(C[2]));
+            px[y * S + x] = (rgba ? (R | (G << 8) | (B << 16)) : (B | (G << 8) | (R << 16))) | ((uint32_t)(255 * clamp01(A)) << 24);
+        }
+    return UploadChain(c, S, px);
+}
+
+// The item going: a flash with twelve rays, white in the middle, yellow out - at three strengths (quads have no fade);
+// a broad core and halo so it reads at a few metres (MockXR's dump: the first one's 0.12 core was a speck there)
+static bool MakeBurstChain(Chain& c, float level)
+{
+    const UINT S = 128;
+    if (!CreateChain(c, S, S)) return false;
+    std::vector<uint32_t> px(S * S);
+    bool rgba = xr.format == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB || xr.format == DXGI_FORMAT_R8G8B8A8_UNORM;
+    auto clamp01 = [](float v) { return v < 0.0f ? 0.0f : v > 1.0f ? 1.0f : v; };
+    for (UINT y = 0; y < S; y++)
+        for (UINT x = 0; x < S; x++) {
+            float fx = (x + 0.5f - S / 2.0f) / (S / 2.0f), fy = (y + 0.5f - S / 2.0f) / (S / 2.0f);
+            float d = sqrtf(fx * fx + fy * fy), ang = atan2f(fy, fx);
+            float core = expf(-(d / 0.22f) * (d / 0.22f)), halo = 0.85f * expf(-d / 0.30f);
+            float rays = (powf(fabsf(cosf(6.0f * ang)), 14.0f) + 0.5f * powf(fabsf(sinf(6.0f * ang)), 40.0f)) *
+                         clamp01(1.0f - d) * 0.9f;
+            float a = clamp01((core + halo + rays) * level) * clamp01((1.0f - d) * 6.0f);
+            float t = clamp01(d * 2.0f);
+            float cr = a, cg = (1.0f - 0.25f * t) * a, cb = (1.0f - 0.75f * t) * a;
+            uint32_t R = (uint32_t)(255 * clamp01(cr)), G = (uint32_t)(255 * clamp01(cg)), B = (uint32_t)(255 * clamp01(cb));
+            px[y * S + x] = (rgba ? (R | (G << 8) | (B << 16)) : (B | (G << 8) | (R << 16))) | ((uint32_t)(255 * a) << 24);
+        }
+    return UploadChain(c, S, px);
+}
+
+static Chain g_techIcon[kTechKinds][3];   // each kind's hologram: orange (offensive), blue (defensive), red (armed)
+static Chain g_techDot[2];                // the pockets: orange, blue
+static Chain g_techRing[3];               // cyan (risen / in the hand), red (armed), white (gone)
+static Chain g_techBurst[3];              // the flash, strong to faint
+static bool g_techBroken;                 // (a swapchain not made: no T.E.C.H. marks)
+
+static const Chain* TechIcon(int kind, int colour)
+{
+    static const float col[3][3] = { { 1.0f, 0.58f, 0.15f }, { 0.25f, 0.78f, 1.0f }, { 1.0f, 0.2f, 0.12f } };
+    if (kind < 0 || kind >= kTechKinds) kind = kTechGeneric;
+    Chain& c = g_techIcon[kind][colour];
+    if (!c.sc && !MakeTechIcon(c, kind, col[colour][0], col[colour][1], col[colour][2])) { g_techBroken = true; return nullptr; }
+    return &c;
+}
+
+static const int kTechMarks = 10;
+
+// The T.E.C.H. pockets drawn (Half-Life: Alyx's way): a dot at each pocket with an item; the free hand over one, its
+// item rises out of it in a cyan ring, bobbing and swaying; taken, it comes into the palm and stays there (red, a
+// pulsing red ring, flashing as it is armed); let go armed it flies off the hand, spinning and falling, and goes in a
+// flash with a white ring; let go unarmed it goes back into its pocket, shrinking.
+static int BuildEquipmentMarks(const XrPosef& head, XrTime time, XrCompositionLayerQuad (&marks)[kTechMarks])
+{
+    const double t = TechClock();
+    static double last;
+    const float dt = last ? (float)std::min(t - last, 0.1) : 0.0f;
+    last = t;
+    // the flight's end heard, the item seen or not
+    if (g_tech.flyKind >= 0 && !g_tech.popped && t - g_tech.flyAt >= 0.5) {
+        g_tech.popped = true;
+        VRSound(kSndPop);
+        Log("vr: T.E.C.H. %s gone (the end of its flight)", TechName(g_tech.flyKind));
+    }
+    if (g_tech.flyKind >= 0 && t - g_tech.flyAt > 0.9) g_tech.flyKind = -1;
+    if (g_tech.backSlot >= 0 && t - g_tech.backAt > 0.25) g_tech.backSlot = -1;
+    if (g_techBroken || !g_cfg.throwGesture || !WeaponsRobotForm() || !CameraOwnsTurning() || CameraSceneOn() ||
+        CameraSpecialMove() || UIMenuCapturesInput() || StoreInUse() || SettingsIsOpen() || WheelIsOpen()) {
+        g_tech.grow[0] = g_tech.grow[1] = 0.0f;
+        return 0;
+    }
+    const unsigned slots = WeaponsEquipmentSlots();
+    if (!slots && g_tech.held < 0 && g_tech.flyKind < 0 && g_tech.backSlot < 0) return 0;
+    if (!g_techDot[0].sc && (!MakeDotChain(g_techDot[0], 1.0f, 0.58f, 0.15f) || !MakeDotChain(g_techDot[1], 0.25f, 0.78f, 1.0f) ||
+                             !MakeRingChain(g_techRing[0], 0.3f, 0.85f, 1.0f) || !MakeRingChain(g_techRing[1], 1.0f, 0.2f, 0.12f) ||
+                             !MakeRingChain(g_techRing[2], 1.0f, 0.95f, 0.85f) || !MakeBurstChain(g_techBurst[0], 1.0f) ||
+                             !MakeBurstChain(g_techBurst[1], 0.55f) || !MakeBurstChain(g_techBurst[2], 0.25f))) {
+        g_techBroken = true;
+        Log("vr: T.E.C.H. marks: a swapchain not made - none drawn");
+        return 0;
+    }
+    const float tt = (float)fmod(t, 1000.0);
+    int k = 0;
+    auto add = [&](const Chain* c, int S, XrVector3f p, float size, float roll) {
+        if (!c || !c->sc || k >= kTechMarks || size <= 0.001f) return;
+        XrCompositionLayerQuad& q = marks[k++];
         q = { XR_TYPE_COMPOSITION_LAYER_QUAD };
         q.layerFlags = XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT;
         q.space = xr.localSpace;
         q.eyeVisibility = XR_EYE_VISIBILITY_BOTH;
-        q.subImage.swapchain = icons[slot].sc;
-        q.subImage.imageRect.extent = { 64, 64 };
-        q.pose = { head.orientation, at };   // (facing the eyes: seen from above too)
-        q.size = { 0.055f, 0.055f };
+        q.subImage.swapchain = c->sc;
+        q.subImage.imageRect.extent = { S, S };
+        // (facing the eyes - seen from above too - turned about the line of sight by roll)
+        q.pose.orientation = roll != 0.0f ? QMul(head.orientation, { 0, 0, sinf(roll * 0.5f), cosf(roll * 0.5f) }) : head.orientation;
+        q.pose.position = p;
+        q.size = { size, size };
+    };
+    auto lerp = [](XrVector3f a, XrVector3f b, float u) {
+        return XrVector3f{ a.x + (b.x - a.x) * u, a.y + (b.y - a.y) * u, a.z + (b.z - a.z) * u };
+    };
+    // the pockets: a dot; the hand over one - its item risen out of it (0.2 s up, 0.15 s down)
+    if (g_cfg.grenadeGrab) {
+        for (int slot = 0; slot < 2; slot++) {
+            const bool has = (slots >> slot) & 1;
+            float& grow = g_tech.grow[slot];
+            grow = has && g_tech.hover == slot && g_tech.held < 0 ? std::min(grow + dt / 0.2f, 1.0f) : std::max(grow - dt / 0.15f, 0.0f);
+            if (!has || g_tech.held == slot || g_tech.backSlot == slot) continue;
+            const XrVector3f at = PocketAt(head, slot);
+            const float e = grow * grow * (3.0f - 2.0f * grow);
+            add(&g_techDot[slot], 64, at, 0.055f - 0.02f * e, 0.0f);
+            if (e > 0.02f) {
+                XrVector3f p = { at.x, at.y + (0.045f + 0.006f * sinf(tt * 4.0f)) * e, at.z };
+                add(&g_techRing[0], 128, p, 0.095f * e, 0.0f);
+                add(TechIcon(WeaponsEquipmentKind(slot), slot), 128, p, 0.065f * e, 0.18f * sinf(tt * 2.3f));
+                g_tech.shown[slot] = p;
+                g_tech.shownAt[slot] = t;
+            }
+        }
     }
-    return count;
+    // let go unarmed: back into its pocket (0.25 s)
+    if (g_tech.backSlot >= 0 && g_cfg.grenadeGrab) {
+        float u = std::min((float)((t - g_tech.backAt) / 0.25), 1.0f);
+        u = u * u * (3.0f - 2.0f * u);
+        add(TechIcon(g_tech.backKind, g_tech.backSlot), 128, lerp(g_tech.backFrom, PocketAt(head, g_tech.backSlot), u), 0.075f - 0.05f * u, 0.0f);
+    }
+    // in the palm of the free hand (from where it had risen, 0.12 s)
+    XrPosef grip;
+    if (g_tech.held >= 0 && time && xr.gripSpace[0] && LocateSpace(xr.gripSpace[0], time, grip)) {
+        XrVector3f o = QRot(grip.orientation, { VRHandsSwapped() ? -0.035f : 0.035f, 0.0f, -0.03f });   // (the palm's side)
+        XrVector3f p = { grip.position.x + o.x, grip.position.y + o.y, grip.position.z + o.z };
+        float u = (float)((t - g_tech.takenAt) / 0.12);
+        if (g_tech.fromOk && u < 1.0f) p = lerp(g_tech.from, p, u * u * (3.0f - 2.0f * u));
+        g_tech.inHand = p;
+        g_tech.inHandAt = t;
+        if (g_tech.armed) {
+            const float a = (float)(t - g_tech.armedAt), pulse = 0.5f + 0.5f * sinf(a * 12.6f);
+            add(&g_techRing[1], 128, p, 0.11f * (1.0f + 0.15f * pulse), 0.0f);
+            add(TechIcon(g_tech.kind, 2), 128, p, 0.075f * (a < 0.15f ? 1.3f - 2.0f * a : 1.0f), 0.0f);
+        } else {
+            add(&g_techRing[0], 128, p, 0.10f, 0.0f);
+            add(TechIcon(g_tech.kind, g_tech.held), 128, p, 0.075f, 0.0f);
+        }
+    }
+    // thrown: flying off the hand, spinning and falling (0.5 s), then gone in a flash with a white ring (0.4 s)
+    if (g_tech.flyKind >= 0) {
+        const float s = (float)(t - g_tech.flyAt), f = std::min(s, 0.5f);
+        const XrVector3f p = { g_tech.flyFrom.x + g_tech.flyVel.x * f, g_tech.flyFrom.y + g_tech.flyVel.y * f - 4.9f * f * f,
+                               g_tech.flyFrom.z + g_tech.flyVel.z * f };
+        if (s < 0.5f) {
+            add(TechIcon(g_tech.flyKind, 2), 128, p, 0.075f + 0.12f * s, 14.0f * s);
+        } else {
+            const float u = std::min((s - 0.5f) / 0.4f, 1.0f);
+            add(&g_techBurst[u < 0.35f ? 0 : u < 0.7f ? 1 : 2], 128, p, 0.25f + 0.45f * sqrtf(u), 0.0f);
+            add(&g_techRing[2], 128, p, 0.15f + 1.1f * u, 0.0f);
+            if (u < 0.2f) add(TechIcon(g_tech.flyKind, 2), 128, p, 0.135f * (1.0f + 2.5f * u), 7.0f);
+        }
+    }
+    return k;
 }
 
 static bool BuildPullMark(const XrPosef& head, XrCompositionLayerQuad& q)
@@ -4423,6 +4809,9 @@ static const SettingItem kSettings[] = {
     { L"Input", L"ThrowSpeed", L"\x0411\x0440\x043E\x0441\x043E\x043A: \x0441\x043A\x043E\x0440\x043E\x0441\x0442\x044C (\x043C/\x0441)", L"Throw: speed (m/s)", 2.5f, 0.25f, 1, 8 },
     { L"Input", L"GrenadeGrab", L"\x041B\x0435\x0432\x044B\x0439 \x0433\x0440\x0438\x043F \x0443 \x043A\x0430\x0440\x043C\x0430\x043D\x043E\x0432 \x043F\x043E\x044F\x0441\x0430", L"Left grip at the belt pockets", 1, 1, 0, 1 },
     { L"Input", L"ZoneHaptics", L"\x0412\x0438\x0431\x0440\x0430\x0446\x0438\x044F \x0443 \x0437\x043E\x043D \x0441\x043D\x0430\x0440\x044F\x0436\x0435\x043D\x0438\x044F", L"Buzz at the equipment zones", 1, 1, 0, 1 },
+    { L"Input", L"TechArm", L"T.E.C.H.: \x0432\x0437\x0432\x043E\x0434 \x043B\x0435\x0432\x044B\x043C \x043A\x0443\x0440\x043A\x043E\x043C", L"T.E.C.H.: armed by the left trigger", 1, 1, 0, 1 },
+    { L"Input", L"TechSound", L"T.E.C.H.: \x0437\x0432\x0443\x043A\x0438", L"T.E.C.H.: sounds", 1, 1, 0, 1 },
+    { L"Input", L"TechSoundVolume", L"T.E.C.H.: \x0433\x0440\x043E\x043C\x043A\x043E\x0441\x0442\x044C \x0437\x0432\x0443\x043A\x043E\x0432", L"T.E.C.H.: sound volume", 0.5f, 0.1f, 0, 1 },
     { L"Input", L"TransformGesture", L"\x0422\x0440\x0430\x043D\x0441\x0444\x043E\x0440\x043C\x0430\x0446\x0438\x044F \x0436\x0435\x0441\x0442\x043E\x043C", L"Transform by gesture", 1, 1, 0, 1 },
     { L"Input", L"TurretGrips", L"\x0422\x0443\x0440\x0435\x043B\x044C \x0440\x0443\x043A\x0430\x043C\x0438", L"Turret by hand", 1, 1, 0, 1 },
     { L"Input", L"LeverByHand", L"\x0420\x044B\x0447\x0430\x0433 \x0440\x0443\x043A\x043E\x0439", L"Lever by hand", 1, 1, 0, 1 },
@@ -4960,7 +5349,7 @@ static void PresentFrame(ID3D11Texture2D* bb)
         proj.space = xr.localSpace;
         proj.viewCount = 2;
         proj.views = g_eyeViews;
-        const XrCompositionLayerBaseHeader* layers[28] = { (const XrCompositionLayerBaseHeader*)&proj };
+        const XrCompositionLayerBaseHeader* layers[40] = { (const XrCompositionLayerBaseHeader*)&proj };
         uint32_t count = 1;
         XrCompositionLayerQuad hud;
         XrPosef head = g_eyeViews[0].pose;   // (between the eyes, the left eye's turn)
@@ -4970,18 +5359,20 @@ static void PresentFrame(ID3D11Texture2D* bb)
         // a menu pausing the game (camera.cpp: the world held in stereo): only the menu's panel - nothing of play
         bool held = CameraHeldPair();
         if ((held && BuildStoreScreen(hud)) || BuildHud(head, hud)) layers[count++] = (const XrCompositionLayerBaseHeader*)&hud;
+        const uint32_t marksFrom = count;   // (the marks: the first left out over the runtime's layer limit)
         XrCompositionLayerQuad pullMark;
         if (!held && BuildPullMark(head, pullMark)) layers[count++] = (const XrCompositionLayerBaseHeader*)&pullMark;
         XrCompositionLayerQuad gripMarks[6];
         for (int i = 0, k = held ? 0 : BuildGripMarks(head, gripMarks, 6); i < k; i++) layers[count++] = (const XrCompositionLayerBaseHeader*)&gripMarks[i];
         XrCompositionLayerQuad plantMarks[3];
         for (int i = 0, k = held ? 0 : BuildPlantMarks(head, plantMarks, 3); i < k; i++) layers[count++] = (const XrCompositionLayerBaseHeader*)&plantMarks[i];
-        XrCompositionLayerQuad equipmentMarks[2];
-        for (int i = 0, k = held ? 0 : BuildEquipmentMarks(head, equipmentMarks); i < k; i++) layers[count++] = (const XrCompositionLayerBaseHeader*)&equipmentMarks[i];
+        XrCompositionLayerQuad equipmentMarks[kTechMarks];
+        for (int i = 0, k = held ? 0 : BuildEquipmentMarks(head, fs.predictedDisplayTime, equipmentMarks); i < k; i++) layers[count++] = (const XrCompositionLayerBaseHeader*)&equipmentMarks[i];
         XrCompositionLayerQuad turretGrips[2];
         for (int i = 0, k = held ? 0 : BuildTurretGrips(head, turretGrips, 2); i < k; i++) layers[count++] = (const XrCompositionLayerBaseHeader*)&turretGrips[i];
         XrCompositionLayerQuad boostArrow[4];
         for (int i = 0, k = held ? 0 : BuildBoostArrow(fs.predictedDisplayTime, boostArrow); i < k; ++i) layers[count++] = (const XrCompositionLayerBaseHeader*)&boostArrow[i];
+        const uint32_t marksTo = count;
         XrCompositionLayerQuad wheel;
         XrCompositionLayerQuad reticle;
         if (!held && BuildReticle(reticle)) layers[count++] = (const XrCompositionLayerBaseHeader*)&reticle;
@@ -4990,6 +5381,13 @@ static void PresentFrame(ID3D11Texture2D* bb)
         if (!held && BuildWheel(wheel)) layers[count++] = (const XrCompositionLayerBaseHeader*)&wheel;
         XrCompositionLayerQuad settings;
         if (BuildSettings(settings)) layers[count++] = (const XrCompositionLayerBaseHeader*)&settings;
+        if (g_maxLayers && count > g_maxLayers) {   // over the runtime's limit: the last marks left out (the panels kept)
+            const uint32_t drop = std::min(count - g_maxLayers, marksTo - marksFrom);
+            memmove(&layers[marksTo - drop], &layers[marksTo], (count - marksTo) * sizeof(layers[0]));
+            count -= drop;
+            static DWORD said;
+            if (GetTickCount() - said > 5000) { said = GetTickCount(); Log("vr: %u marks left out (the runtime takes %u layers at most)", drop, g_maxLayers); }
+        }
         XrFrameEndInfo ei = { XR_TYPE_FRAME_END_INFO };
         ei.displayTime = fs.predictedDisplayTime;
         ei.environmentBlendMode = XR_ENVIRONMENT_BLEND_MODE_OPAQUE;

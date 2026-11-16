@@ -78,6 +78,9 @@ struct Config {
     int   gripUse = 1;              // a free hand's grip away from the body = the game's use button (X)
     int   zoneHaptics = 1;         // a light buzz when the free hand comes to an equipment zone (chest / belt, head)
     int   grenadeGrab = 1;         // grenades taken from the body with the left hand, armed, thrown (replaces the gesture)
+    int   techArm = 1;             // the T.E.C.H. item in the hand is armed / disarmed by the left trigger, thrown armed = used
+    int   techSound = 1;           // the mod's own sounds for the T.E.C.H. items (reveal, take, arm, disarm, throw, gone)
+    float techSoundVolume = 0.5f;  // their volume (0..1)
     float grenadeThrowScale = 3.0f; // thrown grenade speed = hand speed x this
     float grenadeGravity = 1.0f;    // a thrown grenade falls (x 9.8 m/s²; the game's own fly almost straight)
     int   hudMarkersInEyes = 1;     // the HUD's markers (waypoints, names, lock-on marks) drawn into the eyes
@@ -350,8 +353,10 @@ bool CameraVehicleViewBegin(float v[3], int* chase, char* form, int n);   // fal
 void CameraVehicleViewSet(const float v[3]);
 void CameraVehicleViewEnd(bool save);   // save: this form's own ([Vehicle.<form>] Seat / Chase), in use at once
 bool CameraVehicleViewReset();          // this form's own seat and chase camera removed (the global ones again)
+enum { kTechGeneric, kTechDrone, kTechMine, kTechBarrier, kTechSentry, kTechKinds };   // a T.E.C.H. item's look
+int WeaponsEquipmentKind(int slot);       // slot 0 offensive / 1 defensive: its item's kind (kTech...)
 unsigned WeaponsEquipmentSlots();         // bit 0 offensive, bit 1 defensive
-void WeaponsFakeEquipment(unsigned slots);   // debug: these slots (bit 0 / 1) taken as full
+void WeaponsFakeEquipment(unsigned slots, int kind0 = -1, int kind1 = -1);   // debug: these slots (bit 0 / 1) taken as full
 const unsigned kBaseEquipmentIndex = 4;   // TnAbility.kBaseEquipmentIndex: the T.E.C.H. items' place in Abilities
 bool VRSprinting();
 bool CameraSceneStick(float& x, float& y);   // camera.cpp: a scripted view that looks around - the right stick for the head                    // vr.cpp: run / dash held or just let go (the aim yields to the head)
@@ -430,6 +435,8 @@ void VRSetPullMark(bool on, const float local[3], float radiusM);   // vr.cpp: t
 bool VRVehicleBoostSteering(); // true while vehicle boost steering is active
 bool VRGrappleHandOffset(int hand, float offset[3]); // local tracking-space visual offset for grapple tension
 bool VRSniperScopeActive(); // the sniper rifle in hand, LT held (gameplay)
+enum { kSndReveal, kSndTake, kSndArm, kSndDisarm, kSndBeep, kSndThrow, kSndPop, kSndBack, kSndCount };
+void VRSound(int kind);     // sound.cpp: one of the mod's short sounds (played by a thread of its own; [Input] TechSound)
 bool VRNativeScope();
 void VRDebugScopeAnyWeapon(bool on);
 bool VRScopeHidesGun();   // the lens shows and ScopeHideGun: the gun's model is shrunk away (body.cpp)   // debug: the sniper's LT lens with any gun       // ... with Scope=0: the game's scope picture drawn on the weapon-directed layer

@@ -669,6 +669,42 @@ static void Tech(bool fill)
     Log("tech: slots %u (1 offensive, 2 defensive)", WeaponsEquipmentSlots());
 }
 
+// "smcs [filter] [max]": the StaticMeshComponents (and subclasses) loaded, no class defaults - each with its owner, its
+// mesh and whether it is hidden; the filter matches the component's, its owner's or its mesh's name (T.E.C.H.: is
+// there one to borrow for an item's own model)
+static void ListMeshComponents(const char* filter, int max)
+{
+    static const int meshOff = PropOffset("Engine.StaticMeshComponent.StaticMesh");
+    static const int ownerOff = PropOffset("Engine.ActorComponent.Owner");
+    static uint32_t hgMask;
+    static const int hgOff = PropOffset("Engine.PrimitiveComponent.HiddenGame", &hgMask);
+    uintptr_t base = FindObject("StaticMeshComponent", FindObject("Class"));
+    int so = SuperOff();
+    if (!base || so < 0 || meshOff <= 0 || ownerOff <= 0) { Log("smcs: no StaticMeshComponent / offsets"); return; }
+    int n = 0, all = 0;
+    char cn[96], on[128], mp[256], own[128];
+    for (uint32_t i = 0, cnt = ObjCount(); i < cnt; i++) {
+        uintptr_t o = ObjAt(i);
+        if (!o) continue;
+        uintptr_t c = ObjClass(o);
+        int up = 0;
+        while (c && c != base && up++ < 8) c = ReadU32(c + so);
+        if (c != base) continue;
+        if (!ObjName(o, on, sizeof on) || !strncmp(on, "Default__", 9)) continue;
+        all++;
+        uintptr_t owner = ReadU32(o + ownerOff), mesh = ReadU32(o + meshOff);
+        strcpy_s(mp, "-"); strcpy_s(own, "-"); cn[0] = 0;
+        if (mesh) ObjPath(mesh, mp, sizeof mp);
+        if (owner) ObjName(owner, own, sizeof own);
+        ObjName(ObjClass(o), cn, sizeof cn);
+        if (filter && filter[0] && !ContainsI(on, filter) && !ContainsI(own, filter) && !ContainsI(mp, filter)) continue;
+        if (n++ >= max) continue;
+        bool hidden = hgOff > 0 && (ReadU32(o + hgOff) & hgMask);
+        Log("smcs: %08X %s %s owner %08X %s mesh %s%s", (unsigned)o, cn, on, (unsigned)owner, own, mp, hidden ? " HIDDEN" : "");
+    }
+    Log("smcs: %d shown of %d matching, %d in all", std::min(n, max), n, all);
+}
+
 // "props <obj> [filter]": an object's property values, its class's own first, then the parents'. The fields of a
 // UStruct: Children at SuperField + 8, each UField's Next at +0x2C (found by dumping SeqOpOutputLink).
 static void Props(uintptr_t o, const char* filter)
@@ -1116,6 +1152,10 @@ static void RunLine(const char* line)
         Log("debug: %08X: %08X -> %08X %s", (unsigned)at, was, now, ok ? "" : "FAILED");
     } else if (sscanf_s(line, "dump %31s %f", a, 32u, &v) == 2) {
         Dump(ParseAddr(a), (int)v);
+    } else if (!strncmp(line, "smcs", 4)) {   // smcs [filter] [max]
+        a[0] = 0; v = 0;
+        sscanf_s(line + 4, "%255s %f", a, 256u, &v);
+        ListMeshComponents(a, v > 0 ? (int)v : 40);
     } else if (sscanf_s(line, "objs %255s %f", a, 256u, &v) >= 1) {
         ListObjects(a, v > 0 ? (int)v : 20);
     } else if (!strncmp(line, "markers", 7)) {
@@ -1124,9 +1164,11 @@ static void RunLine(const char* line)
         g_cfg.boostSteerLead = v;
         Log("boostlead: %.2f s", v);
         v = 0;
-    } else if (sscanf_s(line, "tech fake %f", &v) == 1) {   // tech fake <bits>: slots taken as full (1 off., 2 def.)
-        WeaponsFakeEquipment((unsigned)v);
-        Log("tech: fake slots %u", (unsigned)v & 3);
+    } else if (sscanf_s(line, "tech fake %f", &v) == 1) {   // tech fake <bits> [k0 k1]: slots taken as full (1 off.,
+        int k0 = -1, k1 = -1;                                 // 2 def.), shown as kinds k0 / k1 (0 cube, 1 drone,
+        sscanf_s(line, "tech fake %*f %d %d", &k0, &k1);      // 2 mine, 3 barrier, 4 sentry)
+        WeaponsFakeEquipment((unsigned)v, k0, k1);
+        Log("tech: fake slots %u, kinds %d %d", (unsigned)v & 3, k0, k1);
         v = 0;
     } else if (!strncmp(line, "tech", 4)) {   // tech [fill]: the T.E.C.H. abilities (fill: give both)
         Tech(strstr(line, "fill") != nullptr);
