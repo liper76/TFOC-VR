@@ -20,6 +20,7 @@
 //   god <0|1>                               test runs: keeps the player's health at its value when turned on
 //   tech [fill]                             the T.E.C.H. abilities (d-pad left / right): class, resource, required;
 //                                           fill: each one's resource set to what it needs (a write: test runs)
+//   tech fake <bits>                        the pockets take these slots as full (1 offensive, 2 defensive; 0 off)
 // The exe is ASLR-relocated: hex addresses are absolute; "exe+<hex>" is accepted too.
 #include "common.h"
 #include <stdio.h>
@@ -633,7 +634,7 @@ static void What(uintptr_t a, int n)
     }
 }
 
-// "tech [fill]": the pawn's abilities 2 / 3 (TnPlayerController.DPadLeft / DPadRight), their resource and what
+// "tech [fill]": the pawn's abilities (the T.E.C.H. items at kBaseEquipmentIndex 4 / 5: d-pad left / right), their resource and what
 // they need; fill sets the resource to that (at least 1) so a test has both T.E.C.H. items.
 static void Tech(bool fill)
 {
@@ -657,7 +658,7 @@ static void Tech(bool fill)
         float cur, req;
         memcpy(&cur, &cb, 4); memcpy(&req, &rb, 4);
         Log("tech: [%u] %08X %s (%s): resource %.2f, needs %.2f", i, (unsigned)a, cn, an, cur, req);
-        if (fill && a && (i == 2 || i == 3) && cur < std::max(req, 1.0f)) {
+        if (fill && a && (i == kBaseEquipmentIndex || i == kBaseEquipmentIndex + 1) && cur < std::max(req, 1.0f)) {
             float f = std::max(req, 1.0f);
             SIZE_T put = 0;
             bool ok = WriteProcessMemory(GetCurrentProcess(), (LPVOID)(a + resource), &f, 4, &put) && put == 4;
@@ -1121,6 +1122,10 @@ static void RunLine(const char* line)
     } else if (sscanf_s(line, "boostlead %f", &v) == 1) {   // boostlead <s>: BoostSteerLead now (a test)
         g_cfg.boostSteerLead = v;
         Log("boostlead: %.2f s", v);
+        v = 0;
+    } else if (sscanf_s(line, "tech fake %f", &v) == 1) {   // tech fake <bits>: slots taken as full (1 off., 2 def.)
+        WeaponsFakeEquipment((unsigned)v);
+        Log("tech: fake slots %u", (unsigned)v & 3);
         v = 0;
     } else if (!strncmp(line, "tech", 4)) {   // tech [fill]: the T.E.C.H. abilities (fill: give both)
         Tech(strstr(line, "fill") != nullptr);

@@ -131,10 +131,13 @@ unsigned ReadEquipmentSlots(uintptr_t pawn)
     unsigned capacity = ReadU32(m + abilities + 8);
     if (!data || count > capacity || capacity > 64) return 0;
 
-    // TnPlayerController.DPadLeft / DPadRight pass ability indices 2 / 3.
+    // The equipment sits at TnAbility.kBaseEquipmentIndex (the game's constant, read: "4") and the next one - the
+    // offensive item (d-pad left), then the defensive one (d-pad right). [0..2] are the character's ability, sprint
+    // and the vehicle form's ability (Jazz: Grapple, Sprint, CarNitro; Vortex: Shockwave, Sprint, PlaneDash): reading
+    // 2 / 3 (until 2026-11-16) took the vehicle's ability for the offensive item and found no defensive one ever.
     unsigned slots = 0;
     for (unsigned slot = 0; slot < 2; ++slot) {
-        unsigned index = 2 + slot;
+        unsigned index = kBaseEquipmentIndex + slot;
         if (index >= count) break;
         uintptr_t ability = ReadU32(data + index * sizeof(uint32_t));
         if (!ability || ReadU32(ability + owner) != pawn) continue;
@@ -436,10 +439,14 @@ void WeaponsSelect(int index) { g_wantIndex = index; }
 // robot form in first person (first person runs: the list is fresh)
 bool WeaponsRobotForm() { return g_robot && GetTickCount() - g_seenAt < 500; }
 
+static volatile unsigned g_equipmentFake;   // debug "tech fake <bits>": these slots taken as full (test runs)
+void WeaponsFakeEquipment(unsigned slots) { g_equipmentFake = slots & 3; }
+
 unsigned WeaponsEquipmentSlots()
 {
     std::lock_guard<std::mutex> lock(g_equipmentMutex);
-    return GetTickCount() - g_equipmentTick < 250 && g_equipmentPawn == CameraFirstPersonPawn() ? g_equipmentSlots : 0;
+    return GetTickCount() - g_equipmentTick < 250 && g_equipmentPawn == CameraFirstPersonPawn() && g_robot
+               ? g_equipmentSlots | g_equipmentFake : 0;
 }
 
 // The gun in hand is a mounted turret's weapon (TnWeaponMountedHeavyIonBlaster...): such a turret turns with the

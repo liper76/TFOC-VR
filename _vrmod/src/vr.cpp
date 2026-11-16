@@ -884,10 +884,11 @@ static struct PadLogic {
     bool skipSent = false;
     int skipPulse = 0;       // the game's B for SkipMatinee
     bool gripWas = false;    // the left grip squeezed
-    bool equipHeld = false;  // ... at the body: the equipment is in the hand
+    bool equipHeld = false;  // ... at a belt pocket: its equipment is in the hand
+    int equipSlot = 0;       // ... from the left pocket (0: the offensive one) or the right one (1: the defensive one)
     float equipAt[3] = {};   // where it was taken, from the head (tracking space, m)
     int equipPulse = 0;      // thrown: the game's offensive equipment (d-pad left) for a few updates
-    int defPulse = 0;        // the left grip at the head: the game's defensive equipment (d-pad right) for a few updates
+    int defPulse = 0;        // thrown: the game's defensive equipment (d-pad right) for a few updates
     bool grip1Was = false;   // the right grip squeezed
     bool use[2] = {};        // a grip squeeze that is the game's use button (X) while held
     bool menuCombo = false;  // the menu button opened / closed the settings menu: no Start / Back until let go
@@ -1012,8 +1013,7 @@ static void WheelCloseRight(bool choose);
 static void WheelTrack();
 static void WheelStepWeapon(int dir);
 static bool MeleePunch();
-static bool LeftGripAtBody();
-static bool LeftGripAtHead();
+static int LeftPocket();
 static bool LeftThrow();
 static bool LeftFromHead(float out[3]);
 static bool LocateSpace(XrSpace s, XrTime t, XrPosef& out);
@@ -2075,10 +2075,12 @@ static void UpdateInput()
         if (g_in.abilityAt && now - g_in.abilityAt < 150) p.wButtons |= XINPUT_GAMEPAD_RIGHT_SHOULDER;
         else g_in.abilityAt = 0;
         if (g_in.weaponPulse > 0) { p.wButtons |= XINPUT_GAMEPAD_Y; g_in.weaponPulse--; }
-        // the game's equipment (offensive: d-pad left). This game has no grenades: its T.E.C.H. items (the attack
-        // drone, the mine layer, ...) are one-use abilities that start at once, nothing is thrown. The left grip
-        // squeezed at the body takes it (GrenadeGrab=0: anywhere), let go with the hand brought away from there (or
-        // thrown forward) uses it; let go where it was taken puts it back - a one-use item is not spent by accident
+        // the game's equipment (T.E.C.H.: offensive = d-pad left, defensive = d-pad right). This game has no grenades:
+        // its items (the attack drone, the mine layer, the shield, ...) are one-use abilities that start at once, nothing
+        // is thrown. Two pockets on the belt (user, 2026-11-15): the left grip squeezed at the left one takes the
+        // offensive item, at the right one the defensive item (GrenadeGrab=0: the offensive one anywhere); let go with
+        // the hand brought away from there (or thrown forward) uses it; let go where it was taken puts it back - a
+        // one-use item is not spent by accident
         float grip0 = calibHeld ? 0.0f : GetFloat(xr.grip[0]);
         bool gripDown = g_in.gripWas ? grip0 > 0.4f : grip0 > 0.6f;
         // a mounted turret's handles (TurretGrips): on a turret the grips are for them - no use, equipment, pull or
@@ -2102,31 +2104,25 @@ static void UpdateInput()
         bool aimNow = g_cfg.physicalAim && twoHand && g_raised && WeaponsRobotForm() && !WheelIsOpen() && !GrenadeHeld();
         if (aimNow != aimWas) { aimWas = aimNow; Log("vr: physical aim %s", aimNow ? "on (LT held by the mod)" : "off"); }
         if (aimNow) p.bLeftTrigger = 255;
-        // the body zones felt (VR_DESIGN: a buzz when the hand is over a slot): the free hand coming to the chest / belt
-        // (the offensive equipment) or to the head (the defensive one) - a light tick, once per visit (out 0.3 s first)
+        // the pockets felt (VR_DESIGN: a buzz when the hand is over a slot): the free hand coming to the left pocket
+        // (the offensive equipment) or the right one (the defensive) - a light tick, once per visit (out 0.3 s first)
         if (g_cfg.zoneHaptics && g_cfg.throwGesture && g_cfg.grenadeGrab && !twoHand && !onTurret && !g_in.equipHeld && !WheelIsOpen() && WeaponsRobotForm()) {
             static int zoneWas;
             static DWORD outSince;
-            int zone = LeftGripAtHead() ? 2 : LeftGripAtBody() ? 1 : 0;
+            int zone = LeftPocket() + 1;
             DWORD now = GetTickCount();
             if (zone && zone != zoneWas && (zoneWas || now - outSince > 300)) VRHaptic(0, zone == 2 ? 0.18f : 0.12f, 0.02f);
             if (!zone && zoneWas) outSince = now;
             zoneWas = zone;
         }
-        if (g_cfg.throwGesture && gripDown && !g_in.gripWas && !twoHand && !bombL && !onTurret && !WheelIsOpen() && WeaponsRobotForm() && LeftGripAtBody()) {
+        const int pocket = g_cfg.throwGesture && gripDown && !g_in.gripWas && !twoHand && !bombL && !onTurret && !WheelIsOpen() &&
+                           WeaponsRobotForm() ? LeftPocket() : -1;
+        if (pocket >= 0) {
             g_in.equipHeld = true;
+            g_in.equipSlot = pocket;
             VRHaptic(0, 0.4f, 0.04f);
-            Log("vr: equipment taken (left hand)");
+            Log("vr: %s equipment taken from the %s pocket (left hand)", pocket ? "defensive" : "offensive", pocket ? "right" : "left");
             LeftFromHead(g_in.equipAt);
-        }
-        // the defensive equipment (d-pad right): a new squeeze of the left grip at the head / shoulder
-        bool defense = false;
-        if (g_cfg.throwGesture && gripDown && !g_in.gripWas && !twoHand && !bombL && !onTurret && !g_in.equipHeld && !WheelIsOpen() && WeaponsRobotForm() &&
-            LeftGripAtHead()) {
-            defense = true;
-            g_in.defPulse = 10;
-            VRHaptic(0, 0.6f, 0.06f);
-            Log("vr: defensive equipment (left hand at the head)");
         }
         // Button doubles of the gestures (every game bind has a button): Menu + the left stick left / right = the
         // offensive / defensive equipment (d-pad left / right), Menu + the right stick click = melee (RS). The menu
@@ -2152,7 +2148,7 @@ static void UpdateInput()
         }
         if (menuBtn) { p.sThumbLX = 0; p.sThumbLY = 0; }   // (the stick of a combo is no walking)
         if (g_in.defPulse > 0) { p.wButtons |= XINPUT_GAMEPAD_DPAD_RIGHT; g_in.defPulse--; }
-        // the use button (X) on the grips: a new squeeze of the left grip away from the body (at the body it is the
+        // the use button (X) on the grips: a new squeeze of the left grip away from the pockets (at one it is the
         // equipment) or of the right grip, held - takes a weapon lying there, pulls a lever, presses a button
         float grip1 = calibHeld ? 0.0f : GetFloat(xr.grip[1]);
         bool grip1Down = g_in.grip1Was ? grip1 > 0.4f : grip1 > 0.6f;
@@ -2161,9 +2157,9 @@ static void UpdateInput()
         // Vehicle grips remain available for the transformation gesture.
         const bool driving = WeaponsVehicleForm();
         // (a free hand pointing at a pickup pulls it instead: pull.cpp)
-        bool pulled0 = gripDown && !g_in.gripWas && !twoHand && !bombL && !onTurret && !driving && !g_in.equipHeld && !defense && !WheelIsOpen() && PullGrab(0);
+        bool pulled0 = gripDown && !g_in.gripWas && !twoHand && !bombL && !onTurret && !driving && !g_in.equipHeld && !WheelIsOpen() && PullGrab(0);
         bool pulled1 = grip1Down && !g_in.grip1Was && !bombR && !onTurret && !driving && !WheelIsOpen() && PullGrab(1);
-        if (useOk && gripDown && !g_in.gripWas && !twoHand && !bombL && !g_in.equipHeld && !defense && !pulled0) { g_in.use[0] = true; VRHaptic(0, 0.2f, 0.02f); }
+        if (useOk && gripDown && !g_in.gripWas && !twoHand && !bombL && !g_in.equipHeld && !pulled0) { g_in.use[0] = true; VRHaptic(0, 0.2f, 0.02f); }
         if (useOk && grip1Down && !g_in.grip1Was && !bombR && !pulled1) { g_in.use[1] = true; VRHaptic(1, 0.2f, 0.02f); }
         if (!gripDown || !useOk || twoHand) g_in.use[0] = false;
         if (!grip1Down || !useOk) g_in.use[1] = false;
@@ -2186,10 +2182,10 @@ static void UpdateInput()
                 moved = sqrtf((at[0] - g_in.equipAt[0]) * (at[0] - g_in.equipAt[0]) + (at[1] - g_in.equipAt[1]) * (at[1] - g_in.equipAt[1]) +
                               (at[2] - g_in.equipAt[2]) * (at[2] - g_in.equipAt[2]));
             if (moved > 0.25f || LeftThrow()) {
-                g_in.equipPulse = 10;
+                (g_in.equipSlot ? g_in.defPulse : g_in.equipPulse) = 10;
                 g_in.meleeAt = now;   // (the throw is no punch)
                 VRHaptic(0, 0.7f, 0.06f);
-                Log("vr: offensive equipment used (hand moved %.2f m)", moved);
+                Log("vr: %s equipment used (hand moved %.2f m)", g_in.equipSlot ? "defensive" : "offensive", moved);
             } else {
                 VRHaptic(0, 0.2f, 0.03f);
                 Log("vr: equipment put back");
@@ -2625,30 +2621,38 @@ static bool LeftFromHead(float out[3])
     return true;
 }
 
-// The left hand at the body - chest to belt: 0.2 - 0.9 m below the eyes, within 0.4 m of them sideways (GrenadeGrab=0:
-// anywhere).
-static bool LeftGripAtBody()
+// The belt's two pockets (T.E.C.H., user 2026-11-15): BeltOffset from the eyes (right, up, forward, m) is the left
+// one - the offensive item (d-pad left) - and its mirror the right one - the defensive item (d-pad right). They turn
+// with the head's heading (looking down at the belt, the heading comes from the head's up).
+static XrVector3f PocketAt(const XrPosef& head, int slot)
 {
-    if (!g_cfg.grenadeGrab) return true;
-    XrPosef hand, head;
-    float speed, along;
-    if (!LeftHandMotion(hand, head, speed, along)) return false;
-    float dx = hand.position.x - head.position.x, dz = hand.position.z - head.position.z;
-    float below = head.position.y - hand.position.y;
-    return below > 0.2f && below < 0.9f && dx * dx + dz * dz < 0.4f * 0.4f;
+    XrVector3f f = QRot(head.orientation, { 0, 0, -1 }), u = QRot(head.orientation, { 0, 1, 0 });
+    float down = std::max(-f.y, 0.0f);
+    float yaw = atan2f(-(f.x + u.x * down), -(f.z + u.z * down));
+    XrQuaternionf h = { 0, sinf(yaw * 0.5f), 0, cosf(yaw * 0.5f) };
+    XrVector3f o = QRot(h, { slot ? -g_cfg.beltOffset[0] : g_cfg.beltOffset[0], g_cfg.beltOffset[1], -g_cfg.beltOffset[2] });
+    return { head.position.x + o.x, head.position.y + o.y, head.position.z + o.z };
 }
 
-// The left hand at the head or shoulder: from 0.3 m above to 0.2 m below the eyes, within 0.35 m of them sideways
-// (only with the body zones on, GrenadeGrab=1).
-static bool LeftGripAtHead()
+// The pocket the left hand is at - 0 the left one (offensive), 1 the right one (defensive) - within 0.2 m, the
+// nearer, only one with an item in it; -1 none. GrenadeGrab=0: the offensive one anywhere.
+static int LeftPocket()
 {
-    if (!g_cfg.grenadeGrab) return false;
+    const unsigned slots = WeaponsEquipmentSlots();
+    if (!g_cfg.grenadeGrab) return slots & 1 ? 0 : -1;
     XrPosef hand, head;
     float speed, along;
-    if (!LeftHandMotion(hand, head, speed, along)) return false;
-    float dx = hand.position.x - head.position.x, dz = hand.position.z - head.position.z;
-    float below = head.position.y - hand.position.y;
-    return below > -0.3f && below <= 0.2f && dx * dx + dz * dz < 0.35f * 0.35f;
+    if (!LeftHandMotion(hand, head, speed, along)) return -1;
+    int pocket = -1;
+    float nearest = 0.2f * 0.2f;
+    for (int slot = 0; slot < 2; slot++) {
+        if (!(slots & (1u << slot))) continue;
+        XrVector3f at = PocketAt(head, slot);
+        float dx = hand.position.x - at.x, dy = hand.position.y - at.y, dz = hand.position.z - at.z;
+        float d = dx * dx + dy * dy + dz * dz;
+        if (d < nearest) { nearest = d; pocket = slot; }
+    }
+    return pocket;
 }
 
 // The left hand thrown forward (ThrowSpeed, m/s, mostly where the head looks).
@@ -3779,18 +3783,16 @@ static int BuildEquipmentMarks(const XrPosef& head, XrCompositionLayerQuad (&mar
 {
     if (!g_cfg.throwGesture || !g_cfg.grenadeGrab || !WeaponsRobotForm() || !CameraOwnsTurning() ||
         CameraSceneOn() || CameraSpecialMove() || UIMenuCapturesInput() || StoreInUse() || SettingsIsOpen() ||
-        WheelIsOpen() || g_in.equipHeld) return 0;
+        WheelIsOpen()) return 0;
     unsigned slots = WeaponsEquipmentSlots();
     if (!slots) return 0;
     static Chain icons[2];
-    XrVector3f f = QRot(head.orientation, { 0, 0, -1 });
-    float yaw = atan2f(-f.x, -f.z);
-    XrQuaternionf heading = { 0, sinf(yaw * 0.5f), 0, cosf(yaw * 0.5f) };
     int count = 0;
+    // a dot at each pocket with an item in it (none for the one in the hand) - orange the offensive, blue the defensive
     for (int slot = 0; slot < 2; slot++) {
-        if (!(slots & (1u << slot))) continue;
+        if (!(slots & (1u << slot)) || (g_in.equipHeld && g_in.equipSlot == slot)) continue;
         if (!icons[slot].sc && !MakeDotChain(icons[slot], slot ? 0.25f : 1.0f, slot ? 0.78f : 0.58f, slot ? 1.0f : 0.15f)) continue;
-        XrVector3f offset = QRot(heading, { -0.20f, slot ? -0.15f : -0.46f, slot ? -0.25f : -0.30f });
+        XrVector3f at = PocketAt(head, slot);
         XrCompositionLayerQuad& q = marks[count++];
         q = { XR_TYPE_COMPOSITION_LAYER_QUAD };
         q.layerFlags = XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT;
@@ -3798,7 +3800,7 @@ static int BuildEquipmentMarks(const XrPosef& head, XrCompositionLayerQuad (&mar
         q.eyeVisibility = XR_EYE_VISIBILITY_BOTH;
         q.subImage.swapchain = icons[slot].sc;
         q.subImage.imageRect.extent = { 64, 64 };
-        q.pose = { heading, { head.position.x + offset.x, head.position.y + offset.y, head.position.z + offset.z } };
+        q.pose = { head.orientation, at };   // (facing the eyes: seen from above too)
         q.size = { 0.055f, 0.055f };
     }
     return count;
@@ -3995,7 +3997,7 @@ static const SettingItem kSettings[] = {
     { L"Input", L"MeleeSpeed", L"\x0423\x0434\x0430\x0440: \x0441\x043A\x043E\x0440\x043E\x0441\x0442\x044C \x0432\x0437\x043C\x0430\x0445\x0430 (\x043C/\x0441)", L"Melee: swing speed (m/s)", 3, 0.25f, 1, 8 },
     { L"Input", L"ThrowGesture", L"\x042D\x043A\x0438\x043F\x0438\x0440\x043E\x0432\x043A\x0430 \x0436\x0435\x0441\x0442\x043E\x043C \x043B\x0435\x0432\x043E\x0439 \x0440\x0443\x043A\x0438", L"Equipment by the left hand's gesture", 1, 1, 0, 1 },
     { L"Input", L"ThrowSpeed", L"\x0411\x0440\x043E\x0441\x043E\x043A: \x0441\x043A\x043E\x0440\x043E\x0441\x0442\x044C (\x043C/\x0441)", L"Throw: speed (m/s)", 2.5f, 0.25f, 1, 8 },
-    { L"Input", L"GrenadeGrab", L"\x041B\x0435\x0432\x044B\x0439 \x0433\x0440\x0438\x043F \x0443 \x0442\x0435\x043B\x0430 / \x0433\x043E\x043B\x043E\x0432\x044B", L"Left grip at the body / head", 1, 1, 0, 1 },
+    { L"Input", L"GrenadeGrab", L"\x041B\x0435\x0432\x044B\x0439 \x0433\x0440\x0438\x043F \x0443 \x043A\x0430\x0440\x043C\x0430\x043D\x043E\x0432 \x043F\x043E\x044F\x0441\x0430", L"Left grip at the belt pockets", 1, 1, 0, 1 },
     { L"Input", L"ZoneHaptics", L"\x0412\x0438\x0431\x0440\x0430\x0446\x0438\x044F \x0443 \x0437\x043E\x043D \x0441\x043D\x0430\x0440\x044F\x0436\x0435\x043D\x0438\x044F", L"Buzz at the equipment zones", 1, 1, 0, 1 },
     { L"Input", L"TransformGesture", L"\x0422\x0440\x0430\x043D\x0441\x0444\x043E\x0440\x043C\x0430\x0446\x0438\x044F \x0436\x0435\x0441\x0442\x043E\x043C", L"Transform by gesture", 1, 1, 0, 1 },
     { L"Input", L"TurretGrips", L"\x0422\x0443\x0440\x0435\x043B\x044C \x0440\x0443\x043A\x0430\x043C\x0438", L"Turret by hand", 1, 1, 0, 1 },

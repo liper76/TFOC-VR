@@ -330,6 +330,8 @@ void CameraVehicleViewSet(const float v[3]);
 void CameraVehicleViewEnd(bool save);   // save: this form's own ([Vehicle.<form>] Seat / Chase), in use at once
 bool CameraVehicleViewReset();          // this form's own seat and chase camera removed (the global ones again)
 unsigned WeaponsEquipmentSlots();         // bit 0 offensive, bit 1 defensive
+void WeaponsFakeEquipment(unsigned slots);   // debug: these slots (bit 0 / 1) taken as full
+const unsigned kBaseEquipmentIndex = 4;   // TnAbility.kBaseEquipmentIndex: the T.E.C.H. items' place in Abilities
 bool VRSprinting();
 bool CameraSceneStick(float& x, float& y);   // camera.cpp: a scripted view that looks around - the right stick for the head                    // vr.cpp: run / dash held or just let go (the aim yields to the head)
 bool VRIsRunning();                    // vr.cpp: the OpenXR session is running

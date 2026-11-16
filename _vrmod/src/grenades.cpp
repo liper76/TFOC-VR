@@ -1,5 +1,5 @@
-// Grenades in the hand (TWFC-VR's, like Half-Life: Alyx). The free left hand squeezes at the body (the "pouch",
-// vr.cpp LeftGripAtBody) - the game's offensive equipment button (d-pad left) is pressed for it and the projectile
+// Grenades in the hand (TWFC-VR's, like Half-Life: Alyx). Dormant in this game (no grenades; vr.cpp LeftPocket takes
+// the T.E.C.H. items from the belt's pockets). The free left hand squeezes at the body (the "pouch") - the game's offensive equipment button (d-pad left) is pressed for it and the projectile
 // the player then throws is caught and kept in the hand. The left trigger arms it; letting go throws it with the
 // hand's own motion (GrenadeThrowScale), flown by the mod along an arc (GrenadeGravity) up to the first thing in the
 // way, where the game's physics takes it again. An unarmed grenade let go is parked out of the world and is the next

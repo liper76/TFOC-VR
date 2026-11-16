@@ -22,7 +22,7 @@ The user's answers (poll, 2026-11-15; the headset log of 2026-11-14 20:23-20:38 
   (a world direction: turn until the heading matches, then straight on), not a stick-like turn rate.
 - T.E.C.H.: the user did not know how to reach the second one. Wanted: two pockets on the belt - left hip = slot 1
   (offensive, d-pad left), right hip = slot 2 (defensive, d-pad right), both visible, each used by taking it and
-  throwing it (as slot 1 works now). The head zone goes.
+  throwing it (as slot 1 works now). The head zone goes. Done 2026-11-16 (MockXR): "T.E.C.H. belt pockets".
 - The grapple: in one mission, after skipping the Cliffjumper scene, the grapple wants the stick, not the hand.
 - The sniper: a TWFC-style zoom lens (a round magnified cut of the eye image around the aim, only under LT).
 - Combaticons first-person cutscenes: the camera should fly through the scene (the game's own fly-by), but it
@@ -309,6 +309,26 @@ The user's answers (poll, 2026-11-15; the headset log of 2026-11-14 20:23-20:38 
   you -> 30 -> 58 forward (scale 140 uu/m: +28); the left grip 0.1 m down and 0.1 m right -> 90 -> 104 up, 0 -> -14
   right; Y -> 30 / 90 / 0; A -> `[Vehicle.TnPlaneForm] Seat=58.0 90.0 0.0`; again with B -> the ini unchanged.
   Headset: whether the pull feels right (direction and speed 1:1), the chase camera's adjustment (not in MockXR).
+- **T.E.C.H. belt pockets** ("the second one could not be reached"; wanted: left hip = slot 1, right hip = slot 2):
+  two pockets at the belt - `BeltOffset` (right, up, forward from the eyes) is the left one, the offensive item (d-pad
+  left); its mirror the right one, the defensive item (d-pad right). The left grip squeezed at a pocket takes its
+  item (within 0.2 m, the nearer one with an item); let go with the hand brought >= 0.25 m away (or thrown forward)
+  uses it, let go in place puts it back. A dot at each pocket with an item (orange offensive, blue defensive), a tick
+  when the hand comes to one (ZoneHaptics). The head zone (defensive at once) is gone; Menu + the left stick left /
+  right stays as the button double. **The real cause of "only one slot works": the item slots were read at the
+  wrong place.** `ReadEquipmentSlots` took `TnAbilityManager.Abilities[2]` / `[3]` (an older guess from
+  `DPadLeft`); [0..2] are the character's ability, sprint and the vehicle form's ability (Jazz: Grapple, Sprint,
+  CarNitro; Vortex: Shockwave, Sprint, PlaneDash), so the "offensive" slot was always the vehicle ability (full most
+  of the time) and the defensive one never existed. The game's own constant `TnAbility.kBaseEquipmentIndex` is "4"
+  (read from the UConst's value, +0x30 FString): the items are at [4] (offensive) and [5] (defensive) -
+  `kBaseEquipmentIndex` in common.h. Which of 4 / 5 is offensive is inferred (base + 0 = d-pad left), not seen: none
+  of the test saves owns an item (the L04a stores are in a part not streamed in yet: `tp` finds no floor; no
+  `TnEquipmentPickup` near the L03b start). Debug: `tech` lists the abilities and the slots, `tech fake <bits>` takes
+  slots as full for a test (1 offensive, 2 defensive). MockXR, L03b (Jazz, `C:/tmp_vr/pocket_test3.sh`): the real
+  slots 0 (CarNitro no longer counted), a squeeze at the left pocket takes nothing; `tech fake 3`: the left pocket ->
+  "offensive equipment used (hand moved 0.47 m)", the right one -> "defensive equipment used", taken and let go in
+  place -> "equipment put back"; `tech fake 2`: the left pocket takes nothing. Headset: with a bought item - does it
+  show in the right pocket (the [4] / [5] order), and the pockets' place on the body.
 
 
 ## Headset feedback round 3 (2026-11-13) - the list (status in the sections below as they are done)
@@ -366,7 +386,7 @@ User explicitly requests NO live game/MockXR runs; user performs headset accepta
 - vr.cpp: cinematic short B release now sends character ability RB; long hold keeps skip. Weapon wheel cannot open during cinematic. Test Vortex mandatory ability tutorial.
 - Lever: choose nearest held tracked hand; remove strict 0.45 m socket gate once the native interaction is already active. Animated socket IK remains. Test grip activation, partial stroke, reverse, full completion, either hand.
 - gfx.cpp: removed incorrect sniper scope from HP HUD. Proper weapon-aligned scope NOT implemented yet; remains open.
-- TECH: both DPAD_LEFT and DPAD_RIGHT already mapped. Current fallback: hold Menu and push left stick left/right for offensive/defensive slot; left grip at head invokes defensive device. User's second-slot failure remains open pending distinction between binding and game availability; no claim of fix.
+- TECH: both DPAD_LEFT and DPAD_RIGHT already mapped. Current fallback: hold Menu and push left stick left/right for offensive/defensive slot; left grip at head invokes defensive device. User's second-slot failure remains open pending distinction between binding and game availability; no claim of fix. (2026-11-16: the slots were read at Abilities[2] / [3] instead of [4] / [5] - see "T.E.C.H. belt pockets"; the head zone is gone.)
 - Broad Combaticon cinematic conversion review remains open. No game sessions or save modifications in this round. Black blink remains removed.
 
 ## Latest headset feedback and priorities (2026-11-14, evening)
