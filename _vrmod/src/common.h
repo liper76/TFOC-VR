@@ -69,6 +69,7 @@ struct Config {
     int   leverByHand = 1;         // the game's levers pulled back by the hand (not the stick)
     float leverNear = 3.5f;        // metres: a lever this near, the gun away = the lever is held
     float leverRadius = 0.35f;     // metres: a lever taken - the hand tilts it about a point this far under the hand
+    int   leverGrabStart = 1;      // a lever is taken by a squeeze at its crossbar (or reached out to it), not the use button
     float plantSnap = 0.5f;        // metres from the ghost to commit placement
     float plantBombAt[3] = { -0.20f, -0.36f, 0.42f };   // the det-pack floating by the player: right, up, forward from the eyes (m)
     float plantReach = 0.22f;      // metres: a grip this near the floating det-pack takes it
@@ -410,7 +411,8 @@ bool CameraStoreScreen(float w[3]);    // camera.cpp: where the store's screen s
 bool StoreInUseAt(float loc[3], int& yaw);   // pull.cpp: the store in use - its place (Unreal units) and its turn (65536 = 360 deg)
 bool CameraGrappleTarget(float local[3], uintptr_t& move);
 void LeverUpdate(uintptr_t pawn);      // lever.cpp: game thread, each camera update
-void VRSetLever(uintptr_t lever, const float a[3], const float b[3], bool bar);   // vr.cpp: the lever's crossbar (its ends; headset local space, metres)
+void VRSetLever(uintptr_t lever, const float a[3], const float b[3], bool bar, int state);   // vr.cpp: the lever's crossbar (its ends; headset local space, metres); state: 2 the game's pull is on, 1 the game taking it, 0 one the hand may take
+bool LeverWantInteract();             // vr.cpp: a hand reached for a lever - the game's X held until its pull starts
 bool VRLeverHand(uintptr_t lever, int& hand);   // vr.cpp: the hand holding that lever (a grip squeezed at it)
 bool LeverHandPose(int hand, float world[3], float axes[3][3]);
 bool LeverInteractionActive();

@@ -1033,6 +1033,7 @@ static bool LeftFromHead(float out[3]);
 static bool LocateSpace(XrSpace s, XrTime t, XrPosef& out);
 static bool BombGrip(int h, bool pressed, bool down);   // the det-pack by the player (PlantByHand): a grip at it
 static bool LeverPull(bool down0, bool down1, float& stickY);   // a held lever pulled by the hand (LeverByHand)
+static bool LeverStart(bool fresh0, bool fresh1, bool down0, bool down1);   // a lever in front taken by the hand (LeverGrabStart)
 static bool UpdateTurretGrips(float sq0, float sq1, bool& held, bool& exitX);   // a mounted turret's handles (TurretGrips)
 static bool TransformGesture(bool down0, bool down1);   // both grips together at the chest spread apart (TransformGesture)
 static std::atomic<DWORD> g_boostSteeringAt{0};
@@ -2171,9 +2172,13 @@ static void UpdateInput()
         float grip1 = calibHeld ? 0.0f : GetFloat(xr.grip[1]);
         bool grip1Down = g_in.grip1Was ? grip1 > 0.4f : grip1 > 0.6f;
         const bool bombR = BombGrip(1, grip1Down && !g_in.grip1Was, grip1Down);
-        bool useOk = g_cfg.gripUse && !WheelIsOpen() && WeaponsRobotForm() && !PlantBlocksUse() && !onTurret;
         // Vehicle grips remain available for the transformation gesture.
         const bool driving = WeaponsVehicleForm();
+        // (a lever in front: a squeeze at its crossbar takes it, a grip elsewhere is no use button - LeverStart)
+        const bool leverAhead = !onTurret && !driving && !WheelIsOpen() &&
+            LeverStart(gripDown && !g_in.gripWas && !twoHand && !bombL && !g_in.equipHeld, grip1Down && !g_in.grip1Was && !bombR,
+                       gripDown, grip1Down);
+        bool useOk = g_cfg.gripUse && !WheelIsOpen() && WeaponsRobotForm() && !PlantBlocksUse() && !onTurret && !leverAhead;
         // (a free hand pointing at a pickup pulls it instead: pull.cpp)
         bool pulled0 = gripDown && !g_in.gripWas && !twoHand && !bombL && !onTurret && !driving && !g_in.equipHeld && !WheelIsOpen() && PullGrab(0);
         bool pulled1 = grip1Down && !g_in.grip1Was && !bombR && !onTurret && !driving && !WheelIsOpen() && PullGrab(1);
@@ -2182,7 +2187,7 @@ static void UpdateInput()
         if (!gripDown || !useOk || twoHand) g_in.use[0] = false;
         if (!grip1Down || !useOk) g_in.use[1] = false;
         g_in.grip1Was = grip1Down;
-        if (g_in.use[0] || g_in.use[1] || PullWantInteract() || PlantWantInteract()) p.wButtons |= XINPUT_GAMEPAD_X;
+        if (g_in.use[0] || g_in.use[1] || PullWantInteract() || PlantWantInteract() || LeverWantInteract()) p.wButtons |= XINPUT_GAMEPAD_X;
         // a lever the game holds (lever.cpp): the hand pulled back with a grip squeezed is the left stick held back
         float leverY;
         if (LeverPull(gripDown, grip1Down, leverY)) { p.sThumbLX = 0; p.sThumbLY = AxisToShort(leverY); }
@@ -3496,14 +3501,102 @@ static bool BombGrip(int h, bool pressed, bool down)
 // is the hand on the lever and lever.cpp tilts it with the hand (the stick back only to keep it or to finish). A tick
 // in the hand at each quarter of the way.
 static std::mutex g_leverMutex;
-static struct { uintptr_t lever; XrVector3f a, b; DWORD tick; bool socket; } g_leverSite;   // (socket: the crossbar known)
-static struct { int hand; uintptr_t lever; float progress; DWORD tick; int quarter; } g_lever = { -1 };
+// (socket: the crossbar known; started: the game's pull is on - else a lever the hand may take, LeverStart; taking:
+// the game taking it - its pull action the player's, the pull not on yet)
+static struct { uintptr_t lever; XrVector3f a, b; DWORD tick; bool socket, started, taking; } g_leverSite;
+static struct {
+    int hand; uintptr_t lever; float progress; DWORD tick; int quarter;
+    int startHand; uintptr_t startLever; DWORD startAt;   // (LeverStart: the hand that reached for a lever, X held)
+} g_lever = { -1, 0, 0.0f, 0, 0, -1 };
 static const float kLeverTakeAhead = 0.2f;   // metres: a squeezed hand this far ahead of the head (flat, to the crossbar) takes it
 
-void VRSetLever(uintptr_t lever, const float a[3], const float b[3], bool bar)
+void VRSetLever(uintptr_t lever, const float a[3], const float b[3], bool bar, int state)
 {
     std::lock_guard<std::mutex> lock(g_leverMutex);
-    g_leverSite = { lever, { a[0], a[1], a[2] }, { b[0], b[1], b[2] }, GetTickCount(), bar };
+    g_leverSite = { lever, { a[0], a[1], a[2] }, { b[0], b[1], b[2] }, GetTickCount(), bar, state == 2, state == 1 };
+}
+
+// [VR] LeverGrabStart (user, 2026-11-16: "no button to start the lever - walk up in the game and pull it with the
+// hand"): a lever the player could take (lever.cpp's offer: near, not pulled to its end; its crossbar here) is taken by
+// a new squeeze with the hand at its crossbar (kLeverTouch) or reached out towards it (kLeverReachOut ahead of the
+// head, flat, within kLeverReachSide of the head -> crossbar line) while the crossbar is within kLeverStartFar: the mod
+// holds the game's X (LeverWantInteract) until the game's pull starts (through the game's take: the robot stood at the
+// lever, the gun away - as a grip held on the use button did), and that hand holds the crossbar from there (LeverPull).
+// A grip elsewhere with the crossbar that near uses nothing (true: no grip-use) - no button starts it.
+static const float kLeverTouch = 0.30f;
+static const float kLeverReachOut = 0.25f;
+static const float kLeverReachSide = 0.5f;
+static const float kLeverStartFar = 2.4f;
+static const DWORD kLeverStartWait = 4000;   // ms: the game not taking it by then - let go of X (log why; its pull came 1.7 s after X at OBJ06 - 2 s once missed it)
+static const DWORD kLeverTakeWait = 8000;    // ms: the game taking it but its pull not on by then - let go of X
+
+static float SegmentDist(const XrVector3f& q, const XrVector3f& a, const XrVector3f& b)
+{
+    XrVector3f ab = { b.x - a.x, b.y - a.y, b.z - a.z }, aq = { q.x - a.x, q.y - a.y, q.z - a.z };
+    float l2 = ab.x * ab.x + ab.y * ab.y + ab.z * ab.z;
+    float s = l2 > 1e-6f ? std::min(std::max((aq.x * ab.x + aq.y * ab.y + aq.z * ab.z) / l2, 0.0f), 1.0f) : 0.0f;
+    XrVector3f d = { aq.x - s * ab.x, aq.y - s * ab.y, aq.z - s * ab.z };
+    return sqrtf(d.x * d.x + d.y * d.y + d.z * d.z);
+}
+
+static bool LeverStart(bool fresh0, bool fresh1, bool down0, bool down1)
+{
+    XrTime t = g_lastDisplayTime.load();
+    std::lock_guard<std::mutex> lock(g_leverMutex);
+    DWORD now = GetTickCount();
+    bool live = g_leverSite.lever && now - g_leverSite.tick < 600;
+    if (g_lever.startHand >= 0) {
+        if (!(g_lever.startHand ? down1 : down0)) {
+            Log("vr: the lever let go before the game took it");
+            g_lever.startHand = -1;
+        } else if (!live || g_leverSite.lever != g_lever.startLever) {
+            Log("vr: the lever reached for is gone");
+            g_lever.startHand = -1;
+        } else if (!g_leverSite.started && !g_leverSite.taking && now - g_lever.startAt > kLeverStartWait) {
+            Log("vr: the game did not take the lever in %.1f s (out of its reach, or not facing it?) - squeeze again",
+                kLeverStartWait / 1000.0f);
+            g_lever.startHand = -1;
+        } else if (!g_leverSite.started && now - g_lever.startAt > kLeverTakeWait) {
+            Log("vr: the game took the lever but its pull did not start in %.1f s - squeeze again", kLeverTakeWait / 1000.0f);
+            g_lever.startHand = -1;
+        }
+    }
+    if (!g_cfg.leverByHand || !g_cfg.leverGrabStart || !live || g_leverSite.started || !g_leverSite.socket || !t) return false;
+    XrPosef head, hand;
+    if (!LocateSpace(xr.viewSpace, t, head)) return false;
+    XrVector3f a = g_leverSite.a, b = g_leverSite.b;
+    XrVector3f mid = { 0.5f * (a.x + b.x), 0.5f * (a.y + b.y), 0.5f * (a.z + b.z) };
+    float fx = mid.x - head.position.x, fz = mid.z - head.position.z, l = sqrtf(fx * fx + fz * fz);
+    if (l > kLeverStartFar || l < 0.05f) return false;   // (farther: the grip is the use button as ever)
+    fx /= l;
+    fz /= l;
+    if (g_lever.startHand >= 0) return true;
+    int h = -1;
+    float best = 0.0f;
+    for (int i = 0; i < 2; ++i) {
+        if (!(i ? fresh1 : fresh0) || !xr.gripSpace[i] || !LocateSpace(xr.gripSpace[i], t, hand)) continue;
+        float d = SegmentDist(hand.position, a, b);
+        float ox = hand.position.x - head.position.x, oz = hand.position.z - head.position.z;
+        float ahead = ox * fx + oz * fz, side = fabsf(ox * fz - oz * fx);
+        bool ok = d < kLeverTouch || (ahead >= kLeverReachOut && side <= kLeverReachSide && hand.position.y > head.position.y - 0.8f);
+        Log("vr: a squeeze by the lever: the %s hand %.2f m from its crossbar (%.1f m ahead of the eyes), %.2f m out, "
+            "%.2f m to the side - %s", i ? "right" : "left", d, l, ahead, side, ok ? "reached for it" : "not at it");
+        if (ok && (h < 0 || d < best)) { h = i; best = d; }
+    }
+    if (h >= 0) {
+        g_lever.startHand = h;
+        g_lever.startLever = g_leverSite.lever;
+        g_lever.startAt = now;
+        VRHaptic(h, 0.4f, 0.05f);
+        Log("vr: the lever reached for by the %s hand - the game's X held until it takes it", h ? "right" : "left");
+    }
+    return true;
+}
+
+bool LeverWantInteract()
+{
+    std::lock_guard<std::mutex> lock(g_leverMutex);
+    return g_lever.startHand >= 0 && !g_leverSite.started && GetTickCount() - g_lever.startAt <= kLeverTakeWait;
 }
 
 bool VRLeverHand(uintptr_t lever, int& hand)
@@ -3521,7 +3614,7 @@ static bool LeverPull(bool down0, bool down1, float& stickY)
 {
     XrTime t = g_lastDisplayTime.load();
     std::lock_guard<std::mutex> lock(g_leverMutex);
-    bool on = g_leverSite.lever && GetTickCount() - g_leverSite.tick < 600;
+    bool on = g_leverSite.lever && g_leverSite.started && GetTickCount() - g_leverSite.tick < 600;
     XrVector3f at = { 0.5f * (g_leverSite.a.x + g_leverSite.b.x), 0.5f * (g_leverSite.a.y + g_leverSite.b.y),
                       0.5f * (g_leverSite.a.z + g_leverSite.b.z) };
     if (!g_cfg.leverByHand || !on || !t) {
@@ -3532,6 +3625,16 @@ static bool LeverPull(bool down0, bool down1, float& stickY)
     if (g_lever.hand >= 0 && (g_lever.lever != g_leverSite.lever || !(g_lever.hand ? down1 : down0))) {
         Log("vr: the lever let go by the hand");
         g_lever.hand = -1;
+    }
+    if (g_lever.hand < 0 && g_lever.startHand >= 0 && g_lever.startLever == g_leverSite.lever &&
+        (g_lever.startHand ? down1 : down0)) {
+        // (the hand that reached for it - LeverStart - holds it now the game took it, wherever it is)
+        g_lever.hand = g_lever.startHand;
+        g_lever.lever = g_leverSite.lever;
+        g_lever.quarter = 0;
+        g_lever.startHand = -1;
+        VRHaptic(g_lever.hand, 0.4f, 0.05f);
+        Log("vr: the game took the lever - in the %s hand that reached for it; pull it back", g_lever.hand ? "right" : "left");
     }
     if (g_lever.hand < 0) {
         // the crossbar is over a metre away (the game stands the robot there; its long arm holds it - the player is

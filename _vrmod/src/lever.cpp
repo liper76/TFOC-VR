@@ -69,6 +69,40 @@ uintptr_t PlayerPull(uintptr_t lever, uintptr_t pawn)
     return action && ReadU32(action + pullPawn) == pawn && ReadU32(action + pullInput) ? ReadU32(action + pullOff) : 0;
 }
 
+// the lever's pull action succeeded (pulled to its end: it offers nothing more)
+bool LeverDone(uintptr_t lever)
+{
+    static const int actionOff = PropOffset("TransContent.TnInteractLever._InteractivePullAction");
+    static uint32_t mask;
+    static const int succeeded = PropOffset("TransGame.TnInteractActionInteractiveLeverPull._Succeeded", &mask);
+    if (actionOff < 0 || succeeded < 0) return false;
+    uintptr_t action = ReadU32(lever + actionOff);
+    if (!action) return false;
+    uint32_t v = ReadU32(action + succeeded);
+    return (mask ? (v & mask) : v) != 0;
+}
+
+// the lever's pull action as the player's (diagnostics, and vr.cpp's X held while the game takes it): 1 = the action
+// is there, 2 = its pawn is the player's, 4 = its input module is on (the pull), 8 = succeeded, 16 = cancelled
+int ActionState(uintptr_t lever, uintptr_t pawn)
+{
+    static const int actionOff = PropOffset("TransContent.TnInteractLever._InteractivePullAction");
+    static const int pullPawn = PropOffset("TransGame.TnInteractActionInteractiveLeverPull._Pawn");
+    static const int pullInput = PropOffset("TransGame.TnInteractActionInteractiveLeverPull._Input");
+    static uint32_t sMask, cMask;
+    static const int succeeded = PropOffset("TransGame.TnInteractActionInteractiveLeverPull._Succeeded", &sMask);
+    static const int cancelled = PropOffset("TransGame.TnInteractActionInteractiveLeverPull._Cancelled", &cMask);
+    if (actionOff < 0 || pullPawn < 0 || pullInput < 0) return 0;
+    uintptr_t action = ReadU32(lever + actionOff);
+    if (!action) return 0;
+    int s = 1;
+    if (ReadU32(action + pullPawn) == pawn) s |= 2;
+    if (ReadU32(action + pullInput)) s |= 4;
+    if (succeeded >= 0 && (ReadU32(action + succeeded) & (sMask ? sMask : ~0u))) s |= 8;
+    if (cancelled >= 0 && (ReadU32(action + cancelled) & (cMask ? cMask : ~0u))) s |= 16;
+    return s;
+}
+
 bool ReadFloats(uintptr_t source, float* out, int count)
 {
     for (int i = 0; i < count; i++) {
@@ -292,8 +326,46 @@ void Off()
     g_current = 0;
     g_hand = -1;
     float zero[3] = {};
-    VRSetLever(0, zero, zero, false);
+    VRSetLever(0, zero, zero, false, 0);
     Log("lever: native interaction ended");
+}
+
+// [VR] LeverGrabStart (user, 2026-11-16: "no button to start the lever - walk up in the game and pull it with the
+// hand"): the nearest lever the player could take (near, not pulled to its end) - its crossbar goes to vr.cpp, which
+// takes it with a squeeze at the crossbar (or reached out to it) and holds the game's X until the pull starts
+void Offer(Lever& lever, uintptr_t pawn, const float p[3], DWORD now)
+{
+    Bar bar = {};
+    if (!ReadBar(lever, bar)) return;
+    float ends[2][3], local[2][3];
+    for (int e = 0; e < 2; e++)
+        for (int i = 0; i < 3; i++) ends[e][i] = bar.bar[i] + (e ? kBarHalf : -kBarHalf) * bar.side[i];
+    if (!CameraWorldToVR(ends[0], local[0]) || !CameraWorldToVR(ends[1], local[1])) return;
+    // (the game taking it: its action the player's, the pull not on yet - vr.cpp keeps X held through that)
+    int state = ActionState(lever.actor, pawn);
+    VRSetLever(lever.actor, local[0], local[1], true, (state & 2) && !(state & 24) ? 1 : 0);
+    static uintptr_t stateOf;
+    static int stateWas;
+    if (stateOf != lever.actor || stateWas != state) {
+        if (stateOf == lever.actor || state)
+            Log("lever: its pull action %s%s%s%s%s", state & 1 ? "there" : "none", state & 2 ? ", the player's" : "",
+                state & 4 ? ", input on" : "", state & 8 ? ", succeeded" : "", state & 16 ? ", cancelled" : "");
+        stateOf = lever.actor;
+        stateWas = state;
+    }
+    static uintptr_t told;
+    static DWORD toldAt;
+    if (told == lever.actor && now - toldAt < 2000) return;
+    told = lever.actor;
+    toldAt = now;
+    float hr[3], hax[3][3], ws = CameraWorldScale();
+    if (!CameraHeadPose(hr, hax)) return;
+    float fx = bar.hinge[0] - p[0], fy = bar.hinge[1] - p[1], fl = fmaxf(sqrtf(fx * fx + fy * fy), 1.0f);
+    float ox = bar.bar[0] - p[0] - hr[0], oy = bar.bar[1] - p[1] - hr[1];
+    char name[64] = "?";
+    ObjName(lever.actor, name, sizeof name);
+    Log("lever: %s offered to the hand: its crossbar %.2f m ahead of the eyes, %.2f m to the side, %.2f m under", name,
+        (ox * fx + oy * fy) / fl / ws, (ox * fy - oy * fx) / fl / ws, (p[2] + hr[2] - bar.bar[2]) / ws);
 }
 
 } // namespace
@@ -318,13 +390,19 @@ void LeverUpdate(uintptr_t pawn)
     float p[3];
     if (!ActorPos(pawn, p)) { Off(); return; }
     float radius = g_cfg.leverNear * CameraWorldScale();
+    Lever* offer = nullptr;
+    float offerD = 0.0f;
     for (auto& lever : g_levers) {
         float at[3];
         if (!lever.actor || !ActorPos(lever.actor, at)) continue;
         float dx = at[0] - p[0], dy = at[1] - p[1];
         if (dx * dx + dy * dy > radius * radius || fabsf(at[2] - p[2]) > radius) continue;
         uintptr_t pull = PlayerPull(lever.actor, pawn);
-        if (!pull) continue;
+        if (!pull) {
+            float d = dx * dx + dy * dy;
+            if (g_cfg.leverGrabStart && (!offer || d < offerD) && !LeverDone(lever.actor)) { offer = &lever; offerD = d; }
+            continue;
+        }
         if (g_current != lever.actor) {
             Log("lever: native pull %08X started (%.1f s for all of it)", (unsigned)pull, PullDuration(pull));
             g_current = lever.actor;
@@ -341,7 +419,7 @@ void LeverUpdate(uintptr_t pawn)
         for (int e = 0; e < 2; e++)
             for (int i = 0; i < 3; i++) ends[e][i] = known ? bar.bar[i] + (e ? kBarHalf : -kBarHalf) * bar.side[i] : at[i];
         if (CameraWorldToVR(ends[0], local[0]) && CameraWorldToVR(ends[1], local[1]))
-            VRSetLever(lever.actor, local[0], local[1], known);
+            VRSetLever(lever.actor, local[0], local[1], known, 2);
 
         int hand;
         float rel[3], ax[3][3];
@@ -433,4 +511,5 @@ void LeverUpdate(uintptr_t pawn)
         return;
     }
     Off();
+    if (offer) Offer(*offer, pawn, p, now);
 }

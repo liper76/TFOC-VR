@@ -12,11 +12,15 @@
    Done (MockXR): "Menus in the world".
 5. Wall bombs: today only a button. Wanted: near the spot the game's translucent marker of where it goes, the game's
    bomb on the belt; take it from the belt into the hand, carry it into the marker, and it is planted in place.
+   (Later: "only near the site, maybe not on the belt, seen and lit so the player knows what to do".) Done (MockXR):
+   "Det-pack by hand v3" (in "Video feedback: the belt, ..." below).
 6. The gun calibration as in the old WFC mod (`C:\Games\Transformers - War for Cybertron`).
 7. T.E.C.H. pockets as in Half-Life: Alyx: the hand over a pocket -> a smooth animation shows the item / ability in it
    (its game model, small); taken out, it stays in the hand; arming and disarming marked by a look, a vibration and
    a sound; thrown -> it activates, seen flying, and vanishes with an animation (not just gone from the hand).
 8. A full list of what to check in the headset (the user tests later).
+9. The lever: "no button to start it - walk up in the game and pull it with the hand". Done (MockXR): "The lever
+   taken by the hand".
 
 ### Done 2026-11-16
 - **Scenes: the robot's face and eyes** (item 1). Before: a first-person scene looked from the head bone + the play
@@ -100,6 +104,27 @@
   closes the store, Menu opens / closes the pause; held -> let go each time), the override 0 after both. Headset:
   the store's screen place on the console (StoreScreenAt: distance, height, width), whether it reads well over the
   world without a dim, the world held still around the head with the menus open, the pause menu's panel.
+- **The lever taken by the hand** (item 9; `[Input] LeverGrabStart=1`, new; 0 = as before: the grip anywhere is the
+  use button, then reach out). Before: the game's pull began only with X (the grip squeezed anywhere), then the hand
+  reached out to the crossbar. Now: lever.cpp offers the nearest lever within LeverNear that the player could take
+  (its pull action not `_Succeeded`; `Offer`, log "lever: <name> offered to the hand: its crossbar N m ahead of the
+  eyes ...", and "lever: its pull action there / the player's / input on / ..." as it changes) - its crossbar's ends
+  go to vr.cpp (`VRSetLever(..., state)`: 0 offered, 1 the game taking it, 2 its pull on). vr.cpp `LeverStart`
+  (before the grip-use): with an offered crossbar within 2.4 m (flat) of the eyes a NEW squeeze takes it if the hand
+  is at the crossbar (0.30 m) or reached out towards it (0.25 m ahead of the head, flat, within 0.5 m of the head ->
+  crossbar line, not under 0.8 m below the eyes) - "vr: a squeeze by the lever: the right hand N m from its crossbar
+  ... - reached for it / not at it". Taken: a tick in the hand and the mod holds the game's X (`LeverWantInteract`)
+  while that grip stays squeezed until the game's pull is on (the game stands the robot at the lever as ever; given
+  up after 4 s with no pull: "the game did not take the lever ... squeeze again"); then that same hand holds the
+  crossbar at once ("vr: the game took the lever - in the right hand that reached for it"), no second reach. A grip
+  elsewhere with a lever that near is no use button (nothing happens); farther, or a lever already pulled, the grips
+  are the use button as ever. MockXR (`C:/tmp_vr/lever_grab_test.sh`, OBJ06 `TnInteractLever_4173`, from the usual
+  approach 2.2 m from the crossbar): the right grip low at the side - "not at it", no X, not taken; the hand reached
+  out 0.55 m and squeezed - X held, the game's pull on 1.7 s later, held by that hand, pulled along the hand's way to
+  a quarter, a half, the end - the game finished it ("native interaction ended"); the grip again by the pulled lever:
+  no offer, X as ever. (A first try let go of X after 2 s - the pull came at 1.7-2 s and was missed once: now 4 s.)
+  Headset: the reach from where you stand (2.4 m, 0.25 m out), whether the take snapping you to the lever's spot
+  feels right, the left hand too, other levers.
 
 ## Session 2026-11-15: where things stand, the user's answers, the plan
 The other AI's last round (2026-11-14 20:39, deployed 20:40, backup `backup/before_regressions_20261114_203904`) was
@@ -587,7 +612,7 @@ This supersedes the wheel and exact-controller-follow grapple behavior described
 | 9. One-hand steering and fire | Superseded: physical left controller steers while boost is held; equipped hand aims and fires. |
 | 10. Vehicle camera calibration | Seat height/forward and chase height/distance available in VR settings. |
 | 11. Empty hand keeps arm | Redone 2026-11-15: the arm's own attachment meshes shown, the gun's shrunk (see "Done 2026-11-15"). Headset check. |
-| 12. Physical lever angle and attached hand | Redone 2026-11-15 (see "Done 2026-11-15": the crossbar's bones, the lean, the travel to the hand). Headset feel and other lever meshes still need checking. |
+| 12. Physical lever angle and attached hand | Redone 2026-11-15 (see "Done 2026-11-15": the crossbar's bones, the lean, the travel to the hand); 2026-11-16 no button to start it - squeeze at the crossbar or reached out to it (`LeverGrabStart=1`, "The lever taken by the hand"). Headset feel and other lever meshes still need checking. |
 | 13. HUD on low health | MockXR debug check at 20/200 health with zero shield retained the HUD and reticle clips. Combat-triggered damage and headset presentation still need testing. |
 | 14. Stick turning in first-person scenes | Implemented for smooth and snap turns. Needs a controlled check in a real scene. |
 | 15. First-person scene orientation | Reset animated turn tracking when the scene aligns or begins a new pelvis turn. The reported shot remains unidentified. |

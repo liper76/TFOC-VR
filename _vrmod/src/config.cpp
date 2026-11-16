@@ -131,6 +131,7 @@ void LoadConfig()
     g_cfg.leverByHand = (int)IniFloat(ini, L"Input", L"LeverByHand", (float)g_cfg.leverByHand);
     g_cfg.leverNear = IniFloat(ini, L"Input", L"LeverNear", g_cfg.leverNear);
     g_cfg.leverRadius = IniFloat(ini, L"Input", L"LeverRadius", g_cfg.leverRadius);
+    g_cfg.leverGrabStart = (int)IniFloat(ini, L"Input", L"LeverGrabStart", (float)g_cfg.leverGrabStart);
     g_cfg.gripUse = (int)IniFloat(ini, L"Input", L"GripUse", (float)g_cfg.gripUse);
     g_cfg.twoHanded = (int)IniFloat(ini, L"Input", L"TwoHanded", (float)g_cfg.twoHanded);
     g_cfg.swapHands = (int)IniFloat(ini, L"Input", L"SwapHands", (float)g_cfg.swapHands);
