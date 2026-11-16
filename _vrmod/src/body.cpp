@@ -746,6 +746,89 @@ Mat3 AxisAngle(Vec3 k, float ang)
 Mat3 RefRot(int i) { return QuatToMat(g_sk.ref[i][0], g_sk.ref[i][1], g_sk.ref[i][2], g_sk.ref[i][3]); }
 Vec3 RefPos(int i) { return { g_sk.ref[i][4], g_sk.ref[i][5], g_sk.ref[i][6] }; }
 
+// A bone in the bind pose, component space (the parents' reference poses composed)
+static void BindPose(int b, Mat3& r, Vec3& p)
+{
+    int chain[64], k = 0;
+    for (int i = b; i >= 0 && k < 64; i = g_sk.parent[i]) chain[k++] = i;
+    r = Mat3{ { { 1, 0, 0 }, { 0, 1, 0 }, { 0, 0, 1 } } };
+    p = { 0, 0, 0 };
+    while (k-- > 0) { int i = chain[k]; p = Add(p, Mul(r, RefPos(i))); r = Mul(r, RefRot(i)); }
+}
+
+// The face (camera.cpp: a first-person scene sees from it and turns with it - user, 2026-11-16: "in some scenes the
+// camera's direction does not match the position and direction of the character's head"): the eyes are the eyelid
+// bones' middle; the face's forward is the line from the left eyelids to the right ones x up (a nod leaves it), held
+// in the head bone's frame from the bind pose. (R_ is the robot's right: the arms' R_ bones are the right arm.)
+struct FaceBind { uintptr_t mesh; bool ok; Vec3 right, fwd; int eye[8]; int eyes; };
+static FaceBind g_faceBind;
+static void ResolveFace()
+{
+    if (g_faceBind.mesh == g_sk.mesh) return;
+    g_faceBind = {};
+    g_faceBind.mesh = g_sk.mesh;
+    int h = g_sk.head;
+    if (h < 0) return;
+    Vec3 side[2] = {};
+    int ns[2] = {};
+    for (int i = 0; i < g_sk.n && g_faceBind.eyes < 8; i++) {
+        if (!strstr(g_sk.name[i], "Eyelid")) continue;
+        bool under = false;
+        for (int p = g_sk.parent[i]; p >= 0; p = g_sk.parent[p]) if (p == h) { under = true; break; }
+        int s = g_sk.name[i][0] == 'R' ? 1 : g_sk.name[i][0] == 'L' ? 0 : -1;
+        if (!under || s < 0) continue;
+        Mat3 r;
+        Vec3 p;
+        BindPose(i, r, p);
+        side[s] = Add(side[s], p);
+        ns[s]++;
+        g_faceBind.eye[g_faceBind.eyes++] = i;
+    }
+    if (!ns[0] || !ns[1]) { Log("body: no eyelid bones under the head - a scene's eyes from the head bone, its facing from the body"); return; }
+    Vec3 L = Scl(side[0], 1.0f / ns[0]), R = Scl(side[1], 1.0f / ns[1]);
+    Vec3 right = Sub(R, L);
+    right.z = 0.0f;
+    if (Len(right) < 0.5f) { Log("body: the eyelids are not side by side - a scene's facing from the body"); return; }
+    right = Nrm(right);
+    Mat3 hr;
+    Vec3 hp;
+    BindPose(h, hr, hp);
+    Vec3 fwd = Cross(right, Vec3{ 0, 0, 1 });   // (X forward, Y right, Z up)
+    g_faceBind.right = Mul(Tr(hr), right);
+    g_faceBind.fwd = Mul(Tr(hr), fwd);
+    g_faceBind.ok = true;
+    Vec3 mid = Sub(Scl(Add(L, R), 0.5f), hp);
+    Log("body: the face: %d eyelid bones, the eyes %.1f forward %.1f up from the head bone (bind pose), %.1f apart", g_faceBind.eyes,
+        Dot(mid, fwd), mid.z, Len(Sub(R, L)));
+}
+
+// the eyes and the face's forward (flat, unit) in the world, from a posed component (m: its LocalToWorld)
+static bool FaceWorld(const float* a, int n, const float m[16], float eye[3], float fwd[3])
+{
+    ResolveFace();
+    int h = g_sk.head;
+    if (!g_faceBind.ok || h < 0 || h >= n) return false;
+    Mat3 cr = FromCols(Nrm(Vec3{ m[0], m[1], m[2] }), Nrm(Vec3{ m[4], m[5], m[6] }), Nrm(Vec3{ m[8], m[9], m[10] }));
+    Mat3 hw = Mul(cr, BoneRot(a + h * 8));
+    Vec3 r = Mul(hw, g_faceBind.right), f = Mul(hw, g_faceBind.fwd);
+    Vec3 fl = { r.y, -r.x, 0.0f };   // (right x up: a nod does not turn it)
+    if (fl.x * fl.x + fl.y * fl.y < 0.09f) fl = { f.x, f.y, 0.0f };   // (the head rolled onto its side: the nose)
+    if (fl.x * fl.x + fl.y * fl.y < 0.01f) return false;
+    fl = Nrm(fl);
+    Vec3 e = { 0, 0, 0 };
+    for (int k = 0; k < g_faceBind.eyes; k++) {
+        int b = g_faceBind.eye[k];
+        if (b >= n) return false;
+        const float* p = a + b * 8 + 4;
+        e = Add(e, Vec3{ p[0] * m[0] + p[1] * m[4] + p[2] * m[8] + m[12], p[0] * m[1] + p[1] * m[5] + p[2] * m[9] + m[13],
+                         p[0] * m[2] + p[1] * m[6] + p[2] * m[10] + m[14] });
+    }
+    e = Scl(e, 1.0f / g_faceBind.eyes);
+    eye[0] = e.x; eye[1] = e.y; eye[2] = e.z;
+    fwd[0] = fl.x; fwd[1] = fl.y; fwd[2] = 0.0f;
+    return true;
+}
+
 void FindFingers()
 {
     if (g_fingerMesh == g_sk.mesh) return;
@@ -1760,6 +1843,8 @@ volatile long g_composeSeenN, g_composeSeenHits[48];
 // The robot's head bone in the world, as animated (before first person hides it): the eyes in a scripted scene
 // (camera.cpp). FMatrix rows: the axes, then the origin.
 float g_headWorld[3];
+float g_headEye[3], g_headFace[3];   // the eyes and the face's forward (g_headFaceOk)
+bool g_headFaceOk;
 volatile DWORD g_headTick;
 void NoteHead(uintptr_t comp, const float* a, int n)
 {
@@ -1772,6 +1857,7 @@ void NoteHead(uintptr_t comp, const float* a, int n)
     BodyCompFrameNow(comp, m);   // (the frame it will be drawn with: walking, the last one is a step behind)
     const float* p = a + h * 8 + 4;
     for (int k = 0; k < 3; k++) g_headWorld[k] = p[0] * m[k] + p[1] * m[4 + k] + p[2] * m[8 + k] + m[12 + k];
+    g_headFaceOk = FaceWorld(a, n, m, g_headEye, g_headFace);
     g_headTick = GetTickCount();
 }
 
@@ -1795,7 +1881,7 @@ static float MeshYaw(uintptr_t comp)
 volatile DWORD g_puppetWantTick;
 volatile uintptr_t g_puppetUsed;     // the puppet the eyes are in: its head is hidden (fresh: g_puppetUsedTick)
 volatile DWORD g_puppetUsedTick;
-struct Puppet { uintptr_t comp; float head[3]; float yaw; float boneYaw; DWORD tick; };
+struct Puppet { uintptr_t comp; float head[3]; float yaw; float boneYaw; DWORD tick; float eye[3], face[3]; };
 
 // The yaw (UU) of a bone's X axis in its component (FBoneAtom quat xyzw at a[b*8]): a turn the animation makes
 // inside the component (root motion left in the bones) - the component's own yaw does not show it.
@@ -1953,6 +2039,7 @@ static void NotePuppet(uintptr_t comp, float* a, int n)
     for (int k = 0; k < 3; k++) q.head[k] = p[0] * m[k] + p[1] * m[4 + k] + p[2] * m[8 + k] + m[12 + k];
     q.yaw = MeshYaw(comp);
     q.boneYaw = g_sk.yawBone < n ? BoneCompYaw(a, g_sk.yawBone) : 0.0f;
+    if (!FaceWorld(a, n, m, q.eye, q.face)) memset(q.face, 0, sizeof q.face);
     q.tick = GetTickCount();
     if (!g_puppetLockInit) return;
     EnterCriticalSection(&g_puppetLock);
@@ -2297,7 +2384,7 @@ bool BodyRobotMeshYaw(float* yaw)
 
 // the nearest of the player's puppets posed in the last 250 ms within maxDist of `at`: its head bone and mesh yaw;
 // the chosen one's head is hidden from then on (while asked for)
-bool BodyPuppetHead(const float at[3], float maxDist, float head[3], float* meshYaw)
+bool BodyPuppetHead(const float at[3], float maxDist, float head[3], float* meshYaw, float eye[3], float face[3])
 {
     if (!g_puppetLockInit) return false;
     DWORD now = GetTickCount();
@@ -2313,6 +2400,8 @@ bool BodyPuppetHead(const float at[3], float maxDist, float head[3], float* mesh
     }
     if (bi >= 0) {
         memcpy(head, g_puppets[bi].head, 3 * sizeof(float));
+        if (eye) memcpy(eye, g_puppets[bi].eye, 3 * sizeof(float));
+        if (face) memcpy(face, g_puppets[bi].face, 3 * sizeof(float));
         *meshYaw = g_puppets[bi].yaw;
         g_puppetBoneYaw = g_puppets[bi].boneYaw;
         g_puppetBoneYawTick = now;
@@ -2332,6 +2421,13 @@ bool BodyHeadWorld(float out[3])
 {
     if (GetTickCount() - g_headTick > 250) return false;
     for (int k = 0; k < 3; k++) out[k] = g_headWorld[k];
+    return true;
+}
+
+bool BodyHeadFace(float eye[3], float face[3])
+{
+    if (GetTickCount() - g_headTick > 250 || !g_headFaceOk) return false;
+    for (int k = 0; k < 3; k++) { eye[k] = g_headEye[k]; face[k] = g_headFace[k]; }
     return true;
 }
 

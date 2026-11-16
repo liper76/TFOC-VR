@@ -1,5 +1,41 @@
 # TFOC-VR handoff notes
 
+## Session 2026-11-16: the user's list (status here as each is done)
+1. Scenes from the head: "in some scenes the camera's direction does not match the position and direction of the
+   character's head". Done (MockXR): "Scenes: the robot's face and eyes".
+2. The helicopter / plane view: the model flies into the camera or covers the view when the head moves.
+3. The Teletraan: the upgrades menu opened, but buying an upgrade did not work.
+4. The Teletraan's screen on the Teletraan itself, the world staying (and the game's pause menu); at most a slight dim.
+5. Wall bombs: today only a button. Wanted: near the spot the game's translucent marker of where it goes, the game's
+   bomb on the belt; take it from the belt into the hand, carry it into the marker, and it is planted in place.
+6. The gun calibration as in the old WFC mod (`C:\Games\Transformers - War for Cybertron`).
+7. T.E.C.H. pockets as in Half-Life: Alyx: the hand over a pocket -> a smooth animation shows the item / ability in it
+   (its game model, small); taken out, it stays in the hand; arming and disarming marked by a look, a vibration and
+   a sound; thrown -> it activates, seen flying, and vanishes with an animation (not just gone from the hand).
+8. A full list of what to check in the headset (the user tests later).
+
+### Done 2026-11-16
+- **Scenes: the robot's face and eyes** (item 1). Before: a first-person scene looked from the head bone + the play
+  eyes' offset turned by the pawn's yaw, its forward lined up with the game's camera (a shot of the robot from the
+  front turned the view round) and turned only when the pelvis turned 45 deg. Now (body.cpp `ResolveFace` /
+  `FaceWorld`): the face is the eyelid bones under the head (`L_/R_Face02_EyelidUp`, `..03_EyelidDn` - 4 in
+  Optimus' skeleton, 23 apart, 19 forward and 24 up from the head bone in the bind pose); the eyes = their middle,
+  the face's forward = (left eyelids -> right ones) x up, held in the head bone's frame (a nod leaves it; rolled on
+  its side: the nose). Kept per frame for the player's mesh (`BodyHeadFace`) and each puppet (`BodyPuppetHead`'s
+  eye / face). camera.cpp: `[VR] CutsceneEyes=1` (new) - the scene's eyes are the robot's own eyes (0 = the head
+  bone + the play offset, now turned with the face); the line-up puts the head's forward on the face's
+  ("scripted view lined up with the robot's face (pawn yaw + N deg; the game's camera looks M deg from it)");
+  `CutsceneFollowBody` follows the face's turn (`[VR] CutsceneFollowAngle=35` deg, new; the pelvis' 45 when no
+  face), a switch between the two keeps the view where it is. In play the face is checked against the pawn (300
+  frames: "in play the robot's face looks N deg from the pawn"; over 120 deg = another skeleton's L/R swapped: the
+  face is turned round) and the play eyes against the robot's own. MockXR (`C:/tmp_vr/face_test.sh`, chapter II from
+  the chapter select, Optimus): the opening scene (`L02a_DriveIntro1_VIG_m`) "lined up with the robot's face (pawn
+  yaw + 0; the game's camera 1 deg from it)", "the scene turns the robot's face -35 deg - the view follows" (the
+  head turning to the Ark's crew), the eye dump from the eyes over the hands at the console; in play the face 2 deg
+  from the pawn, the play eyes (MockXR's head at 0) 21 back and 28 lower than the robot's own. Headset: whether the
+  scenes now look where the head looks, whether following its turns is too much (CutsceneFollowAngle higher) or
+  too little, the eye height in scenes vs play (CutsceneEyes=0 for the play height).
+
 ## Session 2026-11-15: where things stand, the user's answers, the plan
 The other AI's last round (2026-11-14 20:39, deployed 20:40, backup `backup/before_regressions_20261114_203904`) was
 never run in the headset. What it changed:

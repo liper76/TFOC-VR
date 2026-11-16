@@ -77,7 +77,9 @@ struct Config {
     float grenadeGravity = 1.0f;    // a thrown grenade falls (x 9.8 m/s²; the game's own fly almost straight)
     int   hudMarkersInEyes = 1;     // the HUD's markers (waypoints, names, lock-on marks) drawn into the eyes
     int   cutsceneHideChest = 1;    // first-person scenes: the chest and shoulder pads under the eyes are hidden
-    int   cutsceneFollowBody = 1;   // first-person scenes: a turn inside the animation (the pelvis) turns the view
+    int   cutsceneFollowBody = 1;   // first-person scenes: a turn inside the animation (the face, else the pelvis) turns the view
+    float cutsceneFollowAngle = 35.0f;   // ... once the face looks this far (degrees) from where the view was turned last
+    int   cutsceneEyes = 1;         // first-person scenes: 1 = the robot's own eyes (its eyelids), 0 = the head bone + the play offset
     int   followSpecialMoves = 1; // a kill in the game's cinematic mode (the pawn still the view target): the eyes follow the animated head
     int   cutsceneLockHead = 1;     // first-person scenes: walking round the room does not move the eyes out of the head
     float cutsceneTurnTime = 0.5f;  // ... the view turns to the scene's direction over this long (seconds; 0 = at once)
@@ -271,7 +273,9 @@ uintptr_t CameraPlayerController();      // the player's controller the aim was 
 uintptr_t CameraPlayerPawn();            // the player's pawn while the game camera runs (any view)
 bool BodyHeadWorld(float out[3]);       // body.cpp: the robot's head bone in the world (fresh: true)
 void BodyWantPuppet();                   // body.cpp: a cinematic plays far from the pawn - track the player's puppet
-bool BodyPuppetHead(const float at[3], float maxDist, float head[3], float* meshYaw);   // its head (nearest to `at`)
+bool BodyPuppetHead(const float at[3], float maxDist, float head[3], float* meshYaw, float eye[3] = nullptr,
+                    float face[3] = nullptr);   // its head (nearest to `at`); its eyes and face (0 0 0: unknown)
+bool BodyHeadFace(float eye[3], float face[3]);   // the robot's eyes (its eyelids' middle), its face's forward (flat, unit; fresh: true)
 bool BodyRobotMeshYaw(float* yaw);       // the pawn's robot mesh yaw (Unreal units, fresh: true)
 float CameraVehicleSteer();              // vehicle form: right stick x (-1..1) that turns it towards the aim
 float CameraWorldScale();                // Unreal units per metre now (vehicle form: VehicleWorldScale)

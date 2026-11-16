@@ -974,6 +974,7 @@ static bool g_scenePuppet;
 static float g_puppetHead[3], g_puppetYaw;   // the puppet's head, its pawn-like yaw (Unreal units)
 static float g_meshYawOff;                   // the pawn's mesh yaw - its yaw, as last seen in play
 static bool g_meshYawKnown;
+static float g_puppetEye[3], g_puppetFace[3];   // the puppet's eyes and face (body.cpp; 0 0 0: unknown)
 static bool SceneHeadWorld(float h[3])
 {
     static float last[3];
@@ -983,6 +984,38 @@ static bool SceneHeadWorld(float h[3])
     if (!at || GetTickCount() - at > 500) return false;
     memcpy(h, last, sizeof last);
     return true;
+}
+// The face of a scripted view's robot (body.cpp: the eyelids' middle, the face's flat forward); a frame without it
+// keeps the last for half a second. g_headFaceFlip: play showed the face looking backwards (another skeleton's names).
+static bool g_headFaceFlip;
+static bool SceneFace(float e[3], float f[3])
+{
+    static float le[3], lf[3];
+    static DWORD at;
+    if (g_scenePuppet) {
+        if (g_puppetFace[0] * g_puppetFace[0] + g_puppetFace[1] * g_puppetFace[1] < 0.25f) return false;
+        memcpy(e, g_puppetEye, sizeof g_puppetEye);
+        memcpy(f, g_puppetFace, sizeof g_puppetFace);
+        return true;
+    }
+    if (BodyHeadFace(e, f)) { memcpy(le, e, sizeof le); memcpy(lf, f, sizeof lf); at = GetTickCount(); return true; }
+    if (!at || GetTickCount() - at > 500) return false;
+    memcpy(e, le, sizeof le);
+    memcpy(f, lf, sizeof lf);
+    return true;
+}
+static bool FaceYawOf(const float f[3], float* yaw)
+{
+    if (f[0] * f[0] + f[1] * f[1] < 0.09f) return false;
+    float y = atan2f(f[1], f[0]) * 65536.0f / 6.2831853f + (g_headFaceFlip ? 32768.0f : 0.0f);
+    *yaw = fmodf(y + 131072.0f, 65536.0f);
+    return true;
+}
+// the yaw the eyes' offset from the head bone is held in: the pawn's face (play), else the pawn's
+static int HeadCalYaw(int pawnYaw)
+{
+    float e[3], f[3], y;
+    return BodyHeadFace(e, f) && FaceYawOf(f, &y) ? (int)y & 0xFFFF : pawnYaw;
 }
 
 // [VR] CutsceneGameCamera: scripted views whose level (the pawn's package) or scene (the view target's package, e.g.
@@ -1082,7 +1115,7 @@ static bool FirstPerson(uintptr_t cam, TPOV* pov, const VREyeView& eye)
         if (!ok && sceneFp && !fake) {
             BodyWantPuppet();
             float at[3] = { pov->x, pov->y, pov->z }, my;
-            if (BodyPuppetHead(at, 2500.0f, g_puppetHead, &my)) {
+            if (BodyPuppetHead(at, 2500.0f, g_puppetHead, &my, g_puppetEye, g_puppetFace)) {
                 g_puppetYaw = fmodf(my - (g_meshYawKnown ? g_meshYawOff : -16384.0f) + 131072.0f, 65536.0f);
                 g_scenePuppet = ok = true;
             }
@@ -1143,20 +1176,33 @@ static bool FirstPerson(uintptr_t cam, TPOV* pov, const VREyeView& eye)
     static bool lastPuppet;
     if (scene && eye.eye == 0 && g_scenePuppet != lastPuppet) g_sceneAlign = true;
     lastPuppet = g_scenePuppet;
-    // [VR] CutsceneFollowBody: a turn the animation makes inside the mesh (the pelvis turns, the actor does not) - the
-    // 180 deg turn of a cinematic - joins the yaw. Followed once it is 45 deg away from the last followed one (a
-    // pelvis sways 20-25 deg in chapter II's first scene), then until it is calm; the turn glide (CutsceneTurnTime) smooths it.
+    // [VR] CutsceneFollowBody: a turn the animation makes inside the mesh (the actor does not turn) - the 180 deg turn
+    // of a cinematic, the head turning to whom it speaks to - joins the yaw: the robot's face (body.cpp, its yaw from
+    // the pawn's), else the pelvis. Followed once it is CutsceneFollowAngle (35 deg; the pelvis 45: it sways 20-25 deg
+    // in chapter II's first scene) away from the last followed one, then until it is calm; the turn glide
+    // (CutsceneTurnTime) smooths it.
     static float boneFollow;
-    static bool boneFollowing;
+    static bool boneFollowing, followFace;
     static int boneCalm;
-    float boneD;
-    bool boneOk = scene && g_cfg.cutsceneFollowBody && BodyBoneYawDelta(g_scenePuppet, &boneD);
+    float boneD = 0.0f, faceE[3], faceF[3], faceYaw = 0.0f;
+    bool faceOk = scene && SceneFace(faceE, faceF) && FaceYawOf(faceF, &faceYaw);
+    bool boneOk = scene && g_cfg.cutsceneFollowBody && (faceOk || BodyBoneYawDelta(g_scenePuppet, &boneD));
+    if (boneOk && faceOk) boneD = remainderf(faceYaw - (float)pawnYaw, 65536.0f);
     if (boneOk && eye.eye == 0) {
+        if (faceOk != followFace && !g_sceneAlign) {
+            // the turn measured another way (the face <-> the pelvis): the view stays where it is
+            g_sceneYawOff = (g_sceneYawOff + (int)boneFollow - (int)boneD) & 0xFFFF;
+            boneFollow = boneD;
+            boneFollowing = false;
+            Log("camera: the scene's turn now from %s", faceOk ? "the robot's face" : "its pelvis (no face)");
+        }
+        followFace = faceOk;
         float e = remainderf(boneD - boneFollow, 65536.0f);
         if (g_sceneAlign) { boneFollow = boneD; boneFollowing = false; e = 0.0f; }
-        if (fabsf(e) > 8192.0f && !boneFollowing) {
+        float limit = (faceOk ? fmaxf(g_cfg.cutsceneFollowAngle, 5.0f) : 45.0f) * 65536.0f / 360.0f;
+        if (fabsf(e) > limit && !boneFollowing) {
             boneFollowing = true;
-            Log("camera: the scene turns the body %.0f deg - the view follows", e * 360.0f / 65536.0f);
+            Log("camera: the scene turns the %s %.0f deg - the view follows", faceOk ? "robot's face" : "body", e * 360.0f / 65536.0f);
         }
         if (boneFollowing) {
             boneFollow = boneD;
@@ -1188,10 +1234,15 @@ static bool FirstPerson(uintptr_t cam, TPOV* pov, const VREyeView& eye)
         if (g_sceneAlign && eye.eye == 0) {
             int hp, hy, hr;
             MatToRotator(XrRotToUE(QuatToMat(eye.qx, eye.qy, eye.qz, eye.qw)), hp, hy, hr);
-            g_sceneYawOff = (pov->yaw - hy - pawnYaw) & 0xFFFF;
+            // the head's forward lined up with where the robot's face looks (else the game's camera): lined up with the
+            // game's camera, a shot of the robot from the front turned the view round - the head looked another way
+            int ref = faceOk ? (int)faceYaw : pov->yaw;
+            g_sceneYawOff = (ref - hy - pawnYaw) & 0xFFFF;
             g_sceneAlign = false;
             sceneTurn = 0.0f;
-            Log("camera: scripted view lined up with the game's camera (pawn yaw + %.0f deg)", (short)(uint16_t)g_sceneYawOff * kUURotToRad * 57.2958f);
+            Log("camera: scripted view lined up with %s (pawn yaw + %.0f deg; the game's camera looks %.0f deg from it)",
+                faceOk ? "the robot's face" : "the game's camera", (short)(uint16_t)((ref - pawnYaw) & 0xFFFF) * kUURotToRad * 57.2958f,
+                (short)(uint16_t)((pov->yaw - ref) & 0xFFFF) * kUURotToRad * 57.2958f);
         }
         // The scene's yaw is glided to ([VR] CutsceneTurnTime, seconds; 0 = at once): entering a scripted view used to
         // turn the world to the game's camera in one frame - a sudden turn in the headset.
@@ -1306,9 +1357,17 @@ static bool FirstPerson(uintptr_t cam, TPOV* pov, const VREyeView& eye)
     Vec3 base;
     float headW[3];
     if (scene && SceneHeadWorld(headW)) {
-        // from the head bone (+ the eyes' offset from it, calibrated in play); the next ordinary frame starts afresh
-        Mat3 py = RotatorToMat(0, pawnYaw, 0);
-        g_base = CAdd(Vec3{ headW[0], headW[1], headW[2] }, Mul(py, g_headCal));
+        // [VR] CutsceneEyes=1: from the robot's own eyes (its eyelids' middle); else (or no face) from the head bone +
+        // the eyes' offset from it calibrated in play, turned with the face (else the pawn). The next ordinary frame
+        // starts afresh.
+        static int eyesWas = -1;
+        int eyes = g_cfg.cutsceneEyes && faceOk ? 1 : 0;
+        if (eyes != eyesWas && eye.eye == 0) {
+            eyesWas = eyes;
+            Log("camera: a scene's eyes %s", eyes ? "in the robot's own eyes" : "at the head bone + the play offset");
+        }
+        if (eyes) g_base = Vec3{ faceE[0], faceE[1], faceE[2] };
+        else g_base = CAdd(Vec3{ headW[0], headW[1], headW[2] }, Mul(RotatorToMat(0, faceOk ? (int)faceYaw : pawnYaw, 0), g_headCal));
         g_baseInit = false;
         g_chaseValid = false;
     } else if (eye.eye == 0 || !g_baseInit) {
@@ -1355,7 +1414,7 @@ static bool FirstPerson(uintptr_t cam, TPOV* pov, const VREyeView& eye)
             Vec3 spWant = { 0, 0, 0 };
             float hw[3];
             if (g_special && BodyHeadWorld(hw))
-                spWant = CSub(CAdd(Vec3{ hw[0], hw[1], hw[2] }, Mul(RotatorToMat(0, pawnYaw, 0), g_headCal)), want);
+                spWant = CSub(CAdd(Vec3{ hw[0], hw[1], hw[2] }, Mul(RotatorToMat(0, HeadCalYaw(pawnYaw), 0), g_headCal)), want);
             float ks = 1.0f - expf(-pdt / (g_special ? 0.1f : 0.25f));
             spOff = CAdd(spOff, CScl(CSub(spWant, spOff), ks));
             if (fabsf(spOff.x) + fabsf(spOff.y) + fabsf(spOff.z) < 0.3f && !g_special) spOff = { 0, 0, 0 };
@@ -1499,9 +1558,25 @@ static bool FirstPerson(uintptr_t cam, TPOV* pov, const VREyeView& eye)
         !LeverInteractionActive()) {   // (not at a lever: its animation bends the robot)
         float hw[3];
         if (BodyHeadWorld(hw)) {
-            Vec3 rel = Mul(RotatorToMat(0, (-pawnYaw) & 0xFFFF, 0), CSub(base, Vec3{ hw[0], hw[1], hw[2] }));
+            Vec3 rel = Mul(RotatorToMat(0, (-HeadCalYaw(pawnYaw)) & 0xFFFF, 0), CSub(base, Vec3{ hw[0], hw[1], hw[2] }));
             if (!g_headCalValid) { g_headCal = rel; g_headCalValid = true; Log("camera: eyes from the head bone %.1f %.1f %.1f", rel.x, rel.y, rel.z); }
             else g_headCal = CAdd(g_headCal, CScl(CSub(rel, g_headCal), 0.02f));
+        }
+        // the face's forward against the pawn's in play (a check of the bind pose's face; looking backwards: flipped)
+        float fe[3], ff[3], fy;
+        if (BodyHeadFace(fe, ff) && FaceYawOf(ff, &fy)) {
+            static float fc = 1.0f, fs = 0.0f;
+            static int fk;
+            float d = remainderf(fy - (float)pawnYaw, 65536.0f) * kUURotToRad;
+            fc += (cosf(d) - fc) * 0.02f;
+            fs += (sinf(d) - fs) * 0.02f;
+            if (++fk == 300) {
+                float mean = atan2f(fs, fc) * 57.2958f;
+                Vec3 er = Mul(RotatorToMat(0, (-pawnYaw) & 0xFFFF, 0), CSub(base, Vec3{ fe[0], fe[1], fe[2] }));
+                Log("camera: in play the robot's face looks %.0f deg from the pawn%s; the play eyes are %.0f forward %.0f right %.0f up from its own",
+                    mean, fabsf(mean) > 120.0f ? " - backwards: turned round" : "", er.x, er.y, er.z);
+                if (fabsf(mean) > 120.0f) g_headFaceFlip = !g_headFaceFlip;
+            }
         }
     }
     g_fpTick = GetTickCount();
