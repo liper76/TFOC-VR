@@ -151,6 +151,9 @@ struct Config {
     float vehicleWorldScale = 140.0f; // vehicle form: Unreal units per metre (0 = WorldScale); smaller = the drive feels faster
     float vehicleHeadLeash = 0.15f; // vehicle form: the head may lean this far (m) from the seat; walking in the room drags the seat along
     int vehicleSeatOnMesh = 1;      // vehicle form: the seat rides on the vehicle's body (its tilt): 0 off, 1 flying forms, 2 all
+    int menuInWorld = 1;            // a menu pausing the game (the store, the pause menu): the frozen world in stereo, the menu on the panel
+    int storeScreen = 1;            // ... and the store's menu on the Teletraan's console (StoreScreenAt), not before the eyes
+    float storeScreenAt[4] = { 30.0f, 0.0f, -25.0f, 1.4f };   // its place: UU before the console's surface, UU right, UU up from the eyes; its width (m)
     float vehicleViewFollow = 0.3f; // (unused since 2026-11-15: no view follow in a vehicle - the steering aims at world directions)
     int   vehicleRoofClamp = 1;     // the vehicle's eyes / chase pivot come down under a low roof (narrow tunnels)
     int   chaseCollide = 1;         // the chase camera stops at walls and ceilings (pulled in towards the vehicle)
@@ -395,6 +398,9 @@ bool PlantBlocksUse();                 // a det-pack spot is near: no plain grip
 void VRSetPlantSite(bool on, const float local[3]);   // vr.cpp: the det-pack spot (headset local space, metres)
 bool VRPlantPlaced();                  // vr.cpp: the det-pack reached its spot (once)
 bool CameraWorldToVR(const float w[3], float local[3]);   // camera.cpp: a world point in the headset's local space
+bool CameraHeldPair();                 // camera.cpp: a menu paused the game, its frozen world drawn in stereo ([VR] MenuInWorld)
+bool CameraStoreScreen(float w[3]);    // camera.cpp: where the store's screen stands in that world (Unreal units)
+bool StoreInUseAt(float loc[3], int& yaw);   // pull.cpp: the store in use - its place (Unreal units) and its turn (65536 = 360 deg)
 bool CameraGrappleTarget(float local[3], uintptr_t& move);
 void LeverUpdate(uintptr_t pawn);      // lever.cpp: game thread, each camera update
 void VRSetLever(uintptr_t lever, const float a[3], const float b[3], bool bar);   // vr.cpp: the lever's crossbar (its ends; headset local space, metres)

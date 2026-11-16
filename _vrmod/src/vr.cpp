@@ -2655,6 +2655,33 @@ static bool BuildHud(const XrPosef& headPose, XrCompositionLayerQuad& q)
     return true;
 }
 
+// [VR] StoreScreen (the user, 2026-11-16: "the upgrade screen on the Teletraan itself"): while the store's pause holds
+// the world in stereo (camera.cpp, MenuInWorld) its menu - the HUD panel - stands on the console, still in the world
+// (camera.cpp places it: StoreScreenAt), turned to where the player stands, StoreScreenAt's width (m).
+static bool BuildStoreScreen(XrCompositionLayerQuad& q)
+{
+    float c[3], lc[3];
+    if (!g_cfg.storeScreen || !g_hudHasImage || !CameraStoreScreen(c) || !CameraWorldToVR(c, lc)) return false;
+    const float* o = g_cfg.storeScreenAt;
+    float turn = atan2f(-lc[0], -lc[2]);   // (the quad's +Z: towards the local origin, the player's place)
+    q = { XR_TYPE_COMPOSITION_LAYER_QUAD };
+    q.layerFlags = XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT;
+    q.space = xr.localSpace;
+    q.eyeVisibility = XR_EYE_VISIBILITY_BOTH;
+    q.subImage.swapchain = g_hudChain.sc;
+    q.subImage.imageRect = { { 0, 0 }, { (int32_t)g_hudChain.width, (int32_t)g_hudChain.height } };
+    q.pose.position = { lc[0], lc[1], lc[2] };
+    q.pose.orientation = { 0.0f, sinf(turn * 0.5f), 0.0f, cosf(turn * 0.5f) };
+    float w = std::max(0.1f, o[3]);
+    q.size = { w, w * (float)g_hudChain.height / (float)g_hudChain.width };
+    static DWORD logAt;
+    if (GetTickCount() - logAt > 3000) {
+        logAt = GetTickCount();
+        Log("vr: the store's screen at %.2f %.2f %.2f (local), turned %.0f deg, %.2f m wide", lc[0], lc[1], lc[2], turn * 57.2958f, w);
+    }
+    return true;
+}
+
 // ---------------------------------------------------------------------------------------------
 // Weapon wheel (TWFC-VR's, like Half-Life: Alyx): B held opens a ring of the weapons around the right hand; move the
 // hand onto one and let go of B to take it. Render thread (UpdateInput).
@@ -4679,25 +4706,27 @@ static void PresentFrame(ID3D11Texture2D* bb)
         head.position.x = (head.position.x + g_eyeViews[1].pose.position.x) * 0.5f;
         head.position.y = (head.position.y + g_eyeViews[1].pose.position.y) * 0.5f;
         head.position.z = (head.position.z + g_eyeViews[1].pose.position.z) * 0.5f;
-        if (BuildHud(head, hud)) layers[count++] = (const XrCompositionLayerBaseHeader*)&hud;
+        // a menu pausing the game (camera.cpp: the world held in stereo): only the menu's panel - nothing of play
+        bool held = CameraHeldPair();
+        if ((held && BuildStoreScreen(hud)) || BuildHud(head, hud)) layers[count++] = (const XrCompositionLayerBaseHeader*)&hud;
         XrCompositionLayerQuad pullMark;
-        if (BuildPullMark(head, pullMark)) layers[count++] = (const XrCompositionLayerBaseHeader*)&pullMark;
+        if (!held && BuildPullMark(head, pullMark)) layers[count++] = (const XrCompositionLayerBaseHeader*)&pullMark;
         XrCompositionLayerQuad gripMarks[6];
-        for (int i = 0, k = BuildGripMarks(head, gripMarks, 6); i < k; i++) layers[count++] = (const XrCompositionLayerBaseHeader*)&gripMarks[i];
+        for (int i = 0, k = held ? 0 : BuildGripMarks(head, gripMarks, 6); i < k; i++) layers[count++] = (const XrCompositionLayerBaseHeader*)&gripMarks[i];
         XrCompositionLayerQuad plantMarks[2];
-        for (int i = 0, k = BuildPlantMarks(head, plantMarks, 2); i < k; i++) layers[count++] = (const XrCompositionLayerBaseHeader*)&plantMarks[i];
+        for (int i = 0, k = held ? 0 : BuildPlantMarks(head, plantMarks, 2); i < k; i++) layers[count++] = (const XrCompositionLayerBaseHeader*)&plantMarks[i];
         XrCompositionLayerQuad equipmentMarks[2];
-        for (int i = 0, k = BuildEquipmentMarks(head, equipmentMarks); i < k; i++) layers[count++] = (const XrCompositionLayerBaseHeader*)&equipmentMarks[i];
+        for (int i = 0, k = held ? 0 : BuildEquipmentMarks(head, equipmentMarks); i < k; i++) layers[count++] = (const XrCompositionLayerBaseHeader*)&equipmentMarks[i];
         XrCompositionLayerQuad turretGrips[2];
-        for (int i = 0, k = BuildTurretGrips(head, turretGrips, 2); i < k; i++) layers[count++] = (const XrCompositionLayerBaseHeader*)&turretGrips[i];
+        for (int i = 0, k = held ? 0 : BuildTurretGrips(head, turretGrips, 2); i < k; i++) layers[count++] = (const XrCompositionLayerBaseHeader*)&turretGrips[i];
         XrCompositionLayerQuad boostArrow[4];
-        for (int i = 0, k = BuildBoostArrow(fs.predictedDisplayTime, boostArrow); i < k; ++i) layers[count++] = (const XrCompositionLayerBaseHeader*)&boostArrow[i];
+        for (int i = 0, k = held ? 0 : BuildBoostArrow(fs.predictedDisplayTime, boostArrow); i < k; ++i) layers[count++] = (const XrCompositionLayerBaseHeader*)&boostArrow[i];
         XrCompositionLayerQuad wheel;
         XrCompositionLayerQuad reticle;
-        if (BuildReticle(reticle)) layers[count++] = (const XrCompositionLayerBaseHeader*)&reticle;
+        if (!held && BuildReticle(reticle)) layers[count++] = (const XrCompositionLayerBaseHeader*)&reticle;
         XrCompositionLayerQuad scope;
-        if (BuildScope(head, scope)) layers[count++] = (const XrCompositionLayerBaseHeader*)&scope;
-        if (BuildWheel(wheel)) layers[count++] = (const XrCompositionLayerBaseHeader*)&wheel;
+        if (!held && BuildScope(head, scope)) layers[count++] = (const XrCompositionLayerBaseHeader*)&scope;
+        if (!held && BuildWheel(wheel)) layers[count++] = (const XrCompositionLayerBaseHeader*)&wheel;
         XrCompositionLayerQuad settings;
         if (BuildSettings(settings)) layers[count++] = (const XrCompositionLayerBaseHeader*)&settings;
         XrFrameEndInfo ei = { XR_TYPE_FRAME_END_INFO };

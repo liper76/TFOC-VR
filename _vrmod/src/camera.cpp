@@ -272,6 +272,9 @@ volatile float g_turretStickX, g_turretStickY;   // a mounted turret: the look s
 static TPOV g_headPov;                // the view drawn this frame
 static TPOV g_pairPov[2];             // stereo pair: both eyes' views for this tick's double drawing
 static volatile bool g_pairReady;     // a pair was located this tick (the viewport draw takes it)
+static bool g_held;                   // a menu paused the game: the frozen world drawn in stereo (HookViewportDraw)
+static DWORD g_lastPairTick;          // the last pair the camera update made, and whether it was the first-person view
+static bool g_lastPairFirst;
 static volatile int g_singleEye = -1;   // AFR: the eye of this frame (the viewport draw and the HUD split need it)
 static volatile bool g_drawPovOn;     // the viewport drawing under way: the render's view point is g_drawPov
 static TPOV g_drawPov;
@@ -596,7 +599,7 @@ uintptr_t CameraFirstPersonPawn() { return GetTickCount() - g_fpTick < 250 ? g_f
 // - the inverse of the eyes' world = base + body x (XrToUE(local) x scale).
 bool CameraWorldToVR(const float w[3], float local[3])
 {
-    if (GetTickCount() - g_fpTick >= 250 || g_scene) return false;
+    if ((GetTickCount() - g_fpTick >= 250 && !g_held) || g_scene) return false;   // (held: the base as the pause left it)
     Mat3 body = RotatorToMat(0, (int)g_bodyYaw & 0xFFFF, 0);
     Vec3 d = CSub(Vec3{ w[0], w[1], w[2] }, g_base), u;
     u.x = body.m[0][0] * d.x + body.m[1][0] * d.y + body.m[2][0] * d.z;   // (body transposed: world -> body axes)
@@ -2006,6 +2009,8 @@ static void __fastcall HookFillCameraCache(void* self, void* edx, TPOV* pov)
                 g_pairPov[1] = r;
                 g_pairCam = self;
                 g_pairReady = true;
+                g_lastPairTick = GetTickCount();
+                g_lastPairFirst = first && !g_scene && !g_special;
                 g_pairMotionPawn = first && !g_scene && !g_special && WeaponsRobotForm() && !WeaponsMountedTurret(g_fpPawn) ? g_fpPawn : 0;
                 g_pairMotionLocation = g_basePawn;
             }
@@ -2274,11 +2279,167 @@ static void* RightViewState()
     return g_rightViewState;
 }
 
+// [VR] MenuInWorld (the user, 2026-11-16: "the world of the game not disappearing" at the Teletraan, "the game's menu
+// working"): a menu that pauses the game (the Teletraan-1 store, the pause menu) stops the camera updates, and with
+// them the stereo pairs - the whole back buffer went to the flat theater screen. Now the frozen world goes on being
+// drawn in stereo from the moving head: the eye base and the body's turn as the last pair left them, the head live
+// (the first-person formula, FirstPerson's end). The menu goes on the HUD panel (vr.cpp: at the store's console, before
+// the eyes for the other menus). Only straight from first-person play (a pair less than 3 s before: the UI scan may
+// take that long to see a new menu), and never in a scene.
+bool CameraHeldPair() { return g_held; }
+
+// The menus' own look of the paused world, made for the flat screen behind the menu: while the store's or the pause
+// menu's movie is open the game overrides the local player's post-process settings (LocalPlayer.
+// bOverridePostProcessSettings: a depth of field with a 64 kernel and focus 0 - everything blurred; found in MockXR,
+// 2026-11-16) and puts its chain's material (UI_GFxStore_p.StorePostProcess / UI_GFxPause_p.PauseMenuPostProcess
+// MaterialEffect_3407: dark outlines) first into the player's chain. In the held world both are off: the world stays as
+// it is (the user: "at most let the game dim the background a little" - the player chain's SceneMultiplier did not dim
+// it, MockXR). The material is put back when the hold ends; the override is the game's to clear (it does when the menu
+// closes - putting it back then would blur the world for good).
+struct MenuLookSaved { uintptr_t effect; int field; uint32_t was; };
+static std::vector<MenuLookSaved> g_menuLook;
+static int g_lpOverride = -2;
+static uint32_t g_lpOverrideMask;
+static void MenuOverrideOff()   // (every held frame: the menu may set it again)
+{
+    if (g_lpOverride == -2) {
+        g_lpOverride = PropOffset("Engine.LocalPlayer.bOverridePostProcessSettings", &g_lpOverrideMask);
+        Log("camera: LocalPlayer.bOverridePostProcessSettings +%X/%X", g_lpOverride, g_lpOverrideMask);
+    }
+    uintptr_t lp = RightEyeLocalPlayer();
+    bool ok = false;
+    uint32_t v = (lp && g_lpOverride >= 0 && g_lpOverrideMask) ? ReadU32(lp + g_lpOverride, &ok) : 0;
+    if (!ok || !(v & g_lpOverrideMask)) return;
+    *(volatile uint32_t*)(lp + g_lpOverride) = v & ~g_lpOverrideMask;
+    static DWORD said;
+    if (GetTickCount() - said > 2000) { said = GetTickCount(); Log("camera: the menu's post-process override (its blur) off"); }
+}
+static void MenuLookOff(bool off)
+{
+    static int effectsOff = -2, showOff;
+    static uint32_t showMask;
+    for (auto& m : g_menuLook) {   // (back as it was, also before turning it off again)
+        bool ok = false;
+        ReadU32(m.effect + m.field, &ok);
+        if (ok) *(volatile uint32_t*)(m.effect + m.field) = m.was;
+    }
+    g_menuLook.clear();
+    if (!off) return;
+    if (effectsOff == -2) {
+        effectsOff = PropOffset("Engine.PostProcessChain.Effects");
+        showOff = PropOffset("Engine.PostProcessEffect.bShowInGame", &showMask);
+        Log("camera: post-process Effects +%X, bShowInGame +%X/%X", effectsOff, showOff, showMask);
+    }
+    MenuOverrideOff();
+    if (effectsOff < 0 || showOff < 0 || !showMask) return;
+    static const char* const kChains[] = { "UI_GFxStore_p.StorePostProcess", "UI_GFxPause_p.PauseMenuPostProcess" };
+    for (const char* path : kChains) {
+        uintptr_t chain = FindObject(path);
+        bool ok = false;
+        uint32_t data = chain ? ReadU32(chain + effectsOff, &ok) : 0, n = ok ? ReadU32(chain + effectsOff + 4, &ok) : 0;
+        if (!ok || !data || n > 16) continue;
+        for (uint32_t i = 0; i < n; i++) {
+            uintptr_t e = ReadU32(data + i * 4, &ok);
+            char cls[64] = "";
+            if (!ok || !e || !ObjName(ObjClass(e), cls, sizeof cls)) continue;
+            auto set = [&](int field, uint32_t v) {
+                bool rd = false;
+                uint32_t was = field >= 0 ? ReadU32(e + field, &rd) : 0;
+                if (!rd) return;
+                g_menuLook.push_back({ e, field, was });
+                *(volatile uint32_t*)(e + field) = v;
+            };
+            if (!strcmp(cls, "MaterialEffect")) set(showOff, ReadU32(e + showOff) & ~showMask);
+        }
+    }
+    Log("camera: the menus' look of the world off (%d materials)", (int)g_menuLook.size());
+}
+
+// The Teletraan-1 store's screen (vr.cpp, [VR] StoreScreen): on the first surface the eyes meet going to the store at
+// eye height (its console), StoreScreenAt's first value before it (UU), the second to the right, the third up from
+// the eyes. Placed once a hold starts (the world does not move under it).
+static bool g_storeScreenOn;
+static float g_storeScreenW[3];
+bool CameraStoreScreen(float w[3])
+{
+    if (!g_held || !g_storeScreenOn) return false;
+    memcpy(w, g_storeScreenW, sizeof g_storeScreenW);
+    return true;
+}
+static void PlaceStoreScreen()
+{
+    g_storeScreenOn = false;
+    float at[3];
+    int yaw;
+    if (!g_cfg.storeScreen || !StoreInUseAt(at, yaw)) return;
+    const float* o = g_cfg.storeScreenAt;
+    float dx = at[0] - g_base.x, dy = at[1] - g_base.y, len = sqrtf(dx * dx + dy * dy);
+    if (len < 1.0f) return;
+    dx /= len; dy /= len;
+    float z = g_base.z + o[2];
+    float a[3] = { g_base.x, g_base.y, z }, b[3] = { at[0] + dx * 200.0f, at[1] + dy * 200.0f, z }, h[3];
+    float dist = len;   // (nothing in the way: over the store's origin)
+    bool hit = WorldLineHit(g_fpPawn, a, b, h, nullptr, 0x228bfu);
+    if (hit) dist = sqrtf((h[0] - a[0]) * (h[0] - a[0]) + (h[1] - a[1]) * (h[1] - a[1]));
+    float surface = dist;
+    dist = std::max(dist - o[0], 60.0f);
+    g_storeScreenW[0] = g_base.x + dx * dist - dy * o[1];
+    g_storeScreenW[1] = g_base.y + dy * dist + dx * o[1];
+    g_storeScreenW[2] = z;
+    g_storeScreenOn = true;
+    Log("camera: the store's screen %.0f UU from the eyes (%s %.0f away; the store %.0f)", dist, hit ? "a surface" : "nothing hit, the store",
+        surface, len);
+}
+
+static bool HeldPairWanted()
+{
+    bool want = g_cfg.menuInWorld && g_pairDraw && g_pairCam && !g_scene && !CameraInGameplay() && GameSingleThreadRender() &&
+                GetCurrentThreadId() == g_gameTid && (g_held || (g_lastPairFirst && GetTickCount() - g_lastPairTick < 3000));
+    if (want) {
+        UIScanStep();   // (it runs in the camera update: stopped too - a menu opened in the pause is found here)
+        want = StoreInUse() || UIMenuCapturesInput();
+    }
+    if (want != g_held) {
+        g_held = want;
+        Log("camera: %s", want ? "a menu paused the game: the world held in stereo around the head" : "the held world let go");
+        MenuLookOff(want);
+        if (want) PlaceStoreScreen();
+        else g_storeScreenOn = false;
+    }
+    if (want) MenuOverrideOff();
+    if (want && !g_storeScreenOn && g_cfg.storeScreen && StoreInUse()) {   // (the store's users filled a moment after its menu took the pad)
+        static DWORD tryAt;
+        if (GetTickCount() - tryAt > 250) { tryAt = GetTickCount(); PlaceStoreScreen(); }
+    }
+    return want;
+}
+
+static void HeldPov(const VREyeView& eye, TPOV& pov)
+{
+    Mat3 body = RotatorToMat(0, (int)g_bodyYaw & 0xFFFF, 0);
+    MatToRotator(Mul(body, XrRotToUE(QuatToMat(eye.qx, eye.qy, eye.qz, eye.qw))), pov.pitch, pov.yaw, pov.roll);
+    Vec3 off = XrToUE({ eye.px, eye.py, eye.pz });
+    Vec3 w = Mul(body, Vec3{ off.x * kWorldScale, off.y * kWorldScale, off.z * kWorldScale });
+    pov.x = g_base.x + w.x; pov.y = g_base.y + w.y; pov.z = g_base.z + w.z;
+    pov.fov = eye.renderFovDeg;
+}
+
 volatile long g_viewportDraws;   // the game's frames (one Draw of the viewport per tick): vr.cpp's fps log
 static void __fastcall HookViewportDraw(void* viewport, void* edx)
 {
     InterlockedIncrement(&g_viewportDraws);
-    if (!g_pairReady || !CameraInGameplay()) {
+    bool held = false;
+    if (!g_pairReady && HeldPairWanted()) {
+        VREyeView l, r;
+        if (VRBeginStereoPair(l, r)) {
+            HeldPov(l, g_pairPov[0]);
+            HeldPov(r, g_pairPov[1]);
+            g_headPov = g_pairPov[0];
+            g_pairMotionPawn = 0;
+            held = true;
+        }
+    }
+    if (!held && (!g_pairReady || !CameraInGameplay())) {
         if (CameraInGameplay()) {   // (the frame the robot is drawn with, here too: body.cpp's walking lag)
             void BodyNoteDrawn(uintptr_t pawn);
             BodyNoteDrawn(g_fpPawn);
@@ -2293,7 +2454,7 @@ static void __fastcall HookViewportDraw(void* viewport, void* edx)
     // Translate both eyes together; IK targets are already pawn-relative.
     float latch[3] = {};
     bool latched = false;
-    if (g_pairMotionPawn && g_pairMotionPawn == g_fpPawn) {
+    if (!held && g_pairMotionPawn && g_pairMotionPawn == g_fpPawn) {
         float location[3];
         if (ReadVec(g_pairMotionPawn + g_fp.location, location)) {
             Vec3 delta = {location[0] - g_pairMotionLocation.x, location[1] - g_pairMotionLocation.y, location[2] - g_pairMotionLocation.z};
@@ -2306,13 +2467,13 @@ static void __fastcall HookViewportDraw(void* viewport, void* edx)
             }
         }
     }
-    {   // the hands as drawn against the controllers while walking (body.cpp: a few log lines; debug drawlog: each 2nd frame)
+    if (!held) {   // the hands as drawn against the controllers while walking (body.cpp: a few log lines; debug drawlog: each 2nd frame)
         void BodyDrawLog(const float eye[3], const float latch[3], bool latched, bool debug);
         float mid[3] = { (g_pairPov[0].x + g_pairPov[1].x) * 0.5f, (g_pairPov[0].y + g_pairPov[1].y) * 0.5f,
                          (g_pairPov[0].z + g_pairPov[1].z) * 0.5f };
         BodyDrawLog(mid, latch, latched, g_drawLogUntil && GetTickCount() < g_drawLogUntil);
     }
-    {   // the frame the robot is drawn with: the next pose foresees it from this one (body.cpp, the walking lag)
+    if (!held) {   // the frame the robot is drawn with: the next pose foresees it from this one (body.cpp, the walking lag)
         void BodyNoteDrawn(uintptr_t pawn);
         BodyNoteDrawn(g_fpPawn);
     }

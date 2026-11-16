@@ -201,6 +201,14 @@ void LoadConfig()
     g_cfg.vehicleViewFollow = IniFloat(ini, L"VR", L"VehicleViewFollow", g_cfg.vehicleViewFollow);
     g_cfg.vehicleHeadLeash = IniFloat(ini, L"VR", L"VehicleHeadLeash", g_cfg.vehicleHeadLeash);
     g_cfg.vehicleSeatOnMesh = (int)IniFloat(ini, L"VR", L"VehicleSeatOnMesh", (float)g_cfg.vehicleSeatOnMesh);
+    g_cfg.menuInWorld = (int)IniFloat(ini, L"VR", L"MenuInWorld", (float)g_cfg.menuInWorld);
+    g_cfg.storeScreen = (int)IniFloat(ini, L"VR", L"StoreScreen", (float)g_cfg.storeScreen);
+    {
+        wchar_t b[96];
+        GetPrivateProfileStringW(L"VR", L"StoreScreenAt", L"", b, 96, ini.c_str());
+        float o[4];
+        if (swscanf_s(b, L"%f,%f,%f,%f", &o[0], &o[1], &o[2], &o[3]) == 4) memcpy(g_cfg.storeScreenAt, o, sizeof(o));
+    }
     g_cfg.vehicleRoofClamp = (int)IniFloat(ini, L"VR", L"VehicleRoofClamp", (float)g_cfg.vehicleRoofClamp);
     g_cfg.chaseCollide = (int)IniFloat(ini, L"VR", L"ChaseCollide", (float)g_cfg.chaseCollide);
     g_cfg.chaseAutoFirstPerson = (int)IniFloat(ini, L"VR", L"ChaseAutoFirstPerson", (float)g_cfg.chaseAutoFirstPerson);

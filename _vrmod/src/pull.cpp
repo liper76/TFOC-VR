@@ -252,8 +252,10 @@ struct { uint32_t level, actor; Pickup list[64]; int n; } g_round;
 volatile uintptr_t g_stores[4];
 const int g_storeUsers = 0x308;   // TnInteractBase.Users (TFOC's; a PropOffset lookup of it fails: ~1.7 s stall)
 
+static int g_storeRotOff = -2;   // Engine.Actor.Rotation (looked up here, on the game thread)
 void NoteStore(uintptr_t a)
 {
+    if (g_storeRotOff == -2) g_storeRotOff = PropOffset("Engine.Actor.Rotation");
     for (auto& s : g_stores) if (s == a) return;
     for (auto& s : g_stores) if (!s) { s = a; Log("pull: store %08X", (unsigned)a); return; }
 }
@@ -625,6 +627,26 @@ bool StoreInUse()
         }
     }
     if (told) { Log("pull: no store in use"); told = 0; }
+    return false;
+}
+
+// The store in use: where it stands and its turn (its +X: the side its user stands at) - vr.cpp puts its menu there.
+bool StoreInUseAt(float loc[3], int& yaw)
+{
+    for (uintptr_t s : g_stores) {
+        if (!s) continue;
+        bool ok = false;
+        int n = (int)ReadU32(s + g_storeUsers + 4, &ok);
+        if (!ok || n <= 0 || n >= 16) continue;
+        Vec3f v;
+        int rot[3];
+        if (!g_off.ready || g_storeRotOff < 0 || !ActorLocation(s, v) || !Read(s + g_storeRotOff, rot, 12)) return false;
+        loc[0] = v.x; loc[1] = v.y; loc[2] = v.z;
+        yaw = rot[1];
+        static uintptr_t told;
+        if (told != s) { told = s; Log("pull: store %08X at %.0f %.0f %.0f, yaw %.1f deg", (unsigned)s, v.x, v.y, v.z, (rot[1] & 0xFFFF) * 360.0f / 65536.0f); }
+        return true;
+    }
     return false;
 }
 

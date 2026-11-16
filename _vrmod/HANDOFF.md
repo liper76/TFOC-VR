@@ -9,6 +9,7 @@
 3. The Teletraan: the upgrades menu opened, but buying an upgrade did not work. Done (MockXR): "The store's
    upgrades".
 4. The Teletraan's screen on the Teletraan itself, the world staying (and the game's pause menu); at most a slight dim.
+   Done (MockXR): "Menus in the world".
 5. Wall bombs: today only a button. Wanted: near the spot the game's translucent marker of where it goes, the game's
    bomb on the belt; take it from the belt into the hand, carry it into the marker, and it is planted in place.
 6. The gun calibration as in the old WFC mod (`C:\Games\Transformers - War for Cybertron`).
@@ -76,6 +77,29 @@
   `AssaultRifleReserveAmmo` (1600); A bought it (credits 2175 -> 575, status 1); A again: "bought already"; the stick
   down to `AssaultRifleMeleeDamage` (locked, 8000), A: "locked", no money gone; B -> "shell"; B closed the store.
   Headset: the upgrade view's nodes seen and moved through with the stick, the purchase sound, B back then B close.
+- **Menus in the world** (item 4). Before: a menu that pauses the game (the Teletraan store, the pause menu) stopped
+  the camera updates and with them the stereo pairs - the whole back buffer went to the flat theater screen, the
+  world gone. Now (`[VR] MenuInWorld=1`, camera.cpp `HeldPairWanted` / `HeldPov`): the frozen world is drawn on in
+  stereo from the moving head - the eye base and the body's turn as the last pair left them, the head live - only
+  straight from first-person play (a pair less than 3 s before) and never in a scene ("camera: a menu paused the
+  game: the world held in stereo around the head" / "the held world let go"); vr.cpp's present skips the hands' and
+  HUD marks then. The menu is the HUD panel: the store's on its console (`[VR] StoreScreen=1`,
+  `StoreScreenAt=30,0,-25,1.4`: camera.cpp `PlaceStoreScreen` traces from the eyes towards the store - pull.cpp
+  `StoreInUseAt` - 25 UU below eye height, the panel 30 UU before the first surface hit, turned to the player, 1.4 m
+  wide; vr.cpp `BuildStoreScreen`), the other menus before the eyes as before. The menus' own look of the world
+  (made for the flat screen): the game turns on `LocalPlayer.bOverridePostProcessSettings` (a depth of field with a
+  64 kernel and focus 0: all blurred) and puts its chain's `MaterialEffect_3407` (dark outlines;
+  `UI_GFxStore_p.StorePostProcess`, `UI_GFxPause_p.PauseMenuPostProcess`) into the player's chain - not its own
+  chain's DOF, that one is not drawn. While held the override is cleared every frame (left to the game when the
+  hold ends - it clears it as the menu closes) and the two materials' bShowInGame is off (put back after). No dim:
+  the player chain's SceneMultiplier changed nothing in the image, and the user's "at most a slight dim" allows
+  none. MockXR (`C:/tmp_vr/store_view2.sh`, `saves_20261111_120236`, the store opened with vrpose's right grip): "the
+  store's screen 280 UU from the eyes (a surface 310 away; the store 663)", "vr: the store's screen at 0.00 -0.12
+  -1.40 (local), turned -0 deg, 1.40 m wide", "the menu's post-process override (its blur) off", "the menus' look of
+  the world off (2 materials)"; the eye dumps sharp and without outlines under the store and the pause menu (B
+  closes the store, Menu opens / closes the pause; held -> let go each time), the override 0 after both. Headset:
+  the store's screen place on the console (StoreScreenAt: distance, height, width), whether it reads well over the
+  world without a dim, the world held still around the head with the menus open, the pause menu's panel.
 
 ## Session 2026-11-15: where things stand, the user's answers, the plan
 The other AI's last round (2026-11-14 20:39, deployed 20:40, backup `backup/before_regressions_20261114_203904`) was
