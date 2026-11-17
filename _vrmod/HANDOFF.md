@@ -60,6 +60,19 @@
    Debug: `rttrace <n>` also logs each target's size ("hud: rt -> WxH fmt") and each HUD Display ("gfx: display
    ... split"); `god 1` tops health up every 5 ms (100 ms let a heavy burst kill a player held at 50).
 10. The machine gun still changes its place in the hand at random during play.
+   DONE 2026-11-18 (MockXR): the gun's place in the palm (the hold, body.cpp `holdRot` / `holdPos`) was taken at
+   the first frame the weapon bone came near the hand - in the user's log twice right after VR Y (the game's B,
+   the hand swap) and back, in the middle of the swap's animation: -12.6 37.6 3.0 and -11.6 34.5 2.7 from the
+   wrist instead of the hip's -25.9 18.7 14.0, and the gun sat so until the next draw; once -24.3 18.7 14.0 in a
+   transformation back to the robot (the draw also scales the hand from ~0 to 1 as the gun comes out of the arm);
+   once 0 0 0 (the gun hidden for the sniper's lens). Now: a hold kept for this robot mesh and gun (`@L` for the
+   left hand) is taken at once; else the weapon bone's reference pose under the hand when the live one is turned as
+   it (0.0 deg for every gun in the right hand: the hip pose is exactly the reference); else the live one is
+   followed until it holds still 0.4 s at the hand's full size, not in fine aim, and kept (the left hand: its
+   reference is turned 180 deg; it settles at 25.8 -18.6 -13.9). MockXR (`/c/tmp_vr/swap_hand.sh`, the Jazz save,
+   VR Y there and back 2-3 times): right -25.9 18.7 14.0 (the reference pose, then "kept"), left "followed until it
+   holds still" then 25.8 -18.6 -13.9, then "kept" both ways; L02a's start (the hand at 0.185 of its size then):
+   -25.9 18.7 14.0. Log: "body: the gun in the hand (<gun>, the reference pose | held still 0.4 s | kept)".
 11. Pockets: no yellow / blue dots - only the circles, and what is in them shows when the hand comes over; inside
     not small icons but the small translucent 3D models from the weapon cases on the maps, or the game's own icons
     of the items (seen in the store).

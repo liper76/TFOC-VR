@@ -1321,7 +1321,7 @@ void ArmsIK(uintptr_t comp, float* a, int n)
     bool fine = weapon && fineOff == 0x310 && (ReadU32(weapon + fineOff) & 0x80);
     static uint32_t mapWeapon;
     static int mapSide;
-    static bool mapFromAim, holdOk, holdFromAim;
+    static bool mapFromAim, holdOk, holdSettled;
     static float mapWorst;   // how well the map's pose was along the aim (1: exactly)
     static char gunKey[200];
     static Mat3 holdRot;   // the weapon bone in the hand's frame
@@ -1329,7 +1329,7 @@ void ArmsIK(uintptr_t comp, float* a, int n)
     const Arm& G = g_arm[gunSide];
     if (weapon && (mapWeapon != weapon || mapSide != gunSide)) {
         mapWeapon = weapon; mapSide = gunSide;
-        g_weaponMapOk = holdOk = false;
+        g_weaponMapOk = holdOk = holdSettled = false;
         mapWorst = 0;
         GunKey(weapon, gunKey, sizeof gunKey);
         // (a map is the weapon bone's axes for one hand: the left hand's are kept as <class>@L. Before, the right
@@ -1392,15 +1392,57 @@ void ArmsIK(uintptr_t comp, float* a, int n)
     noMap:
         Mat3 hr = BoneRot(hb);
         Vec3 hp = Mul(Tr(hr), Sub(V3(wb + 4), V3(hb + 4)));
-        // the gun in the palm only: not while the game moves it apart from the hand (a pickup, a reload, a scene)
-        bool inHand = Len(hp) < 40.0f;
-        if (inHand && (!holdOk || (holdFromAim && !fine))) {
-            holdRot = Mul(Tr(hr), BoneRot(wb));
-            holdPos = hp;
-            holdOk = true;
-            holdFromAim = fine;
-            Log("body: the gun in the hand (%s): %.1f %.1f %.1f from the wrist", fine ? "fine aim" : "hip", holdPos.x,
-                holdPos.y, holdPos.z);
+        Mat3 lr = Mul(Tr(hr), BoneRot(wb));
+        // the gun in the palm only: not while the game moves it apart from the hand (a pickup, a reload, a scene),
+        // nor collapsed onto the wrist (hidden for the scope's lens: a hold of 0 0 0 was taken once)
+        bool inHand = Len(hp) < 40.0f && Len(hp) > 2.0f;
+        // The hold is the gun's settled place in the palm (item 10 of 2026-11-17: "the machine gun changes its place
+        // in the hand at random"). It was taken at the first frame the gun was near the hand - after a hand swap
+        // (VR Y = the game's B) and back that was the middle of the swap's animation: -11 33 3 from the wrist, not
+        // the hip's -26 19 14, and it stayed so until the next draw. Now: a hold kept for this robot and gun (with
+        // its hand) is taken at once; else the weapon bone's reference pose under the hand when the live one is
+        // turned as it (the hip pose is exactly it: 0.0 deg, -25.9 18.7 14.0 for every gun in the right hand);
+        // else the live pose, followed until it holds still 0.4 s (not in fine aim) and then kept. (The draw - a
+        // level's start, a transformation back to the robot - also scales the hand from ~0 to 1 as the gun comes out
+        // of the arm: the hold of -24.3 18.7 14.0 in the user's log was one taken in it.)
+        struct HoldKept { uintptr_t mesh; char key[200]; Mat3 rot; Vec3 pos; };
+        static std::vector<HoldKept> kept;
+        static Mat3 lastRot;
+        static Vec3 lastPos;
+        static DWORD stillFrom;
+        auto keep = [&](const char* how) {
+            holdOk = holdSettled = true;
+            HoldKept* k = nullptr;
+            for (auto& e : kept) if (e.mesh == g_sk.mesh && !strcmp(e.key, gunKey)) k = &e;
+            if (!k) { kept.push_back({}); k = &kept.back(); k->mesh = g_sk.mesh; strcpy_s(k->key, gunKey); }
+            k->rot = holdRot; k->pos = holdPos;
+            Log("body: the gun in the hand (%s, %s): %.1f %.1f %.1f from the wrist", gunKey, how, holdPos.x, holdPos.y, holdPos.z);
+        };
+        if (!holdSettled) {
+            for (auto& e : kept)
+                if (e.mesh == g_sk.mesh && !strcmp(e.key, gunKey)) {
+                    holdRot = e.rot; holdPos = e.pos;
+                    holdOk = holdSettled = true;
+                    Log("body: the gun in the hand (%s, kept): %.1f %.1f %.1f from the wrist", gunKey, holdPos.x, holdPos.y, holdPos.z);
+                    break;
+                }
+        }
+        if (!holdSettled && inHand) {
+            if (g_sk.parent[G.weapon] == G.hand && MatAngleDeg(lr, RefRot(G.weapon)) < 3.0f) {
+                holdRot = RefRot(G.weapon);
+                holdPos = RefPos(G.weapon);   // (at the hand's own size: it grows from ~0 as the gun comes out)
+                char how[120];
+                sprintf_s(how, "the reference pose; live %.1f %.1f %.1f, hand scale %.3f", hp.x, hp.y, hp.z, hb[7]);
+                keep(how);
+            } else {
+                if (Len(Sub(hp, lastPos)) > 0.2f || MatAngleDeg(lr, lastRot) > 0.5f || fine || !holdOk ||
+                    fabsf(hb[7] - 1.0f) > 0.05f) stillFrom = GetTickCount();
+                lastRot = lr; lastPos = hp;
+                holdRot = lr; holdPos = hp;
+                if (!holdOk) Log("body: the gun in the hand (%s): %.1f %.1f %.1f from the wrist, followed until it holds still", gunKey, hp.x, hp.y, hp.z);
+                holdOk = true;
+                if (GetTickCount() - stillFrom >= 400) keep("held still 0.4 s");
+            }
         }
     }
 
