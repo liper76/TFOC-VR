@@ -1333,6 +1333,8 @@ static void RunLine(const char* line)
         VRDebugScopeAnyWeapon(v != 0);
     } else if (sscanf_s(line, "pairsame %f", &v) == 1) {
         CameraDebugPairSame((int)v);
+    } else if (sscanf_s(line, "hidescale %f", &v) == 1) {   // what hidden bones shrink to (1e-4)
+        BodyDebugHideScale(v);
     } else if (sscanf_s(line, "hidebones %f %f", &v, &ms) == 2) {
         BodyDebugHide((int)v, (int)ms);
         ms = 0;

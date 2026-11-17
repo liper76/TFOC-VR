@@ -9,6 +9,11 @@
    standing only - walking fades it out (0.3 s), the gait is the game's. MockXR: the hips stay at the learned yaw
    through the sweep. `[VR] LegsKeep=1` (0 = the game's legs); debug `legslog 1` logs it every 200 ms.
 2. Looking down where the body is hidden: tiny bits left of the body model, on almost every character.
+   DONE 2026-11-18 (MockXR): the hidden parts (the torso, the clavicles' armour, the head) were shrunk to 0.01 at
+   their own bones - a 100 uu chest plate stayed a 1 uu speck where its bone is, and every hidden bone left one,
+   floating under the eyes. Now they shrink to 1e-4 (body.cpp `g_hideScale`). MockXR L03b, looking down (pitch -85,
+   `/c/tmp_vr/look_cmds.sh`): at debug `hidescale 0.05` the pieces show beside the belt, at 0.01 (the old value) a
+   dark speck is still there, at 1e-4 nothing. Debug: `hidescale <s>`; `hidebones <lo> <hi>` hides a bone range.
 3. The empty hand equipped: the crosshair should go (the last gun's crosshair stays now).
    DONE 2026-11-18 (MockXR): vr.cpp BuildReticle draws no reticle while the gun hand is empty (VRRightEmpty: the
    wheel's empty slot, robot form; a turret still has its reticle). Log: "vr: reticle hidden: the gun hand is empty"

@@ -108,6 +108,11 @@ void BodyDebugRefs(uintptr_t o, int bytes, int depth)
 // debug "hidebones lo hi": those bones shrink too (to find what a piece of the mesh hangs on); "showbody n"
 static int g_dbgHideLo = -1, g_dbgHideHi = -1;
 void BodyDebugHide(int lo, int hi) { g_dbgHideLo = lo; g_dbgHideHi = hi; Log("body: debug hide bones %d..%d", lo, hi); }
+// what a hidden bone's parts shrink to. It was 0.01: a chest plate of 100 uu stayed a 1 uu speck where its bone is,
+// and in the headset those specks floated under the eyes looking down - "tiny bits left of the body model, on almost
+// every character" (the user's item 2 of 2026-11-17). 1e-4: a hundredth of that, under a pixel at any distance.
+static float g_hideScale = 1e-4f;
+void BodyDebugHideScale(float s) { g_hideScale = s; Log("body: debug hide scale %g", s); }
 void BodyDebugShowBody(int v) { g_cfg.showBody = v; Log("body: ShowBody %d", v); }
 
 void BodyDebugBones(uintptr_t skel, int off, int stride)
@@ -1613,7 +1618,7 @@ void SizeLimbs(float* a, int n)
                 if (IsUnder(i, A.hand)) { if (fabsf(hand - 1) > 1e-3f) ShrinkBone(a, i, hand, wrist); continue; }
                 // (the clavicle's pieces - the shoulder armour, on the player's shoulder just under the eyes it stood
                 // in the view looking down: gone without the torso, ShowBody < 2)
-                if (!IsUnder(i, A.shoulder)) { ShrinkBone(a, i, g_cfg.showBody < 2 ? 0.01f : wu, S); continue; }
+                if (!IsUnder(i, A.shoulder)) { ShrinkBone(a, i, g_cfg.showBody < 2 ? g_hideScale : wu, S); continue; }
                 bool fore = IsUnder(i, A.elbow);
                 float k = fore ? w : wu;
                 Vec3 o = fore ? E : S, ax = fore ? ax2 : ax1;
@@ -2316,12 +2321,12 @@ static void NotePuppet(uintptr_t comp, float* a, int n)
             if (g_sk.hideRoot[i] != h) continue;
             float* b = a + i * 8;
             const float* t = a + h * 8;
-            if (i != h) for (int k = 4; k < 7; k++) b[k] = t[k] + (b[k] - t[k]) * 0.01f;
-            b[7] *= 0.01f;
+            if (i != h) for (int k = 4; k < 7; k++) b[k] = t[k] + (b[k] - t[k]) * g_hideScale;
+            b[7] *= g_hideScale;
         }
         // and its chest and shoulder pads under the eyes (what hangs on them stays: scale only)
         if (g_cfg.cutsceneHideChest)
-            for (int i = 0; i < n; i++) if (g_sk.hideRoot[i] < 0 && g_sk.group[i] == 1) a[i * 8 + 7] *= 0.01f;
+            for (int i = 0; i < n; i++) if (g_sk.hideRoot[i] < 0 && g_sk.group[i] == 1) a[i * 8 + 7] *= g_hideScale;
     }
 }
 
@@ -2381,7 +2386,7 @@ void __fastcall HookCompose(void* comp, void* edx, float arg)
     // FBoneAtom (8 floats): quat xyzw, pos xyz, scale. Hidden parts shrink onto their top bone.
     int show = g_cfg.showBody;
     if (show == 2 && g_cfg.cutsceneHideChest && CameraSceneOn()) show = 1;   // (a scene's bow: no chest in the eyes)
-    for (int i = g_dbgHideLo; i >= 0 && i <= g_dbgHideHi && i < n; i++) a[i * 8 + 7] *= 0.01f;
+    for (int i = g_dbgHideLo; i >= 0 && i <= g_dbgHideHi && i < n; i++) a[i * 8 + 7] *= g_hideScale;
     FindArms(g_sk.mesh);
     for (int i = 0; i < n; i++) {
         int r = g_sk.hideRoot[i];
@@ -2399,13 +2404,13 @@ void __fastcall HookCompose(void* comp, void* edx, float arg)
                 }
                 hide = !arm;
             }
-            if (hide) a[i * 8 + 7] *= 0.01f;
+            if (hide) a[i * 8 + 7] *= g_hideScale;
             continue;
         }
         float* b = a + i * 8;
         const float* t = a + r * 8;
-        if (i != r) for (int k = 4; k < 7; k++) b[k] = t[k] + (b[k] - t[k]) * 0.01f;
-        b[7] *= 0.01f;
+        if (i != r) for (int k = 4; k < 7; k++) b[k] = t[k] + (b[k] - t[k]) * g_hideScale;
+        b[7] *= g_hideScale;
     }
     LegsUnderHead((uintptr_t)comp, a, n);
     TurnBodyToHead((uintptr_t)comp, a, n);

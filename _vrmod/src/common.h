@@ -313,6 +313,7 @@ void BodyDebugRefs(uintptr_t obj, int bytes, int depth);   // obj 0: the first-p
 void BodyDebugRefTable(int index, int count);
 void BodyDebugBones(uintptr_t skelMesh, int off, int stride);
 void BodyDebugHide(int lo, int hi);
+void BodyDebugHideScale(float s);
 void BodyDebugShowBody(int v);
 
 // registry.cpp: the game reads Fullscreen:0 (windowed); its writes of ScreenResolution are dropped
