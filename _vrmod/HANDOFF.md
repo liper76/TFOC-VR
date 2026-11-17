@@ -10,6 +10,9 @@
    through the sweep. `[VR] LegsKeep=1` (0 = the game's legs); debug `legslog 1` logs it every 200 ms.
 2. Looking down where the body is hidden: tiny bits left of the body model, on almost every character.
 3. The empty hand equipped: the crosshair should go (the last gun's crosshair stays now).
+   DONE 2026-11-18 (MockXR): vr.cpp BuildReticle draws no reticle while the gun hand is empty (VRRightEmpty: the
+   wheel's empty slot, robot form; a turret still has its reticle). Log: "vr: reticle hidden: the gun hand is empty"
+   / "vr: reticle back: a gun in hand". MockXR L04a: `wheel 1 <last>` + `wheel -1 0` -> hidden, the rifle -> back.
 4. Weapon calibration: also the aim's own direction, apart from the model's (some guns' aim is off the gun), saved.
 5. The pause menu in the world: first it shows full screen, the world and the menu before the eyes only 1-2 s
    later - it should come up that way at once.
@@ -21,6 +24,18 @@
    before 2026-11-16 (the lens stays as Scope=1). MockXR: `scopeany 1` + LT shows no lens (the native picture needs
    the real sniper rifle - check it in the headset).
 9. Low health: the big crosshair over the whole view and the HUD gone - still.
+   DONE 2026-11-18 (MockXR): the cause is the HUD movie's post-process chain, not the tunnel effect's material
+   (cleared before, it did not help). At low health the game calls GFxMoviePlayer.ActivatePostProcessChain on the HUD
+   (Hud_GFX's SwfMovie.PostProcessChains: [0] the low-health tunnel, [1] the static discharge; the HUD player's
+   CurrentPostProcessChainIndex, +0x110): the movie is then drawn into a texture of its own (exe+97E33A binds it, via
+   57CEE1) and the chain's material puts it on the frame afterwards (exe+6AC986) - past hud.cpp's panel redirect, so
+   the whole HUD (the big crosshair) went into the eye image at full size and the HUD's panel was empty. gfx.cpp
+   HoldHudPostProcessOff holds the index at -1 (each camera update): the HUD draws as at full health, onto its
+   panel; its own health bar still shows the low health. Log: "gfx: the HUD's post-process chain N held off".
+   MockXR L04a at health 50 and 60 under a brute's fire (`tp -106496 131500 -3950`, `god 1`, `poke` the health):
+   chain 1 held off, the HUD's Display stays split, `hudsave` shows the HUD with the red health bar on the panel.
+   Debug: `rttrace <n>` also logs each target's size ("hud: rt -> WxH fmt") and each HUD Display ("gfx: display
+   ... split"); `god 1` tops health up every 5 ms (100 ms let a heavy burst kill a player held at 50).
 10. The machine gun still changes its place in the hand at random during play.
 11. Pockets: no yellow / blue dots - only the circles, and what is in them shows when the hand comes over; inside
     not small icons but the small translucent 3D models from the weapon cases on the maps, or the game's own icons
@@ -755,6 +770,8 @@ The user's answers (poll, 2026-11-15; the headset log of 2026-11-14 20:23-20:38 
 12. Lever: full control - the lever turns as far as the hand moves it, seen moving, the hand stays where it took it;
     a heavy scripted lever moves slowly.
 13. Low health: the reticle fills the screen and the HUD goes, until health comes back / the shield.
+    (2026-11-18: the real cause found and fixed - the HUD movie's post-process chain; see item 9 of the
+    2026-11-17 feedback at the top.)
 14. First-person cutscenes: do not block turning with the right stick.
 15. First-person cutscenes: the head does not always look where it should.
 16. The sniper rifle's scope does not work.
@@ -851,7 +868,7 @@ This supersedes the wheel and exact-controller-follow grapple behavior described
 | 10. Vehicle camera calibration | Seat height/forward and chase height/distance available in VR settings. |
 | 11. Empty hand keeps arm | Redone 2026-11-15: the arm's own attachment meshes shown, the gun's shrunk (see "Done 2026-11-15"). Headset check. |
 | 12. Physical lever angle and attached hand | Redone 2026-11-15 (see "Done 2026-11-15": the crossbar's bones, the lean, the travel to the hand); 2026-11-16 no button to start it - squeeze at the crossbar or reached out to it (`LeverGrabStart=1`, "The lever taken by the hand"). Headset feel and other lever meshes still need checking. |
-| 13. HUD on low health | MockXR debug check at 20/200 health with zero shield retained the HUD and reticle clips. Combat-triggered damage and headset presentation still need testing. |
+| 13. HUD on low health | MockXR debug check at 20/200 health with zero shield retained the HUD and reticle clips. Combat-triggered damage and headset presentation still need testing. (2026-11-18: under fire the HUD movie's post-process chain took the HUD off its panel - fixed, see item 9 of the 2026-11-17 feedback at the top.) |
 | 14. Stick turning in first-person scenes | Implemented for smooth and snap turns. Needs a controlled check in a real scene. |
 | 15. First-person scene orientation | Reset animated turn tracking when the scene aligns or begins a new pelvis turn. The reported shot remains unidentified. |
 | 16. Sniper scope | Enabled the original sniper HUD under LT. Magnification and presentation still need a sniper checkpoint. |

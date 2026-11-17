@@ -1370,11 +1370,12 @@ static void RunLine(const char* line)
     }
 }
 
-// god: tops the living player pawn's health up to the value it had at "god 1", ten times a second.
+// god: tops the living player pawn's health up to the value it had at "god 1", every 5 ms (at 100 ms a heavy enemy's
+// burst killed a player held at 50 - the low-health test)
 static DWORD WINAPI GodThread(LPVOID)
 {
     for (;;) {
-        Sleep(100);
+        Sleep(5);
         float keep = g_godHp;
         uintptr_t pawn = keep > 0 ? CameraPlayerPawn() : 0;
         if (!pawn || OffHealth() < 0) continue;

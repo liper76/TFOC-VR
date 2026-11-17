@@ -223,11 +223,18 @@ static void TraceSetRT(void* self, void* rt, const void* sp)
 
 static void __fastcall HookSetRT(void* self, void* edx, void* rt, void* depth)
 {
-    if (g_rtTrace > 0) { g_rtTrace--; TraceSetRT(self, rt, _AddressOfReturnAddress()); }
+    bool trace = g_rtTrace > 0;
+    if (trace) { g_rtTrace--; TraceSetRT(self, rt, _AddressOfReturnAddress()); }
     if (g_frameRT) { g_frameRT->Release(); g_frameRT = nullptr; }   // the HUD's drawing ended: the call binds another target
     g_origSetRT(self, edx, rt, depth);
     int eye = VRDrawEye();
     IDirect3DDevice9* dev = D3D9Device();
+    if (trace && dev) {   // the target's size: which of the game's targets it is
+        IDirect3DSurface9* s = nullptr;
+        D3DSURFACE_DESC d = {};
+        if (SUCCEEDED(dev->GetRenderTarget(0, &s)) && s) { s->GetDesc(&d); s->Release(); }
+        Log("hud: rt -> %ux%u fmt %d", d.Width, d.Height, (int)d.Format);
+    }
     if (!g_cfg.vrHud || !g_dev || !dev || eye < 0) return;
     void* target = rt ? (uint8_t*)rt - 0xC : nullptr;
     if (target && target != *(void**)((uint8_t*)self + 0x10)) return;   // not the frame's target

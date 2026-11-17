@@ -10,6 +10,8 @@
 #include <stdio.h>
 #include <algorithm>
 
+extern volatile long g_rtTrace;   // hud.cpp: debug "rttrace <n>"
+
 namespace {
 
 const int kPlayerMovie = 0x30;             // GFxMoviePlayer.pMovie: FGFxMovie*
@@ -67,38 +69,40 @@ uintptr_t HudPlayer()
     return ok ? m : 0;
 }
 
-// The HUD's low-health tunnel effect is a separate post-process chain in UI_GFxHud_p.
-// Disable its material effect while leaving the HUD's health and damage indicators alone.
-void DisableLowHealthTunnel()
+// The HUD movie's post-process chains (Hud_GFX's SwfMovie.PostProcessChains: [0] the low-health tunnel,
+// UI_GFxHud_p.LowHealth.LowHealthScreenEffect, [1] the static discharge): when the game turns one on
+// (GFxMoviePlayer.ActivatePostProcessChain, its CurrentPostProcessChainIndex), the movie is drawn into a texture of
+// its own (exe+97E33A binds it) and the chain's material puts it on the frame afterwards (exe+6AC986) - past the
+// HUD's layer redirect (hud.cpp), so in the headset the whole HUD went into the eye image at full size (the big
+// crosshair over the view) and the HUD's panel was empty (the user's item 9 of 2026-11-17; the effect's
+// bShowInGame, cleared before, did not stop the texture path). The index is held at -1: the HUD is drawn as at full
+// health, onto its panel; its own health bar still shows the low health. Game thread, each camera update.
+void HoldHudPostProcessOff()
 {
-    static uintptr_t lastHud;
-    static DWORD nextTry;
-    static int effectsOff = -1, flagsOff = -1;
-    static uint32_t showInGame;
-    DWORD now = GetTickCount();
-    if (nextTry && (int32_t)(now - nextTry) < 0) return;
-    nextTry = now + 2000;
-    uintptr_t hud = HudPlayer();
-    if (!hud || hud == lastHud) return;
-
-    if (effectsOff < 0) effectsOff = PropOffset("Engine.PostProcessChain.Effects");
-    if (flagsOff < 0) flagsOff = PropOffset("Engine.PostProcessEffect.bShowInGame", &showInGame);
-    if (effectsOff < 0 || flagsOff < 0 || !showInGame) return;
-    uintptr_t chain = FindObject("UI_GFxHud_p.LowHealth.LowHealthScreenEffect");
-    if (!chain || ReadU32(chain + effectsOff + 4) != 1) return;
-    uintptr_t data = ReadU32(chain + effectsOff);
-    uintptr_t effect = data ? ReadU32(data) : 0;
-    char cls[64];
-    if (!effect || !ObjName(ObjClass(effect), cls, sizeof cls) || strcmp(cls, "MaterialEffect")) return;
-
+    static int off = -1;
+    static DWORD triedAt, loggedAt;
+    static int held;
+    if (off <= 0 && (!triedAt || GetTickCount() - triedAt > 2000)) {   // (none before the classes load)
+        triedAt = GetTickCount() | 1;
+        off = PropOffset("GFxUI.GFxMoviePlayer.CurrentPostProcessChainIndex");
+    }
+    uintptr_t hud = off > 0 ? HudPlayer() : 0;
+    if (!hud) return;
+    bool ok = true;
+    int32_t idx = (int32_t)ReadU32(hud + off, &ok);
+    if (!ok || idx == -1) return;
     __try {
-        auto flags = reinterpret_cast<uint32_t*>(effect + flagsOff);
-        *flags &= ~showInGame;
+        *reinterpret_cast<int32_t*>(hud + off) = -1;
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         return;
     }
-    lastHud = hud;
-    Log("gfx: disabled the low-health tunnel post-process effect");
+    held++;
+    DWORD now = GetTickCount();
+    if (!loggedAt || now - loggedAt > 5000) {   // (how often the game turns it back on: once, or each frame)
+        loggedAt = now;
+        Log("gfx: the HUD's post-process chain %d held off (%d times since the last line) - the HUD stays on its panel", idx, held);
+        held = 0;
+    }
 }
 
 // the movie player whose SwfMovie is named so
@@ -455,6 +459,8 @@ void NoteDrawn(void* view)
 void __fastcall HookDisplay(void* view, void* edx)
 {
     NoteDrawn(view);
+    if (g_rtTrace > 0)
+        Log("gfx: display %p (the HUD's %p) eye %d, split %d", view, ViewOf(HudPlayer()), VRDrawEye(), (int)HudSplitActive());
     if (!HudSplitActive()) { g_origDisplay(view, edx); return; }
     void* hud = ViewOf(HudPlayer());
     if (view != hud || !FindClips(view)) {
@@ -626,7 +632,7 @@ void GfxQueue(const char* line)
 // game thread, each camera update: the queued gfx commands
 void GfxTick()
 {
-    if (g_cfg.vrHud && CameraInGameplay()) DisableLowHealthTunnel();
+    if (g_cfg.vrHud) HoldHudPostProcessOff();
     std::vector<std::string> q;
     {
         std::lock_guard<std::mutex> g(g_lock);

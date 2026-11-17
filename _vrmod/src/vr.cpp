@@ -4671,7 +4671,20 @@ static bool BuildReticle(XrCompositionLayerQuad& q)
     XrPosef head;
     bool scope = VRNativeScope();
     bool point = CameraReticlePoint(pt) && LocateSpace(xr.viewSpace, g_lastDisplayTime.load(), head);
-    if ((!g_cfg.reticle && !scope) || g_cfg.aimMode != 1 || g_wheel.open || !CameraOwnsTurning() || (!point && VRRightEmpty())) return false;   // first person, a gun in hand
+    // the wheel's empty hand: no reticle (camera.cpp sets the point in robot form every frame, so "no point" never
+    // told it - the last gun's reticle stayed; the user's item 3 of 2026-11-17); a turret's still shows
+    bool turret;
+    {
+        std::lock_guard<std::mutex> lock(g_turretMutex);
+        turret = g_turretSite.on;
+    }
+    bool emptyHand = VRRightEmpty() && !turret;
+    static bool s_emptyHand;
+    if (emptyHand != s_emptyHand) {
+        s_emptyHand = emptyHand;
+        Log("vr: reticle %s", emptyHand ? "hidden: the gun hand is empty" : "back: a gun in hand");
+    }
+    if ((!g_cfg.reticle && !scope) || g_cfg.aimMode != 1 || g_wheel.open || !CameraOwnsTurning() || emptyHand) return false;   // first person, a gun in hand
     int pitch, yaw;
     if (!CameraAimRotation(pitch, yaw)) return false;   // (the game aims with the controller just now)
     VRHandPose a;
