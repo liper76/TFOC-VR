@@ -1762,31 +1762,40 @@ void Crouch(uintptr_t comp, float* a, int n)
 // with it - ahead of where it stands (aside on a strafe), so the lower body strode out in front of the eyes (MockXR
 // L03b: the belt came into view looking down). As in Boneworks the body's root stays under the head: while the pawn
 // moves, the skeleton is shifted level so the pelvis keeps the place it has standing still (learnt standing, in the
-// component's frame, before the body is turned to the head); the strides still play about it. ----
+// component's frame, before the body is turned to the head); the strides still play about it.
+// (user, 2026-11-17, item 6: "walking with the stick, any way, the body falls behind the controllers and the head;
+// standing, however the arms move, it is fine"): the walk and run poses lean - the pelvis goes ahead of where it stands
+// and the feet stay back - so the pelvis held put left the strides behind the eyes (MockXR L03b, cm from the eyes
+// along the head: standing the pelvis -24 and the ankles -22; walking forward the ankles -40..-61, to the right -6..-26
+// aside). What is held now is the stride's centre: the pelvis and the feet's middle (low-passed over a stride) mixed by
+// [VR] LegsStrideHold (0 the pelvis alone as before, 1 the feet alone) - the feet near their standing place under
+// the eyes, the pelvis only a little ahead of its own. ----
 static float g_legsShift[3];   // this frame's shift (component space; debug drawlog)
 
 static void LegsUnderHead(uintptr_t comp, float* a, int n)
 {
     static uintptr_t mesh;
-    static int hips = -1;
-    static Vec3 ref;
-    static bool refOk;
+    static int hips = -1, ankle[2] = { -1, -1 };
+    static Vec3 ref, feet;
+    static bool refOk, feetOk;
     static DWORD at;
     g_legsShift[0] = g_legsShift[1] = g_legsShift[2] = 0.0f;
     if (mesh != g_sk.mesh) {
         mesh = g_sk.mesh;
-        refOk = false;
+        refOk = feetOk = false;
         hips = FindBone("C_Spine00_Hips_XB");
         int thigh = FindBone("L_Leg01_Thigh_XB");
         if (hips < 0 && thigh >= 0) hips = g_sk.parent[thigh];
-        Log("body: legs under the head: pelvis bone %d", hips);
+        ankle[0] = FindBone("L_Leg03_Ankle_XB");
+        ankle[1] = FindBone("R_Leg03_Ankle_XB");
+        Log("body: legs under the head: pelvis bone %d, ankles %d %d", hips, ankle[0], ankle[1]);
     }
     DWORD now = GetTickCount();
     float dt = at && now - at < 500 ? (now - at) / 1000.0f : 0.0f;
     at = now;
     uintptr_t pawn = CameraFirstPersonPawn();
     if (!g_cfg.legsUnderHead || g_cfg.showBody <= 0 || hips < 0 || hips >= n || !pawn || CameraSceneOn() ||
-        CameraSpecialMove() || WeaponsMountedTurret(pawn)) { refOk = false; return; }
+        CameraSpecialMove() || WeaponsMountedTurret(pawn)) { refOk = feetOk = false; return; }
     static int l2wOff = -2;
     if (l2wOff == -2) l2wOff = PropOffset("Engine.PrimitiveComponent.LocalToWorld");
     if (l2wOff <= 0) return;
@@ -1796,7 +1805,14 @@ static void LegsUnderHead(uintptr_t comp, float* a, int n)
     float scale = Len(rx);
     if (scale < 1e-4f) return;
     Vec3 up = Mul(Tr(FromCols(Nrm(rx), Nrm(ry), Nrm(rz))), Vec3{ 0, 0, 1 });
-    Vec3 p = V3(a + hips * 8 + 4);
+    Vec3 pelvis = V3(a + hips * 8 + 4), p = pelvis;
+    float mix = fminf(fmaxf(g_cfg.legsStrideHold, 0.0f), 1.0f);
+    if (mix > 0.0f && ankle[0] >= 0 && ankle[0] < n && ankle[1] >= 0 && ankle[1] < n) {
+        Vec3 f = Scl(Add(V3(a + ankle[0] * 8 + 4), V3(a + ankle[1] * 8 + 4)), 0.5f);
+        if (!feetOk) { feet = f; feetOk = true; }
+        feet = Add(feet, Scl(Sub(f, feet), 1.0f - expf(-dt / 0.3f)));   // (a stride's swing averaged out)
+        p = Add(Scl(pelvis, 1.0f - mix), Scl(feet, mix));
+    }
     bool moving = PawnMoving(pawn);
     if (!refOk) { ref = p; refOk = true; }
     if (!moving) ref = Add(ref, Scl(Sub(p, ref), 1.0f - expf(-dt / 0.4f)));   // (standing: it follows the idle pose)
@@ -1813,8 +1829,8 @@ static void LegsUnderHead(uintptr_t comp, float* a, int n)
     static DWORD told;
     if (moving && now - told > 3000) {
         told = now;
-        Log("body: legs under the head: the pelvis held %.1f uu back to where it stands (component %.1f %.1f)",
-            Len(d) * scale, d.x, d.y);
+        Log("body: legs under the head: the stride's centre held %.1f uu back to where it stands (component %.1f %.1f, "
+            "the feet's share %.2f)", Len(d) * scale, d.x, d.y, mix);
     }
 }
 

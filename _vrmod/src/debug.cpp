@@ -1358,6 +1358,12 @@ static void RunLine(const char* line)
         ms = 0;
     } else if (sscanf_s(line, "settings %f", &v) == 1) {   // open (1) / close (0) the VR settings menu
         VRDebugSettings((int)v);
+    } else if (sscanf_s(line, "legsunder %f", &v) == 1) {   // [VR] LegsUnderHead on / off [LegsStrideHold]
+        float hold = -1.0f;
+        sscanf_s(line, "legsunder %*f %f", &hold);
+        g_cfg.legsUnderHead = (int)v;
+        if (hold >= 0.0f) g_cfg.legsStrideHold = hold;
+        Log("debug: LegsUnderHead %d, LegsStrideHold %.2f", g_cfg.legsUnderHead, g_cfg.legsStrideHold);
     } else if (sscanf_s(line, "showbody %f", &v) == 1) {
         BodyDebugShowBody((int)v);
     } else if (sscanf_s(line, "eyes %f %f", &v, &ms) == 2) {   // first-person eye height / forward (Unreal units)

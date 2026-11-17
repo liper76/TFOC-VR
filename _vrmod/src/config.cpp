@@ -196,6 +196,7 @@ void LoadConfig()
     g_cfg.crouchLegs = (int)IniFloat(ini, L"VR", L"CrouchLegs", (float)g_cfg.crouchLegs);
     g_cfg.legsUnderHead = (int)IniFloat(ini, L"VR", L"LegsUnderHead", (float)g_cfg.legsUnderHead);
     g_cfg.legsKeep = (int)IniFloat(ini, L"VR", L"LegsKeep", (float)g_cfg.legsKeep);
+    g_cfg.legsStrideHold = IniFloat(ini, L"VR", L"LegsStrideHold", g_cfg.legsStrideHold);
     g_cfg.muzzleFlashScale = IniFloat(ini, L"VR", L"MuzzleFlashScale", g_cfg.muzzleFlashScale);
     {
         // the mod's own text (VR menu, weapon wheel): en / ru, or auto = Russian for a Russian, Ukrainian or

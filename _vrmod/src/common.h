@@ -147,6 +147,7 @@ struct Config {
     float weaponScale = 0.65f;       // first person: size of the held weapon
     int   crouchLegs = 1;            // first person: crouching for real lowers the body and bends its legs
     int   legsUnderHead = 1;         // first person: walking keeps the pelvis where it stands under the eyes (no lean ahead)
+    float legsStrideHold = 0.65f;    // LegsUnderHead holds the stride's centre: 0 the pelvis, 1 the feet (their mix)
     int   legsKeep = 1;              // first person, standing: the legs not turned by the game's turn in place (the aim's turns)
     float muzzleFlashScale = 0.35f; // first person: size of the weapon's muzzle flash effects
     int   english = 1;              // the mod's own text: 1 English, 0 Russian ([General] Language=auto|en|ru)

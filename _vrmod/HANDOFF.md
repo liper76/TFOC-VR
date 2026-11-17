@@ -25,6 +25,17 @@
    later (the game's own pause takes that), the menu found 0.2-1.0 s after that; no lookup after the first.
 6. Walking with the stick (any direction): the body falls behind the controllers and the head; standing still,
    however the arms move, it is fine. It came with "the body as in Boneworks".
+   DONE 2026-11-18 (MockXR; the feel is for the headset): not a lag in time - the user's walk check lines show the
+   hands on the controllers to the same 4 cm walking and standing, the pose's frame 0.00 off the drawn one. What
+   trails is the legs: LegsUnderHead (2026-11-16, against "the body goes ahead of you") held the pelvis at its
+   standing place, but the walk / run poses lean - the pelvis ahead, the feet back - so the strides went behind the
+   eyes. MockXR L03b (`/c/tmp_vr/walk_hips.sh` + `hips_sum.sh`, cm from the eyes along the head; standing: pelvis
+   -24, ankles -25): walking forward the ankles at -50 on average (-24..-62), strafing right 13 cm to the left.
+   Now the held point is the stride's centre - the pelvis and the feet's middle (low-passed over 0.3 s) mixed by
+   `[VR] LegsStrideHold=0.65` (0 = the pelvis alone, as before; 1 = the feet alone): forward the ankles at -33
+   (-21..-46) and the pelvis at -8 (under the eyes, not ahead of them), back -28 / -18, right -11 aside. If the legs
+   still trail: LegsStrideHold up (the pelvis then goes ahead - the belt into view looking down, the 2026-11-16
+   complaint); `LegsUnderHead=0` is the game's poses as they are. Debug: `legsunder <0|1> [hold]`.
 7. Vehicles: hitting things sometimes throws the vehicle very hard.
 8. The sniper scope: "it worked fine" - bring back the old one (the lens of 2026-11-16 is not wanted).
    DONE 2026-11-18: `[Input] Scope=0` is the default again - the game's own scope picture on the reticle layer, as
