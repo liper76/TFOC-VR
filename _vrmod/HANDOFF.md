@@ -16,6 +16,13 @@
 4. Weapon calibration: also the aim's own direction, apart from the model's (some guns' aim is off the gun), saved.
 5. The pause menu in the world: first it shows full screen, the world and the menu before the eyes only 1-2 s
    later - it should come up that way at once.
+   DONE 2026-11-18 (MockXR): the hold (camera.cpp, MenuInWorld) waited for the UI scan (ui.cpp) to find the pause
+   menu's movie - a new one each time, found 1.1-1.3 s after Menu in the user's headset log; until then the paused
+   frame went to the flat screen. Now the game's pause itself (WorldInfo.Pauser, set with the menu) starts the hold
+   ("camera: the game paused - held before its menu is found"). And the menus' post-process chains (MenuLookOff) are
+   kept from the last hold, not looked up by a scan of all objects at each menu (125 ms each, a 250 ms hitch at the
+   start). MockXR L04a (`/c/tmp_vr/pause_cycle.sh`, DELAY=15 past the opening scene): Menu -> the hold 310-350 ms
+   later (the game's own pause takes that), the menu found 0.2-1.0 s after that; no lookup after the first.
 6. Walking with the stick (any direction): the body falls behind the controllers and the head; standing still,
    however the arms move, it is fine. It came with "the body as in Boneworks".
 7. Vehicles: hitting things sometimes throws the vehicle very hard.

@@ -2348,8 +2348,19 @@ static void MenuLookOff(bool off)
     MenuOverrideOff();
     if (effectsOff < 0 || showOff < 0 || !showMask) return;
     static const char* const kChains[] = { "UI_GFxStore_p.StorePostProcess", "UI_GFxPause_p.PauseMenuPostProcess" };
-    for (const char* path : kChains) {
-        uintptr_t chain = FindObject(path);
+    // (kept from the last hold, checked by its path: each lookup is a scan of all objects, 125 ms - a hitch of 250 ms
+    // at every menu's start; one not found is looked for again a minute later)
+    static uintptr_t s_chain[2];
+    static DWORD s_missAt[2];
+    for (int ci = 0; ci < 2; ci++) {
+        const char* path = kChains[ci];
+        char at[128];
+        uintptr_t chain = s_chain[ci];
+        if (chain && (!ObjPath(chain, at, sizeof at) || strcmp(at, path))) chain = s_chain[ci] = 0;
+        if (!chain && (!s_missAt[ci] || GetTickCount() - s_missAt[ci] > 60000)) {
+            chain = s_chain[ci] = FindObject(path);
+            s_missAt[ci] = chain ? 0 : (GetTickCount() | 1);
+        }
         bool ok = false;
         uint32_t data = chain ? ReadU32(chain + effectsOff, &ok) : 0, n = ok ? ReadU32(chain + effectsOff + 4, &ok) : 0;
         if (!ok || !data || n > 16) continue;
@@ -2406,13 +2417,36 @@ static void PlaceStoreScreen()
         surface, len);
 }
 
+// The game paused (WorldInfo.Pauser set: the pause menu, the store). The pause menu's movie is new each time and the
+// UI scan (ui.cpp) found it only 1.1-1.3 s after Menu (the user's headset log of 2026-11-17): until then the paused
+// frame went to the flat screen - the user's item 5, "first it shows full screen, the world and the menu only 1-2 s
+// later". The pause itself is set with the menu: the hold starts on it at once.
+static bool GamePaused()
+{
+    static int offWI = -1, offPauser = -1;
+    static DWORD triedAt;
+    if ((offWI < 0 || offPauser < 0) && (!triedAt || GetTickCount() - triedAt > 5000)) {
+        triedAt = GetTickCount() | 1;
+        offWI = PropOffset("Engine.Actor.WorldInfo");
+        offPauser = PropOffset("Engine.WorldInfo.Pauser");
+        Log("camera: Actor.WorldInfo +%X, WorldInfo.Pauser +%X", offWI, offPauser);
+    }
+    if (offPauser < 0) return false;
+    if (offWI < 0 || !g_aimPC) return false;
+    bool ok = false;
+    uintptr_t wi = ReadU32(g_aimPC + offWI, &ok);
+    return ok && wi && ReadU32(wi + offPauser, &ok) && ok;
+}
+
 static bool HeldPairWanted(bool playPair = false)
 {
     bool want = g_cfg.menuInWorld && g_pairDraw && g_pairCam && !g_scene && !CameraInGameplay() && GameSingleThreadRender() &&
                 GetCurrentThreadId() == g_gameTid && (g_held || (g_lastPairFirst && GetTickCount() - g_lastPairTick < 3000));
     if (want) {
         UIScanStep();   // (it runs in the camera update: stopped too - a menu opened in the pause is found here)
-        want = StoreInUse() || UIMenuCapturesInput();
+        bool menu = StoreInUse() || UIMenuCapturesInput();
+        want = menu || GamePaused();
+        if (want && !menu && !g_held) Log("camera: the game paused - held before its menu is found");
     }
     if (want != g_held) {
         g_held = want;
