@@ -2406,7 +2406,7 @@ static void PlaceStoreScreen()
         surface, len);
 }
 
-static bool HeldPairWanted()
+static bool HeldPairWanted(bool playPair = false)
 {
     bool want = g_cfg.menuInWorld && g_pairDraw && g_pairCam && !g_scene && !CameraInGameplay() && GameSingleThreadRender() &&
                 GetCurrentThreadId() == g_gameTid && (g_held || (g_lastPairFirst && GetTickCount() - g_lastPairTick < 3000));
@@ -2416,7 +2416,8 @@ static bool HeldPairWanted()
     }
     if (want != g_held) {
         g_held = want;
-        Log("camera: %s", want ? "a menu paused the game: the world held in stereo around the head" : "the held world let go");
+        Log("camera: %s", want ? "a menu paused the game: the world held in stereo around the head" :
+                          playPair ? "the held world let go (a pair of play came)" : "the held world let go");
         MenuLookOff(want);
         if (want) PlaceStoreScreen();
         else g_storeScreenOn = false;
@@ -2444,6 +2445,11 @@ static void __fastcall HookViewportDraw(void* viewport, void* edx)
 {
     InterlockedIncrement(&g_viewportDraws);
     bool held = false;
+    // A pair of play ready while the world is held: the menu has closed - let go now. The hold used to be looked at only
+    // on frames with no pair, and after the store such a frame does not always come: the hold stayed on in play (28 s
+    // in the user's headset log of 2026-11-17, until the pause menu gave one) - the HUD drawn on the store's screen at
+    // the console behind the player and no reticle (the user's item 12: "after the store sometimes no HUD").
+    if (g_held && g_pairReady) HeldPairWanted(true);
     if (!g_pairReady && HeldPairWanted()) {
         VREyeView l, r;
         if (VRBeginStereoPair(l, r)) {

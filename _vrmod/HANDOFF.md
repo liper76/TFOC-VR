@@ -41,6 +41,14 @@
     not small icons but the small translucent 3D models from the weapon cases on the maps, or the game's own icons
     of the items (seen in the store).
 12. After the store sometimes no HUD (Menu and back brings it).
+   DONE 2026-11-18 (MockXR): the user's headset log (23:18:41) shows the store closed and play back, but "camera:
+   the held world let go" only 28 s later, when the pause menu came - meanwhile "vr: the store's screen at ..." went
+   on: the menu hold (camera.cpp, MenuInWorld) stayed on in play, so vr.cpp drew the HUD as the store's screen at the
+   console (behind the player) and no reticle or marks. The hold was looked at only on frames with no stereo pair,
+   and after the store such a frame does not always come (hence "sometimes"; the pause menu makes one). Now
+   HookViewportDraw also looks at it when a pair of play is ready while held: it lets go at once ("camera: the held
+   world let go (a pair of play came)"). MockXR chapter II (`/c/tmp_vr/store_cycle.sh`, N rounds, UPG=1 through the
+   upgrades): 7 closes, each let go 20 ms after "pull: no store in use", no store screen after it.
 13. The dash (the stick click) must go where the head looks, not where the right hand points ("asked countless times").
    DONE 2026-11-18 (MockXR): LB reached the game in the same poll that turned the aim to the head, so the game
    started the dash along the old aim - the hand. vr.cpp now holds LB back 60 ms after the click's press in robot
