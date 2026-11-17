@@ -76,6 +76,22 @@
 11. Pockets: no yellow / blue dots - only the circles, and what is in them shows when the hand comes over; inside
     not small icons but the small translucent 3D models from the weapon cases on the maps, or the game's own icons
     of the items (seen in the store).
+   DONE 2026-11-18 (MockXR): the game's own icons. Each pocket is a ring (orange offensive, blue defensive, 6 cm
+   across) and nothing else; the left hand over one, the ring opens to 12 cm in 0.2 s and shows the item inside it
+   on a dark see-through disc; taken, the same icon sits in the palm (cyan ring, red and pulsing once armed), flies
+   off when thrown, shrinks back into its pocket when let go in place. The icons are the HUD's / store's
+   `UI_GFxHud_p.AbilityIcon<Name>` (65 of them, always loaded; listed once, 47 ms): the item's ability class /
+   archetype / name with "Default__", "TnAbility", "TnKillstreak", "Tn" taken off -> the longest icon name that
+   starts it (TnAbilitySpawnDrone -> AbilityIconSpawnDrone, TnKillstreakMinePooper -> MinePooper, TnAbilityBarrier
+   -> Barrier, TnKillstreakFastAbilityCooldown -> FastAbilityCooldown). Its texels: Texture2D `Resource` (+0x60) ->
+   FTexture2DResource, +0x14 its RHI texture, the IDirect3DTexture9 at rhi-4 (dgVoodoo's, DXT5 64x64, managed:
+   LockRect read-only works) - d3d9modes.cpp `GameTexturePixels` decodes DXT1/3/5 and A8R8G8B8 on the game thread
+   (it renders there); weapons.cpp hands the pixels to vr.cpp's quad layers. No icon found: the hologram of its
+   kind, as before. Not done: the 3D models of the weapon cases (an icon reads at 60 cm; a model would need the
+   game to draw it in the eyes' pass). MockXR (L03b, `tech fake 3` + `tech icon`): idle - two rings 0.075; over
+   the right pocket - its ring 0.15 + disc + the barrier icon 0.10; grip - disc, ring, icon in the palm, that
+   pocket's ring gone. Debug: `tech icon <slot> <AbilityIcon...|class|->`, `texprobe <Texture2D>` (size, opaque
+   share, mean colour as the mod reads it). Headset: whether 6 / 12 cm is right.
 12. After the store sometimes no HUD (Menu and back brings it).
    DONE 2026-11-18 (MockXR): the user's headset log (23:18:41) shows the store closed and play back, but "camera:
    the held world let go" only 28 s later, when the pause menu came - meanwhile "vr: the store's screen at ..." went

@@ -262,6 +262,7 @@ void HudSetLayer(int layer);               // where the HUD's coming draws go
 void D3D9Flush();                        // d3d9modes.cpp: the D3D9 draws issued so far reach D3D11 now
 struct IDirect3DDevice9;
 IDirect3DDevice9* D3D9Device();            // d3d9modes.cpp: the game's D3D9 device (dgVoodoo's)
+bool GameTexturePixels(uintptr_t texture2D, std::vector<uint32_t>& rgba, int& w, int& h);   // game thread: straight RGBA
 
 // camera.cpp: the head pose applied to the game's final view
 void CameraStart();
@@ -359,6 +360,8 @@ bool CameraVehicleViewReset();          // this form's own seat and chase camera
 enum { kTechGeneric, kTechDrone, kTechMine, kTechBarrier, kTechSentry, kTechKinds };   // a T.E.C.H. item's look
 int WeaponsEquipmentKind(int slot);       // slot 0 offensive / 1 defensive: its item's kind (kTech...)
 unsigned WeaponsEquipmentSlots();         // bit 0 offensive, bit 1 defensive
+bool WeaponsEquipmentIcon(int slot, unsigned& version, std::vector<uint32_t>& rgba, int& size);   // a new icon: copied
+void WeaponsFakeEquipmentIcon(int slot, const char* name);   // debug: the pocket shows this AbilityIcon ("-": its own)
 void WeaponsFakeEquipment(unsigned slots, int kind0 = -1, int kind1 = -1);   // debug: these slots (bit 0 / 1) taken as full
 const unsigned kBaseEquipmentIndex = 4;   // TnAbility.kBaseEquipmentIndex: the T.E.C.H. items' place in Abilities
 bool VRSprinting();

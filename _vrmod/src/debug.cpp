@@ -22,6 +22,8 @@
 //   tech [fill]                             the T.E.C.H. abilities (d-pad left / right): class, resource, required;
 //                                           fill: each one's resource set to what it needs (a write: test runs)
 //   tech fake <bits>                        the pockets take these slots as full (1 offensive, 2 defensive; 0 off)
+//   tech icon <slot> <name|->               the pocket (0 offensive, 1 defensive) shows the game's icon AbilityIcon<..>
+//                                           (or the one an ability class name finds; "-": its own item's again)
 // The exe is ASLR-relocated: hex addresses are absolute; "exe+<hex>" is accepted too.
 #include "common.h"
 #include <stdio.h>
@@ -175,6 +177,22 @@ static void Dump(uintptr_t base, int bytes)
         Log("dump %08X+%03X: %08X %08X %08X %08X | %g %g %g %g", (unsigned)base, o, d[0], d[1], d[2], d[3],
             *(float*)&d[0], *(float*)&d[1], *(float*)&d[2], *(float*)&d[3]);
     }
+}
+
+// "texprobe <texture>": a Texture2D's texels as the mod reads them (GameTexturePixels: its resource's D3D9 texture,
+// locked read-only) - size, how much of it is opaque, its mean colour. (The T.E.C.H. pockets show the game's icons.)
+static void TexProbe(const char* name)
+{
+    uintptr_t t = FindObject(name, FindObject("Texture2D"));
+    if (!t) { Log("texprobe: no Texture2D %s", name); return; }
+    std::vector<uint32_t> px;
+    int w = 0, h = 0;
+    if (!GameTexturePixels(t, px, w, h)) { Log("texprobe: %s %08X - its texels not read", name, (unsigned)t); return; }
+    double r = 0, g = 0, b = 0, n = 0;
+    for (uint32_t c : px)
+        if (c >> 24 > 16) { r += c & 255; g += c >> 8 & 255; b += c >> 16 & 255; n++; }
+    Log("texprobe: %s %08X: %d x %d, %.0f%% opaque, mean colour %.0f %.0f %.0f", name, (unsigned)t, w, h,
+        100.0 * n / std::max<size_t>(px.size(), 1), n ? r / n : 0, n ? g / n : 0, n ? b / n : 0);
 }
 
 // All objects of a class (by class name), with their path.
@@ -1188,6 +1206,9 @@ static void RunLine(const char* line)
         g_cfg.boostSteerLead = v;
         Log("boostlead: %.2f s", v);
         v = 0;
+    } else if (sscanf_s(line, "tech icon %f %255s", &v, a, 256u) == 2) {   // tech icon <slot> <AbilityIcon...|class|->
+        WeaponsFakeEquipmentIcon((int)v, a);
+        v = 0;
     } else if (sscanf_s(line, "tech fake %f", &v) == 1) {   // tech fake <bits> [k0 k1]: slots taken as full (1 off.,
         int k0 = -1, k1 = -1;                                 // 2 def.), shown as kinds k0 / k1 (0 cube, 1 drone,
         sscanf_s(line, "tech fake %*f %d %d", &k0, &k1);      // 2 mine, 3 barrier, 4 sentry)
@@ -1333,6 +1354,8 @@ static void RunLine(const char* line)
         VRDebugScopeAnyWeapon(v != 0);
     } else if (sscanf_s(line, "pairsame %f", &v) == 1) {
         CameraDebugPairSame((int)v);
+    } else if (!strncmp(line, "texprobe ", 9)) {
+        TexProbe(line + 9);
     } else if (sscanf_s(line, "hidescale %f", &v) == 1) {   // what hidden bones shrink to (1e-4)
         BodyDebugHideScale(v);
     } else if (sscanf_s(line, "hidebones %f %f", &v, &ms) == 2) {

@@ -1946,6 +1946,7 @@ struct TechState {
     XrVector3f inHand = {};    // where the item in the hand was last drawn
     double inHandAt = 0;
     int flyKind = -1;          // let go armed: the item flying (its kind), then gone
+    int flySlot = 0;           // ... out of this pocket (its icon)
     double flyAt = 0;
     bool popped = false;
     XrVector3f flyFrom = {}, flyVel = {};
@@ -2001,6 +2002,7 @@ static void TechThrow(float& speed)
     speed = sqrtf(v.x * v.x + v.y * v.y + v.z * v.z);
     if (speed > 12.0f) { float k = 12.0f / speed; v.x *= k; v.y *= k; v.z *= k; }
     g_tech.flyKind = g_tech.kind;
+    g_tech.flySlot = g_tech.held;
     g_tech.flyAt = t;
     g_tech.popped = false;
     g_tech.flyFrom = p;
@@ -4463,10 +4465,53 @@ static bool MakeBurstChain(Chain& c, float level)
 }
 
 static Chain g_techIcon[kTechKinds][3];   // each kind's hologram: orange (offensive), blue (defensive), red (armed)
-static Chain g_techDot[2];                // the pockets: orange, blue
-static Chain g_techRing[3];               // cyan (risen / in the hand), red (armed), white (gone)
+static Chain g_techPocket[2];             // the pockets' rings: orange, blue
+static Chain g_techBack;                  // a dark see-through disc behind the game's icon (it reads over any ground)
+static Chain g_techRing[3];               // cyan (in the hand), red (armed), white (gone)
 static Chain g_techBurst[3];              // the flash, strong to faint
+static Chain g_techGame[2];               // each pocket's item as the game shows it (weapons.cpp reads its icon)
+static bool g_techGameOk[2];
+static unsigned g_techGameVer[2];
 static bool g_techBroken;                 // (a swapchain not made: no T.E.C.H. marks)
+
+// the dark disc: radius 47 of 128 (inside the ring's line), premultiplied
+static bool MakeBackChain(Chain& c)
+{
+    const UINT S = 128;
+    if (!CreateChain(c, S, S)) return false;
+    std::vector<uint32_t> px(S * S);
+    const bool rgba = xr.format == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB || xr.format == DXGI_FORMAT_R8G8B8A8_UNORM;
+    for (UINT y = 0; y < S; y++)
+        for (UINT x = 0; x < S; x++) {
+            float dx = x + 0.5f - S / 2.0f, dy = y + 0.5f - S / 2.0f, d = sqrtf(dx * dx + dy * dy);
+            float a = 0.5f * std::min(std::max(47.5f - d, 0.0f), 1.0f);
+            uint32_t R = (uint32_t)(255 * a * 0.03f), G = (uint32_t)(255 * a * 0.05f), B = (uint32_t)(255 * a * 0.09f);
+            px[y * S + x] = (rgba ? (R | (G << 8) | (B << 16)) : (B | (G << 8) | (R << 16))) | ((uint32_t)(255 * a) << 24);
+        }
+    return UploadChain(c, S, px);
+}
+
+// The pockets' items as the game shows them (its HUD's and store's icons), once weapons.cpp has read a new one: into
+// a chain (premultiplied, the swapchain's channel order). None read: the hologram of its kind is drawn instead.
+static void TechGameIcons()
+{
+    for (int slot = 0; slot < 2; slot++) {
+        std::vector<uint32_t> px;
+        int S = 0;
+        if (!WeaponsEquipmentIcon(slot, g_techGameVer[slot], px, S)) continue;
+        g_techGameOk[slot] = false;
+        if (S <= 0 || px.size() != (size_t)S * S) continue;
+        const bool rgba = xr.format == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB || xr.format == DXGI_FORMAT_R8G8B8A8_UNORM;
+        for (uint32_t& c : px) {
+            const uint32_t A = c >> 24, R = (c & 255) * A / 255, G = (c >> 8 & 255) * A / 255, B = (c >> 16 & 255) * A / 255;
+            c = (rgba ? (R | (G << 8) | (B << 16)) : (B | (G << 8) | (R << 16))) | (A << 24);
+        }
+        Chain& c = g_techGame[slot];
+        if ((c.sc && c.width == (uint32_t)S) || CreateChain(c, S, S)) g_techGameOk[slot] = UploadChain(c, S, px);
+        Log("vr: T.E.C.H. %s pocket: %s", slot ? "defensive" : "offensive",
+            g_techGameOk[slot] ? "the game's icon" : "no icon of the game's - the hologram");
+    }
+}
 
 static const Chain* TechIcon(int kind, int colour)
 {
@@ -4479,10 +4524,19 @@ static const Chain* TechIcon(int kind, int colour)
 
 static const int kTechMarks = 10;
 
-// The T.E.C.H. pockets drawn (Half-Life: Alyx's way): a dot at each pocket with an item; the free hand over one, its
-// item rises out of it in a cyan ring, bobbing and swaying; taken, it comes into the palm and stays there (red, a
-// pulsing red ring, flashing as it is armed); let go armed it flies off the hand, spinning and falling, and goes in a
-// flash with a white ring; let go unarmed it goes back into its pocket, shrinking.
+// the item of a pocket as drawn: the game's icon, else the hologram of its kind (colour: the pocket's, 2 armed)
+static std::pair<const Chain*, int> TechLook(int slot, int kind, int colour)
+{
+    if (slot >= 0 && slot < 2 && g_techGameOk[slot] && g_techGame[slot].sc) return { &g_techGame[slot], (int)g_techGame[slot].width };
+    return { TechIcon(kind, colour), 128 };
+}
+
+// The T.E.C.H. pockets drawn (Half-Life: Alyx's way): a ring at each pocket with an item (orange offensive, blue
+// defensive); the free hand over one, the ring grows and shows the item inside it - the game's own icon, as its HUD
+// and store show it (headset feedback 2026-11-17, item 11: no dots, just rings, and over one what is in it), else a
+// hologram of its kind; taken, it comes into the palm and stays there (a pulsing red ring as it is armed); let go
+// armed it flies off the hand, spinning and falling, and goes in a flash with a white ring; let go unarmed it goes
+// back into its pocket, shrinking.
 static int BuildEquipmentMarks(const XrPosef& head, XrTime time, XrCompositionLayerQuad (&marks)[kTechMarks])
 {
     const double t = TechClock();
@@ -4504,7 +4558,8 @@ static int BuildEquipmentMarks(const XrPosef& head, XrTime time, XrCompositionLa
     }
     const unsigned slots = WeaponsEquipmentSlots();
     if (!slots && g_tech.held < 0 && g_tech.flyKind < 0 && g_tech.backSlot < 0) return 0;
-    if (!g_techDot[0].sc && (!MakeDotChain(g_techDot[0], 1.0f, 0.58f, 0.15f) || !MakeDotChain(g_techDot[1], 0.25f, 0.78f, 1.0f) ||
+    if (!g_techPocket[0].sc && (!MakeRingChain(g_techPocket[0], 1.0f, 0.58f, 0.15f) || !MakeRingChain(g_techPocket[1], 0.25f, 0.78f, 1.0f) ||
+                                !MakeBackChain(g_techBack) ||
                              !MakeRingChain(g_techRing[0], 0.3f, 0.85f, 1.0f) || !MakeRingChain(g_techRing[1], 1.0f, 0.2f, 0.12f) ||
                              !MakeRingChain(g_techRing[2], 1.0f, 0.95f, 0.85f) || !MakeBurstChain(g_techBurst[0], 1.0f) ||
                              !MakeBurstChain(g_techBurst[1], 0.55f) || !MakeBurstChain(g_techBurst[2], 0.25f))) {
@@ -4512,6 +4567,7 @@ static int BuildEquipmentMarks(const XrPosef& head, XrTime time, XrCompositionLa
         Log("vr: T.E.C.H. marks: a swapchain not made - none drawn");
         return 0;
     }
+    TechGameIcons();
     const float tt = (float)fmod(t, 1000.0);
     int k = 0;
     auto add = [&](const Chain* c, int S, XrVector3f p, float size, float roll) {
@@ -4531,7 +4587,7 @@ static int BuildEquipmentMarks(const XrPosef& head, XrTime time, XrCompositionLa
     auto lerp = [](XrVector3f a, XrVector3f b, float u) {
         return XrVector3f{ a.x + (b.x - a.x) * u, a.y + (b.y - a.y) * u, a.z + (b.z - a.z) * u };
     };
-    // the pockets: a dot; the hand over one - its item risen out of it (0.2 s up, 0.15 s down)
+    // the pockets: a ring; the hand over one - it grows and shows the item inside it (0.2 s open, 0.15 s shut)
     if (g_cfg.grenadeGrab) {
         for (int slot = 0; slot < 2; slot++) {
             const bool has = (slots >> slot) & 1;
@@ -4539,13 +4595,13 @@ static int BuildEquipmentMarks(const XrPosef& head, XrTime time, XrCompositionLa
             grow = has && g_tech.hover == slot && g_tech.held < 0 ? std::min(grow + dt / 0.2f, 1.0f) : std::max(grow - dt / 0.15f, 0.0f);
             if (!has || g_tech.held == slot || g_tech.backSlot == slot) continue;
             const XrVector3f at = PocketAt(head, slot);
-            const float e = grow * grow * (3.0f - 2.0f * grow);
-            add(&g_techDot[slot], 64, at, 0.055f - 0.02f * e, 0.0f);
+            const float e = grow * grow * (3.0f - 2.0f * grow), ring = 0.075f + 0.075f * e;   // (a ring 6 cm across, 12 open)
+            add(&g_techPocket[slot], 128, at, ring, 0.0f);
             if (e > 0.02f) {
-                XrVector3f p = { at.x, at.y + (0.045f + 0.006f * sinf(tt * 4.0f)) * e, at.z };
-                add(&g_techRing[0], 128, p, 0.095f * e, 0.0f);
-                add(TechIcon(WeaponsEquipmentKind(slot), slot), 128, p, 0.065f * e, 0.18f * sinf(tt * 2.3f));
-                g_tech.shown[slot] = p;
+                const auto look = TechLook(slot, WeaponsEquipmentKind(slot), slot);
+                if (look.first == &g_techGame[slot]) add(&g_techBack, 128, at, ring, 0.0f);
+                add(look.first, look.second, at, ring * 0.68f * e, 0.0f);
+                g_tech.shown[slot] = at;
                 g_tech.shownAt[slot] = t;
             }
         }
@@ -4554,7 +4610,8 @@ static int BuildEquipmentMarks(const XrPosef& head, XrTime time, XrCompositionLa
     if (g_tech.backSlot >= 0 && g_cfg.grenadeGrab) {
         float u = std::min((float)((t - g_tech.backAt) / 0.25), 1.0f);
         u = u * u * (3.0f - 2.0f * u);
-        add(TechIcon(g_tech.backKind, g_tech.backSlot), 128, lerp(g_tech.backFrom, PocketAt(head, g_tech.backSlot), u), 0.075f - 0.05f * u, 0.0f);
+        const auto look = TechLook(g_tech.backSlot, g_tech.backKind, g_tech.backSlot);
+        add(look.first, look.second, lerp(g_tech.backFrom, PocketAt(head, g_tech.backSlot), u), 0.075f - 0.05f * u, 0.0f);
     }
     // in the palm of the free hand (from where it had risen, 0.12 s)
     XrPosef grip;
@@ -4567,11 +4624,15 @@ static int BuildEquipmentMarks(const XrPosef& head, XrTime time, XrCompositionLa
         g_tech.inHandAt = t;
         if (g_tech.armed) {
             const float a = (float)(t - g_tech.armedAt), pulse = 0.5f + 0.5f * sinf(a * 12.6f);
+            const auto look = TechLook(g_tech.held, g_tech.kind, 2);
+            if (look.first == &g_techGame[g_tech.held & 1]) add(&g_techBack, 128, p, 0.11f, 0.0f);
             add(&g_techRing[1], 128, p, 0.11f * (1.0f + 0.15f * pulse), 0.0f);
-            add(TechIcon(g_tech.kind, 2), 128, p, 0.075f * (a < 0.15f ? 1.3f - 2.0f * a : 1.0f), 0.0f);
+            add(look.first, look.second, p, 0.075f * (a < 0.15f ? 1.3f - 2.0f * a : 1.0f), 0.0f);
         } else {
+            const auto look = TechLook(g_tech.held, g_tech.kind, g_tech.held);
+            if (look.first == &g_techGame[g_tech.held & 1]) add(&g_techBack, 128, p, 0.10f, 0.0f);
             add(&g_techRing[0], 128, p, 0.10f, 0.0f);
-            add(TechIcon(g_tech.kind, g_tech.held), 128, p, 0.075f, 0.0f);
+            add(look.first, look.second, p, 0.075f, 0.0f);
         }
     }
     // thrown: flying off the hand, spinning and falling (0.5 s), then gone in a flash with a white ring (0.4 s)
@@ -4579,13 +4640,14 @@ static int BuildEquipmentMarks(const XrPosef& head, XrTime time, XrCompositionLa
         const float s = (float)(t - g_tech.flyAt), f = std::min(s, 0.5f);
         const XrVector3f p = { g_tech.flyFrom.x + g_tech.flyVel.x * f, g_tech.flyFrom.y + g_tech.flyVel.y * f - 4.9f * f * f,
                                g_tech.flyFrom.z + g_tech.flyVel.z * f };
+        const auto look = TechLook(g_tech.flySlot, g_tech.flyKind, 2);
         if (s < 0.5f) {
-            add(TechIcon(g_tech.flyKind, 2), 128, p, 0.075f + 0.12f * s, 14.0f * s);
+            add(look.first, look.second, p, 0.075f + 0.12f * s, 14.0f * s);
         } else {
             const float u = std::min((s - 0.5f) / 0.4f, 1.0f);
             add(&g_techBurst[u < 0.35f ? 0 : u < 0.7f ? 1 : 2], 128, p, 0.25f + 0.45f * sqrtf(u), 0.0f);
             add(&g_techRing[2], 128, p, 0.15f + 1.1f * u, 0.0f);
-            if (u < 0.2f) add(TechIcon(g_tech.flyKind, 2), 128, p, 0.135f * (1.0f + 2.5f * u), 7.0f);
+            if (u < 0.2f) add(look.first, look.second, p, 0.135f * (1.0f + 2.5f * u), 7.0f);
         }
     }
     return k;

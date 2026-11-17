@@ -121,3 +121,100 @@ void D3D9ModesInstall()
 }
 
 IDirect3DDevice9* D3D9Device() { return g_dev; }
+
+// ---- a game texture's pixels (the T.E.C.H. pockets show the game's own item icons, item 11 of 2026-11-17) ----
+// One DXT block (4x4) into straight RGBA (R in the low byte): DXT1 (1), DXT3 (3), DXT5 (5).
+static void DxtBlock(const uint8_t* b, int fmt, uint32_t out[16])
+{
+    const uint8_t* cb = fmt == 1 ? b : b + 8;
+    const unsigned c0 = cb[0] | cb[1] << 8, c1 = cb[2] | cb[3] << 8;
+    int p[4][4];
+    auto unpack = [](unsigned c, int* o) { o[0] = (c >> 11 & 31) * 255 / 31; o[1] = (c >> 5 & 63) * 255 / 63; o[2] = (c & 31) * 255 / 31; o[3] = 255; };
+    unpack(c0, p[0]);
+    unpack(c1, p[1]);
+    if (fmt != 1 || c0 > c1) {
+        for (int k = 0; k < 3; k++) { p[2][k] = (2 * p[0][k] + p[1][k]) / 3; p[3][k] = (p[0][k] + 2 * p[1][k]) / 3; }
+        p[2][3] = p[3][3] = 255;
+    } else {
+        for (int k = 0; k < 3; k++) { p[2][k] = (p[0][k] + p[1][k]) / 2; p[3][k] = 0; }
+        p[2][3] = 255; p[3][3] = 0;
+    }
+    const uint32_t idx = cb[4] | cb[5] << 8 | cb[6] << 16 | (uint32_t)cb[7] << 24;
+    int alpha[16];
+    if (fmt == 3) {
+        for (int i = 0; i < 16; i++) alpha[i] = (b[i / 2] >> (i & 1) * 4 & 15) * 17;
+    } else if (fmt == 5) {
+        int a[8] = { b[0], b[1] };
+        if (a[0] > a[1]) for (int k = 1; k < 7; k++) a[k + 1] = ((7 - k) * a[0] + k * a[1]) / 7;
+        else { for (int k = 1; k < 5; k++) a[k + 1] = ((5 - k) * a[0] + k * a[1]) / 5; a[6] = 0; a[7] = 255; }
+        uint64_t bits = 0;
+        for (int k = 0; k < 6; k++) bits |= (uint64_t)b[2 + k] << 8 * k;
+        for (int i = 0; i < 16; i++) alpha[i] = a[bits >> 3 * i & 7];
+    }
+    for (int i = 0; i < 16; i++) {
+        const int* c = p[idx >> 2 * i & 3];
+        const int A = fmt == 1 ? c[3] : alpha[i];
+        out[i] = (uint32_t)c[0] | (uint32_t)c[1] << 8 | (uint32_t)c[2] << 16 | (uint32_t)A << 24;
+    }
+}
+
+// A UTexture2D's top mip as straight RGBA, read on the game thread (it renders there): Texture.Resource (the
+// FTexture2DResource) -> its TextureRHI (+0x14) -> the D3D9 texture the RHI object holds just before that pointer
+// (found by debug texprobe 2026-11-18: [vtable, refs, IDirect3DTexture9*] then the RHI pointer's target). The UI icons
+// are DXT5 64x64 in the managed pool, so LockRect reads them. False if anything does not look as expected.
+bool GameTexturePixels(uintptr_t tex2d, std::vector<uint32_t>& rgba, int& w, int& h)
+{
+    static const int ro = PropOffset("Engine.Texture.Resource");
+    if (ro <= 0 || !g_dev || !tex2d) return false;
+    static uintptr_t lo, hi;
+    if (!lo) {
+        HMODULE m = nullptr;
+        if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                                (LPCWSTR) * (void**)g_dev, &m) || !m) return false;
+        lo = (uintptr_t)m;
+        auto nt = (IMAGE_NT_HEADERS*)(lo + ((IMAGE_DOS_HEADER*)lo)->e_lfanew);
+        hi = lo + nt->OptionalHeader.SizeOfImage;
+    }
+    bool ok;
+    uintptr_t res = ReadU32(tex2d + ro, &ok);
+    uintptr_t rhi = ok && res ? ReadU32(res + 0x14, &ok) : 0;
+    uintptr_t d3d = ok && rhi ? ReadU32(rhi - 4, &ok) : 0;
+    uintptr_t vt = ok && d3d ? ReadU32(d3d, &ok) : 0;
+    uintptr_t qi = ok && vt >= lo && vt < hi ? ReadU32(vt, &ok) : 0;   // (IUnknown::QueryInterface, in the module too)
+    if (!ok || qi < lo || qi >= hi) return false;
+    IDirect3DTexture9* t = nullptr;
+    if (FAILED(((IUnknown*)d3d)->QueryInterface(__uuidof(IDirect3DTexture9), (void**)&t)) || !t) return false;
+    D3DSURFACE_DESC d = {};
+    bool done = false;
+    if (SUCCEEDED(t->GetLevelDesc(0, &d)) && d.Width >= 4 && d.Height >= 4 && d.Width <= 1024 && d.Height <= 1024) {
+        const int fmt = d.Format == D3DFMT_DXT1 ? 1 : d.Format == D3DFMT_DXT2 || d.Format == D3DFMT_DXT3 ? 3 :
+                        d.Format == D3DFMT_DXT4 || d.Format == D3DFMT_DXT5 ? 5 :
+                        d.Format == D3DFMT_A8R8G8B8 ? 32 : d.Format == D3DFMT_X8R8G8B8 ? 24 : 0;
+        D3DLOCKED_RECT lr = {};
+        if (fmt && SUCCEEDED(t->LockRect(0, &lr, nullptr, D3DLOCK_READONLY))) {
+            w = (int)d.Width; h = (int)d.Height;
+            rgba.assign((size_t)w * h, 0);
+            const uint8_t* src = (const uint8_t*)lr.pBits;
+            if (fmt <= 5) {
+                const int bs = fmt == 1 ? 8 : 16;
+                for (int by = 0; by < h / 4; by++)
+                    for (int bx = 0; bx < w / 4; bx++) {
+                        uint32_t px[16];
+                        DxtBlock(src + by * lr.Pitch + bx * bs, fmt, px);
+                        for (int i = 0; i < 16; i++) rgba[(size_t)(by * 4 + i / 4) * w + bx * 4 + i % 4] = px[i];
+                    }
+            } else {
+                for (int y = 0; y < h; y++)
+                    for (int x = 0; x < w; x++) {
+                        uint32_t c = *(const uint32_t*)(src + y * lr.Pitch + x * 4);   // (A R G B from the high byte)
+                        uint32_t A = fmt == 32 ? c >> 24 : 255;
+                        rgba[(size_t)y * w + x] = (c >> 16 & 255) | (c & 0xFF00) | (c & 255) << 16 | A << 24;
+                    }
+            }
+            t->UnlockRect(0);
+            done = true;
+        }
+    }
+    t->Release();
+    return done;
+}

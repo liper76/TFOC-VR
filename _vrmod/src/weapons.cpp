@@ -112,12 +112,123 @@ uintptr_t g_equipmentPawn;
 DWORD g_equipmentTick;
 unsigned g_equipmentSlots;
 int g_equipmentKind[2];            // the two T.E.C.H. items' kinds (kTech...; vr.cpp draws each its own hologram)
+std::vector<uint32_t> g_equipmentIcon[2];   // ... and their icons from the game (straight RGBA, square; empty: none)
+int g_equipmentIconSize[2];
+unsigned g_equipmentIconVersion[2];
+static uintptr_t g_techKnown[2];   // the ability each slot's kind and icon were found for
+
+// The game's own icons of the T.E.C.H. items (item 11 of 2026-11-17: "take the items' icons from the game itself - the
+// store shows them"): the HUD's Texture2Ds UI_GFxHud_p.AbilityIcon<Name>, 64x64, always loaded. Listed by one pass
+// over the objects (a class id each), kept by name and checked before use.
+struct GameIcon { char name[64]; uintptr_t tex; };
+static std::vector<GameIcon> g_gameIcons;
+static void ListGameIcons()
+{
+    static uintptr_t texClass = FindObject("Texture2D", FindObject("Class"));
+    g_gameIcons.clear();
+    if (!texClass) return;
+    DWORD t0 = GetTickCount();
+    static uintptr_t objs[4096];
+    static uint16_t ids[4096];
+    uint16_t texId = 0xFFFF;
+    for (uint32_t first = 0, total = ObjCount(), n; first < total && (n = ObjRun(first, 4096, objs, ids)); first += n)
+        for (uint32_t i = 0; i < n; i++) {
+            if (ids[i] == 0xFFFF || (texId != 0xFFFF ? ids[i] != texId : ClassById(ids[i]) != texClass)) continue;
+            texId = ids[i];
+            GameIcon g = {};
+            if (!ObjName(objs[i], g.name, sizeof g.name) || strncmp(g.name, "AbilityIcon", 11)) continue;
+            g.tex = objs[i];
+            g_gameIcons.push_back(g);
+        }
+    Log("weapons: %zu of the game's ability icons listed (%lu ms)", g_gameIcons.size(), GetTickCount() - t0);
+}
+
+// The icon for an ability: the AbilityIcon<Name> whose <Name> begins the ability's class (archetype, object) name
+// after TnAbility / TnKillstreak / Tn - the longest such (TnAbilitySpawnDrone -> SpawnDrone, TnKillstreakMinePooper ->
+// MinePooper, TnKillstreakFastAbilityCooldown -> FastAbilityCooldown). 0 if none.
+static uintptr_t GameIconFor(const char* const keys[], int nkeys, char* name, size_t nn)
+{
+    for (int pass = 0; pass < 2; pass++) {
+        if (pass || g_gameIcons.empty()) ListGameIcons();
+        const GameIcon* best = nullptr;
+        size_t bestLen = 0;
+        for (int k = 0; k < nkeys; k++) {
+            const char* x = keys[k];
+            if (!_strnicmp(x, "Default__", 9)) x += 9;
+            for (const char* pre : { "TnAbility", "TnKillstreak", "Tn" })
+                if (!_strnicmp(x, pre, strlen(pre))) { x += strlen(pre); break; }
+            for (const GameIcon& g : g_gameIcons) {
+                const char* s = g.name + 11;
+                size_t l = strlen(s);
+                if (l >= 3 && l > bestLen && _stricmp(s, "None") && _stricmp(s, "Unknown") && !_strnicmp(x, s, l)) {
+                    best = &g;
+                    bestLen = l;
+                }
+            }
+        }
+        if (!best) return 0;
+        char now[64] = "";
+        if (ObjName(best->tex, now, sizeof now) && !strcmp(now, best->name)) {   // (still that texture)
+            strcpy_s(name, nn, best->name);
+            return best->tex;
+        }
+    }
+    return 0;
+}
+
+// a slot's icon from a texture (0: none - the hologram is drawn)
+static void SetEquipmentIcon(unsigned slot, uintptr_t tex, const char* name)
+{
+    std::vector<uint32_t> px;
+    int w = 0, h = 0;
+    if (tex && (!GameTexturePixels(tex, px, w, h) || w != h)) {
+        Log("weapons: the icon %s not read (%d x %d) - the hologram is shown", name, w, h);
+        px.clear();
+    }
+    std::lock_guard<std::mutex> lock(g_equipmentMutex);
+    g_equipmentIcon[slot & 1] = std::move(px);
+    g_equipmentIconSize[slot & 1] = w;
+    g_equipmentIconVersion[slot & 1]++;
+}
+
+}  // namespace
+
+bool WeaponsEquipmentIcon(int slot, unsigned& version, std::vector<uint32_t>& rgba, int& size)
+{
+    std::lock_guard<std::mutex> lock(g_equipmentMutex);
+    slot &= 1;
+    if (version == g_equipmentIconVersion[slot]) return false;
+    version = g_equipmentIconVersion[slot];
+    rgba = g_equipmentIcon[slot];
+    size = g_equipmentIconSize[slot];
+    return true;
+}
+
+// debug "tech icon <slot> <AbilityIcon...|->": the slot shows that icon (test runs; "-": its own item's again)
+void WeaponsFakeEquipmentIcon(int slot, const char* name)
+{
+    slot &= 1;
+    if (!strcmp(name, "-")) { g_techKnown[slot] = 0; SetEquipmentIcon(slot, 0, ""); return; }
+    if (g_gameIcons.empty()) ListGameIcons();
+    uintptr_t tex = 0;
+    for (const GameIcon& g : g_gameIcons) if (!_stricmp(g.name, name)) tex = g.tex;
+    if (!tex) {   // (a name from the item's class, as an ability would find it)
+        char found[64] = "";
+        const char* keys[1] = { name };
+        tex = GameIconFor(keys, 1, found, sizeof found);
+        name = tex ? found : name;
+    }
+    Log("weapons: debug: the %s pocket shows %s (%08X)", slot ? "defensive" : "offensive", name, (unsigned)tex);
+    SetEquipmentIcon(slot, tex, name);
+}
+
+namespace {
 
 // What a T.E.C.H. item is, by its ability's class / archetype / name: the drone, a mine, a barrier or shield, a sentry
 // turret, or something else (a cube). Logged once per ability.
 static int TechKind(uintptr_t ability, unsigned slot)
 {
-    static uintptr_t known[2];
+    uintptr_t* known = g_techKnown;
     static int kinds[2];
     if (slot < 2 && ability == known[slot]) return kinds[slot];
     char cls[128] = "", arch[128] = "", name[128] = "";
@@ -135,9 +246,13 @@ static int TechKind(uintptr_t ability, unsigned slot)
     int kind = has("Drone") ? kTechDrone : has("Mine") ? kTechMine : has("Sentry") || has("Turret") ? kTechSentry :
                has("Barrier") || has("Shield") || has("Wall") ? kTechBarrier : kTechGeneric;
     if (slot < 2) { known[slot] = ability; kinds[slot] = kind; }
+    const char* keys[3] = { cls, arch, name };
+    char icon[64] = "";
+    uintptr_t tex = slot < 2 ? GameIconFor(keys, 3, icon, sizeof icon) : 0;
     static const char* names[kTechKinds] = { "a cube", "the drone", "a mine", "a barrier", "a sentry" };
     Log("weapons: T.E.C.H. %s item %s (%s, %s) - shown as %s", slot ? "defensive" : "offensive", name, cls,
-        arch[0] ? arch : "-", names[kind]);
+        arch[0] ? arch : "-", tex ? icon : names[kind]);
+    if (slot < 2) SetEquipmentIcon(slot, tex, icon);
     return kind;
 }
 
