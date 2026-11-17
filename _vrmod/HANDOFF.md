@@ -1,7 +1,61 @@
 # TFOC-VR handoff notes
 
+## Headset feedback 2026-11-17 (first priority; status here as each is done)
+1. Moving the gun hand: the other arm no longer follows it, but the legs still turn after the gun.
+   DONE 2026-11-18 (MockXR): the game's turn in place swings the hips (and the legs on them) 10-40 deg in the
+   component at each turn of the aim (Vortex: hand turned in 20 deg steps -> hips -49 .. -111 deg); body.cpp
+   TurnBodyToHead now turns the lower body (the hips and all on them but the spine, C_Spine01_Lumbar01_XB up) back
+   to the hips' yaw of a straight walk, learned while walking straight (until then the hips' yaw at the start),
+   standing only - walking fades it out (0.3 s), the gait is the game's. MockXR: the hips stay at the learned yaw
+   through the sweep. `[VR] LegsKeep=1` (0 = the game's legs); debug `legslog 1` logs it every 200 ms.
+2. Looking down where the body is hidden: tiny bits left of the body model, on almost every character.
+3. The empty hand equipped: the crosshair should go (the last gun's crosshair stays now).
+4. Weapon calibration: also the aim's own direction, apart from the model's (some guns' aim is off the gun), saved.
+5. The pause menu in the world: first it shows full screen, the world and the menu before the eyes only 1-2 s
+   later - it should come up that way at once.
+6. Walking with the stick (any direction): the body falls behind the controllers and the head; standing still,
+   however the arms move, it is fine. It came with "the body as in Boneworks".
+7. Vehicles: hitting things sometimes throws the vehicle very hard.
+8. The sniper scope: "it worked fine" - bring back the old one (the lens of 2026-11-16 is not wanted).
+   DONE 2026-11-18: `[Input] Scope=0` is the default again - the game's own scope picture on the reticle layer, as
+   before 2026-11-16 (the lens stays as Scope=1). MockXR: `scopeany 1` + LT shows no lens (the native picture needs
+   the real sniper rifle - check it in the headset).
+9. Low health: the big crosshair over the whole view and the HUD gone - still.
+10. The machine gun still changes its place in the hand at random during play.
+11. Pockets: no yellow / blue dots - only the circles, and what is in them shows when the hand comes over; inside
+    not small icons but the small translucent 3D models from the weapon cases on the maps, or the game's own icons
+    of the items (seen in the store).
+12. After the store sometimes no HUD (Menu and back brings it).
+13. The dash (the stick click) must go where the head looks, not where the right hand points ("asked countless times").
+   DONE 2026-11-18 (MockXR): LB reached the game in the same poll that turned the aim to the head, so the game
+   started the dash along the old aim - the hand. vr.cpp now holds LB back 60 ms after the click's press in robot
+   form (DashAlongHead) while the aim is already the head's; a click shorter than that still sends LB (150 ms).
+   MockXR L04a: the hand 120 deg off the head, walking along the head 1350 uu/s, the click -> 2700 uu/s along the
+   head (269.4, the view's), the hand's way (29.4) never. (The earlier test's head yaw was never applied: the
+   script wrote it single-quoted.)
+14. Levers: walk up, take it with the hand and pull - no sticking to the spot as in the game; nothing moves the
+    player; let go any time and walk off; no lock while it runs.
+15. First-person scenes: touching the stick by accident turns the head right without end; some scenes worse than
+    before; in many places better than the old binding, with some issues.
+16. Det-packs: doubled; not planted on the first try; not the real det-pack's look (the user's picture: the game's,
+    purple with the Decepticon mark and two pods, over ours, a grey box with two cylinders).
+17. Vehicles' view: the follow of the vehicle's heading was not to be removed - wanted: the right stick turns the
+    view while driving and some seconds later it eases back to the vehicle's heading (as in GTA).
+18. Flying vehicles: steered by the left hand too - now it tries to follow the left hand's turn while held, and
+    pitch (up / down) cannot be done.
+19. Every calibration except the weapon's (body sizes, the camera on the vehicle, ...) is per character.
+20. Flying vehicles: the camera at the nose (the cockpit), not the body's middle - turning right, the nose comes
+    into the face.
+21. Det-pack: when it is planted a model shows in the right hand and the det-pack goes where the right hand is, not
+    on the marker.
+22. Levers: the game's long pull must stay - a heavy lever follows the hand slowly, with a big lag; it must not be
+    done at once.
+23. Vortex's scene (he pulls the lever that drops the bridge's supports): the camera must not leave Vortex's head.
+Then: "Next, after the user's headset test" below.
+
 ## Next, after the user's headset test (the user's message of 2026-11-17)
 The user tests everything in "What to check in the headset" below first; these two come after that, not before.
+(2026-11-17: tested - the feedback above comes first.)
 1. Stage 2, the Metroplex designator. Now: the ability is activated (RB; B tapped in VR) and a beam appears - it goes
    from the head. Wanted: the beam comes out of an item carried on the belt, as in Contractors Showdown: take the
    item (grip), its beam comes out of it, aim it, the trigger fires the call. (VR_DESIGN.md: the left hip; put away by

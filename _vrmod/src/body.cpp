@@ -4,6 +4,8 @@
 #include "vrmath.h"
 #include "MinHook.h"
 
+bool g_legsLogFast;  // debug `legslog 1`: TurnBodyToHead's legs-kept line every 200 ms
+
 static struct {
     bool ready;
     int mesh, spaceBases, skelMesh;   // Pawn.Mesh, SkeletalMeshComponent.SpaceBases / .SkeletalMesh
@@ -2137,6 +2139,56 @@ static void TurnBodyToHead(uintptr_t comp, float* a, int n)
     // persist and turn the legs away from the headset.  Pawn yaw is the stable
     // aim basis the unmodified skeleton follows.
     float turn = WrapUU(bodyYaw - (float)pawnYaw);
+    // [VR] The legs not turned by the aim (user, 2026-11-17: "the legs still turn after the gun hand"). The game turns
+    // the pawn with the aim and plays its turn in place: the hips - and the legs on them - lag the pawn's turns, then
+    // step round (MockXR, Vortex: the hips 20 deg either way in the component at each 20 deg turn of the hand, idle
+    // stances 9 and 29 deg off a straight walk's). Turned to the head, the legs moved whenever the gun turned. Standing,
+    // the lower body (the hips and all on them but the spine) is turned back to the hips' yaw of a straight walk -
+    // learned while walking straight ahead, the hips' yaw when play began until then; walking, the gait is the game's.
+    {
+        static uintptr_t nMesh;
+        static float hipsN, legW, learnT;
+        static int upper = -2;
+        int hips = g_sk.yawBone;
+        if (nMesh != g_sk.mesh) {
+            nMesh = g_sk.mesh; learnT = 0.0f; legW = 1.0f; upper = -1;
+            hipsN = hips >= 0 && hips < n ? BoneCompYaw(a, hips) : 0.0f;
+            for (int c = 0; c < n; c++)
+                if (g_sk.parent[c] == hips && g_sk.head >= 0 && IsUnder(g_sk.head, c)) { upper = c; break; }
+            Log("body: legs kept from the aim's turns: hips bone %d %s, the spine from %d %s, hips yaw %.1f to begin",
+                hips, hips >= 0 ? g_sk.name[hips] : "-", upper, upper >= 0 ? g_sk.name[upper] : "-", hipsN / deg);
+        }
+        if (g_cfg.legsKeep && hips > 0 && hips < n && dt > 0) {
+            float h = BoneCompYaw(a, hips);
+            float speed = sqrtf(v[0] * v[0] + v[1] * v[1]);
+            float moveDir = atan2f(v[1], v[0]) * 65536.0f / 6.2831853f;
+            bool straight = speed > 300.0f && fabsf(WrapUU(moveDir - (float)pawnYaw)) < 20.0f * deg;
+            if (straight) {
+                learnT += dt;
+                hipsN = fmodf(hipsN + WrapUU(h - hipsN) * fminf(1.0f, dt * (learnT < 1.0f ? 3.0f : 0.7f)) + 65536.0f, 65536.0f);
+            }
+            legW += ((walking ? 0.0f : 1.0f) - legW) * fminf(1.0f, dt * 8.0f);
+            float phi = WrapUU(hipsN - h) * legW;
+            phi = fminf(fmaxf(phi, -60.0f * deg), 60.0f * deg);
+            if (fabsf(phi) > 0.2f * deg) {
+                Mat3 rz = RotatorToMat(0, (int)phi & 0xFFFF, 0);
+                Vec3 piv = V3(a + hips * 8 + 4);
+                for (int i = 0; i < n; i++) {
+                    if (!IsUnder(i, hips) || (upper >= 0 && IsUnder(i, upper))) continue;
+                    float* bb = a + i * 8;
+                    Vec3 p = Add(piv, Mul(rz, Sub(V3(bb + 4), piv)));
+                    SetBoneRot(bb, Mul(rz, BoneRot(bb)));
+                    bb[4] = p.x; bb[5] = p.y; bb[6] = p.z;
+                }
+            }
+            static DWORD said;
+            if (now - said > (g_legsLogFast ? 200u : 10000u)) {
+                said = now;
+                Log("body: legs kept: hips %.1f deg in the animation, %.1f after (a straight walk's %.1f, %s), turned %.1f, weight %.2f",
+                    h / deg, BoneCompYaw(a, hips) / deg, hipsN / deg, learnT >= 1.0f ? "learned" : "the start's", phi / deg, legW);
+            }
+        }
+    }
     // [VR] The body under the eyes (user, 2026-11-16: "the body goes ahead of you when the left stick moves the
     // character, any way - not the hands, not walking in the room; it did not before the Boneworks body"): the eyes sit
     // EyeForward ahead of the pawn along the room's forward (camera.cpp's body yaw), the robot's head as far ahead along

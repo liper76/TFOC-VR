@@ -891,6 +891,7 @@ static struct PadLogic {
     int yPulse = 0;          // a tap of Y: the game's B for a few updates
     int lxDir = 0;           // Menu + the left stick pushed left (-1) / right (1)
     bool rClickWas = false;
+    DWORD dashAt = 0;        // the right stick click's press in robot form (DashAlongHead): LB held back until the aim turned
     int stickDir = 0;        // the right stick held up (1) or down (-1)
     int weaponPulse = 0;     // a flick of it: the game's next weapon (Y) for a few updates
     DWORD meleeAt = 0;       // last punch
@@ -2438,9 +2439,16 @@ static void UpdateInput()
         // right stick click = LB, Ability1: the robot's dash. [Input] DashAlongHead: it goes where the head looks
         // (camera.cpp turns the aim to the head while VRSprinting) - in robot form only (LB in vehicle form is the
         // vehicle's ability, the car would steer to the head). (The left stick click is Transform in FOC.)
-        if (rClick && !menuBtn) {
+        // The game starts the dash along the aim it has when LB comes, so LB is held back 60 ms after the press
+        // (camera.cpp has turned the aim to the head by then); a click shorter than that still sends LB, 150 ms long.
+        bool dashHead = g_cfg.dashAlongHead && WeaponsRobotForm();
+        if (rClick && !menuBtn && !g_in.rClickWas && dashHead) g_in.dashAt = now ? now : 1;
+        if (g_in.dashAt && (!dashHead || (!rClick && now - g_in.dashAt > 210))) g_in.dashAt = 0;
+        if (g_in.dashAt) {
+            g_sprintAt = now;
+            if (now - g_in.dashAt >= 60) p.wButtons |= XINPUT_GAMEPAD_LEFT_SHOULDER;
+        } else if (rClick && !menuBtn) {
             p.wButtons |= XINPUT_GAMEPAD_LEFT_SHOULDER;
-            if (g_cfg.dashAlongHead && WeaponsRobotForm()) g_sprintAt = now;
         }
         g_in.rClickWas = rClick;
         // Spread both gripped hands sideways from the chest. The left stick click also transforms. What

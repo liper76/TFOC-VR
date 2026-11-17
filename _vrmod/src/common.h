@@ -40,7 +40,7 @@ struct Config {
     float reticleDistance = 8.0f;   // metres
     float reticleSize = 0.2963f;       // the ring's size (x the default, ~3 degrees; the game's crosshair: x its own size)
     int   reticleStyle = 1;         // 1 = the game's own crosshair on the VR reticle, 0 = a plain ring
-    int   scope = 1;                // the sniper's LT: a magnifying lens on the gun (0: the game's scope picture instead)
+    int   scope = 0;                // the sniper's LT: 0 the game's scope picture on the reticle layer (the user's choice, 2026-11-17), 1 a magnifying lens on the gun
     float scopeZoom = 4.0f;         // the lens' magnification until the game's own zoom has been seen
     float scopeSize = 0.07f;        // the lens' diameter (m)
     float scopeForward = 0.10f;     // its place: metres ahead of the gun's aim point ([Weapon.<class>] Scope: its own)
@@ -147,6 +147,7 @@ struct Config {
     float weaponScale = 0.65f;       // first person: size of the held weapon
     int   crouchLegs = 1;            // first person: crouching for real lowers the body and bends its legs
     int   legsUnderHead = 1;         // first person: walking keeps the pelvis where it stands under the eyes (no lean ahead)
+    int   legsKeep = 1;              // first person, standing: the legs not turned by the game's turn in place (the aim's turns)
     float muzzleFlashScale = 0.35f; // first person: size of the weapon's muzzle flash effects
     int   english = 1;              // the mod's own text: 1 English, 0 Russian ([General] Language=auto|en|ru)
     int   bodyFollowHead = 1;       // first person: the body stays under the head when you walk around the room

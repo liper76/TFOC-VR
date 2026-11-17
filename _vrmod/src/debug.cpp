@@ -1268,6 +1268,9 @@ static void RunLine(const char* line)
     } else if (sscanf_s(line, "drawlog %f", &v) == 1) {   // drawlog <s>: the eyes, the robot and its hands at the draw
         extern volatile DWORD g_drawLogUntil;
         g_drawLogUntil = GetTickCount() + (DWORD)(v * 1000.0f);
+    } else if (sscanf_s(line, "legslog %f", &v) == 1) {   // legslog 1: the legs-kept line every 200 ms (0: every 10 s)
+        extern bool g_legsLogFast;
+        g_legsLogFast = v != 0.0f;
     } else if (sscanf_s(line, "poslog %f", &v) == 1) {
         extern volatile DWORD g_posLogUntil;
         g_posLogUntil = GetTickCount() + (DWORD)(v * 1000.0f);
