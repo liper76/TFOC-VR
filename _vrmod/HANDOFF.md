@@ -1,5 +1,28 @@
 # TFOC-VR handoff notes
 
+## Next, after the user's headset test (the user's message of 2026-11-17)
+The user tests everything in "What to check in the headset" below first; these two come after that, not before.
+1. Stage 2, the Metroplex designator. Now: the ability is activated (RB; B tapped in VR) and a beam appears - it goes
+   from the head. Wanted: the beam comes out of an item carried on the belt, as in Contractors Showdown: take the
+   item (grip), its beam comes out of it, aim it, the trigger fires the call. (VR_DESIGN.md: the left hip; put away by
+   letting go / back on the hip.) Lead, not checked: the ability is likely `TnAbilityMarkAreaBase` (a
+   `TnAbilityInputOverride`) from the `subclasses TnAbility` list below - find what draws the beam and where it
+   takes the aim from (the camera / the head), and feed it the item's ray instead.
+2. Stage 3, doors opened by hand: in Optimus's chapter, inside Metroplex before he wakes it, and again later in
+   Grimlock's chapter. Needs a save or the chapter select at those places; find the door's actor / Kismet (likely a
+   use-prompt + matinee like the levers, `lever.cpp`) and do it the lever's way - the hand takes it, no button.
+- Not doing: the flight yoke (VR_DESIGN "Полёт") - the steering wheel was removed by the user's feedback of
+  2026-11-14 (the head steers, the left controller under boost); only if the user asks for it again.
+- Recon for stage 5 (abilities by gesture, the list goes to the user for approval): `subclasses TnAbility` (new
+  debug command, `subclasses <Class> [max]`: every loaded class under a class, with its parent) lists 51 classes.
+  The player's: Sprint, Dodge, Shockwave (Vortex's [0] in L04a; [1] Sprint, [2] PlaneDash), Grapple (Jazz),
+  Cloaking (Cliffjumper), Disguise, Shield, Barrier, Hover, MoonJump, RageTransform / GrimlockStampede (Grimlock),
+  Whirlwind (< Melee), HardLock, Aoe / AoeHeal, HealBeamBase, MarkAreaBase (< InputOverride), SpawnDrone /
+  SpawnSentryBase / SpawnProjectile / SpawnInventory / CreateInventory / Poke, ExplosionPath, RollerSphere
+  (+ GravityAura), TruckRam, TankSpin / TankNitro, CarNitro / CarBarrelRoll, PlaneDash / PlaneBarrelRoll; the AI
+  ones (CloakingAi, HoverAI, ShockwaveAi, ShockwaveOptimusPrimeAi, SpawnMinionsBase) and the multiplayer kill
+  streaks (TnKillstreak* / TnKillStreak*) are not the player's. Which character has which is not mapped yet.
+
 ## Session 2026-11-16: the user's list (status here as each is done)
 1. Scenes from the head: "in some scenes the camera's direction does not match the position and direction of the
    character's head". Done (MockXR): "Scenes: the robot's face and eyes".
@@ -854,7 +877,10 @@ This supersedes the wheel and exact-controller-follow grapple behavior described
   pocket with an item and the item rises out of it.)
 - No weapon slots on the body (user, VR_DESIGN.md): the gun is the arm transforming; switching stays on the wheel
   and the stick. The left-hip laser pointer stays deferred: FoC has no designator (the Metroplex call is RB).
-- Next in stage 3: doors (if any are hand-held in FoC).
+  (2026-11-17, the user: the Metroplex call is the designator - its beam goes from the head now, it should come from
+  an item on the belt; see "Next, after the user's headset test" at the top.)
+- Next in stage 3: doors (if any are hand-held in FoC). (2026-11-17, the user: there are - Optimus inside Metroplex
+  before waking it, and Grimlock's chapter; see the top.)
 
 ### Stage 3: turret handles (`[Input] TurretGrips`, vr.cpp `UpdateTurretGrips` / `BuildTurretGrips`)
 - On a mounted turret, camera.cpp's turret branch calls `VRSetTurret`. It passes the turret's yaw relative to the

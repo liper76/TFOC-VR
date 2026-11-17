@@ -635,6 +635,28 @@ static void What(uintptr_t a, int n)
     }
 }
 
+// "subclasses <Class> [max]": every loaded class under a class (the game's ability classes: TnAbility), each with its
+// parent - script classes are all loaded at start, so any level lists them all
+static void ListSubclasses(const char* name, int max)
+{
+    uintptr_t base = ClassNamed(name), meta = FindObject("Class");
+    int so = SuperOff();
+    if (!base || so < 0) { Log("subclasses: no class %s", name); return; }
+    int n = 0;
+    char cn[128], pn[128];
+    for (uint32_t i = 0, cnt = ObjCount(); i < cnt; i++) {
+        uintptr_t o = ObjAt(i);
+        if (!o || o == base || ObjClass(o) != meta || !ClassIsA(o, base)) continue;
+        if (n++ >= max) continue;
+        uintptr_t p = ReadU32(o + so);
+        ObjName(o, cn, sizeof cn);
+        strcpy_s(pn, "-");
+        if (p) ObjName(p, pn, sizeof pn);
+        Log("subclasses: %s < %s", cn, pn);
+    }
+    Log("subclasses: %d under %s", n, name);
+}
+
 // "tech [fill]": the pawn's abilities (the T.E.C.H. items at kBaseEquipmentIndex 4 / 5: d-pad left / right), their resource and what
 // they need; fill sets the resource to that (at least 1) so a test has both T.E.C.H. items.
 static void Tech(bool fill)
@@ -1156,6 +1178,8 @@ static void RunLine(const char* line)
         a[0] = 0; v = 0;
         sscanf_s(line + 4, "%255s %f", a, 256u, &v);
         ListMeshComponents(a, v > 0 ? (int)v : 40);
+    } else if (sscanf_s(line, "subclasses %255s %f", a, 256u, &v) >= 1) {
+        ListSubclasses(a, v > 0 ? (int)v : 200);
     } else if (sscanf_s(line, "objs %255s %f", a, 256u, &v) >= 1) {
         ListObjects(a, v > 0 ? (int)v : 20);
     } else if (!strncmp(line, "markers", 7)) {
