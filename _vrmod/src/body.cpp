@@ -3,6 +3,8 @@
 #include "common.h"
 #include "vrmath.h"
 #include "MinHook.h"
+#include <mutex>
+#include <ctype.h>
 
 bool g_legsLogFast;  // debug `legslog 1`: TurnBodyToHead's legs-kept line every 200 ms
 
@@ -141,6 +143,34 @@ static volatile uintptr_t g_robotComp;
 // TR_OptimusPrime_ROBO_p.CharSkel.RB_OptimusPrime_MESHSET) far from the hidden-away pawn. The player's own puppet is
 // the one whose MeshSet comes from the package of the pawn's body parts (the robot form's _MeshAttachments meshes).
 static volatile uintptr_t g_playerCharPkg;
+// [VR] Headset feedback 2026-11-17, item 19 (every calibration but the weapon's is the character's own): the player's
+// character by its package (TR_Vortex_ROBO_p -> "Vortex") - config.cpp reads [Character.<name>], camera.cpp
+// [Vehicle.<form>@<name>]. Set by the body thread, read by others.
+static std::mutex g_charMutex;
+static char g_charName[48];
+static int g_charVer;
+int BodyCharacterName(char* out, int n)
+{
+    std::lock_guard<std::mutex> lock(g_charMutex);
+    strcpy_s(out, n, g_charName);
+    return g_charVer;
+}
+static void SetCharacterName(const char* pkg)
+{
+    char s[48] = {};
+    if (!_strnicmp(pkg, "TR_", 3)) pkg += 3;
+    strncpy_s(s, pkg, _TRUNCATE);
+    size_t l = strlen(s);
+    if (l > 2 && !_stricmp(s + l - 2, "_p")) s[l -= 2] = 0;
+    if (l > 5 && !_stricmp(s + l - 5, "_ROBO")) s[l -= 5] = 0;
+    for (char* c = s; *c; c++) if (!isalnum((unsigned char)*c) && *c != '_') *c = '_';   // (an ini section name)
+    if (!s[0]) return;
+    std::lock_guard<std::mutex> lock(g_charMutex);
+    if (!strcmp(s, g_charName)) return;
+    strcpy_s(g_charName, s);
+    g_charVer++;
+    Log("body: the player's character %s - its own calibrations: [Character.%s], [Vehicle.<form>@%s]", s, s, s);
+}
 static uintptr_t Outermost(uintptr_t o)
 {
     for (int k = 0; o && k < 16; k++) {
@@ -262,6 +292,7 @@ static DWORD WINAPI SolidBodyThread(LPVOID)
                 ObjName(pkg, nm, sizeof nm);
                 Log("body: the player's character package %s (its cinematic puppet gives the eyes)", nm);
                 g_playerCharPkg = pkg;
+                SetCharacterName(nm);
             }
         }
         if (mgr && ObjClass(mgr) != cls) mgr = 0;   // the level changed: a new manager

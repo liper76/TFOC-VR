@@ -2,6 +2,7 @@
 #include "common.h"
 #include "default_ini.h"
 #include <stdio.h>
+#include <mutex>
 
 Config g_cfg;
 
@@ -10,6 +11,42 @@ static float IniFloat(const std::wstring& ini, const wchar_t* sec, const wchar_t
     wchar_t buf[64];
     GetPrivateProfileStringW(sec, key, L"", buf, 64, ini.c_str());
     return buf[0] ? (float)_wtof(buf) : def;
+}
+
+// [VR] Headset feedback 2026-11-17, item 19 ("every calibration - the body's sizes, the camera on the vehicle - except
+// the weapon's is each character's own"): these [VR] keys are read from [Character.<name>] (the player's character,
+// body.cpp: e.g. [Character.Vortex]) first, else from [VR] - the shared value every character starts with; the VR menu
+// writes them to the character's own section. The weapon grips stay per weapon ([Weapon.<class>]); the player's own
+// sizes (UserArmSpan, UserEyeHeight) and the preferences stay shared. The vehicle seat / chase camera: camera.cpp
+// ([Vehicle.<form>@<name>]).
+static const wchar_t* const kCharKeys[] = {
+    L"WorldScale", L"FirstPersonEyeHeight", L"FirstPersonEyeForward", L"TurretEyeUp",
+    L"LimbThickness", L"LegThickness", L"ArmSize", L"ArmLength", L"ShoulderWidth", L"ShoulderDrop", L"ArmWidth",
+    L"UpperArmWidth", L"HandScale", L"WeaponScale", L"HandOffsetForward", L"HandOffsetRight", L"HandOffsetUp",
+    L"VehicleWorldScale", L"VehicleHeadLeash", L"VehicleEyeHeight", L"VehicleEyeForward", L"ChaseDistance", L"ChaseHeight",
+};
+bool ConfigCharacterKey(const wchar_t* key)
+{
+    for (const wchar_t* k : kCharKeys) if (!_wcsicmp(k, key)) return true;
+    return false;
+}
+static std::mutex g_cfgCharMutex;
+static std::wstring g_cfgCharSec;   // the section the character's values were read from
+std::wstring ConfigCharacterSection()
+{
+    std::lock_guard<std::mutex> lock(g_cfgCharMutex);
+    return g_cfgCharSec;
+}
+// a per-character key: the character's own, else the shared [VR] one, else the built-in default (never the value a
+// character before had)
+static float CharFloat(const std::wstring& ini, const std::wstring& csec, const wchar_t* key, float def)
+{
+    if (!csec.empty()) {
+        wchar_t buf[64];
+        GetPrivateProfileStringW(csec.c_str(), key, L"", buf, 64, ini.c_str());
+        if (buf[0]) return (float)_wtof(buf);
+    }
+    return IniFloat(ini, L"VR", key, def);
 }
 
 void LoadConfig()
@@ -21,6 +58,18 @@ void LoadConfig()
             fputs(kDefaultIni, f);
             fclose(f);
         }
+    }
+    static const Config kDef;
+    std::wstring csec;
+    {
+        char who[48];
+        BodyCharacterName(who, sizeof who);
+        if (who[0]) {
+            csec = L"Character.";
+            for (const char* c = who; *c; c++) csec += (wchar_t)(unsigned char)*c;
+        }
+        std::lock_guard<std::mutex> lock(g_cfgCharMutex);
+        g_cfgCharSec = csec;
     }
     g_cfg.fpsLimit = IniFloat(ini, L"General", L"FpsLimit", g_cfg.fpsLimit);
     g_cfg.vrFpsLimit = IniFloat(ini, L"General", L"VRFpsLimit", g_cfg.vrFpsLimit);
@@ -34,7 +83,7 @@ void LoadConfig()
     g_cfg.debugDumps = (int)IniFloat(ini, L"Debug", L"Dumps", 0.0f);
     g_cfg.vrEnabled = (int)IniFloat(ini, L"VR", L"Enabled", (float)g_cfg.vrEnabled);
     g_cfg.vrMode = (int)IniFloat(ini, L"VR", L"Mode", (float)g_cfg.vrMode);
-    g_cfg.worldScale = IniFloat(ini, L"VR", L"WorldScale", g_cfg.worldScale);
+    g_cfg.worldScale = CharFloat(ini, csec, L"WorldScale", kDef.worldScale);
     g_cfg.fovScale = IniFloat(ini, L"VR", L"FovScale", g_cfg.fovScale);
     g_cfg.levelView = (int)IniFloat(ini, L"VR", L"LevelView", (float)g_cfg.levelView);
     g_cfg.renderWidth = (int)IniFloat(ini, L"VR", L"RenderWidth", (float)g_cfg.renderWidth);
@@ -162,9 +211,9 @@ void LoadConfig()
     g_cfg.leftWheel = (int)IniFloat(ini, L"Input", L"LeftWheel", (float)g_cfg.leftWheel);
     g_cfg.skipHold = IniFloat(ini, L"Input", L"SkipHold", g_cfg.skipHold);
     g_cfg.forceSkipScenes = (int)IniFloat(ini, L"Input", L"ForceSkipScenes", (float)g_cfg.forceSkipScenes);
-    g_cfg.handOffset[0] = IniFloat(ini, L"VR", L"HandOffsetForward", 0.0f);
-    g_cfg.handOffset[1] = IniFloat(ini, L"VR", L"HandOffsetRight", 0.0f);
-    g_cfg.handOffset[2] = IniFloat(ini, L"VR", L"HandOffsetUp", 0.0f);
+    g_cfg.handOffset[0] = CharFloat(ini, csec, L"HandOffsetForward", 0.0f);
+    g_cfg.handOffset[1] = CharFloat(ini, csec, L"HandOffsetRight", 0.0f);
+    g_cfg.handOffset[2] = CharFloat(ini, csec, L"HandOffsetUp", 0.0f);
     {
         // GunGrip / Foregrip: set in the headset (hold the menu button), comma separated numbers
         wchar_t buf[200] = {};
@@ -182,18 +231,18 @@ void LoadConfig()
     g_cfg.noNearFade = IniFloat(ini, L"VR", L"NoNearFade", g_cfg.noNearFade);
     g_cfg.nearClip = IniFloat(ini, L"VR", L"NearClip", g_cfg.nearClip);
     g_cfg.showBody = (int)IniFloat(ini, L"VR", L"ShowBody", (float)g_cfg.showBody);
-    g_cfg.limbThickness = IniFloat(ini, L"VR", L"LimbThickness", g_cfg.limbThickness);
-    g_cfg.legThickness = IniFloat(ini, L"VR", L"LegThickness", g_cfg.legThickness);
-    g_cfg.armSize = IniFloat(ini, L"VR", L"ArmSize", g_cfg.armSize);
+    g_cfg.limbThickness = CharFloat(ini, csec, L"LimbThickness", kDef.limbThickness);
+    g_cfg.legThickness = CharFloat(ini, csec, L"LegThickness", kDef.legThickness);
+    g_cfg.armSize = CharFloat(ini, csec, L"ArmSize", kDef.armSize);
     g_cfg.armFit = (int)IniFloat(ini, L"VR", L"ArmFit", (float)g_cfg.armFit);
-    g_cfg.armLength = IniFloat(ini, L"VR", L"ArmLength", g_cfg.armLength);
-    g_cfg.shoulderWidth = IniFloat(ini, L"VR", L"ShoulderWidth", g_cfg.shoulderWidth);
-    g_cfg.shoulderDrop = IniFloat(ini, L"VR", L"ShoulderDrop", g_cfg.shoulderDrop);
-    g_cfg.armWidth = IniFloat(ini, L"VR", L"ArmWidth", g_cfg.armWidth);
-    g_cfg.upperArmWidth = IniFloat(ini, L"VR", L"UpperArmWidth", g_cfg.upperArmWidth);
+    g_cfg.armLength = CharFloat(ini, csec, L"ArmLength", kDef.armLength);
+    g_cfg.shoulderWidth = CharFloat(ini, csec, L"ShoulderWidth", kDef.shoulderWidth);
+    g_cfg.shoulderDrop = CharFloat(ini, csec, L"ShoulderDrop", kDef.shoulderDrop);
+    g_cfg.armWidth = CharFloat(ini, csec, L"ArmWidth", kDef.armWidth);
+    g_cfg.upperArmWidth = CharFloat(ini, csec, L"UpperArmWidth", kDef.upperArmWidth);
     g_cfg.armJoin = (int)IniFloat(ini, L"VR", L"ArmJoin", (float)g_cfg.armJoin);
-    g_cfg.handScale = IniFloat(ini, L"VR", L"HandScale", g_cfg.handScale);
-    g_cfg.weaponScale = IniFloat(ini, L"VR", L"WeaponScale", g_cfg.weaponScale);
+    g_cfg.handScale = CharFloat(ini, csec, L"HandScale", kDef.handScale);
+    g_cfg.weaponScale = CharFloat(ini, csec, L"WeaponScale", kDef.weaponScale);
     g_cfg.crouchLegs = (int)IniFloat(ini, L"VR", L"CrouchLegs", (float)g_cfg.crouchLegs);
     g_cfg.legsUnderHead = (int)IniFloat(ini, L"VR", L"LegsUnderHead", (float)g_cfg.legsUnderHead);
     g_cfg.legsKeep = (int)IniFloat(ini, L"VR", L"LegsKeep", (float)g_cfg.legsKeep);
@@ -211,12 +260,12 @@ void LoadConfig()
     g_cfg.bodyFollowHead = (int)IniFloat(ini, L"VR", L"BodyFollowHead", (float)g_cfg.bodyFollowHead);
     g_cfg.bodyFacesHead = (int)IniFloat(ini, L"VR", L"BodyFacesHead", (float)g_cfg.bodyFacesHead);
     g_cfg.vehicleCamera = (int)IniFloat(ini, L"VR", L"VehicleCamera", (float)g_cfg.vehicleCamera);
-    g_cfg.chaseDistance = IniFloat(ini, L"VR", L"ChaseDistance", g_cfg.chaseDistance);
-    g_cfg.chaseHeight = IniFloat(ini, L"VR", L"ChaseHeight", g_cfg.chaseHeight);
-    g_cfg.vehicleWorldScale = IniFloat(ini, L"VR", L"VehicleWorldScale", g_cfg.vehicleWorldScale);
+    g_cfg.chaseDistance = CharFloat(ini, csec, L"ChaseDistance", kDef.chaseDistance);
+    g_cfg.chaseHeight = CharFloat(ini, csec, L"ChaseHeight", kDef.chaseHeight);
+    g_cfg.vehicleWorldScale = CharFloat(ini, csec, L"VehicleWorldScale", kDef.vehicleWorldScale);
     g_cfg.vehicleViewFollow = IniFloat(ini, L"VR", L"VehicleViewFollow", g_cfg.vehicleViewFollow);
     g_cfg.vehicleViewReturn = IniFloat(ini, L"VR", L"VehicleViewReturn", g_cfg.vehicleViewReturn);
-    g_cfg.vehicleHeadLeash = IniFloat(ini, L"VR", L"VehicleHeadLeash", g_cfg.vehicleHeadLeash);
+    g_cfg.vehicleHeadLeash = CharFloat(ini, csec, L"VehicleHeadLeash", kDef.vehicleHeadLeash);
     g_cfg.vehicleSeatOnMesh = (int)IniFloat(ini, L"VR", L"VehicleSeatOnMesh", (float)g_cfg.vehicleSeatOnMesh);
     g_cfg.menuInWorld = (int)IniFloat(ini, L"VR", L"MenuInWorld", (float)g_cfg.menuInWorld);
     g_cfg.storeScreen = (int)IniFloat(ini, L"VR", L"StoreScreen", (float)g_cfg.storeScreen);
@@ -231,13 +280,13 @@ void LoadConfig()
     g_cfg.chaseAutoFirstPerson = (int)IniFloat(ini, L"VR", L"ChaseAutoFirstPerson", (float)g_cfg.chaseAutoFirstPerson);
     g_cfg.vehicleHeadAim = (int)IniFloat(ini, L"VR", L"VehicleHeadAim", (float)g_cfg.vehicleHeadAim);
     g_cfg.boostSteerLead = IniFloat(ini, L"VR", L"BoostSteerLead", g_cfg.boostSteerLead);
-    g_cfg.vehicleEyeHeight = IniFloat(ini, L"VR", L"VehicleEyeHeight", g_cfg.vehicleEyeHeight);
-    g_cfg.vehicleEyeForward = IniFloat(ini, L"VR", L"VehicleEyeForward", g_cfg.vehicleEyeForward);
+    g_cfg.vehicleEyeHeight = CharFloat(ini, csec, L"VehicleEyeHeight", kDef.vehicleEyeHeight);
+    g_cfg.vehicleEyeForward = CharFloat(ini, csec, L"VehicleEyeForward", kDef.vehicleEyeForward);
     g_cfg.moveByHead = (int)IniFloat(ini, L"Input", L"MoveByHead", (float)g_cfg.moveByHead);
     g_cfg.dashAlongHead = (int)IniFloat(ini, L"Input", L"DashAlongHead", (float)g_cfg.dashAlongHead);
-    g_cfg.eyeHeight = IniFloat(ini, L"VR", L"FirstPersonEyeHeight", g_cfg.eyeHeight);
-    g_cfg.eyeForward = IniFloat(ini, L"VR", L"FirstPersonEyeForward", g_cfg.eyeForward);
-    g_cfg.turretEyeUp = IniFloat(ini, L"VR", L"TurretEyeUp", g_cfg.turretEyeUp);
+    g_cfg.eyeHeight = CharFloat(ini, csec, L"FirstPersonEyeHeight", kDef.eyeHeight);
+    g_cfg.eyeForward = CharFloat(ini, csec, L"FirstPersonEyeForward", kDef.eyeForward);
+    g_cfg.turretEyeUp = CharFloat(ini, csec, L"TurretEyeUp", kDef.turretEyeUp);
     g_cfg.keepStickPitch = (int)IniFloat(ini, L"VR", L"KeepStickPitch", (float)g_cfg.keepStickPitch);
     g_cfg.snapTurnDeg = (int)IniFloat(ini, L"Input", L"SnapTurnDegrees", (float)g_cfg.snapTurnDeg);
     g_cfg.smoothTurnDegPerSec = IniFloat(ini, L"Input", L"SmoothTurnSpeed", g_cfg.smoothTurnDegPerSec);
@@ -259,11 +308,17 @@ void LoadConfig()
 void ConfigReloadIfChanged()
 {
     static FILETIME last;
+    static int whoVer;   // (0: no character yet - as at startup's LoadConfig)
     WIN32_FILE_ATTRIBUTE_DATA a;
-    if (!GetFileAttributesExW((ModDir() + L"tfocvr.ini").c_str(), GetFileExInfoStandard, &a)) return;
-    if (!last.dwLowDateTime && !last.dwHighDateTime) { last = a.ftLastWriteTime; return; }
-    if (CompareFileTime(&a.ftLastWriteTime, &last) == 0) return;
+    std::wstring ini = ModDir() + L"tfocvr.ini";
+    if (!GetFileAttributesExW(ini.c_str(), GetFileExInfoStandard, &a)) return;
+    if (!last.dwLowDateTime && !last.dwHighDateTime) last = a.ftLastWriteTime;
+    char who[48];
+    int ver = BodyCharacterName(who, sizeof who);
+    bool whoNew = ver != whoVer;
+    if (CompareFileTime(&a.ftLastWriteTime, &last) == 0 && !whoNew) return;
     last = a.ftLastWriteTime;
+    whoVer = ver;
     // Startup-only values (render size) keep their original effect; everything else applies live.
     Config keep = g_cfg;
     LoadConfig();
@@ -277,4 +332,16 @@ void ConfigReloadIfChanged()
     g_cfg.stereoPerFrame = keep.stereoPerFrame;
     Log("config reloaded: worldScale %.0f eyeHeight %.0f camera %d aim %d snap %d", g_cfg.worldScale,
         g_cfg.eyeHeight, g_cfg.cameraMode, g_cfg.aimMode, g_cfg.snapTurnDeg);
+    if (whoNew) {
+        std::wstring csec = ConfigCharacterSection();
+        wchar_t own[1024] = {};
+        if (!csec.empty()) GetPrivateProfileSectionW(csec.c_str(), own, 1024, ini.c_str());
+        std::string list;
+        for (const wchar_t* p = own; *p; p += wcslen(p) + 1) {
+            if (!list.empty()) list += ", ";
+            for (const wchar_t* c = p; *c; c++) list += *c < 128 ? (char)*c : '?';
+        }
+        Log("config: the character %s - its own values [%ls]: %s; the rest shared ([VR])", who[0] ? who : "-", csec.c_str(),
+            list.empty() ? "none yet" : list.c_str());
+    }
 }

@@ -462,6 +462,8 @@ static std::mutex g_vvMutex;
 static struct VehicleView {
     int version = -1;          // WeaponsVehicleFormName's
     char form[160] = "";
+    int whoVersion = -1;       // BodyCharacterName's
+    char who[48] = "";         // the player's character (item 19: the views are its own)
     bool own[2] = {};          // [0] the seat, [1] the chase camera: this form's own
     float v[2][3] = {};
     bool editing = false;
@@ -477,31 +479,52 @@ static std::wstring VehicleSection(const char* form)
     return s;
 }
 
-// each frame: this form's own views read when the form changes
+// [VR] Headset feedback 2026-11-17, item 19 (every calibration but the weapon's is the character's own): the seat and
+// the chase camera are kept per character too - [Vehicle.<form>@<character>] (body.cpp's name, e.g.
+// [Vehicle.TnPlaneForm@Vortex]); a character with none of its own there uses [Vehicle.<form>] (the ones set before,
+// shared) unless it reset its own (Own=1: the global ones).
+static std::wstring VehicleOwnSection(const char* form, const char* who)
+{
+    if (!who[0]) return L"";
+    std::wstring s = VehicleSection(form) + L"@";
+    for (const char* c = who; *c; c++) s += (wchar_t)(unsigned char)*c;
+    return s;
+}
+
+// each frame: this form's own views read when the form (or the character) changes
 static void VehicleViewRefresh()
 {
-    char f[160];
-    int ver = WeaponsVehicleFormName(f, sizeof f);
+    char f[160], who[48];
+    int ver = WeaponsVehicleFormName(f, sizeof f), whoVer = BodyCharacterName(who, sizeof who);
     std::lock_guard<std::mutex> lock(g_vvMutex);
-    if (ver == g_vv.version) return;
+    if (ver == g_vv.version && whoVer == g_vv.whoVersion) return;
     g_vv.version = ver;
+    g_vv.whoVersion = whoVer;
     strcpy_s(g_vv.form, f);
+    strcpy_s(g_vv.who, who);
     g_vv.own[0] = g_vv.own[1] = false;
     if (g_vv.editing) { g_vv.editing = false; Log("camera: the vehicle view adjustment ended (the form changed) - nothing saved"); }
     if (!f[0]) return;
-    std::wstring sec = VehicleSection(f), ini = ModDir() + L"tfocvr.ini";
+    std::wstring shared = VehicleSection(f), own = VehicleOwnSection(f, who), ini = ModDir() + L"tfocvr.ini";
+    bool ownOnly = !own.empty() && GetPrivateProfileIntW(own.c_str(), L"Own", 0, ini.c_str()) != 0;
     static const wchar_t* const key[2] = { L"Seat", L"Chase" };
+    static const char* const srcName[3] = { "the global one", "the shared [Vehicle.<form>]", "the character's own" };
+    int src[2] = {};
     for (int i = 0; i < 2; i++) {
-        wchar_t b[128] = {};
-        GetPrivateProfileStringW(sec.c_str(), key[i], L"", b, 128, ini.c_str());
-        float x, y, z;
-        if (swscanf_s(b, L"%f %f %f", &x, &y, &z) == 3 && isfinite(x) && isfinite(y) && isfinite(z)) {
-            g_vv.v[i][0] = x; g_vv.v[i][1] = y; g_vv.v[i][2] = z;
-            g_vv.own[i] = true;
+        for (int s = 2; s >= 1 && !g_vv.own[i]; s--) {
+            if (s == 2 ? own.empty() : ownOnly) continue;
+            wchar_t b[128] = {};
+            GetPrivateProfileStringW((s == 2 ? own : shared).c_str(), key[i], L"", b, 128, ini.c_str());
+            float x, y, z;
+            if (swscanf_s(b, L"%f %f %f", &x, &y, &z) == 3 && isfinite(x) && isfinite(y) && isfinite(z)) {
+                g_vv.v[i][0] = x; g_vv.v[i][1] = y; g_vv.v[i][2] = z;
+                g_vv.own[i] = true;
+                src[i] = s;
+            }
         }
     }
-    Log("camera: vehicle form %s - the seat %s, the chase camera %s", f, g_vv.own[0] ? "its own" : "the global one",
-        g_vv.own[1] ? "its own" : "the global one");
+    Log("camera: vehicle form %s, character %s - the seat %s, the chase camera %s", f, who[0] ? who : "-",
+        srcName[src[0]], srcName[src[1]]);
 }
 
 // the view in use: [0] the seat, [1] the chase camera (forward, up, right uu)
@@ -543,7 +566,7 @@ void CameraVehicleViewEnd(bool save)
 {
     float e[3];
     int which;
-    char form[160];
+    char form[160], who[48];
     {
         std::lock_guard<std::mutex> lock(g_vvMutex);
         if (!g_vv.editing) return;
@@ -551,27 +574,33 @@ void CameraVehicleViewEnd(bool save)
         memcpy(e, g_vv.edit, sizeof e);
         which = g_vv.which;
         strcpy_s(form, g_vv.form);
+        strcpy_s(who, g_vv.who);
         if (save && form[0]) { memcpy(g_vv.v[which], e, sizeof e); g_vv.own[which] = true; }
     }
     if (!save || !form[0]) return;
     wchar_t b[96];
     swprintf_s(b, L"%.1f %.1f %.1f", e[0], e[1], e[2]);
-    WritePrivateProfileStringW(VehicleSection(form).c_str(), which ? L"Chase" : L"Seat", b, (ModDir() + L"tfocvr.ini").c_str());
-    Log("camera: the vehicle %s saved in [Vehicle.%s]: %ls (forward up right uu)", which ? "chase camera" : "seat", form, b);
+    std::wstring sec = who[0] ? VehicleOwnSection(form, who) : VehicleSection(form);   // (item 19: the character's own)
+    WritePrivateProfileStringW(sec.c_str(), which ? L"Chase" : L"Seat", b, (ModDir() + L"tfocvr.ini").c_str());
+    Log("camera: the vehicle %s saved in [%ls]: %ls (forward up right uu)", which ? "chase camera" : "seat", sec.c_str(), b);
 }
 
 bool CameraVehicleViewReset()
 {
-    char form[160];
+    char form[160], who[48];
     {
         std::lock_guard<std::mutex> lock(g_vvMutex);
         if (!g_vv.form[0] || !WeaponsVehicleForm()) return false;
         strcpy_s(form, g_vv.form);
+        strcpy_s(who, g_vv.who);
         g_vv.own[0] = g_vv.own[1] = false;
         g_vv.editing = false;
     }
-    WritePrivateProfileStringW(VehicleSection(form).c_str(), nullptr, nullptr, (ModDir() + L"tfocvr.ini").c_str());
-    Log("camera: the vehicle view reset for [Vehicle.%s] - the global seat and chase camera again", form);
+    // the character's own emptied, Own=1: the global ones for it (not the shared [Vehicle.<form>] - another's)
+    std::wstring sec = who[0] ? VehicleOwnSection(form, who) : VehicleSection(form), ini = ModDir() + L"tfocvr.ini";
+    WritePrivateProfileStringW(sec.c_str(), nullptr, nullptr, ini.c_str());
+    if (who[0]) WritePrivateProfileStringW(sec.c_str(), L"Own", L"1", ini.c_str());
+    Log("camera: the vehicle view reset for [%ls] - the global seat and chase camera again", sec.c_str());
     return true;
 }
 // the head (the middle of the eyes) for the arms' shoulders (body.cpp): world offset from the pawn, axes[0..2] = fwd/right/up

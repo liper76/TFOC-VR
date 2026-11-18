@@ -187,6 +187,24 @@
     LT the gaze steers as before (up 25 -> pitch ~27-30, climbing). LT, the arrow 30 up -> pitch 30, climbing ~1100
     u/s; 30 down -> pitch -30, descending; 40 left -> turning ~130 deg/s; ahead -> straight.
 19. Every calibration except the weapon's (body sizes, the camera on the vehicle, ...) is per character.
+    Done (MockXR, `/c/tmp_vr/t19.sh`, L04a Vortex). The character is the player pawn's package (body.cpp
+    `BodyCharacterName`: TR_Vortex_p -> "Vortex", "TR_", "_p", "_ROBO" cut; log "body: the player's character ..").
+    config.cpp kCharKeys - WorldScale, FirstPersonEyeHeight / Forward, TurretEyeUp, LimbThickness, LegThickness,
+    ArmSize, ArmLength, ShoulderWidth / Drop, ArmWidth, UpperArmWidth, HandScale, WeaponScale, HandOffset*,
+    VehicleWorldScale, VehicleHeadLeash, VehicleEyeHeight / Forward, ChaseDistance / Height - are read from
+    `[Character.<name>]` first, else from `[VR]` (the shared value every character starts with), else the built-in
+    default (never the previous character's). The weapon grips stay per weapon (`[Weapon.<class>]`); the player's own
+    sizes (UserArmSpan, UserEyeHeight) and preferences stay shared. The VR menu writes these keys to the character's
+    section ("vr: menu: [Character.Vortex] WorldScale = 210"; [VR] untouched) and shows whose they are in its title
+    ("НАСТРОЙКИ VR · Vortex"). A character change reloads the config (ConfigReloadIfChanged: "config: the character
+    .. - its own values [..]: .."). The vehicle seat / chase camera (Menu + B in vehicle form) is saved in
+    `[Vehicle.<form>@<name>]`; a character with none of its own uses the shared `[Vehicle.<form>]` (the ones set
+    before this) - log "camera: vehicle form .., character .. - the seat the character's own / the shared / the
+    global one". The menu's "reset this vehicle's seat" empties the character's own and writes `Own=1` there: the
+    global ones for this character, the shared section left for the others. MockXR: WorldScale +10 in the menu ->
+    [Character.Vortex] 210, the reload worldScale 210; the helicopter first "the shared" (Seat 400), with
+    [Vehicle.TnPlaneForm@Vortex] Seat=300 -> "the character's own", the eyes 299 forward; reset -> Own=1, "the global
+    one". Not tested: a second character (needs chapter select) - its log line should say "none yet" and [VR]'s values.
 20. Flying vehicles: the camera at the nose (the cockpit), not the body's middle - turning right, the nose comes
     into the face.
     Done (MockXR): the seat was read along the view's yaw - with the view turned off the heading the eyes swung

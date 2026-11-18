@@ -5149,12 +5149,14 @@ static bool IsSwitch(const SettingItem& it) { return it.sec && it.lo == 0 && it.
 
 static void SettingsLoad()
 {
-    std::wstring ini = IniFile();
+    std::wstring ini = IniFile(), csec = ConfigCharacterSection();
     for (int i = 0; i < kSettingCount; i++) {
         const SettingItem& it = kSettings[i];
         if (!it.sec) continue;
         wchar_t b[32] = {};
-        GetPrivateProfileStringW(it.sec, it.key, L"", b, 32, ini.c_str());
+        if (!csec.empty() && !wcscmp(it.sec, L"VR") && ConfigCharacterKey(it.key))   // the character's own (item 19)
+            GetPrivateProfileStringW(csec.c_str(), it.key, L"", b, 32, ini.c_str());
+        if (!b[0]) GetPrivateProfileStringW(it.sec, it.key, L"", b, 32, ini.c_str());
         g_set.value[i] = b[0] ? (float)_wtof(b) : it.def;
     }
 }
@@ -5266,8 +5268,11 @@ static void SettingChange(int i, int dir)
     else v = std::min(std::max(roundf((v + dir * it.step) / it.step) * it.step, it.lo), it.hi);
     wchar_t b[32];
     swprintf_s(b, it.step >= 1.0f ? L"%.0f" : L"%.2f", v);
-    WritePrivateProfileStringW(it.sec, it.key, b, IniFile().c_str());
-    Log("vr: menu: [%ls] %ls = %ls", it.sec, it.key, b);
+    // a calibration is the character's own (headset feedback 2026-11-17, item 19): [Character.<name>]
+    std::wstring csec = ConfigCharacterSection();
+    const wchar_t* sec = !csec.empty() && !wcscmp(it.sec, L"VR") && ConfigCharacterKey(it.key) ? csec.c_str() : it.sec;
+    WritePrivateProfileStringW(sec, it.key, b, IniFile().c_str());
+    Log("vr: menu: [%ls] %ls = %ls", sec, it.key, b);
     VRHaptic(1, 0.2f, 0.02f);
 }
 
@@ -5364,10 +5369,17 @@ static bool DrawSettings()
         SetBkMode(dc, TRANSPARENT);
         SetTextColor(dc, RGB(255, 147, 51));
         RECT rt = { 18, 12, (LONG)kSetW - 18, 50 };
+        wchar_t setTitle[96];   // whose calibrations the menu sets (item 19)
+        {
+            std::wstring cs = ConfigCharacterSection();
+            const wchar_t* t = Tr(L"\x041D\x0410\x0421\x0422\x0420\x041E\x0419\x041A\x0418 VR", L"VR SETTINGS");
+            if (cs.size() > 10) swprintf_s(setTitle, L"%ls  \x00B7  %ls", t, cs.c_str() + 10);   // ("Character.")
+            else wcscpy_s(setTitle, t);
+        }
         DrawTextW(dc, mode == 2 ? (g_seatCal.which ? Tr(L"\x041D\x0410\x0421\x0422\x0420\x041E\x0419\x041A\x0410 \x0412\x0418\x0414\x0410 \x0421\x0417\x0410\x0414\x0418", L"CHASE CAMERA ADJUSTMENT")
                                                    : Tr(L"\x041D\x0410\x0421\x0422\x0420\x041E\x0419\x041A\x0410 \x041C\x0415\x0421\x0422\x0410", L"SEAT ADJUSTMENT"))
                       : mode ? Tr(L"\x041D\x0410\x0421\x0422\x0420\x041E\x0419\x041A\x0410 \x0425\x0412\x0410\x0422\x0410", L"GRIP ADJUSTMENT")
-                      : Tr(L"\x041D\x0410\x0421\x0422\x0420\x041E\x0419\x041A\x0418 VR", L"VR SETTINGS"), -1, &rt, DT_LEFT | DT_SINGLELINE);
+                      : setTitle, -1, &rt, DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS);
         SelectObject(dc, body);
         int y = kMenuTop;
         if (mode == 2) {   // the seat adjustment's instructions
@@ -5376,7 +5388,7 @@ static bool DrawSettings()
                 L"\x043A \x0441\x0435\x0431\x0435 \x2014 \x0432\x044B \x0441\x0434\x0432\x0438\x0433\x0430\x0435\x0442\x0435\x0441\x044C \x0432\x043F\x0435\x0440\x0451\x0434, \x043E\x0442 \x0441\x0435\x0431\x044F \x2014 \x043D\x0430\x0437\x0430\x0434",
                 L"\x0432\x043D\x0438\x0437 \x2014 \x0432\x044B \x0432\x044B\x0448\x0435, \x0432\x0432\x0435\x0440\x0445 \x2014 \x043D\x0438\x0436\x0435",
                 L"\x0432\x0431\x043E\x043A \x2014 \x0441\x0434\x0432\x0438\x0433 \x0432 \x0441\x0442\x043E\x0440\x043E\x043D\x0443",
-                L"\x0417\x0430\x043F\x043E\x043C\x0438\x043D\x0430\x0435\x0442\x0441\x044F \x0434\x043B\x044F \x044D\x0442\x043E\x0439 \x0444\x043E\x0440\x043C\x044B \x0442\x0440\x0430\x043D\x0441\x043F\x043E\x0440\x0442\x0430",
+                L"\x0417\x0430\x043F\x043E\x043C\x0438\x043D\x0430\x0435\x0442\x0441\x044F \x0434\x043B\x044F \x044D\x0442\x043E\x0433\x043E \x043F\x0435\x0440\x0441\x043E\x043D\x0430\x0436\x0430 \x0438 \x0444\x043E\x0440\x043C\x044B \x0442\x0440\x0430\x043D\x0441\x043F\x043E\x0440\x0442\x0430",
                 L"(\x0432\x0438\x0434 \x0441\x0437\x0430\x0434\x0438 \x2014 \x0442\x0430\x043A \x0436\x0435, \x0438\x0437 \x0432\x0438\x0434\x0430 \x0441\x0437\x0430\x0434\x0438)",
                 L"Y \x2014 \x0432\x0435\x0440\x043D\x0443\x0442\x044C \x043A\x0430\x043A \x0431\x044B\x043B\x043E, B \x2014 \x043E\x0442\x043C\x0435\x043D\x0430",
                 L"A \x2014 \x0441\x043E\x0445\x0440\x0430\x043D\x0438\x0442\x044C (\x0431\x0435\x0437 A \x043D\x0438\x0447\x0435\x0433\x043E \x043D\x0435 \x0441\x043E\x0445\x0440\x0430\x043D\x0438\x0442\x0441\x044F)",
@@ -5386,7 +5398,7 @@ static bool DrawSettings()
                 L"towards you \x2014 you move forward, away \x2014 back",
                 L"down \x2014 you go up, up \x2014 you go down",
                 L"sideways \x2014 a side shift",
-                L"Kept for this vehicle form",
+                L"Kept for this character and vehicle form",
                 L"(the chase camera: the same, from the chase view)",
                 L"Y \x2014 back to how it was, B \x2014 cancel",
                 L"A \x2014 save (nothing is saved without A)",

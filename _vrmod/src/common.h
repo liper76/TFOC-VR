@@ -199,7 +199,10 @@ struct Config {
 };
 extern Config g_cfg;
 void LoadConfig();
-void ConfigReloadIfChanged();   // the ini edited while the game runs: applied live
+void ConfigReloadIfChanged();   // the ini edited while the game runs (or the character changed): applied live
+bool ConfigCharacterKey(const wchar_t* key);   // a [VR] calibration kept per character ([Character.<name>] first)
+std::wstring ConfigCharacterSection();          // L"Character.<name>" the values in use came from ("": no character yet)
+int  BodyCharacterName(char* out, int n);       // body.cpp: the player's character ("Vortex"; "" not known yet), a version that changes with it
 
 void Log(const char* fmt, ...);
 std::wstring ModDir();            // folder of this DLL (BinariesVR\), with a trailing backslash
