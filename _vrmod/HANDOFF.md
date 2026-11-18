@@ -139,6 +139,11 @@
     before; in many places better than the old binding, with some issues.
 16. Det-packs: doubled; not planted on the first try; not the real det-pack's look (the user's picture: the game's,
     purple with the Decepticon mark and two pods, over ours, a grey box with two cylinders).
+    Done (MockXR), "Det-pack by hand v4" below: the grey box was the site's BaseMesh (the hidden anim parent); the
+    real look is AttachedMeshes[1], which the game showed in the hand on its own - the double. Now [1] is the one
+    carried, and nothing else. First try: the site's WithinDistance 300 / WithinAngle 45 are off while the
+    det-pack is put on (the player at the wall facing it has the site's origin behind them), the use is held again
+    at 2.5 s, put back to be taken again only at 6 s.
 17. Vehicles' view: the follow of the vehicle's heading was not to be removed - wanted: the right stick turns the
     view while driving and some seconds later it eases back to the vehicle's heading (as in GTA).
 18. Flying vehicles: steered by the left hand too - now it tries to follow the left hand's turn while held, and
@@ -148,6 +153,9 @@
     into the face.
 21. Det-pack: when it is planted a model shows in the right hand and the det-pack goes where the right hand is, not
     on the marker.
+    Done (MockXR): the game's plant attaches [1] to the player's hand socket and plays its arm; [1] is kept on its
+    own wall spot (absolute transform) through it until the game hides it (6 s), and the pawn is not walked to the
+    site's origin (its walk target held at the player's, as for levers). Nothing in the hand, the wall blows.
 22. Levers: the game's long pull must stay - a heavy lever follows the hand slowly, with a big lag; it must not be
     done at once.
     Done (MockXR): the hand's angle is where the lever wants to go; the lever goes there no faster than the game's own
@@ -1121,6 +1129,24 @@ This supersedes the wheel and exact-controller-follow grapple behavior described
     about it); is 0.32 m right; does it feel right growing in the hand; the facing check with the body turned away.
   - Test note: LoadConfig keeps a value when its key is absent, so a test sets keys back explicitly
     (PlantSnap=0.5), not by restoring the ini mid-run.
+- **Det-pack by hand v4 (2026-11-18, headset items 16 / 21):** the det-pack carried is the site's AttachedMeshes[1]
+  (+0x2E8 data+8, entries 8 bytes; SkeletalMeshComponent, tan plate, purple Decepticon mark, two pods; natively hidden
+  0CC04206 on BaseMesh's FX_Socket exactly at the ghost). BaseMesh (the grey box of v3) is never shown now.
+  - Carried with absolute T/R/S (+0x120 /4000 /8000 + scale bit), Scale = world scale x k / Scale3D; its own place is
+    its native L2W (cached once per site in Site.nat: abs T clear, within 800 of the site, within 60 of the ghost);
+    in the hand it shows the side the wall shows (its axes in the wall's frame, `cx` / `cz`).
+  - The game's own plant (TnInteractDetpack): X held -> it attaches [1] to the player's hand socket (Owner +0x3C ->
+    the pawn, 0.4 s), back to the site (1.2 s), hides it (HiddenGame, 6 s), the wall blows. `Placed` keeps [1] on its
+    wall spot every frame through that (the absolute bits ignore the socket), then restores its fields as the game has
+    them. The Owner change is "the game took it" (`Kept()` checks [1] is still the site's slot, not its Owner).
+  - `HoldUpdate`: while Users num (+4) is 0 the site's DesiredLocationOffset is the player's place 5 uu ahead (in the
+    site's axes) and DesiredRotationOffset yaw the player's, so the game's walk to its spot does not move the pawn;
+    its WithinDistance / WithinAngle conditions (TnInteractCondition.bDisabled) are off; all back at the plant's end.
+  - MockXR L03a (C:/tmp_vr/dp18_test.sh <pawn x> <name>): at the wall (12546) and 3 m back (12260): put on its spot
+    -> taken 0.4 s later, the pawn stays (12546 / 12265), [1] stays at 12795 42838 11295 till the game hides it at
+    6 s, nothing in the right hand, the wall blown. Floating by the player it is the real look (darker, in the rock's
+    shadow), the ghost on the wall. Debug: `plantcfg <byhand> [gamemesh]`.
+  - Headset: is it lit enough by the belt; the plant without walking feels right; the 6 s with the arm's own anim.
 
 ### Grip adjustment marks (vr.cpp `BuildGripMarks`) - superseded 2026-11-16: marks you move, see "Weapon calibration"
 

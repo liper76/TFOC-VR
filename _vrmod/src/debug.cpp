@@ -1389,6 +1389,12 @@ static void RunLine(const char* line)
         g_cfg.legsUnderHead = (int)v;
         if (hold >= 0.0f) g_cfg.legsStrideHold = hold;
         Log("debug: LegsUnderHead %d, LegsStrideHold %.2f", g_cfg.legsUnderHead, g_cfg.legsStrideHold);
+    } else if (sscanf_s(line, "plantcfg %f", &v) == 1) {   // [Input] PlantByHand on / off [PlantGameMesh]
+        float gm = -1.0f;
+        sscanf_s(line, "plantcfg %*f %f", &gm);
+        g_cfg.plantByHand = (int)v;
+        if (gm >= 0.0f) g_cfg.plantGameMesh = (int)gm;
+        Log("debug: PlantByHand %d, PlantGameMesh %d", g_cfg.plantByHand, g_cfg.plantGameMesh);
     } else if (sscanf_s(line, "showbody %f", &v) == 1) {
         BodyDebugShowBody((int)v);
     } else if (sscanf_s(line, "eyes %f %f", &v, &ms) == 2) {   // first-person eye height / forward (Unreal units)

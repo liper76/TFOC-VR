@@ -2,13 +2,13 @@
 // TnInteractDetpack shows a white ghost of the det-pack on the wall and plants it on the use button (X) within 3 m,
 // facing it. Here, once the player is within PlantNear metres of an armed one, its place goes to vr.cpp
 // (VRSetPlantSite, in the headset's local space): the ghost stays on the wall, the det-pack itself floats by the
-// player in the lower view (vr.cpp: PlantBombAt, a pulsing ring about it) - the game's own det-pack: the site's
-// BaseMesh (AP_DetPack_SKEL, hidden by the game until planted) shown and carried there (PlantGameMesh; the actor itself
-// stays on its spot, only that component is moved, with absolute translation and rotation), shrunk to PlantBombSize
-// metres across by the player and grown to the ghost's size and turn on the last stretch to it. Taken with a grip and
-// let go within PlantSnap metres of the ghost, it is put on the ghost exactly and the mod holds X for the game - the
-// game's own plant plays from there (the det-pack the game's again once the ghost goes). The plain grip-use (X) is off while one is near, so the plant cannot happen from
-// afar.
+// player in the lower view (vr.cpp: PlantBombAt, a pulsing ring about it) - the game's own det-pack, the one its plant
+// shows (the site's AttachedMeshes[1]; PlantGameMesh), carried there with absolute translation, rotation and scale,
+// shrunk to PlantBombSize metres across by the player and grown to its own size and turn on the last stretch to the
+// ghost. Taken with a grip and let go within PlantSnap metres of the ghost, it is put on its place exactly and the mod
+// holds X for the game, the game's walk to its spot held where the player stands and its distance / angle conditions
+// off - the game's own plant plays from there, the det-pack held on the wall through it till the game hides it at the
+// explosion. The plain grip-use (X) is off while one is near, so the plant cannot happen from afar.
 #include "common.h"
 #include <math.h>
 #include <string.h>
@@ -23,10 +23,10 @@ namespace {
 
 const int kOffDisabled = 0x2E0;        // TnInteractBase._Disabled (mask 2); a PropOffset lookup of TnInteractBase stalls
 const uint32_t kMaskDisabled = 2;
-const int kOffBaseMesh = 0x2E4;        // TnInteractBase.BaseMesh: the real det-pack (SkeletalMeshComponent), hidden till planted
-const int kOffAttached = 0x2E8;        // TnInteractBase.AttachedMeshes (data, num): [0] the ghost StaticMeshComponent
+const int kOffBaseMesh = 0x2E4;        // TnInteractBase.BaseMesh: hidden SkeletalMeshComponent, the ghost and [1] hang on it
+const int kOffAttached = 0x2E8;        // TnInteractBase.AttachedMeshes (data, num): [0] the ghost, [1] the real det-pack
 
-struct Site { uintptr_t actor; float home[3]; bool done; DWORD doneAt; };
+struct Site { uintptr_t actor; float home[3]; bool done; DWORD doneAt; bool natOk; float nat[16]; };   // (nat: [1]'s own LocalToWorld)
 Site g_sites[8];
 int g_nSites;
 DWORD g_scanAt;
@@ -59,7 +59,7 @@ bool Offsets()
     g_off.scale = PropOffset("Engine.PrimitiveComponent.Scale");
     g_off.l2w = PropOffset("Engine.PrimitiveComponent.LocalToWorld");
     g_off.reattach = PropOffset("Engine.ActorComponent.bNeedsReattach", &g_off.reattachMask);
-    g_off.ready = true;
+    g_off.ready = g_off.hiddenGame >= 0 && g_off.absT >= 0;   // (none yet at the title menu: again later)
     Log("plant: HiddenGame +0x%X mask %X, bHidden +0x%X mask %X; Absolute +0x%X/%X +0x%X/%X, Translation +0x%X, Rotation +0x%X, "
         "Bounds +0x%X, SceneInfo +0x%X, Scale +0x%X, LocalToWorld +0x%X, bNeedsReattach +0x%X/%X", g_off.hiddenGame, g_off.hiddenMask,
         g_off.bHidden, g_off.bHiddenMask, g_off.absT, g_off.absTMask, g_off.absR, g_off.absRMask, g_off.translation, g_off.rotation,
@@ -142,167 +142,329 @@ void RotFrom(const float f[3], const float u[3], int r[3])
     r[0] = (int)(pitch * k); r[1] = (int)(yaw * k); r[2] = (int)(roll * k);
 }
 
-// The game's det-pack (the site's BaseMesh) shown by the player: its fields as the game had them, put back after.
-// Its spot is the ghost's (its LocalToWorld: L03a, 1.2 m in from the site's origin, 1.1 m up the wall; the site's origin
-// is where the player stands to plant it); both are the same mesh, so carried there it grows to the ghost's size and
-// turns to its turn, and let go there it is put on the ghost exactly. Its bounds are loose (2.7 m across for 0.65).
-const float kOwnAcross = 0.65f;   // metres: the det-pack as the game draws it
+// The game's det-pack, shown by the player: the site's AttachedMeshes[1] (SkeletalMeshComponent, AP_DetPack_SKEL, the
+// tan plate with the purple Decepticon mark and two pods) - the one the game's plant shows. It hangs on the BaseMesh's
+// FX_Socket: natively on the wall exactly at the ghost, hidden; the plant attaches it to the user's WeaponSocket_Melee (in
+// VR the right hand), swaps it back to the wall and hides it at the explosion. The BaseMesh (the same mesh's hidden anim
+// parent: a dark box from where the player sees it) stays hidden on its spot. Carried with absolute translation, rotation
+// and scale: shrunk to PlantBombSize by the player, turned to show them the side the wall shows them, grown and turned to
+// its own place on the last stretch; put there, it is held there through the game's plant (in the hand otherwise) till
+// the game hides it. Its fields as the game had them are put back after. (No [1]: the BaseMesh itself, its place the
+// ghost's, the ghost pinned - it hangs on the BaseMesh.)
+const float kOwnAcross = 0.65f;   // metres: the det-pack as the game draws it (at the BaseMesh's own scale)
 struct {
     uintptr_t actor, mesh;
+    bool base;           // the BaseMesh (no AttachedMeshes[1])
     float home[3];
-    uint32_t absWord;
+    uint32_t absT, absR, absS;
     float trans[3];
     int rot[3];
     float scale0;        // its own Scale (put back after)
+    float s3d;           // its Scale3D (x)
     float shrink;        // its size by the player, of its own (PlantBombSize)
-    bool ghostOk;
-    float spot[3];       // the ghost's origin: where it is carried to
-    float gx[3], gz[3];  // the ghost's axes
-    int grot[3];         // its turn
-    float ghostRel;      // its size, of the det-pack's own
-    // The ghost hangs on the det-pack (moved with it: L03a, 1.2 m in front of it and 1.1 m up, turned with it): pinned
-    // where the game has it while the det-pack is the player's - its fields as the game had them, put back after.
+    float across;        // metres: its own size
+    float spot[3];       // its own place: where it is carried to
+    float ax[3], az[3];  // its axes there
+    int nrot[3];         // its turn there
+    float nscale;        // its world scale there
+    float cx[3], cz[3];  // its axes there in the wall's frame (into the wall, right, up)
+    // (the BaseMesh: the ghost hangs on it - pinned where the game has it while the det-pack is the player's)
     uintptr_t ghost;
     uint32_t gAbsT, gAbsR, gAbsS;
     float gTrans[3];
     int gRot[3];
     bool on;             // shown by the player (floating, in a hand)
-    DWORD placedAt;      // put on the ghost: held there till the game plants it (the ghost goes), then the game's again
+    DWORD placedAt;      // put on its place: held there, the use held for the game
+    DWORD pressAt;       // the use held again (once, 2.5 s on)
+    DWORD gameAt;        // the game took it (attached it to the player's hand): held there till the game hides it
+    uint32_t owner;      // its Owner as last seen (the site's; the player's once the game took it)
 } g_show;
 
-bool ShowFields() { return g_off.hiddenGame >= 0 && g_off.absT >= 0 && g_off.absR >= 0 && g_off.translation >= 0 && g_off.rotation >= 0; }
+bool ShowFields()
+{
+    return g_off.hiddenGame >= 0 && g_off.absT >= 0 && g_off.absR >= 0 && g_off.absS >= 0 && g_off.translation >= 0 &&
+           g_off.rotation >= 0 && g_off.scale >= 0 && g_off.l2w >= 0;
+}
 
 uintptr_t SceneInfo(uintptr_t c) { return g_off.sceneInfo >= 0 ? ReadU32(c + g_off.sceneInfo) : 0; }
 
 float Len3(const float* v) { return sqrtf(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]); }
+float Dot3(const float* a, const float* b) { return a[0] * b[0] + a[1] * b[1] + a[2] * b[2]; }
+
+bool OwnMesh(uintptr_t m, uintptr_t actor)
+{
+    char cls[64] = {};
+    return m && ObjName(ObjClass(m), cls, sizeof cls) && strstr(cls, "MeshComponent") && ReadU32(m + 0x3C) == actor;
+}
+
+// AttachedMeshes[1] (the array's entries are 8 bytes: the component, a word)
+uintptr_t Real(uintptr_t actor)
+{
+    bool ok = true;
+    uintptr_t data = ReadU32(actor + kOffAttached, &ok);
+    uint32_t num = ReadU32(actor + kOffAttached + 4);
+    if (!ok || !data || num < 2 || num > 16) return 0;
+    uintptr_t m = ReadU32(data + 8, &ok);
+    return ok && OwnMesh(m, actor) ? m : 0;
+}
+
+bool StillOurs() { return g_show.mesh && ActorAlive(g_show.actor) && ReadU32(g_show.mesh + 0x3C) == g_show.actor; }
+
+// still the site's AttachedMeshes[1], whoever it is attached to now (the game's plant attaches it to the player's hand)
+bool Kept()
+{
+    if (!g_show.mesh || !ActorAlive(g_show.actor)) return false;
+    bool ok = true;
+    uintptr_t data = ReadU32(g_show.actor + kOffAttached, &ok);
+    uint32_t num = ReadU32(g_show.actor + kOffAttached + 4);
+    if (!ok || !data || num < 2 || num > 16) return false;
+    if (ReadU32(data + 8, &ok) != g_show.mesh || !ok) return g_show.mesh == ReadU32(g_show.actor + kOffBaseMesh);
+    char cls[64] = {};
+    return ObjName(ObjClass(g_show.mesh), cls, sizeof cls) && strstr(cls, "MeshComponent");
+}
 
 void PinGhost()
 {
     uintptr_t g = g_show.ghost;
-    if (!g || !g_show.ghostOk) return;
+    if (!g) return;
     *(volatile uint32_t*)(g + g_off.absT) = ReadU32(g + g_off.absT) | g_off.absTMask;
     *(volatile uint32_t*)(g + g_off.absR) = ReadU32(g + g_off.absR) | g_off.absRMask;
-    if (g_off.absS >= 0) *(volatile uint32_t*)(g + g_off.absS) = ReadU32(g + g_off.absS) | g_off.absSMask;
+    *(volatile uint32_t*)(g + g_off.absS) = ReadU32(g + g_off.absS) | g_off.absSMask;
     memcpy((void*)(g + g_off.translation), g_show.spot, sizeof g_show.spot);
-    memcpy((void*)(g + g_off.rotation), g_show.grot, sizeof g_show.grot);
+    memcpy((void*)(g + g_off.rotation), g_show.nrot, sizeof g_show.nrot);
 }
 
-// its fields as the game had them; hidden (and out of the scene) or shown there - the game's from here
+// The game walks the player to the site's origin (DesiredLocationOffset 0 0 0: L03a 2.4 m back from the wall) and turns
+// them to its yaw for its plant, and takes the use only within 3 m of it, facing it (WithinDistance 300, WithinAngle
+// 45). Put on its place by hand, the plant is the player's from where they stand: the walk's target held at their place,
+// 5 uu ahead of them, at their own yaw (as the levers', lever.cpp), and the two conditions off till the plant is over.
+struct {
+    uintptr_t actor;
+    float loc[3];
+    int yaw;
+    uintptr_t cond[6];
+    uint32_t condWord[6];
+    int nCond;
+} g_hold;
+
+void HoldEnd(const char* why)
+{
+    if (!g_hold.actor) return;
+    static const int loc = PropOffset("TransGame.TnInteractBase.DesiredLocationOffset");
+    static const int rot = PropOffset("TransGame.TnInteractBase.DesiredRotationOffset");
+    static uint32_t mask;
+    static const int dis = PropOffset("TransGame.TnInteractCondition.bDisabled", &mask);
+    if (ActorAlive(g_hold.actor)) {
+        memcpy((void*)(g_hold.actor + loc), g_hold.loc, sizeof g_hold.loc);
+        *(volatile int*)(g_hold.actor + rot + 4) = g_hold.yaw;
+        for (int i = 0; i < g_hold.nCond; i++) *(volatile uint32_t*)(g_hold.cond[i] + dis) = g_hold.condWord[i];
+        Log("plant: the site's own walk target and use conditions back (%s)", why);
+    }
+    g_hold = {};
+}
+
+void HoldUpdate(uintptr_t actor, uintptr_t pawn)
+{
+    static const int loc = PropOffset("TransGame.TnInteractBase.DesiredLocationOffset");
+    static const int rot = PropOffset("TransGame.TnInteractBase.DesiredRotationOffset");
+    static const int users = PropOffset("TransGame.TnInteractBase.Users");
+    static const int conds = PropOffset("TransGame.TnInteractBase.UseConditions");
+    static uint32_t mask;
+    static const int dis = PropOffset("TransGame.TnInteractCondition.bDisabled", &mask);
+    static const int rotation = PropOffset("Engine.Actor.Rotation");
+    if (loc < 0 || rot < 0 || users < 0 || conds < 0 || dis < 0 || !mask || rotation < 0) {
+        static bool told;
+        if (!told) Log("plant: no walk target / use conditions to hold (%d %d %d %d %d/%X %d)", loc, rot, users, conds, dis, mask, rotation);
+        told = true;
+        return;
+    }
+    if (!pawn) return;
+    if (g_hold.actor != actor) {
+        HoldEnd("another site");
+        g_hold.actor = actor;
+        memcpy(g_hold.loc, (void*)(actor + loc), sizeof g_hold.loc);
+        g_hold.yaw = (int)ReadU32(actor + rot + 4);
+        uintptr_t data = ReadU32(actor + conds);
+        uint32_t num = ReadU32(actor + conds + 4);
+        char names[160] = {};
+        for (uint32_t i = 0; data && i < num && i < 16 && g_hold.nCond < 6; i++) {
+            uintptr_t c = ReadU32(data + i * 4);
+            char cls[64] = {};
+            if (!c || !ObjName(ObjClass(c), cls, sizeof cls) || (!strstr(cls, "WithinDistance") && !strstr(cls, "WithinAngle"))) continue;
+            g_hold.cond[g_hold.nCond] = c;
+            g_hold.condWord[g_hold.nCond] = ReadU32(c + dis);
+            *(volatile uint32_t*)(c + dis) = g_hold.condWord[g_hold.nCond] | mask;
+            g_hold.nCond++;
+            strncat_s(names, cls, _TRUNCATE);
+            strncat_s(names, " ", _TRUNCATE);
+        }
+        Log("plant: the use conditions off till the plant is over: %s(bDisabled +0x%X/%X)", names, dis, mask);
+    }
+    if (ReadU32(actor + users + 4)) return;   // (the game has it: its walk's target stays)
+    float at[3], p[3];
+    if (!ActorPos(actor, at) || !ActorPos(pawn, p)) return;
+    int siteYaw = (int)ReadU32(actor + rotation + 4), pawnYaw = (int)ReadU32(pawn + rotation + 4);
+    float a = (siteYaw & 0xFFFF) * (6.2831853f / 65536.0f), c = cosf(a), s = sinf(a);
+    float b = (pawnYaw & 0xFFFF) * (6.2831853f / 65536.0f);
+    float dx = p[0] - at[0] + 5.0f * cosf(b), dy = p[1] - at[1] + 5.0f * sinf(b);
+    float xy[2] = { dx * c + dy * s, -dx * s + dy * c };   // (5 uu ahead of the player, in the site's own axes)
+    int yaw = (int16_t)(pawnYaw - siteYaw);
+    memcpy((void*)(actor + loc), xy, sizeof xy);
+    *(volatile int*)(actor + rot + 4) = yaw;
+    static DWORD toldAt;
+    if (GetTickCount() - toldAt > 1000) {
+        toldAt = GetTickCount();
+        Log("plant: the walk's target held at the player's (%.0f %.0f in the site's axes, yaw %+.0f deg)", xy[0], xy[1],
+            yaw * 360.0f / 65536.0f);
+    }
+}
+
+// its fields as the game had them; hidden (and out of the scene), or as the game has it now (the game hid it)
 void PutBack(bool hide, const char* why)
 {
     if (!g_show.mesh) return;
     uintptr_t m = g_show.mesh;
-    if (ActorAlive(g_show.actor) && ReadU32(g_show.actor + kOffBaseMesh) == m) {
+    if (Kept()) {
         if (uintptr_t g = g_show.ghost) {
             *(volatile uint32_t*)(g + g_off.absT) = g_show.gAbsT;
             *(volatile uint32_t*)(g + g_off.absR) = g_show.gAbsR;
-            if (g_off.absS >= 0) *(volatile uint32_t*)(g + g_off.absS) = g_show.gAbsS;
+            *(volatile uint32_t*)(g + g_off.absS) = g_show.gAbsS;
             memcpy((void*)(g + g_off.translation), g_show.gTrans, sizeof g_show.gTrans);
             memcpy((void*)(g + g_off.rotation), g_show.gRot, sizeof g_show.gRot);
         }
-        *(volatile uint32_t*)(m + g_off.absT) = g_show.absWord;
+        *(volatile uint32_t*)(m + g_off.absT) = (ReadU32(m + g_off.absT) & ~g_off.absTMask) | (g_show.absT & g_off.absTMask);
+        *(volatile uint32_t*)(m + g_off.absR) = (ReadU32(m + g_off.absR) & ~g_off.absRMask) | (g_show.absR & g_off.absRMask);
+        *(volatile uint32_t*)(m + g_off.absS) = (ReadU32(m + g_off.absS) & ~g_off.absSMask) | (g_show.absS & g_off.absSMask);
         memcpy((void*)(m + g_off.translation), g_show.trans, sizeof g_show.trans);
         memcpy((void*)(m + g_off.rotation), g_show.rot, sizeof g_show.rot);
-        if (g_off.scale >= 0) *(volatile float*)(m + g_off.scale) = g_show.scale0;
-        uint32_t hw = ReadU32(m + g_off.hiddenGame);
-        if (hide) hw |= g_off.hiddenMask; else hw &= ~g_off.hiddenMask;
-        *(volatile uint32_t*)(m + g_off.hiddenGame) = hw;
+        *(volatile float*)(m + g_off.scale) = g_show.scale0;
+        if (hide) *(volatile uint32_t*)(m + g_off.hiddenGame) = ReadU32(m + g_off.hiddenGame) | g_off.hiddenMask;
         // (hidden alone it stays drawn where it was last moved to: reattached, it leaves the scene)
-        if (hide && g_off.reattach >= 0 && g_off.reattachMask)
+        if (g_off.reattach >= 0 && g_off.reattachMask)
             *(volatile uint32_t*)(m + g_off.reattach) = ReadU32(m + g_off.reattach) | g_off.reattachMask;
         ActorMoveTo(g_show.actor, g_show.home);
-        Log("plant: the game's det-pack back on its spot, %s (%s; scene info %08X)", hide ? "hidden" : "shown there", why,
-            (unsigned)SceneInfo(m));
+        Log("plant: the game's det-pack back as the game had it, %s (%s; scene info %08X)", hide ? "hidden" : "as the game has it",
+            why, (unsigned)SceneInfo(m));
     }
     g_show = {};
+    HoldEnd(why);
 }
 
-bool ShowStart(const Site& s, float* radius)
+bool ShowStart(Site& s, float* radius)
 {
     if (!g_cfg.plantGameMesh || !ShowFields()) return false;
-    uintptr_t m = ReadU32(s.actor + kOffBaseMesh);
-    char cls[64] = {};
-    if (!m || !ObjName(ObjClass(m), cls, sizeof cls) || !strstr(cls, "SkeletalMeshComponent") || ReadU32(m + 0x3C) != s.actor) {
-        Log("plant: no game det-pack to show (BaseMesh %08X %s)", (unsigned)m, cls);
+    uintptr_t base = ReadU32(s.actor + kOffBaseMesh);
+    uintptr_t m = Real(s.actor);
+    bool useBase = !m;
+    if (useBase) m = OwnMesh(base, s.actor) ? base : 0;
+    if (!m) {
+        Log("plant: no game det-pack to show (AttachedMeshes[1] none, BaseMesh %08X)", (unsigned)base);
         return false;
     }
     if (g_show.mesh && (g_show.mesh != m || !g_show.on)) PutBack(true, "another site");
     if (!g_show.mesh) {   // (as the game has it)
+        float own[16] = {}, gl[16] = {}, bl[16] = {}, tl[16] = {};
+        uintptr_t ghost = Ghost(s.actor);
+        memcpy(own, (void*)(m + g_off.l2w), sizeof own);
+        if (ghost) memcpy(gl, (void*)(ghost + g_off.l2w), sizeof gl);
+        if (base) memcpy(bl, (void*)(base + g_off.l2w), sizeof bl);
+        bool ghostOk = ghost && Dist(gl + 12, s.home) < 800.0f && Len3(gl) > 1e-3f && Len3(gl + 8) > 1e-3f;
+        // its own place: [1]'s own (taken once, as the game has it: on the wall at the ghost), else the ghost's
+        if (!useBase && !s.natOk && !(ReadU32(m + g_off.absT) & g_off.absTMask) && Len3(own) > 1e-3f && Len3(own + 8) > 1e-3f &&
+            Dist(own + 12, s.home) < 800.0f && (!ghostOk || Dist(own + 12, gl + 12) < 60.0f)) {
+            memcpy(s.nat, own, sizeof s.nat);
+            s.natOk = true;
+        }
+        if (!useBase && s.natOk) memcpy(tl, s.nat, sizeof tl);
+        else if (ghostOk) memcpy(tl, gl, sizeof tl);
+        else {
+            Log("plant: the det-pack's own place unknown ([1] at %.0f %.0f %.0f, the ghost %08X at %.0f %.0f %.0f)", own[12], own[13],
+                own[14], (unsigned)ghost, gl[12], gl[13], gl[14]);
+            return false;
+        }
         g_show.actor = s.actor;
         g_show.mesh = m;
+        g_show.owner = s.actor;
+        g_show.base = useBase;
         memcpy(g_show.home, s.home, sizeof g_show.home);
-        g_show.absWord = ReadU32(m + g_off.absT);
+        g_show.absT = ReadU32(m + g_off.absT);
+        g_show.absR = ReadU32(m + g_off.absR);
+        g_show.absS = ReadU32(m + g_off.absS);
         memcpy(g_show.trans, (void*)(m + g_off.translation), sizeof g_show.trans);
         memcpy(g_show.rot, (void*)(m + g_off.rotation), sizeof g_show.rot);
-        g_show.scale0 = g_off.scale >= 0 ? *(float*)(m + g_off.scale) : 1.0f;
+        g_show.scale0 = *(float*)(m + g_off.scale);
         if (!(g_show.scale0 > 0.01f && g_show.scale0 < 100.0f)) g_show.scale0 = 1.0f;
-        // the ghost: where it goes, turned and sized as there
-        float own[16] = {}, gl[16] = {};
-        uintptr_t ghost = Ghost(s.actor);
-        if (g_off.l2w >= 0) memcpy(own, (void*)(m + g_off.l2w), sizeof own);
-        if (g_off.l2w >= 0 && ghost) memcpy(gl, (void*)(ghost + g_off.l2w), sizeof gl);
-        float gs = Len3(gl), os = Len3(own);
-        g_show.ghostOk = ghost && Dist(gl + 12, s.home) < 800.0f && gs > 1e-3f && Len3(gl + 8) > 1e-3f;
-        if (g_show.ghostOk) {
+        static const int s3dOff = PropOffset("Engine.PrimitiveComponent.Scale3D");
+        g_show.s3d = s3dOff >= 0 ? *(float*)(m + s3dOff) : 1.0f;
+        if (!(g_show.s3d > 0.01f && g_show.s3d < 100.0f)) g_show.s3d = 1.0f;
+        g_show.nscale = Len3(tl);
+        for (int i = 0; i < 3; i++) { g_show.spot[i] = tl[12 + i]; g_show.ax[i] = tl[i] / g_show.nscale; g_show.az[i] = tl[8 + i] / Len3(tl + 8); }
+        RotFrom(g_show.ax, g_show.az, g_show.nrot);
+        // the wall's frame: from the site's origin (where the game has the player plant it) to its place, level
+        float F[3] = { g_show.spot[0] - s.home[0], g_show.spot[1] - s.home[1], 0 }, U[3] = { 0, 0, 1 };
+        float fl = Len3(F);
+        if (fl < 1.0f) { F[0] = 1; F[1] = 0; fl = 1; }
+        F[0] /= fl; F[1] /= fl;
+        float R[3] = { -F[1], F[0], 0 };
+        g_show.cx[0] = Dot3(g_show.ax, F); g_show.cx[1] = Dot3(g_show.ax, R); g_show.cx[2] = Dot3(g_show.ax, U);
+        g_show.cz[0] = Dot3(g_show.az, F); g_show.cz[1] = Dot3(g_show.az, R); g_show.cz[2] = Dot3(g_show.az, U);
+        if (useBase && ghostOk) {
             g_show.ghost = ghost;
             g_show.gAbsT = ReadU32(ghost + g_off.absT);
             g_show.gAbsR = ReadU32(ghost + g_off.absR);
-            g_show.gAbsS = g_off.absS >= 0 ? ReadU32(ghost + g_off.absS) : 0;
+            g_show.gAbsS = ReadU32(ghost + g_off.absS);
             memcpy(g_show.gTrans, (void*)(ghost + g_off.translation), sizeof g_show.gTrans);
             memcpy(g_show.gRot, (void*)(ghost + g_off.rotation), sizeof g_show.gRot);
-            for (int i = 0; i < 3; i++) { g_show.spot[i] = gl[12 + i]; g_show.gx[i] = gl[i] / gs; g_show.gz[i] = gl[8 + i] / Len3(gl + 8); }
-            RotFrom(g_show.gx, g_show.gz, g_show.grot);
-            g_show.ghostRel = os > 1e-3f ? fminf(fmaxf(gs / os, 0.2f), 5.0f) : 1.0f;
-        } else {
-            memcpy(g_show.spot, s.home, sizeof g_show.spot);
-            g_show.ghostRel = 1.0f;
         }
+        float bs = useBase ? Len3(own) : Len3(bl);
+        float across = kOwnAcross * (bs > 1e-3f ? g_show.nscale / bs : 1.0f);
+        g_show.shrink = fminf(fmaxf(g_cfg.plantBombSize / across, 0.1f), 1.0f);
+        g_show.across = across;
         float sl[3] = {};
         CameraWorldToVR(g_show.spot, sl);
-        char gc[64] = {};
-        if (ghost) ObjName(ObjClass(ghost), gc, sizeof gc);
-        Log("plant: the ghost (%08X %s) at %.0f %.0f %.0f (local %.2f %.2f %.2f), turned %d %d %d, x%.2f of the det-pack (%.2f, "
-            "its own %.2f at %.0f %.0f %.0f); its own fields %.0f %.0f %.0f turned %d %d %d, absolute %08X%s", (unsigned)ghost, gc,
-            gl[12], gl[13], gl[14], sl[0], sl[1], sl[2], g_show.grot[0], g_show.grot[1], g_show.grot[2], g_show.ghostRel, gs, os,
-            own[12], own[13], own[14], g_show.gTrans[0], g_show.gTrans[1], g_show.gTrans[2], g_show.gRot[0], g_show.gRot[1],
-            g_show.gRot[2], (unsigned)g_show.gAbsT, g_show.ghostOk ? "" : " - not used, its spot the site's origin");
+        Log("plant: the game's det-pack (%08X, %s): its place %.0f %.0f %.0f (local %.2f %.2f %.2f), turned %d %d %d, x%.2f (%.2f m "
+            "across), in the wall's frame X %.2f %.2f %.2f Z %.2f %.2f %.2f; the ghost %08X at %.0f %.0f %.0f; by the player x%.2f",
+            (unsigned)m, useBase ? "the BaseMesh" : "AttachedMeshes[1]", g_show.spot[0], g_show.spot[1], g_show.spot[2], sl[0], sl[1],
+            sl[2], g_show.nrot[0], g_show.nrot[1], g_show.nrot[2], g_show.nscale, across, g_show.cx[0], g_show.cx[1], g_show.cx[2],
+            g_show.cz[0], g_show.cz[1], g_show.cz[2], (unsigned)ghost, gl[12], gl[13], gl[14], g_show.shrink);
     }
-    g_show.shrink = g_off.scale >= 0 ? fminf(fmaxf(g_cfg.plantBombSize / kOwnAcross, 0.1f), 1.0f) : 1.0f;
-    *radius = kOwnAcross * g_show.shrink * 0.5f;
-    uint32_t a = ReadU32(m + g_off.absT);
-    *(volatile uint32_t*)(m + g_off.absT) = a | g_off.absTMask;
-    a = ReadU32(m + g_off.absR);
-    *(volatile uint32_t*)(m + g_off.absR) = a | g_off.absRMask;
+    *radius = g_show.across * g_show.shrink * 0.5f;
+    *(volatile uint32_t*)(m + g_off.absT) = ReadU32(m + g_off.absT) | g_off.absTMask;
+    *(volatile uint32_t*)(m + g_off.absR) = ReadU32(m + g_off.absR) | g_off.absRMask;
+    *(volatile uint32_t*)(m + g_off.absS) = ReadU32(m + g_off.absS) | g_off.absSMask;
     *(volatile uint32_t*)(m + g_off.hiddenGame) = ReadU32(m + g_off.hiddenGame) & ~g_off.hiddenMask;
+    if (g_off.reattach >= 0 && g_off.reattachMask)   // (into the scene)
+        *(volatile uint32_t*)(m + g_off.reattach) = ReadU32(m + g_off.reattach) | g_off.reattachMask;
     g_show.on = true;
-    g_show.placedAt = 0;
+    g_show.placedAt = g_show.pressAt = g_show.gameAt = 0;
     uintptr_t before = SceneInfo(m);
     PinGhost();
     ActorMoveTo(s.actor, s.home);
-    Log("plant: the game's det-pack (%08X) shown by the player at x%.2f; scene info %08X -> %08X", (unsigned)m, g_show.shrink,
-        (unsigned)before, (unsigned)SceneInfo(m));
+    Log("plant: the game's det-pack shown by the player; scene info %08X -> %08X", (unsigned)before, (unsigned)SceneInfo(m));
     return true;
 }
 
 void ShowAt(const float t[3], const int r[3], float k)
 {
     uintptr_t m = g_show.mesh;
-    if (g_off.scale >= 0) *(volatile float*)(m + g_off.scale) = g_show.scale0 * k;
+    *(volatile uint32_t*)(m + g_off.absT) = ReadU32(m + g_off.absT) | g_off.absTMask;
+    *(volatile uint32_t*)(m + g_off.absR) = ReadU32(m + g_off.absR) | g_off.absRMask;
+    *(volatile uint32_t*)(m + g_off.absS) = ReadU32(m + g_off.absS) | g_off.absSMask;
+    *(volatile float*)(m + g_off.scale) = g_show.nscale * k / g_show.s3d;
     memcpy((void*)(m + g_off.translation), t, 3 * sizeof(float));
     memcpy((void*)(m + g_off.rotation), r, 3 * sizeof(int));
     PinGhost();
     ActorMoveTo(g_show.actor, g_show.home);
 }
 
-// let go on the ghost: put on it exactly, held there till the game plants it
+// let go on its place: put there exactly, held there through the game's plant
 void Place()
 {
-    if (!g_show.on || !ActorAlive(g_show.actor) || ReadU32(g_show.actor + kOffBaseMesh) != g_show.mesh) { PutBack(true, "gone"); return; }
-    ShowAt(g_show.spot, g_show.grot, g_show.ghostRel);
+    if (!g_show.on || !StillOurs()) { PutBack(true, "gone"); return; }
+    ShowAt(g_show.spot, g_show.nrot, 1.0f);
     g_show.on = false;
     g_show.placedAt = GetTickCount();
-    Log("plant: the game's det-pack put on the ghost at %.0f %.0f %.0f, x%.2f", g_show.spot[0], g_show.spot[1], g_show.spot[2],
-        g_show.ghostRel);
+    Log("plant: the game's det-pack put on its place at %.0f %.0f %.0f", g_show.spot[0], g_show.spot[1], g_show.spot[2]);
 }
 
 // each game frame while shown: the mesh where vr.cpp has the det-pack (floating, or in the hand)
@@ -313,26 +475,33 @@ void ShowUpdate()
     int hand;
     if (!VRPlantBomb(at, fwd, up, &hand) || !CameraVRToWorld(at, w) || !CameraVRToWorld(fwd, wf, false) || !CameraVRToWorld(up, wu, false))
         return;
-    if (!ActorAlive(g_show.actor) || ReadU32(g_show.actor + kOffBaseMesh) != g_show.mesh) { g_show = {}; return; }
-    // on the last 0.6 m to the ghost (in the hand): grown to its size there (PlantBombSize by the player), turned as it is
+    if (!StillOurs()) { g_show = {}; return; }
+    // turned to show the player the side the wall shows them (its axes in the wall's frame, put in the hand's)
+    float wr[3] = { wu[1] * wf[2] - wu[2] * wf[1], wu[2] * wf[0] - wu[0] * wf[2], wu[0] * wf[1] - wu[1] * wf[0] };
+    float X[3], Z[3];
+    for (int i = 0; i < 3; i++) {
+        X[i] = g_show.cx[0] * wf[i] + g_show.cx[1] * wr[i] + g_show.cx[2] * wu[i];
+        Z[i] = g_show.cz[0] * wf[i] + g_show.cz[1] * wr[i] + g_show.cz[2] * wu[i];
+    }
+    // on the last 0.6 m to its place (in the hand): grown to its size there, turned as it is there
     float grow = 0.0f;
     if (hand >= 0) grow = fminf(fmaxf(1.0f - (Dist(w, g_show.spot) / CameraWorldScale() - g_cfg.plantSnap * 0.5f) / 0.6f, 0.0f), 1.0f);
-    float k = g_off.scale >= 0 ? g_show.shrink + (g_show.ghostRel - g_show.shrink) * grow : 1.0f;
-    if (g_show.ghostOk && grow > 0.0f)
-        for (int i = 0; i < 3; i++) { wf[i] += (g_show.gx[i] - wf[i]) * grow; wu[i] += (g_show.gz[i] - wu[i]) * grow; }
+    float k = g_show.shrink + (1.0f - g_show.shrink) * grow;
+    if (grow > 0.0f)
+        for (int i = 0; i < 3; i++) { X[i] += (g_show.ax[i] - X[i]) * grow; Z[i] += (g_show.az[i] - Z[i]) * grow; }
     int r[3];
-    RotFrom(wf, wu, r);
+    RotFrom(X, Z, r);
     ShowAt(w, r, k);
     static DWORD logAt;
     if (GetTickCount() - logAt > 3000) {
         logAt = GetTickCount();
-        float sl[3] = {}, gl[16] = {};
+        float sl[3] = {}, ml[16] = {};
         CameraWorldToVR(g_show.spot, sl);
-        if (g_show.ghost && g_off.l2w >= 0) memcpy(gl, (void*)(g_show.ghost + g_off.l2w), sizeof gl);
-        Log("plant: the game's det-pack %s at %.0f %.0f %.0f (local %.2f %.2f %.2f), turned %d %d %d, x%.2f; scene info %08X; its spot "
-            "local %.2f %.2f %.2f; the ghost at %.0f %.0f %.0f x%.2f", hand < 0 ? "floating" : hand ? "in the right hand" : "in the left hand",
-            w[0], w[1], w[2], at[0], at[1], at[2], r[0], r[1], r[2], k, (unsigned)SceneInfo(g_show.mesh), sl[0], sl[1], sl[2], gl[12],
-            gl[13], gl[14], Len3(gl));
+        memcpy(ml, (void*)(g_show.mesh + g_off.l2w), sizeof ml);
+        Log("plant: the game's det-pack %s at %.0f %.0f %.0f (local %.2f %.2f %.2f), turned %d %d %d, x%.2f; scene info %08X, drawn at "
+            "%.0f %.0f %.0f x%.2f; its place local %.2f %.2f %.2f", hand < 0 ? "floating" : hand ? "in the right hand" : "in the left hand",
+            w[0], w[1], w[2], at[0], at[1], at[2], r[0], r[1], r[2], k, (unsigned)SceneInfo(g_show.mesh), ml[12], ml[13], ml[14],
+            Len3(ml), sl[0], sl[1], sl[2]);
     }
 }
 
@@ -346,36 +515,75 @@ void Off(const char* why)
     VRSetPlantSite(false, z);
 }
 
+Site* SiteOf(uintptr_t actor)
+{
+    for (int i = 0; i < g_nSites; i++) if (g_sites[i].actor == actor) return &g_sites[i];
+    return nullptr;
+}
+
+// put on its place: held there; the use held for the game (again 2.5 s on); the game took it (the ghost went) - held there
+// through its plant (attached to the player's hand) till the game hides it (the explosion); not taken in 6 s - put away, to
+// be taken again
+void Placed(uintptr_t pawn, DWORD now)
+{
+    if (!g_show.mesh || g_show.on || !g_show.placedAt) return;
+    if (!Kept()) { PutBack(true, "gone"); return; }
+    Site* site = SiteOf(g_show.actor);
+    bool armed = site && Armed(*site);
+    uint32_t owner = ReadU32(g_show.mesh + 0x3C);
+    if (owner != g_show.owner) {
+        char on[64] = "-";
+        if (owner) ObjName(owner, on, sizeof on);
+        Log("plant: the det-pack attached to %s (%.1f s after it was put on its place)", on, (now - g_show.placedAt) * 0.001f);
+        g_show.owner = owner;
+    }
+    if (!g_show.gameAt) {
+        if (armed && owner == g_show.actor) {
+            HoldUpdate(g_show.actor, pawn);
+            if (!g_show.pressAt && now - g_show.placedAt > 2500) {
+                g_show.pressAt = now;
+                g_xUntil = now + 1500;
+                Log("plant: not taken yet - the use held again");
+            }
+            if (now - g_show.placedAt > 6000) { PutBack(true, "the game did not plant it"); return; }
+        } else {
+            g_show.gameAt = now;
+            Log("plant: the game took the det-pack (%.1f s) - held on its place through its plant", (now - g_show.placedAt) * 0.001f);
+        }
+    }
+    if (g_show.gameAt && (ReadU32(g_show.mesh + g_off.hiddenGame) & g_off.hiddenMask)) {
+        Log("plant: the game hid the det-pack (%.1f s on)", (now - g_show.gameAt) * 0.001f);
+        PutBack(false, "the plant is over");
+        return;
+    }
+    if (g_show.gameAt && now - g_show.gameAt > 15000) { PutBack(true, "the plant took over 15 s"); return; }
+    ShowAt(g_show.spot, g_show.nrot, 1.0f);
+}
+
 }   // namespace
 
 void PlantUpdate(uintptr_t pawn)
 {
     DWORD now = GetTickCount();
+    if (g_show.mesh) Placed(pawn, now);   // (through the game's plant too: no first-person pawn, no weapons)
     if (!g_cfg.plantByHand || !pawn || !ActorsReady(pawn) || !Offsets() || !WeaponsRobotForm()) {
         Off(g_cur < 0 ? nullptr : !pawn ? "no first-person pawn" : "not in robot form");
         return;
     }
     if (now - g_scanAt > 1000) { g_scanAt = now; Scan(); }
-    // put on the ghost: the game's again once it plants it (the ghost goes); not planted in 4.5 s - hidden, to be taken again
-    if (g_show.mesh && !g_show.on && g_show.placedAt) {
-        bool armed = false;
-        for (int i = 0; i < g_nSites; i++) if (g_sites[i].actor == g_show.actor) armed = Armed(g_sites[i]);
-        if (!armed) { Log("plant: the det-pack planted by the game"); PutBack(false, "planted"); }
-        else if (now - g_show.placedAt > 4500) PutBack(true, "the game did not plant it");
-    }
     float loc[3];
     if (!ActorPos(pawn, loc)) return;
     float s = g_cfg.worldScale;
-    // A ghost still shown after the use pulse can be retried, including after walking out and back.
+    // A ghost still shown after the plant was let go of can be taken again, including after walking out and back.
     for (int i = 0; i < g_nSites; i++)
-        if (g_sites[i].done && now - g_sites[i].doneAt > 4500 && Armed(g_sites[i])) {
+        if (g_sites[i].done && !(g_show.mesh && g_show.actor == g_sites[i].actor) && now - g_sites[i].doneAt > 1000 && Armed(g_sites[i])) {
             g_sites[i].done = false;
             Log("plant: the det-pack was not planted - it can be taken again");
         }
     if (g_cur < 0) {
         float best = g_cfg.plantNear * s;
         for (int i = 0; i < g_nSites; i++) {
-            if (!g_sites[i].actor || g_sites[i].done || now - g_sites[i].doneAt < 4500) continue;
+            if (!g_sites[i].actor || g_sites[i].done) continue;
             float d = Dist(loc, g_sites[i].home);
             if (d < best && Armed(g_sites[i])) { best = d; g_cur = i; }
         }
@@ -400,7 +608,7 @@ void PlantUpdate(uintptr_t pawn)
         site.doneAt = now;
         g_xUntil = now + 1500;
         Log("plant: the det-pack on its spot - the use button held for the game");
-        if (g_show.on) Place();
+        if (g_show.on) { Place(); HoldUpdate(site.actor, pawn); }
         Off(nullptr);
     }
 }
