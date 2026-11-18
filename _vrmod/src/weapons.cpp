@@ -250,7 +250,7 @@ static int TechKind(uintptr_t ability, unsigned slot)
     const char* keys[3] = { cls, arch, name };
     char icon[64] = "";
     uintptr_t tex = slot < 2 ? GameIconFor(keys, 3, icon, sizeof icon) : 0;
-    static const char* names[kTechKinds] = { "a cube", "the drone", "a mine", "a barrier", "a sentry" };
+    static const char* names[kTechKinds] = { "a cube", "the drone", "a mine", "a barrier", "a sentry", "the designator" };
     Log("weapons: T.E.C.H. %s item %s (%s, %s) - shown as %s", slot ? "defensive" : "offensive", name, cls,
         arch[0] ? arch : "-", tex ? icon : names[kind]);
     if (slot < 2) SetEquipmentIcon(slot, tex, icon);

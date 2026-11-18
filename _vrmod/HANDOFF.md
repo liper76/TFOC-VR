@@ -256,6 +256,37 @@ The user tests everything in "What to check in the headset" below first; these t
    letting go / back on the hip.) Lead, not checked: the ability is likely `TnAbilityMarkAreaBase` (a
    `TnAbilityInputOverride`) from the `subclasses TnAbility` list below - find what draws the beam and where it
    takes the aim from (the camera / the head), and feed it the item's ray instead.
+   DONE 2026-11-18 (MockXR only; the hip spot, the feel and the beam's look are for the headset):
+   - The game's call: `TnAbilityControlMetroplex` < `TnAbilityControlArtillery` (TransContent, not TransGame) <
+     MarkAreaBase < InputOverride, the player's Abilities[0] in L02b (resource 15 of 15; the game spends it when the
+     call comes on, gives it back on B, keeps it spent after a strike). On (RB): `InputOverrideActive` (+12C, the pad is
+     the ability's: A = the strike there, B = off), a `TnArtilleryMarker` (`_ArtilleryMarker` +14C) where the game's
+     aim hits; its beam is the marker's `_LaserParticleComponent` (+1E4, MarkTargetLaser_FX) on the head's
+     SkillSocket_Primary - first person shrinks the head to nothing, so the beam came out of the eyes.
+   - designator.cpp (game thread, each camera update): finds the ability (its class among the pawn's
+     AbilityManager.Abilities), ready (resource >= needed) and on, tells vr.cpp (`VRSetDesignator`); while the
+     designator is in the hand and on, the beam's component is made absolute (AbsoluteTranslation / Rotation / Scale
+     bits - the head bone's 0.001 no longer shrinks it) with its Translation the designator's tip in the world
+     (`CameraVRToWorld`); put away, its own bits and translation go back. Log: "designator: ..." on each change.
+   - vr.cpp: the designator sits on the left hip (`DesignatorAt`: the belt's frame, `[Input] BeltOffset` +
+     `DesignatorOffset=-0.08,-0.02,-0.16` m), shown when the player has the ability (a 6 cm ring, green ready / grey
+     not yet; the free left hand near it (0.15 m, `LeftHipItem`: the nearest of it and the grenade pockets) - the ring
+     grows, the icon rises, a tick). The left grip takes it (the icon to the palm; ready: RB, the call on - if the game
+     lets that RB pass, as just after a load, RB again a second later, at most 3). In the hand and on: the game's aim
+     (eye.shot in LocateEyes) is the designator's ray (the left aim pose, from 6 cm ahead of it) - the marker and the
+     reticle follow the hand; a pulsing green ring in the palm. The left trigger: A (the strike there; A is no longer
+     held once the call is off - no jump); not on but ready: RB; not ready: a light buzz. Let go / out of robot form /
+     the transform gesture / the ability gone: back on the hip (B if the call is on and no strike was called; a call
+     asked under 1.5 s ago gets its B when it comes on). Menus and scenes drop it silently. The pocket grab, levers
+     and the left use ignore a left hand holding it. `[Input] Designator=1` (0 = off; the call by B tap as before).
+   - MockXR L02b (`saves_L02b_cp7362`; /c/tmp_vr/tdesig.sh .. tdesig4.sh): shown (ready) -> taken -> on, the beam
+     from the left hand (dump: a thick red beam from the fist to the marker); the hand 30 deg left -> the marker
+     30 deg left, 10 deg down -> on the ground 15 m out; let go -> B, the resource back (15); taken, the trigger -> A,
+     the strike called, no jump (the pawn's z steady); 69 m out: nothing hurt; 10 m out: Optimus dies 5 s later
+     (god 1 does not save him - the game's own strike, as with the pad); after a strike: shown grey, taken "not
+     ready yet", the trigger a buzz. The quads (MockXR logs them, not in the eye dump): 2 at the hip (ring 0.12,
+     icon 0.09), 2 in the hand. The first RB after the load was let pass twice of 3 runs -> the RB retry.
+   - Headset: the hip spot (DesignatorOffset), whether the beam's start sits at the fist, the strike's reach.
 2. Stage 3, doors opened by hand: in Optimus's chapter, inside Metroplex before he wakes it, and again later in
    Grimlock's chapter. Needs a save or the chapter select at those places; find the door's actor / Kismet (likely a
    use-prompt + matinee like the levers, `lever.cpp`) and do it the lever's way - the hand takes it, no button.

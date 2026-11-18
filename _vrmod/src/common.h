@@ -48,6 +48,8 @@ struct Config {
     float scopeUp = 0.05f;          //   and above the barrel
     int   scopeHideGun = 1;         // the gun's model shrunk away while the lens shows (it covers the aim in the eye image)
     float beltOffset[3] = { -0.1463f, -0.5878f, 0.0817f };   // grenade pouch from the eyes: right, up, forward (m)
+    int   designator = 1;          // the artillery ability (Metroplex) by hand: a designator on the left hip (VR_DESIGN stage 2)
+    float designatorOffset[3] = { -0.08f, -0.02f, -0.16f };   // ... its place from the left pocket: right, up, forward (m)
     int   rightViewState = 1;      // stereo per frame: the right eye keeps its own scene view state (motion blur, occlusion)
     int   stereoPerFrame = 1;      // stereo: each game frame is drawn twice, once per eye (0 = one eye per frame, alternating)
     int   syncEyeTime = 1;          // alternating stereo: the right-eye frame shows the same moment as the left
@@ -363,7 +365,7 @@ bool CameraVehicleViewBegin(float v[3], int* chase, char* form, int n);   // fal
 void CameraVehicleViewSet(const float v[3]);
 void CameraVehicleViewEnd(bool save);   // save: this form's own ([Vehicle.<form>] Seat / Chase), in use at once
 bool CameraVehicleViewReset();          // this form's own seat and chase camera removed (the global ones again)
-enum { kTechGeneric, kTechDrone, kTechMine, kTechBarrier, kTechSentry, kTechKinds };   // a T.E.C.H. item's look
+enum { kTechGeneric, kTechDrone, kTechMine, kTechBarrier, kTechSentry, kTechDesignator, kTechKinds };   // a T.E.C.H. item's look (the designator: vr.cpp's own)
 int WeaponsEquipmentKind(int slot);       // slot 0 offensive / 1 defensive: its item's kind (kTech...)
 unsigned WeaponsEquipmentSlots();         // bit 0 offensive, bit 1 defensive
 bool WeaponsEquipmentIcon(int slot, unsigned& version, std::vector<uint32_t>& rgba, int& size);   // a new icon: copied
@@ -417,6 +419,9 @@ void PullUpdate(uintptr_t pawn);       // game thread, each camera update (0: no
 bool PullGrab(int hand);               // VR input: a new squeeze of the hand's grip - true when it pulls something
 bool PullWantInteract();
 void PlantUpdate(uintptr_t pawn);      // plant.cpp: game thread, each camera update
+void DesignatorUpdate(uintptr_t pawn); // designator.cpp: game thread, each camera update (the artillery ability by hand)
+void VRSetDesignator(bool has, bool ready, bool active);   // vr.cpp: the player's artillery ability - there, ready, on
+bool VRDesignatorTip(float local[3]);  // vr.cpp: the designator in the hand, its ability on: the beam's start (headset local, m)
 bool PlantBlocksUse();                 // a det-pack spot is near: no plain grip-use
 void VRSetPlantSite(bool on, const float local[3]);   // vr.cpp: the det-pack spot (headset local space, metres)
 bool VRPlantPlaced();                  // vr.cpp: the det-pack reached its spot (once)

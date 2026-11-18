@@ -158,6 +158,13 @@ void LoadConfig()
         float o[3];
         if (swscanf_s(b, L"%f,%f,%f", &o[0], &o[1], &o[2]) == 3) memcpy(g_cfg.beltOffset, o, sizeof(o));
     }
+    g_cfg.designator = (int)IniFloat(ini, L"Input", L"Designator", (float)g_cfg.designator);
+    {
+        wchar_t b[96];
+        GetPrivateProfileStringW(L"Input", L"DesignatorOffset", L"", b, 96, ini.c_str());
+        float o[3];
+        if (swscanf_s(b, L"%f,%f,%f", &o[0], &o[1], &o[2]) == 3) memcpy(g_cfg.designatorOffset, o, sizeof(o));
+    }
     g_cfg.fingerPoses = (int)IniFloat(ini, L"VR", L"FingerPoses", (float)g_cfg.fingerPoses);
     g_cfg.fingerPalmSign = (int)IniFloat(ini, L"VR", L"FingerPalmSign", (float)g_cfg.fingerPalmSign);
     g_cfg.pull = (int)IniFloat(ini, L"Input", L"Pull", (float)g_cfg.pull);

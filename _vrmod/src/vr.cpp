@@ -889,6 +889,7 @@ static struct PadLogic {
     DWORD yAt = 0;           // Y held since (gameplay, [Input] LeftWheel)
     bool yHeld = false;      // ... long enough: the left hand's wheel, not a tap
     int yPulse = 0;          // a tap of Y: the game's B for a few updates
+    int aPulse = 0;          // the designator's trigger: the game's A (the strike called) for a few updates
     int lxDir = 0;           // Menu + the left stick pushed left (-1) / right (1)
     bool rClickWas = false;
     DWORD dashAt = 0;        // the right stick click's press in robot form (DashAlongHead): LB held back until the aim turned
@@ -1032,6 +1033,7 @@ static void WheelTrack();
 static void WheelStepWeapon(int dir);
 static bool MeleePunch();
 static int LeftPocket();
+static int LeftHipItem();   // the left hand at the belt: -1 nothing, 0 / 1 a pocket, 2 the designator
 static bool LeftThrow();
 static bool LeftFromHead(float out[3]);
 static bool LocateSpace(XrSpace s, XrTime t, XrPosef& out);
@@ -2062,7 +2064,7 @@ static double TechClock()
 
 static const char* TechName(int kind)
 {
-    static const char* names[kTechKinds] = { "item", "drone", "mine", "barrier", "sentry" };
+    static const char* names[kTechKinds] = { "item", "drone", "mine", "barrier", "sentry", "designator" };
     return kind >= 0 && kind < kTechKinds ? names[kind] : "item";
 }
 
@@ -2130,6 +2132,90 @@ static void TechDrop()
     g_tech.hover = -1;
 }
 
+// The designator (VR_DESIGN stage 2, a laser pointer; designator.cpp reads the game): on the left hip, behind the left
+// pocket ([Input] DesignatorOffset from it), while the player has an artillery ability (Optimus' call of Metroplex).
+// The free hand at it: a tick, and its ring grows and shows it (green: ready, grey: not yet). Taken with the left grip:
+// in the hand, and the call on (the game's RB) if it is ready - the game's marker where it points (LocateEyes aims the
+// game along it), its beam out of its tip (designator.cpp). The left trigger: the strike there (the game's A); not on
+// yet, the trigger turns it on. Let go: back on the hip, and the call off (the game's B) unless the strike was called.
+static std::atomic<bool> g_desigHas, g_desigReady, g_desigActive, g_desigHeld;
+static std::atomic<DWORD> g_desigTick;   // the game thread's last word on it (VRSetDesignator)
+static struct {
+    bool hover = false;            // the free hand at it
+    DWORD outSince = 0;            // ... away since (a tick once per visit)
+    float grow = 0.0f;             // risen out of its ring (0..1, by the frames)
+    XrVector3f shown = {};         // where it was last drawn risen
+    double shownAt = 0;
+    double takenAt = 0;
+    XrVector3f from = {};          // the take: it comes from there into the hand
+    bool fromOk = false;
+    XrVector3f inHand = {};        // where it was last drawn in the hand
+    double inHandAt = 0;
+    bool backing = false;          // let go: back to the hip (0.25 s)
+    double backAt = 0;
+    XrVector3f backFrom = {};
+    bool trigWas = false;          // the left trigger
+    DWORD askedAt = 0;             // the call asked on (RB)
+    int asks = 0;                  // RBs since it was last on (the game can let one pass: again, at most 3)
+    DWORD confirmedAt = 0;         // the strike called (A)
+    DWORD cancelAt = 0;            // let go before the call came on: off (B) as soon as it does (1.5 s)
+} g_desig;
+static std::mutex g_desigTipMutex;
+static XrVector3f g_desigTip;      // its tip (local space, LocateEyes): the beam's start
+static DWORD g_desigTipAt;
+
+void VRSetDesignator(bool has, bool ready, bool active)
+{
+    g_desigHas = has;
+    g_desigReady = ready;
+    g_desigActive = active;
+    g_desigTick = GetTickCount();
+}
+
+static bool DesignatorKnown() { return GetTickCount() - g_desigTick.load() < 500; }
+static bool DesignatorOn() { return DesignatorKnown() && g_desigActive.load(); }
+static bool DesignatorShown() { return g_cfg.designator && DesignatorKnown() && g_desigHas.load() && !g_desigHeld.load(); }
+
+bool VRDesignatorTip(float local[3])
+{
+    if (!g_desigHeld) return false;
+    std::lock_guard<std::mutex> lock(g_desigTipMutex);
+    if (GetTickCount() - g_desigTipAt > 200) return false;
+    local[0] = g_desigTip.x; local[1] = g_desigTip.y; local[2] = g_desigTip.z;
+    return true;
+}
+
+// let go (or transforming, or the ability gone): back to the hip; its call off (B) unless the strike was called
+static void DesigBack(DWORD now, const char* why)
+{
+    if (!g_desigHeld) return;
+    g_desigHeld = false;
+    const double t = TechClock();
+    g_desig.backing = t - g_desig.inHandAt < 0.2;
+    g_desig.backAt = t;
+    g_desig.backFrom = g_desig.inHand;
+    g_desig.hover = false;
+    g_desig.outSince = now;
+    VRSound(kSndBack);
+    VRHaptic(0, 0.2f, 0.03f);
+    const char* call = "";
+    if (g_desig.confirmedAt && now - g_desig.confirmedAt < 3000) call = " - the strike was called";
+    else if (DesignatorOn()) { g_in.yPulse = 8; call = " - its call off (the game's B)"; }
+    else if (g_desig.askedAt && now - g_desig.askedAt < 1500) { g_desig.cancelAt = now; call = " - its call off as soon as it comes on"; }
+    Log("vr: the designator back on the hip (%s)%s", why, call);
+}
+
+// a menu or a scene took the input: out of the hand silently
+static void DesigDrop()
+{
+    if (g_desigHeld) Log("vr: the designator out of the hand (a menu or a scene)");
+    g_desigHeld = false;
+    g_desig.hover = false;
+    g_desig.backing = false;
+    g_desig.cancelAt = 0;
+    g_in.aPulse = 0;
+}
+
 static void UpdateInput()
 {
     if (!xr.running || !xr.actionSet) return;
@@ -2186,7 +2272,7 @@ static void UpdateInput()
         g_in.bAt = 0; g_in.bHeld = false; g_in.abilityAt = 0;
         g_in.yAt = 0; g_in.yHeld = false; g_in.yPulse = 0;
         g_in.stickDir = 0; g_in.weaponPulse = 0; g_in.meleePulse = 0;
-        g_in.equipHeld = false; g_in.equipPulse = 0; g_in.defPulse = 0; TechDrop();
+        g_in.equipHeld = false; g_in.equipPulse = 0; g_in.defPulse = 0; TechDrop(); DesigDrop();
         g_in.gripWas = GetFloat(xr.grip[0]) > 0.6f;
         g_in.grip1Was = GetFloat(xr.grip[1]) > 0.6f;
         g_in.use[0] = g_in.use[1] = false;
@@ -2229,7 +2315,7 @@ static void UpdateInput()
         g_in.bAt = b ? now : 0; g_in.bHeld = b; g_in.abilityAt = 0;
         g_in.yAt = y ? now : 0; g_in.yHeld = y; g_in.yPulse = 0;
         g_in.stickDir = 0; g_in.weaponPulse = 0; g_in.meleePulse = 0;
-        g_in.equipHeld = false; g_in.equipPulse = 0; g_in.defPulse = 0; TechDrop();
+        g_in.equipHeld = false; g_in.equipPulse = 0; g_in.defPulse = 0; TechDrop(); DesigDrop();
         g_in.gripWas = GetFloat(xr.grip[0]) > 0.6f;
         g_in.grip1Was = GetFloat(xr.grip[1]) > 0.6f;
         g_in.use[0] = g_in.use[1] = false;
@@ -2396,7 +2482,7 @@ static void UpdateInput()
         // the free hand coming to the left pocket (the offensive item) or the right one (the defensive) - a light tick
         // and a shimmer, once per visit (out 0.3 s first); the item rises out of it (BuildEquipmentMarks)
         {
-            const int over = g_cfg.throwGesture && g_cfg.grenadeGrab && !twoHand && !onTurret && !bombL && !g_in.equipHeld &&
+            const int over = g_cfg.throwGesture && g_cfg.grenadeGrab && !twoHand && !onTurret && !bombL && !g_in.equipHeld && !g_desigHeld &&
                              !WheelIsOpen() && WeaponsRobotForm() ? LeftPocket() : -1;
             static DWORD outSince;
             if (over >= 0 && over != g_tech.hover && (g_tech.hover >= 0 || now - outSince > 300)) {
@@ -2408,7 +2494,7 @@ static void UpdateInput()
             if (over < 0 && g_tech.hover >= 0) outSince = now;
             g_tech.hover = over;
         }
-        const int pocket = g_cfg.throwGesture && gripDown && !g_in.gripWas && !twoHand && !bombL && !onTurret && !WheelIsOpen() &&
+        const int pocket = g_cfg.throwGesture && gripDown && !g_in.gripWas && !twoHand && !bombL && !onTurret && !WheelIsOpen() && !g_desigHeld &&
                            WeaponsRobotForm() ? LeftPocket() : -1;
         if (pocket >= 0) {
             g_in.equipHeld = true;
@@ -2418,6 +2504,38 @@ static void UpdateInput()
             Log("vr: %s equipment taken from the %s pocket (left hand): the %s%s", pocket ? "defensive" : "offensive",
                 pocket ? "right" : "left", TechName(g_tech.kind), g_cfg.techArm ? " - the left trigger arms it" : "");
             LeftFromHead(g_in.equipAt);
+        }
+        // the designator on the left hip (g_desig above): the free hand at it - a tick, once per visit; a new squeeze
+        // there takes it, and its call comes on (RB) if it is ready
+        {
+            const bool atHip = !g_desigHeld && DesignatorShown() && WeaponsRobotForm() && !twoHand && !onTurret && !bombL &&
+                               !g_in.equipHeld && !WheelIsOpen() && LeftHipItem() == 2;
+            if (atHip && !g_desig.hover && now - g_desig.outSince > 300) {
+                if (g_cfg.zoneHaptics) VRHaptic(0, 0.15f, 0.02f);
+                VRSound(kSndReveal);
+                Log("vr: the designator shown on the left hip (%s)", g_desigReady ? "ready" : "not ready yet");
+            }
+            if (!atHip && g_desig.hover) g_desig.outSince = now;
+            g_desig.hover = atHip;
+            if (atHip && gripDown && !g_in.gripWas) {
+                const double t = TechClock();
+                g_desigHeld = true;
+                g_desig.takenAt = t;
+                g_desig.fromOk = t - g_desig.shownAt < 0.25;
+                g_desig.from = g_desig.shown;
+                g_desig.grow = 0.0f;
+                g_desig.hover = false;
+                g_desig.backing = false;
+                g_desig.trigWas = GetFloat(xr.trigger[0]) > 0.35f;   // (a trigger already squeezed with the grip calls nothing)
+                g_desig.confirmedAt = g_desig.cancelAt = 0;
+                VRSound(kSndTake);
+                VRHaptic(0, 0.4f, 0.04f);
+                const bool on = DesignatorOn(), ready = g_desigReady;
+                g_desig.asks = 0;
+                if (ready && !on) { g_in.abilityAt = now; g_desig.askedAt = now; g_desig.asks = 1; }
+                Log("vr: the designator taken from the left hip (left hand) - %s", on ? "its call already on" : ready ?
+                    "its call on (RB): the left trigger calls the strike there, let go cancels it" : "not ready yet");
+            }
         }
         // Button doubles of the gestures (every game bind has a button): Menu + the left stick left / right = the
         // offensive / defensive equipment (d-pad left / right), Menu + the right stick click = melee (RS). The menu
@@ -2452,13 +2570,13 @@ static void UpdateInput()
         const bool driving = WeaponsVehicleForm();
         // (a lever in front: a squeeze at its crossbar takes it, a grip elsewhere is no use button - LeverStart)
         const bool leverAhead = !onTurret && !driving && !WheelIsOpen() &&
-            LeverStart(gripDown && !g_in.gripWas && !twoHand && !bombL && !g_in.equipHeld, grip1Down && !g_in.grip1Was && !bombR,
+            LeverStart(gripDown && !g_in.gripWas && !twoHand && !bombL && !g_in.equipHeld && !g_desigHeld, grip1Down && !g_in.grip1Was && !bombR,
                        gripDown, grip1Down);
         bool useOk = g_cfg.gripUse && !WheelIsOpen() && WeaponsRobotForm() && !PlantBlocksUse() && !onTurret && !leverAhead;
         // (a free hand pointing at a pickup pulls it instead: pull.cpp)
-        bool pulled0 = gripDown && !g_in.gripWas && !twoHand && !bombL && !onTurret && !driving && !g_in.equipHeld && !WheelIsOpen() && PullGrab(0);
+        bool pulled0 = gripDown && !g_in.gripWas && !twoHand && !bombL && !onTurret && !driving && !g_in.equipHeld && !g_desigHeld && !WheelIsOpen() && PullGrab(0);
         bool pulled1 = grip1Down && !g_in.grip1Was && !bombR && !onTurret && !driving && !WheelIsOpen() && PullGrab(1);
-        if (useOk && gripDown && !g_in.gripWas && !twoHand && !bombL && !g_in.equipHeld && !pulled0) { g_in.use[0] = true; VRHaptic(0, 0.2f, 0.02f); }
+        if (useOk && gripDown && !g_in.gripWas && !twoHand && !bombL && !g_in.equipHeld && !g_desigHeld && !pulled0) { g_in.use[0] = true; VRHaptic(0, 0.2f, 0.02f); }
         if (useOk && grip1Down && !g_in.grip1Was && !bombR && !pulled1) { g_in.use[1] = true; VRHaptic(1, 0.2f, 0.02f); }
         if (!gripDown || !useOk || twoHand) g_in.use[0] = false;
         if (!grip1Down || !useOk) g_in.use[1] = false;
@@ -2502,6 +2620,51 @@ static void UpdateInput()
                 VRHaptic(0, 0.12f, 0.015f);
             }
         }
+        // the designator in the hand: the left trigger is the game's A (the strike where it points) while its call is
+        // on, else the call on (RB) if it is ready; let go - back on the hip (DesigBack)
+        if (g_desigHeld) {
+            p.bLeftTrigger = 0;   // (no fine aim with it in the hand)
+            const float lt = GetFloat(xr.trigger[0]);
+            const bool down = g_desig.trigWas ? lt > 0.35f : lt > 0.6f;
+            if (down && !g_desig.trigWas) {
+                if (DesignatorOn()) {
+                    g_in.aPulse = 6;
+                    g_desig.confirmedAt = now;
+                    VRSound(kSndArm);
+                    VRHaptic(0, 0.8f, 0.1f);
+                    Log("vr: the designator's trigger: the strike called there (the game's A)");
+                } else if (g_desigReady && now - g_desig.askedAt > 1000) {
+                    g_in.abilityAt = now;
+                    g_desig.askedAt = now;
+                    g_desig.asks = 1;
+                    VRHaptic(0, 0.3f, 0.03f);
+                    Log("vr: the designator's trigger: its call on (RB)");
+                } else {
+                    VRHaptic(0, 0.1f, 0.02f);
+                    Log("vr: the designator's trigger: %s", g_desigReady ? "its call coming on" : "not ready yet");
+                }
+            }
+            g_desig.trigWas = down;
+            // in the hand, ready and not on: the call (again) - one RB the game let pass (seen just after a load), or
+            // ready again while held; at most 3 RBs a second apart until it is on, none just after a strike
+            if (DesignatorOn()) g_desig.asks = 0;
+            else if (g_desigReady && DesignatorKnown() && g_desig.asks < 3 && now - g_desig.askedAt > 1000 &&
+                     (!g_desig.confirmedAt || now - g_desig.confirmedAt > 3000) && gripDown) {
+                g_in.abilityAt = now;
+                g_desig.askedAt = now;
+                Log("vr: the designator in the hand, its call not on: RB %s", g_desig.asks ? "again" : "(ready now)");
+                g_desig.asks++;
+            }
+            if (!gripDown) DesigBack(now, "let go");
+            else if (!WeaponsRobotForm()) DesigBack(now, "not in robot form");
+            else if (!DesignatorKnown() || !g_desigHas) DesigBack(now, "the ability gone");
+        }
+        if (g_desig.cancelAt && (DesignatorOn() || now - g_desig.cancelAt > 1500)) {
+            if (DesignatorOn()) { g_in.yPulse = 8; Log("vr: the designator's call came on after it was let go: off (the game's B)"); }
+            g_desig.cancelAt = 0;
+        }
+        if (g_in.aPulse > 0 && g_in.aPulse < 5 && !DesignatorOn()) g_in.aPulse = 0;   // the strike called: A no longer held
+        if (g_in.aPulse > 0) { p.wButtons |= XINPUT_GAMEPAD_A; g_in.aPulse--; }
         if (!gripDown && g_in.equipHeld) {
             g_in.equipHeld = false;
             float at[3], moved = 0.0f;
@@ -2558,6 +2721,7 @@ static void UpdateInput()
         if (!onTurret && !WheelIsOpen() && TransformGesture(gripDown, grip1Down)) {
             transformPulse = 8;
             if (g_in.equipHeld) { g_in.equipHeld = false; TechBack(); Log("vr: the equipment put back (transforming)"); }
+            DesigBack(now, "transforming");
             g_twoHand = false;
         }
         if (transformPulse > 0) { p.wButtons |= XINPUT_GAMEPAD_LEFT_THUMB; transformPulse--; }
@@ -2668,7 +2832,17 @@ static bool LocateEyes(const int* eyes, int count, VREyeView* outs)
     GripRefresh();
     GripApply(aim[1], grip[1]);                                // (how the gun sits in the hand; frozen while adjusting)
     GunPoseApply(aim[1], grip[1], grip[0], views[0].pose, li.displayTime);   // (two-handed, smoothed)
-    const VRHandPose shot = ShotPose(aim[1]);                  // (where it shoots: the gun's AimTurn)
+    VRHandPose shot = ShotPose(aim[1]);                        // (where it shoots: the gun's AimTurn)
+    // the designator in the hand with its call on (designator.cpp): the game aims along it, from its tip - the marker
+    // where it points, the beam out of it
+    if (g_desigHeld && DesignatorOn() && aim[0].valid) {
+        const XrVector3f f = QRot({ aim[0].qx, aim[0].qy, aim[0].qz, aim[0].qw }, { 0, 0, -1 });
+        shot = aim[0];
+        shot.px += f.x * 0.06f; shot.py += f.y * 0.06f; shot.pz += f.z * 0.06f;
+        std::lock_guard<std::mutex> lock(g_desigTipMutex);
+        g_desigTip = { shot.px, shot.py, shot.pz };
+        g_desigTipAt = GetTickCount();
+    }
     // PhysicalAim: the gun raised to the ready position - in front of the face and pointing where you look (TWFC-VR's
     // rule: the gun hand within 0.45 m of the head, not below it, along the gaze) - aims finely without LT
     g_raised = false;
@@ -3077,35 +3251,61 @@ static bool LeftFromHead(float out[3])
 // The belt's two pockets (T.E.C.H., user 2026-11-15): BeltOffset from the eyes (right, up, forward, m) is the left
 // one - the offensive item (d-pad left) - and its mirror the right one - the defensive item (d-pad right). They turn
 // with the head's heading (looking down at the belt, the heading comes from the head's up).
-static XrVector3f PocketAt(const XrPosef& head, int slot)
+static XrQuaternionf BeltHeading(const XrPosef& head)
 {
     XrVector3f f = QRot(head.orientation, { 0, 0, -1 }), u = QRot(head.orientation, { 0, 1, 0 });
     float down = std::max(-f.y, 0.0f);
     float yaw = atan2f(-(f.x + u.x * down), -(f.z + u.z * down));
-    XrQuaternionf h = { 0, sinf(yaw * 0.5f), 0, cosf(yaw * 0.5f) };
-    XrVector3f o = QRot(h, { slot ? -g_cfg.beltOffset[0] : g_cfg.beltOffset[0], g_cfg.beltOffset[1], -g_cfg.beltOffset[2] });
+    return { 0, sinf(yaw * 0.5f), 0, cosf(yaw * 0.5f) };
+}
+
+static XrVector3f PocketAt(const XrPosef& head, int slot)
+{
+    XrVector3f o = QRot(BeltHeading(head), { slot ? -g_cfg.beltOffset[0] : g_cfg.beltOffset[0], g_cfg.beltOffset[1], -g_cfg.beltOffset[2] });
     return { head.position.x + o.x, head.position.y + o.y, head.position.z + o.z };
 }
 
-// The pocket the left hand is at - 0 the left one (offensive), 1 the right one (defensive) - within 0.2 m, the
-// nearer, only one with an item in it; -1 none. GrenadeGrab=0: the offensive one anywhere.
-static int LeftPocket()
+// The designator's place on the belt (VR_DESIGN stage 2): the left pocket's plus [Input] DesignatorOffset (right, up,
+// forward, m) - on the left hip, behind it
+static XrVector3f DesignatorAt(const XrPosef& head)
+{
+    const float* b = g_cfg.beltOffset;
+    const float* d = g_cfg.designatorOffset;
+    XrVector3f o = QRot(BeltHeading(head), { b[0] + d[0], b[1] + d[1], -(b[2] + d[2]) });
+    return { head.position.x + o.x, head.position.y + o.y, head.position.z + o.z };
+}
+
+// What the left hand is at on the belt - 0 the left pocket (offensive), 1 the right one (defensive), each within 0.2 m
+// and with an item in it; 2 the designator, within 0.15 m while it is there - the nearest; -1 nothing. GrenadeGrab=0:
+// the offensive one anywhere (but at the designator).
+static int LeftHipItem()
 {
     const unsigned slots = WeaponsEquipmentSlots();
-    if (!g_cfg.grenadeGrab) return slots & 1 ? 0 : -1;
+    const bool desig = DesignatorShown();
+    if (!g_cfg.grenadeGrab && !desig) return slots & 1 ? 0 : -1;
     XrPosef hand, head;
     float speed, along;
     if (!LeftHandMotion(hand, head, speed, along)) return -1;
-    int pocket = -1;
-    float nearest = 0.2f * 0.2f;
-    for (int slot = 0; slot < 2; slot++) {
-        if (!(slots & (1u << slot))) continue;
-        XrVector3f at = PocketAt(head, slot);
+    int item = -1;
+    float nearest = 1e9f;
+    auto check = [&](XrVector3f at, float r, int id) {
         float dx = hand.position.x - at.x, dy = hand.position.y - at.y, dz = hand.position.z - at.z;
         float d = dx * dx + dy * dy + dz * dz;
-        if (d < nearest) { nearest = d; pocket = slot; }
-    }
-    return pocket;
+        if (d < r * r && d < nearest) { nearest = d; item = id; }
+    };
+    if (g_cfg.grenadeGrab)
+        for (int slot = 0; slot < 2; slot++)
+            if (slots & (1u << slot)) check(PocketAt(head, slot), 0.2f, slot);
+    if (desig) check(DesignatorAt(head), 0.15f, 2);
+    if (item < 0 && !g_cfg.grenadeGrab && (slots & 1)) item = 0;
+    return item;
+}
+
+// The pocket the left hand is at (LeftHipItem): 0 / 1, -1 none
+static int LeftPocket()
+{
+    const int item = LeftHipItem();
+    return item == 0 || item == 1 ? item : -1;
 }
 
 // The left hand thrown forward (ThrowSpeed, m/s, mostly where the head looks).
@@ -4557,6 +4757,11 @@ static void TechShape(int kind, float x, float y, float& body, float& line, floa
         spot = SdCircle(x, y, -10, 14, 5);
         break;
     }
+    case kTechDesignator:   // the designator: a pointer - a body with a grip, a lens at its front, a ray out of it
+        body = std::min(SdBox(x, y, -5, 8, 35, 8, 4), std::min(SdSeg(x, y, -20, 0, -28, -30, 7), SdCircle(x, y, 34, 8, 9)));
+        line = std::min(SdSeg(x, y, 44, 8, 62, 8, 1.5f), SdSeg(x, y, -30, 12, 10, 12, 1.5f));
+        spot = SdCircle(x, y, 34, 8, 4);
+        break;
     default:             // anything else: a cube (a pointed hexagon, three edges from the middle)
         body = SdHex(x, y, 40, true);
         line = std::min(SdSeg(x, y, 0, 0, 0, 46, 1.5f), std::min(SdSeg(x, y, 0, 0, -40, -23, 1.5f), SdSeg(x, y, 0, 0, 40, -23, 1.5f)));
@@ -4623,10 +4828,12 @@ static bool MakeBurstChain(Chain& c, float level)
     return UploadChain(c, S, px);
 }
 
-static Chain g_techIcon[kTechKinds][3];   // each kind's hologram: orange (offensive), blue (defensive), red (armed)
+static Chain g_techIcon[kTechKinds][5];   // each kind's hologram: orange (offensive), blue (defensive), red (armed),
+                                         // green / grey (the designator ready / not yet)
 static Chain g_techPocket[2];             // the pockets' rings: orange, blue
 static Chain g_techBack;                  // a dark see-through disc behind the game's icon (it reads over any ground)
 static Chain g_techRing[3];               // cyan (in the hand), red (armed), white (gone)
+static Chain g_desigRing[2];              // the designator's: green (ready, its call on), grey (not ready yet)
 static Chain g_techBurst[3];              // the flash, strong to faint
 static Chain g_techGame[2];               // each pocket's item as the game shows it (weapons.cpp reads its icon)
 static bool g_techGameOk[2];
@@ -4674,14 +4881,15 @@ static void TechGameIcons()
 
 static const Chain* TechIcon(int kind, int colour)
 {
-    static const float col[3][3] = { { 1.0f, 0.58f, 0.15f }, { 0.25f, 0.78f, 1.0f }, { 1.0f, 0.2f, 0.12f } };
+    static const float col[5][3] = { { 1.0f, 0.58f, 0.15f }, { 0.25f, 0.78f, 1.0f }, { 1.0f, 0.2f, 0.12f }, { 0.35f, 1.0f, 0.45f },
+                                     { 0.55f, 0.6f, 0.65f } };
     if (kind < 0 || kind >= kTechKinds) kind = kTechGeneric;
     Chain& c = g_techIcon[kind][colour];
     if (!c.sc && !MakeTechIcon(c, kind, col[colour][0], col[colour][1], col[colour][2])) { g_techBroken = true; return nullptr; }
     return &c;
 }
 
-static const int kTechMarks = 10;
+static const int kTechMarks = 12;
 
 // the item of a pocket as drawn: the game's icon, else the hologram of its kind (colour: the pocket's, 2 armed)
 static std::pair<const Chain*, int> TechLook(int slot, int kind, int colour)
@@ -4710,13 +4918,17 @@ static int BuildEquipmentMarks(const XrPosef& head, XrTime time, XrCompositionLa
     }
     if (g_tech.flyKind >= 0 && t - g_tech.flyAt > 0.9) g_tech.flyKind = -1;
     if (g_tech.backSlot >= 0 && t - g_tech.backAt > 0.25) g_tech.backSlot = -1;
-    if (g_techBroken || !g_cfg.throwGesture || !WeaponsRobotForm() || !CameraOwnsTurning() || CameraSceneOn() ||
+    // (the designator: on the hip while there is an artillery ability, or in the hand, or going back)
+    if (g_desig.backing && t - g_desig.backAt > 0.25) g_desig.backing = false;
+    const bool desig = g_cfg.designator && (DesignatorShown() || g_desigHeld || g_desig.backing);
+    if (g_techBroken || (!g_cfg.throwGesture && !desig) || !WeaponsRobotForm() || !CameraOwnsTurning() || CameraSceneOn() ||
         CameraSpecialMove() || UIMenuCapturesInput() || StoreInUse() || SettingsIsOpen() || WheelIsOpen()) {
         g_tech.grow[0] = g_tech.grow[1] = 0.0f;
+        g_desig.grow = 0.0f;
         return 0;
     }
-    const unsigned slots = WeaponsEquipmentSlots();
-    if (!slots && g_tech.held < 0 && g_tech.flyKind < 0 && g_tech.backSlot < 0) return 0;
+    const unsigned slots = g_cfg.throwGesture ? WeaponsEquipmentSlots() : 0;
+    if (!slots && g_tech.held < 0 && g_tech.flyKind < 0 && g_tech.backSlot < 0 && !desig) return 0;
     if (!g_techPocket[0].sc && (!MakeRingChain(g_techPocket[0], 1.0f, 0.58f, 0.15f) || !MakeRingChain(g_techPocket[1], 0.25f, 0.78f, 1.0f) ||
                                 !MakeBackChain(g_techBack) ||
                              !MakeRingChain(g_techRing[0], 0.3f, 0.85f, 1.0f) || !MakeRingChain(g_techRing[1], 1.0f, 0.2f, 0.12f) ||
@@ -4771,6 +4983,46 @@ static int BuildEquipmentMarks(const XrPosef& head, XrTime time, XrCompositionLa
         u = u * u * (3.0f - 2.0f * u);
         const auto look = TechLook(g_tech.backSlot, g_tech.backKind, g_tech.backSlot);
         add(look.first, look.second, lerp(g_tech.backFrom, PocketAt(head, g_tech.backSlot), u), 0.075f - 0.05f * u, 0.0f);
+    }
+    // the designator (g_desig above UpdateInput): a ring on the left hip, green ready / grey not yet; the free hand at
+    // it, the ring grows and shows it; taken, in the palm (from where it had risen, 0.12 s), a pulsing green ring while
+    // its call is on; let go, back to the hip, shrinking (0.25 s)
+    if (desig) {
+        if (!g_desigRing[0].sc && (!MakeRingChain(g_desigRing[0], 0.35f, 1.0f, 0.45f) || !MakeRingChain(g_desigRing[1], 0.55f, 0.6f, 0.65f))) {
+            g_techBroken = true;
+            Log("vr: the designator's marks: a swapchain not made - none drawn");
+            return k;
+        }
+        const bool ready = g_desigReady || DesignatorOn();   // (on, the game has spent the resource: still green)
+        const int colour = ready ? 3 : 4;
+        float& grow = g_desig.grow;
+        grow = g_desig.hover ? std::min(grow + dt / 0.2f, 1.0f) : std::max(grow - dt / 0.15f, 0.0f);
+        if (DesignatorShown() && !g_desig.backing) {
+            const XrVector3f at = DesignatorAt(head);
+            const float e = grow * grow * (3.0f - 2.0f * grow), ring = 0.06f + 0.06f * e;   // (a ring 6 cm across, 12 open)
+            add(&g_desigRing[ready ? 0 : 1], 128, at, ring, 0.0f);
+            if (e > 0.02f) {
+                add(TechIcon(kTechDesignator, colour), 128, at, ring * 0.75f * e, 0.0f);
+                g_desig.shown = at;
+                g_desig.shownAt = t;
+            }
+        }
+        if (g_desig.backing) {
+            float u = std::min((float)((t - g_desig.backAt) / 0.25), 1.0f);
+            u = u * u * (3.0f - 2.0f * u);
+            add(TechIcon(kTechDesignator, colour), 128, lerp(g_desig.backFrom, DesignatorAt(head), u), 0.075f - 0.05f * u, 0.0f);
+        }
+        XrPosef dg;
+        if (g_desigHeld && time && xr.gripSpace[0] && LocateSpace(xr.gripSpace[0], time, dg)) {
+            XrVector3f o = QRot(dg.orientation, { VRHandsSwapped() ? -0.035f : 0.035f, 0.0f, -0.03f });   // (the palm's side)
+            XrVector3f p = { dg.position.x + o.x, dg.position.y + o.y, dg.position.z + o.z };
+            const float u = (float)((t - g_desig.takenAt) / 0.12);
+            if (g_desig.fromOk && u < 1.0f) p = lerp(g_desig.from, p, u * u * (3.0f - 2.0f * u));
+            g_desig.inHand = p;
+            g_desig.inHandAt = t;
+            if (DesignatorOn()) add(&g_desigRing[0], 128, p, 0.10f * (1.0f + 0.12f * sinf(tt * 9.0f)), 0.0f);
+            add(TechIcon(kTechDesignator, colour), 128, p, 0.075f, 0.0f);
+        }
     }
     // in the palm of the free hand (from where it had risen, 0.12 s)
     XrPosef grip;

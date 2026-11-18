@@ -2237,6 +2237,7 @@ static void __fastcall HookFillCameraCache(void* self, void* edx, TPOV* pov)
     GrenadesUpdate(CameraFirstPersonPawn());
     PlantUpdate(CameraFirstPersonPawn());
     LeverUpdate(CameraFirstPersonPawn());
+    DesignatorUpdate(CameraFirstPersonPawn());   // (the artillery ability by hand: the beam from the designator)
     PullMarkToVR();
     StepTimed("pull / grenades", st);
     UIScanStep();
