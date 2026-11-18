@@ -1122,11 +1122,23 @@ static bool FirstPerson(uintptr_t cam, TPOV* pov, const VREyeView& eye)
     // [VR] a lever pulled by hand (LeverByHand): the game's own camera on it (a scripted view ~1.5 s after it is taken)
     // is no scene - the player stays in their own eyes, the hands shown, the hand on the handle (user, 2026-11-15:
     // "the hand disappears, it is not on the handle": the scene hid the hands and the lever lost the hand).
-    bool leverView = pawn && !fake && g_cfg.leverByHand && LeverInteractionActive() && ReadU32(cam + g_fp.viewTarget) != pawn;
-    static bool leverViewWas;
-    if (leverView != leverViewWas && eye.eye == 0) {
+    // The game's camera stays on the lever's a moment after its pull (0.5 - 1 s, MockXR OBJ06): no scene either (the
+    // scene look turned the robot 7 - 10 deg after each pull - item 14: "nothing moves the player").
+    const uintptr_t viewTarget = ReadU32(cam + g_fp.viewTarget);
+    static uintptr_t leverCam;
+    static DWORD leverCamAt;
+    bool leverOn = pawn && !fake && g_cfg.leverByHand && LeverInteractionActive() && viewTarget != pawn;
+    if (leverOn) { leverCam = viewTarget; leverCamAt = GetTickCount(); }
+    bool leverView = leverOn || (pawn && !fake && leverCam && viewTarget == leverCam && GetTickCount() - leverCamAt < 2500);
+    if (!leverView) leverCam = 0;
+    static bool leverViewWas, leverOnWas;
+    if ((leverView != leverViewWas || leverOn != leverOnWas) && eye.eye == 0) {
         leverViewWas = leverView;
-        Log("camera: the lever's scripted view %s", leverView ? "kept in first person (the player's own eyes)" : "over");
+        leverOnWas = leverOn;
+        char vn[64] = "?";
+        ObjName(viewTarget, vn, sizeof vn);
+        Log("camera: the lever's scripted view %s (view target %s)", leverOn ? "kept in first person (the player's own eyes)" :
+            leverView ? "on after its pull - still the player's own eyes" : "over", vn);
     }
     if (pawn && !leverView && (fake || ReadU32(cam + g_fp.viewTarget) != pawn)) {
         static int hidOff = -2;

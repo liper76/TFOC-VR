@@ -1036,7 +1036,8 @@ static bool LeftThrow();
 static bool LeftFromHead(float out[3]);
 static bool LocateSpace(XrSpace s, XrTime t, XrPosef& out);
 static bool BombGrip(int h, bool pressed, bool down);   // the det-pack by the player (PlantByHand): a grip at it
-static bool LeverPull(bool down0, bool down1, float& stickY);   // a held lever pulled by the hand (LeverByHand)
+static bool LeverPull(bool down0, bool down1, bool walk, float& stickY);   // a held lever pulled by the hand (LeverByHand)
+static bool LeverCancelB();   // the game's B that cancels a lever's pull let go of
 static bool LeverStart(bool fresh0, bool fresh1, bool down0, bool down1);   // a lever in front taken by the hand (LeverGrabStart)
 static bool UpdateTurretGrips(float sq0, float sq1, bool& held, bool& exitX);   // a mounted turret's handles (TurretGrips)
 static bool TransformGesture(bool down0, bool down1);   // both grips together at the chest spread apart (TransformGesture)
@@ -2457,7 +2458,9 @@ static void UpdateInput()
         if (g_in.use[0] || g_in.use[1] || PullWantInteract() || PlantWantInteract() || LeverWantInteract()) p.wButtons |= XINPUT_GAMEPAD_X;
         // a lever the game holds (lever.cpp): the hand pulled back with a grip squeezed is the left stick held back
         float leverY;
-        if (LeverPull(gripDown, grip1Down, leverY)) { p.sThumbLX = 0; p.sThumbLY = AxisToShort(leverY); }
+        const bool walk = (float)p.sThumbLX * p.sThumbLX + (float)p.sThumbLY * p.sThumbLY > 0.36f * 32767.0f * 32767.0f;
+        if (LeverPull(gripDown, grip1Down, walk, leverY)) { p.sThumbLX = 0; p.sThumbLY = AxisToShort(leverY); }
+        if (LeverCancelB()) p.wButtons |= XINPUT_GAMEPAD_B;
         // the turret's handles held: either hand's trigger fires (no aim button on a turret); both let go = X, off
         if (turretHeld) {
             p.bRightTrigger = (BYTE)(std::min(std::max(GetFloat(xr.trigger[0]), GetFloat(xr.trigger[1])), 1.0f) * 255.0f);
@@ -3819,6 +3822,11 @@ static struct { uintptr_t lever; XrVector3f a, b; DWORD tick; bool socket, start
 static struct {
     int hand; uintptr_t lever; float progress; DWORD tick; int quarter;
     int startHand; uintptr_t startLever; DWORD startAt;   // (LeverStart: the hand that reached for a lever, X held)
+    bool finishing;     // the lever at its end: the game finishes the pull, held or not
+    int cancelPulse;    // polls left of the game's B that cancels the pull (LeverCancelB)
+    DWORD cancelAt;     // when the hand let go of it (0: not)
+    DWORD onSince;      // the pull on since
+    DWORD strainAt;     // the last strain buzz
 } g_lever = { -1, 0, 0.0f, 0, 0, -1 };
 static const float kLeverTakeAhead = 0.2f;   // metres: a squeezed hand this far ahead of the head (flat, to the crossbar) takes it
 
@@ -3838,7 +3846,7 @@ void VRSetLever(uintptr_t lever, const float a[3], const float b[3], bool bar, i
 static const float kLeverTouch = 0.30f;
 static const float kLeverReachOut = 0.25f;
 static const float kLeverReachSide = 0.5f;
-static const float kLeverStartFar = 2.4f;
+static const float kLeverStartFar = 1.9f;   // (item 14: the player is not walked to the lever's spot any more - 1.45 m from the crossbar at the closest the robot gets)
 static const DWORD kLeverStartWait = 4000;   // ms: the game not taking it by then - let go of X (log why; its pull came 1.7 s after X at OBJ06 - 2 s once missed it)
 static const DWORD kLeverTakeWait = 8000;    // ms: the game taking it but its pull not on by then - let go of X
 
@@ -3921,23 +3929,47 @@ bool VRLeverHand(uintptr_t lever, int& hand)
     return true;
 }
 
-// VR input thread: true while a held lever is pulled by a hand (stickY: the left stick, -1 all the way back .. 0)
-static bool LeverPull(bool down0, bool down1, float& stickY)
+// VR input thread: true while a held lever is pulled by a hand (stickY: the left stick, -1 all the way back .. 0).
+// [VR] item 14 (user, 2026-11-17: "let go any time and walk off; no lock while it runs"): the hand let go of it, or
+// the stick pushed (walk: the player walking off), is the game's B - the pull cancelled where it is, as the game's own
+// cancel (MockXR, OBJ06: the gun back in the right hand, no hand swap - B outside a pull is the swap, so the B only
+// while the pull is on: LeverCancelB); the stick held off till the pull is over (backwards would pull it). Let go at
+// its end (the travel past 0.9: lever.cpp), the game finishes it. A pull on with no hand on it (the hand let go as the
+// game took it) is cancelled the same way.
+static bool LeverPull(bool down0, bool down1, bool walk, float& stickY)
 {
     XrTime t = g_lastDisplayTime.load();
     std::lock_guard<std::mutex> lock(g_leverMutex);
-    bool on = g_leverSite.lever && g_leverSite.started && GetTickCount() - g_leverSite.tick < 600;
+    DWORD now = GetTickCount();
+    bool on = g_leverSite.lever && g_leverSite.started && now - g_leverSite.tick < 600;
     XrVector3f at = { 0.5f * (g_leverSite.a.x + g_leverSite.b.x), 0.5f * (g_leverSite.a.y + g_leverSite.b.y),
                       0.5f * (g_leverSite.a.z + g_leverSite.b.z) };
     if (!g_cfg.leverByHand || !on || !t) {
-        if (g_lever.hand >= 0) Log("vr: the lever let go");
+        if (g_lever.hand >= 0 || g_lever.onSince)
+            Log("vr: the lever's pull over%s", g_lever.finishing ? " (pulled to its end)" : g_lever.cancelAt ? " (cancelled)" : "");
         g_lever.hand = -1;
+        g_lever.finishing = false;
+        g_lever.cancelPulse = 0;
+        g_lever.cancelAt = 0;
+        g_lever.onSince = 0;
         return false;
     }
-    if (g_lever.hand >= 0 && (g_lever.lever != g_leverSite.lever || !(g_lever.hand ? down1 : down0))) {
-        Log("vr: the lever let go by the hand");
+    if (!g_lever.onSince) g_lever.onSince = now ? now : 1;
+    if (g_lever.hand >= 0 && !g_lever.finishing && LeverHeldProgress() >= 0.9f) g_lever.finishing = true;
+    bool lost = g_lever.hand >= 0 && (g_lever.lever != g_leverSite.lever || !(g_lever.hand ? down1 : down0));
+    if (g_lever.hand >= 0 && (lost || (walk && !g_lever.finishing))) {
+        if (g_lever.finishing) {
+            Log("vr: the lever let go at its end - the game finishes the pull");
+        } else {
+            Log("vr: the lever let go %s at %.2f - the game's B cancels its pull", lost ? "by the hand" : "to walk off",
+                g_lever.progress);
+            g_lever.cancelPulse = 10;
+            g_lever.cancelAt = now ? now : 1;
+        }
         g_lever.hand = -1;
     }
+    if (g_lever.hand < 0 && g_lever.finishing) { stickY = -1.0f; return true; }
+    if (g_lever.cancelAt && now - g_lever.cancelAt < 1500) { stickY = 0.0f; return true; }
     if (g_lever.hand < 0 && g_lever.startHand >= 0 && g_lever.startLever == g_leverSite.lever &&
         (g_lever.startHand ? down1 : down0)) {
         // (the hand that reached for it - LeverStart - holds it now the game took it, wherever it is)
@@ -3953,27 +3985,35 @@ static bool LeverPull(bool down0, bool down1, float& stickY)
         // not moved to it): a squeezed hand reached out towards it (kLeverTakeAhead ahead of the head, flat) takes
         // it - the one farthest out (the crossbar not known: any squeezed grip, as before)
         XrPosef head, candidate;
-        if (!LocateSpace(xr.viewSpace, t, head)) return false;
-        float fx = at.x - head.position.x, fz = at.z - head.position.z, l = sqrtf(fx * fx + fz * fz);
-        if (l < 0.05f) return false;
-        fx /= l;
-        fz /= l;
         int h = -1;
-        float out = 0.0f;
-        for (int i = 0; i < 2; ++i) {
-            if (!(i ? down1 : down0) || !xr.gripSpace[i] || !LocateSpace(xr.gripSpace[i], t, candidate)) continue;
-            float ahead = (candidate.position.x - head.position.x) * fx + (candidate.position.z - head.position.z) * fz;
-            if (h < 0 || ahead > out) { h = i; out = ahead; }
+        float out = 0.0f, l = 0.0f;
+        if (LocateSpace(xr.viewSpace, t, head)) {
+            float fx = at.x - head.position.x, fz = at.z - head.position.z;
+            l = sqrtf(fx * fx + fz * fz);
+            for (int i = 0; l >= 0.05f && i < 2; ++i) {
+                if (!(i ? down1 : down0) || !xr.gripSpace[i] || !LocateSpace(xr.gripSpace[i], t, candidate)) continue;
+                float ahead = ((candidate.position.x - head.position.x) * fx + (candidate.position.z - head.position.z) * fz) / l;
+                if (h < 0 || ahead > out) { h = i; out = ahead; }
+            }
         }
-        if (h < 0) return false;
-        if (g_leverSite.socket && out < kLeverTakeAhead) {
+        if (h >= 0 && g_leverSite.socket && out < kLeverTakeAhead) {
             static DWORD told;
-            if (GetTickCount() - told > 1000) {
-                told = GetTickCount();
+            if (now - told > 1000) {
+                told = now;
                 Log("vr: the lever's crossbar %.1f m ahead, the %s hand %.2f m out - reach out to it", l,
                     h ? "right" : "left", out);
             }
-            return false;
+            h = -1;
+        }
+        if (h < 0) {
+            if (!g_cfg.leverGrabStart) return false;   // (the game's X started it: the stick pulls it, as ever)
+            if (now - g_lever.onSince > 400) {
+                Log("vr: the lever's pull on with no hand on it - the game's B cancels it");
+                g_lever.cancelPulse = 10;
+                g_lever.cancelAt = now ? now : 1;
+            }
+            stickY = 0.0f;
+            return true;
         }
         g_lever.hand = h;
         g_lever.lever = g_leverSite.lever;
@@ -3988,9 +4028,28 @@ static bool LeverPull(bool down0, bool down1, float& stickY)
         if (q > g_lever.quarter) { VRHaptic(g_lever.hand, 0.15f + 0.1f * q, 0.03f); Log("vr: the lever at %d/4", q); }
         g_lever.quarter = q;
     }
+    // (item 22: the heavy lever behind the hand - lever.cpp - a strain buzzing in it)
+    float strain = fabsf(LeverHeldStrain());
+    if (k >= 0.0f && strain > 0.08f && now - g_lever.strainAt >= 90) {
+        g_lever.strainAt = now;
+        VRHaptic(g_lever.hand, std::min(0.08f + 0.3f * strain, 0.35f), 0.03f);
+    }
     g_lever.progress = k;
-    g_lever.tick = GetTickCount();
+    g_lever.tick = now;
     stickY = LeverWantsPush() ? -1.0f : 0.0f;
+    return true;
+}
+
+// the game's B for a lever's pull let go of (LeverPull) - only while the pull is on: B outside one swaps the gun's hand
+static bool LeverCancelB()
+{
+    std::lock_guard<std::mutex> lock(g_leverMutex);
+    bool on = g_leverSite.lever && g_leverSite.started && GetTickCount() - g_leverSite.tick < 600;
+    if (!on || g_lever.cancelPulse <= 0) {
+        g_lever.cancelPulse = 0;
+        return false;
+    }
+    g_lever.cancelPulse--;
     return true;
 }
 

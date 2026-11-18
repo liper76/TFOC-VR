@@ -288,18 +288,102 @@ void SetTravel(uintptr_t pull, float value)
 // the hand is a quarter turn of the lever. Pushed on past the lever's start, the pivot slides along with the hand
 // (back from there the lever moves at once - no dead way); the hand under the pivot (past 120 deg either way) keeps
 // the lever where it is. Near the end (0.9) the game finishes the pull itself (the stick held back).
+// [VR] item 22 (user, 2026-11-17: "the game's long pull must stay - a heavy lever follows the hand slowly, with a big
+// lag; it must not be done at once"): the hand's angle is where the lever wants to go; it goes there no faster than
+// the game's own pull (all of it in _InputDuration: 2 s at OBJ06, longer for a heavy one), easing in and out of it
+// (kHeavyGap, kHeavyEase) - the gap between the hand and the lever is a strain buzzing in the hand (vr.cpp).
+const float kHeavyGap = 0.25f;    // the travel gap (0..1) the lever closes at its full speed
+const float kHeavyEase = 0.15f;   // seconds: its speed's ease
 struct Hold {
     uintptr_t lever;
     int hand;
     float along;       // where on the crossbar the hand took it (world units from its middle)
     float pivot[3];    // what the hand turns about (world units from the pawn's place, as CameraHandPose's)
     float travel;      // the travel set (the game's own runs on between)
-    bool finishing;    // the hand at the end: the game finishes the pull (the stick held back)
+    bool finishing;    // the lever at the end: the game finishes the pull (the stick held back)
     DWORD slid;        // when the pivot last slid with the hand (0: its way logged since)
+    float speed;       // the travel's speed (per second; kHeavyEase)
+    double at;         // when the travel was last moved (seconds)
 };
 Hold g_hold = { 0, -1 };
 std::atomic<bool> g_push;
 std::atomic<float> g_heldProgress{ -1.0f };
+std::atomic<float> g_strain{ 0.0f };
+
+double Seconds()
+{
+    static LARGE_INTEGER frequency;
+    if (!frequency.QuadPart) QueryPerformanceFrequency(&frequency);
+    LARGE_INTEGER c;
+    QueryPerformanceCounter(&c);
+    return (double)c.QuadPart / (double)frequency.QuadPart;
+}
+
+// [VR] item 14 (user, 2026-11-17: "walk up, take it with the hand and pull - no sticking to the spot as in the game;
+// nothing moves the player; let go any time and walk off"): the game walks the robot to the lever's own spot
+// (TnInteractBase.DesiredLocationOffset: 2.4 m out at OBJ06, in the lever's own axes) and turns it to the lever
+// (DesiredRotationOffset) before its pull. A player in front of the lever (within 60 deg of its -X) has that spot held
+// at their own place, kSpotAhead towards the lever (at the very place or behind it the game never starts the pull:
+// MockXR, OBJ06), and the turn at their own yaw - the take moves them that step at most. The spot stays as it is while
+// the game has the lever (its Users: the walk's target), the lever's own back when it is offered no more.
+const float kSpotAhead = 5.0f;
+struct Spot { uintptr_t lever; float x, y; int yaw; };
+Spot g_spot;
+
+bool SpotWrite(uintptr_t lever, float x, float y, int yaw)
+{
+    static const int loc = PropOffset("TransGame.TnInteractBase.DesiredLocationOffset");
+    static const int rot = PropOffset("TransGame.TnInteractBase.DesiredRotationOffset");
+    if (loc < 0 || rot < 0) return false;
+    float was[2];
+    if (ReadFloats(lever + loc, was, 2) && fabsf(was[0] - x) < 0.5f && fabsf(was[1] - y) < 0.5f &&
+        (int)ReadU32(lever + rot + 4) == yaw) return true;
+    float xy[2] = { x, y };
+    return WriteProcessMemory(GetCurrentProcess(), (void*)(lever + loc), xy, sizeof xy, nullptr) &&
+           WriteProcessMemory(GetCurrentProcess(), (void*)(lever + rot + 4), &yaw, sizeof yaw, nullptr);
+}
+
+void SpotRestore()
+{
+    if (!g_spot.lever) return;
+    if (ActorAlive(g_spot.lever) && SpotWrite(g_spot.lever, g_spot.x, g_spot.y, g_spot.yaw))
+        Log("lever: its own spot back (%.1f %.1f, yaw %d)", g_spot.x, g_spot.y, g_spot.yaw);
+    g_spot.lever = 0;
+}
+
+void SpotHold(uintptr_t lever, uintptr_t pawn, const float p[3])
+{
+    static const int loc = PropOffset("TransGame.TnInteractBase.DesiredLocationOffset");
+    static const int rot = PropOffset("TransGame.TnInteractBase.DesiredRotationOffset");
+    static const int users = PropOffset("TransGame.TnInteractBase.Users");
+    static const int rotation = PropOffset("Engine.Actor.Rotation");
+    if (loc < 0 || rot < 0 || users < 0 || rotation < 0) return;
+    if (g_spot.lever != lever) {
+        SpotRestore();
+        float xy[2];
+        if (!ReadFloats(lever + loc, xy, 2)) return;
+        g_spot = { lever, xy[0], xy[1], (int)ReadU32(lever + rot + 4) };
+    }
+    if (ReadU32(lever + users + 4)) return;   // (the game has it: its walk's target stays)
+    float at[3];
+    if (!ActorPos(lever, at)) return;
+    int leverYaw = (int)ReadU32(lever + rotation + 4), pawnYaw = (int)ReadU32(pawn + rotation + 4);
+    float a = (leverYaw & 0xFFFF) * (6.2831853f / 65536.0f), c = cosf(a), s = sinf(a);
+    float dx = p[0] - at[0], dy = p[1] - at[1];
+    float lx = dx * c + dy * s, ly = -dx * s + dy * c;   // (the player in the lever's own axes)
+    bool ahead = lx < -50.0f && fabsf(ly) <= -lx * 1.732f;
+    int yaw = (int16_t)(pawnYaw - leverYaw);
+    if (ahead) SpotWrite(lever, lx + kSpotAhead, ly, yaw);
+    else SpotWrite(lever, g_spot.x, g_spot.y, g_spot.yaw);
+    static uintptr_t toldOf;
+    static int told;
+    if (toldOf != lever || told != (ahead ? 1 : 2)) {
+        toldOf = lever;
+        told = ahead ? 1 : 2;
+        if (ahead) Log("lever: its spot held at the player's (%.0f %.0f in its axes, yaw %+.0f deg)", lx, ly, yaw * 360.0f / 65536.0f);
+        else Log("lever: the player not in front of it (%.0f %.0f in its axes) - its own spot", lx, ly);
+    }
+}
 
 void Scan()
 {
@@ -322,6 +406,7 @@ void Off()
     g_hold.hand = -1;
     g_push = false;
     g_heldProgress = -1.0f;
+    g_strain = 0.0f;
     if (!g_current) return;
     g_current = 0;
     g_hand = -1;
@@ -381,14 +466,15 @@ bool LeverHandPose(int hand, float world[3], float axes[3][3])
 bool LeverInteractionActive() { return g_current.load() != 0; }
 bool LeverWantsPush() { return g_push.load(); }
 float LeverHeldProgress() { return g_heldProgress.load(); }
+float LeverHeldStrain() { return g_strain.load(); }
 
 void LeverUpdate(uintptr_t pawn)
 {
-    if (!g_cfg.leverByHand || !pawn || !WeaponsRobotForm() || !ActorsReady(pawn)) { Off(); return; }
+    if (!g_cfg.leverByHand || !pawn || !WeaponsRobotForm() || !ActorsReady(pawn)) { Off(); SpotRestore(); return; }
     DWORD now = GetTickCount();
     if (now - g_scanAt > 1000) { g_scanAt = now; Scan(); }
     float p[3];
-    if (!ActorPos(pawn, p)) { Off(); return; }
+    if (!ActorPos(pawn, p)) { Off(); SpotRestore(); return; }
     float radius = g_cfg.leverNear * CameraWorldScale();
     Lever* offer = nullptr;
     float offerD = 0.0f;
@@ -451,6 +537,7 @@ void LeverUpdate(uintptr_t pawn)
             if (g_hold.hand >= 0) Log("lever: let go at %.2f", progress);
             g_hold.hand = -1;
             g_heldProgress = -1.0f;
+            g_strain = 0.0f;
             g_push = held;   // (no crossbar or no hand pose: the stick back pulls it at the game's speed, as before)
             return;
         }
@@ -464,6 +551,8 @@ void LeverUpdate(uintptr_t pawn)
             g_hold.travel = progress;
             g_hold.finishing = false;
             g_hold.slid = 0;
+            g_hold.speed = 0.0f;
+            g_hold.at = Seconds();
             DirAt(bar, PathAngle(progress), dir);
             for (int i = 0; i < 3; i++) g_hold.pivot[i] = rel[i] - arm * dir[i];
             Log("lever: taken by the %s hand %.2f m along the crossbar at %.2f (%.0f deg) - it turns about a point "
@@ -487,29 +576,45 @@ void LeverUpdate(uintptr_t pawn)
             g_hold.slid = 0;
             LogWay(bar, p, g_hold.pivot, arm);
         }
-        if (!g_hold.finishing && want >= 0.9f) {
+        // the lever after the hand, heavy: no faster than the game's own pull, easing in and out (kHeavyGap, kHeavyEase)
+        double t = Seconds();
+        float dt = (float)(t - g_hold.at);
+        dt = dt < 0.0f ? 0.0f : dt > 0.1f ? 0.1f : dt;
+        g_hold.at = t;
+        float rate = 1.0f / PullDuration(pull), aim = (want - g_hold.travel) / kHeavyGap;
+        aim = aim < -rate ? -rate : aim > rate ? rate : aim;
+        g_hold.speed += (aim - g_hold.speed) * (1.0f - expf(-dt / kHeavyEase));
+        float travel = g_hold.travel + g_hold.speed * dt;
+        travel = travel < 0.0f ? 0.0f : travel > 1.0f ? 1.0f : travel;
+        if (!g_hold.finishing && travel >= 0.9f) {
             g_hold.finishing = true;
-            Log("lever: the hand at the end (%.2f) - the game finishes it", want);
+            Log("lever: at the end (%.2f, the hand at %.2f) - the game finishes it", travel, want);
         }
         // (the stick back all the time: the game's own decay between the writes would shake it)
         g_push = true;
         if (g_hold.finishing) {
-            g_hold.travel = fmaxf(progress, want);
+            g_hold.travel = fmaxf(progress, travel);
         } else {
-            g_hold.travel = want;
-            SetTravel(pull, want);
+            g_hold.travel = travel;
+            SetTravel(pull, travel);
         }
         g_heldProgress = g_hold.travel;
+        g_strain = g_hold.finishing ? 0.0f : want - g_hold.travel;
         // the robot's hand on the crossbar as drawn, where along it the hand took it, turned as the controller is
         for (int i = 0; i < 3; i++) g_handle[i] = bar.bar[i] + g_hold.along * bar.side[i];
         memcpy(g_axes, ax, sizeof g_axes);
         g_hand = hand;
         g_handleAt = now;
         if (tell)
-            Log("lever: the hand at %.1f deg about the pivot (%.2f m from it), wants %.2f -> %.2f%s", angle, across / ws,
-                want, g_hold.travel, g_hold.finishing ? " (the game finishes it)" : "");
+            Log("lever: the hand at %.1f deg about the pivot (%.2f m from it), wants %.2f -> %.2f at %+.2f/s%s", angle,
+                across / ws, want, g_hold.travel, g_hold.speed, g_hold.finishing ? " (the game finishes it)" : "");
         return;
     }
     Off();
-    if (offer) Offer(*offer, pawn, p, now);
+    if (offer) {
+        SpotHold(offer->actor, pawn, p);
+        Offer(*offer, pawn, p, now);
+    } else {
+        SpotRestore();
+    }
 }

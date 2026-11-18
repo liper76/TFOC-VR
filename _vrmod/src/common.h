@@ -430,6 +430,7 @@ bool LeverHandPose(int hand, float world[3], float axes[3][3]);
 bool LeverInteractionActive();
 bool LeverWantsPush();
 float LeverHeldProgress();             // lever.cpp: the held lever's travel (0..1), -1 when none is held
+float LeverHeldStrain();               // lever.cpp: the held lever's way behind the hand (travel, + the hand ahead)
 void VRSetTurret(bool on, float seatYaw, float seatPitch, int tp, int ty);   // vr.cpp: on a turret (seat: headset local yaw + = left, pitch; radians; the turret's aim UU)
 bool VRTurretGripAim(int& pitch, int& yaw);   // vr.cpp: the aim the held turret handles give (UU), false while none is held   // vr.cpp: the held lever (headset local space, metres)
 bool PlantWantInteract();              // a det-pack was put on its spot: hold the interact button (X)               // a pulled pickup arrived: hold the interact button (X)

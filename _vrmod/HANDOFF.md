@@ -122,6 +122,19 @@
    script wrote it single-quoted.)
 14. Levers: walk up, take it with the hand and pull - no sticking to the spot as in the game; nothing moves the
     player; let go any time and walk off; no lock while it runs.
+    Done (MockXR, chapter II OBJ06, TnInteractLever_4173): the game walks the robot to the lever's own spot
+    (TnInteractBase.DesiredLocationOffset, 2.4 m out) and turns it (DesiredRotationOffset) before the pull. A player in
+    front of the lever (within 60 deg of its -X, past 50 uu) now has that spot held at their own place, 5 uu towards
+    the lever (at the very place or behind it the game never starts the pull), and the turn at their own yaw; the
+    lever's own back when it is offered no more (lever.cpp SpotHold / SpotRestore). The take from 265 / 280 / 300 out,
+    40 / 50 to the side, yaw 255..285: the pawn moves 5 uu, the yaw stays. Let go by the hand, or the left stick
+    pushed (walk off), mid-pull -> the game's own B cancels the pull where it is (vr.cpp LeverPull / LeverCancelB; B
+    only while the pull is on - outside one B swaps the gun's hand): the gun back in the right hand, no hand swap; the
+    stick held off 1.5 s so the walk does not pull it. Let go past 0.9: the game finishes it. A pull on with no hand on
+    it (the hand let go as the game took it) is cancelled the same way. The reach: the crossbar within 1.9 m (was 2.4:
+    nobody is walked to its spot now). The game keeps its CameraActor as the view target 0.5-1 s after the pull: the
+    first person stays in the player's eyes through it (camera.cpp, 2.5 s grace on that camera) - no scene look that
+    turned the player 7-10 deg. Log: "lever: its spot held at the player's", "the game's B cancels its pull".
 15. First-person scenes: touching the stick by accident turns the head right without end; some scenes worse than
     before; in many places better than the old binding, with some issues.
 16. Det-packs: doubled; not planted on the first try; not the real det-pack's look (the user's picture: the game's,
@@ -137,6 +150,12 @@
     on the marker.
 22. Levers: the game's long pull must stay - a heavy lever follows the hand slowly, with a big lag; it must not be
     done at once.
+    Done (MockXR): the hand's angle is where the lever wants to go; the lever goes there no faster than the game's own
+    pull (all of it in the pull's _InputDuration: 2.0 s at OBJ06, longer for a heavier one), easing its speed in and
+    out (lever.cpp kHeavyGap 0.25 of the travel at full speed, kHeavyEase 0.15 s); the gap between the hand and the
+    lever buzzes in the hand (a strain haptic every 90 ms, 0.08 + 0.3 x the gap). The hand at the half at once: the
+    lever 0.04 -> 0.27 -> 0.49 over ~1 s; a slow glide to the end lags behind the hand, at 0.90 the game finishes it.
+    Log: "lever: the hand at .. wants .. -> .. at +0.50/s".
 23. Vortex's scene (he pulls the lever that drops the bridge's supports): the camera must not leave Vortex's head.
 Then: "Next, after the user's headset test" below.
 
@@ -239,11 +258,12 @@ Hands, guns, the body
     from the barrel".
 
 Levers, grapple, det-packs, T.E.C.H.
-17. A lever: walk up, reach out (0.25 m ahead of the head, the crossbar within 2.4 m) and squeeze -> the game takes
-    it, no button, and that hand holds the crossbar at once; its tilt is the hand's about a point 0.35 m under it
-    (`[Input] LeverRadius`), no lean into the lever; the left hand too, other levers; whether being stood at the
-    lever's spot feels right (the old way: `LeverGrabStart=0`). "The lever taken by the hand", "The lever: the tilt
-    is the hand's", "The lever by hand".
+17. A lever: walk up, reach out (0.25 m ahead of the head, the crossbar within 1.9 m) and squeeze -> the game takes
+    it, no button, where you stand (not walked to its spot, not turned), and that hand holds the crossbar at once;
+    its tilt is the hand's about a point 0.35 m under it (`[Input] LeverRadius`), heavy: it follows the hand slowly,
+    buzzing while behind it; let go or walk off mid-pull -> cancelled, you walk away; let go near its end -> the game
+    finishes it; the left hand too, other levers (the old way: `LeverGrabStart=0`). "The lever taken by the hand",
+    "The lever: the tilt is the hand's", "The lever by hand", items 14 / 22 above.
 18. Jazz's grapple after a skipped scene (the Cliffjumper one) -> by hand as ever; if it wants the stick again, the
     log's grapple lines say which condition failed. "The grapple after a skipped scene".
 19. A wall bomb site -> near it the game's det-pack floats by you, lit, the game's translucent ghost on the wall; take
