@@ -147,6 +147,19 @@
     turned the player 7-10 deg. Log: "lever: its spot held at the player's", "the game's B cancels its pull".
 15. First-person scenes: touching the stick by accident turns the head right without end; some scenes worse than
     before; in many places better than the old binding, with some issues.
+    Done (MockXR, `/c/tmp_vr/t15.sh`, L04a, debug `fakescene <s>` = the player's own view treated as a scripted one).
+    The cause: in a first-person scene FirstPerson writes no aim, so HookSetFromPOV gave the PC the camera's POV -
+    the head's view. A pawn the player still drives faces the PC, and the scene's view yaw is the pawn's (+ the
+    face's turn, the line-up, the player's own stick turn): pawn -> view -> PC -> pawn, for ever, at about the
+    gap / CutsceneTurnTime (a touch of the stick: ~280 deg/s). Now the PC gets the game's own camera in a
+    first-person scene (camera.cpp g_sceneGamePov, as without the mod; log "the PC takes the game's own camera").
+    A second loop is guarded too: where the scene stick (SceneLook, turning the game's camera to the gaze) turns
+    what the view follows (the pawn, the face), the gap never closes - watched in 0.6 s windows: the stick pushed,
+    the game's camera turned and the view (the player's own turns taken off) turned with it -> the scene stick's
+    yaw is left alone for the rest of the scene (log "the stick turns what the view follows"); pushed two windows
+    with the gap not closing -> that axis off 5 s ("does not come nearer"). A 1/s log "scene yaw - pawn + face +
+    line-up + own turn = target, the body" shows what the view is made of. MockXR: the stick touched 0.3 s in the
+    scene -> own turn 77 deg, then pawn and view steady 7 s (before: spinning on).
 16. Det-packs: doubled; not planted on the first try; not the real det-pack's look (the user's picture: the game's,
     purple with the Decepticon mark and two pods, over ours, a grey box with two cylinders).
     Done (MockXR), "Det-pack by hand v4" below: the grey box was the site's BaseMesh (the hidden anim parent); the

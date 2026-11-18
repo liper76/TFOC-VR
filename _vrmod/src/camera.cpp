@@ -252,6 +252,7 @@ static void PreferGamepad(uintptr_t cam)
 // ---- first person ----
 static float g_turnInput;             // right stick x, from the XInput proxy
 static float g_bodyYaw;               // our own body yaw (rotator units)
+static float g_sceneUserTurn;         // the player's own stick turns in scenes, summed (UU; SceneLook takes them off the view's)
 static float g_vehLook;               // vehicle form: the right stick's look aside on top of the vehicle's heading (UU)
 static bool g_bodyInit;
 static Vec3 g_vehRef;                 // VehicleHeadLeash: the head's flat room offset taken off the vehicle's seat (body axes, m)
@@ -308,6 +309,10 @@ static volatile LONG g_faceYaw = -1;   // debug `face`: the body turns to this y
 void CameraFaceYaw(int yaw) { g_faceYaw = yaw & 0xFFFF; }
 float CameraBodyYawDeg() { return g_bodyYaw * 360.0f / 65536.0f; }
 bool CameraSceneOn() { return g_scene; }
+// A first-person scene: the game's own camera (HookSetFromPOV gives it to the PC, not the head's view - item 15)
+static TPOV g_sceneGamePov;
+static uintptr_t g_scenePC;
+static DWORD g_sceneGameTick;
 static bool g_special;                 // a special move plays (FirstPerson)
 static std::mutex g_grappleMutex;
 static uintptr_t g_grappleMove;
@@ -797,7 +802,13 @@ bool CameraReticlePoint(float local[3])
     return true;
 }
 static uintptr_t g_sceneLookPawn;
-static struct { bool on; bool dead[2]; int last[2]; float pushed[2], moved[2]; DWORD at[2]; } g_sceneLook;
+static struct {
+    bool on, loop, user;   // loop: the stick turned what the view follows - its yaw left alone for the rest of the scene
+    bool dead[2];
+    int last[2], stuck[2];
+    float pushed[2], moved[2], run[2], frames[2], e0[2], base0;
+    DWORD at[2];
+} g_sceneLook;
 
 // A scene's look-around camera (TnLookAroundCameraActor: the opening's "look at the light"): its view is its Rotation
 // + InputRotation, the stick moves InputRotation within the Look*Constraint degrees. The head's aim is written there.
@@ -965,34 +976,74 @@ static void SceneLook(uintptr_t cam, const TPOV& game, const TPOV& head)
         g_sceneStickTick = now;
         return;
     }
+    // The stick is watched in windows of 0.6 s. Headset 2026-11-17 (item 15, "touching the stick by accident, the
+    // head starts turning right without end"): in some scenes the stick turns what the view itself follows (the
+    // pawn's yaw, the robot's face looking where the game's camera looks) - the gaze, and the wanted direction with
+    // it, ran ahead of the game's camera for ever (the player's own touch of the stick made the first gap). A window
+    // in which the stick pushed, the game's camera turned and the view (the player's own turns taken off) turned the
+    // same way at least half as much, the gap not closing: the stick is the cause - its yaw is left alone for the rest
+    // of the scene. Two windows in a row of pushing with the gap not closing (the camera at its limit, creeping): that
+    // axis is left alone 5 s, then tried again.
     if (!g_sceneLook.on) {
         g_sceneLook = {};
         g_sceneLook.on = true;
-        for (int k = 0; k < 2; k++) { g_sceneLook.last[k] = cur[k]; g_sceneLook.at[k] = now; }
+        for (int k = 0; k < 2; k++) { g_sceneLook.last[k] = cur[k]; g_sceneLook.at[k] = now; g_sceneLook.e0[k] = -1.0f; }
+        g_sceneLook.base0 = g_bodyYaw - g_sceneUserTurn;
     }
+    if (fabsf(g_turnInput) > 0.15f) g_sceneLook.user = true;
+    auto restart = [&](int k) {
+        g_sceneLook.pushed[k] = g_sceneLook.moved[k] = g_sceneLook.run[k] = g_sceneLook.frames[k] = 0;
+        g_sceneLook.e0[k] = -1.0f;
+        g_sceneLook.at[k] = now;
+        if (k == 0) { g_sceneLook.base0 = g_bodyYaw - g_sceneUserTurn; g_sceneLook.user = false; }
+    };
     float st[2];
     for (int k = 0; k < 2; k++) {
         float e = deg(want[k] - cur[k]), a = fabsf(e);
         // (the game ignores about a quarter of the stick: start past it, full at 15 degrees off)
         float v = a < 0.7f ? 0.0f : fminf(0.26f + (a - 0.7f) / 15.0f, 1.0f);
         st[k] = e < 0 ? -v : v;
-        g_sceneLook.moved[k] += fabsf(deg(cur[k] - g_sceneLook.last[k]));
+        float step = deg(cur[k] - g_sceneLook.last[k]);
+        g_sceneLook.moved[k] += fabsf(step);
+        g_sceneLook.run[k] += step;
         g_sceneLook.last[k] = cur[k];
+        g_sceneLook.frames[k] += 1;
+        if (g_sceneLook.e0[k] < 0.0f) g_sceneLook.e0[k] = a;
         if (fabsf(st[k]) > 0.3f) g_sceneLook.pushed[k] += 1;
+        if (k == 0 && g_sceneLook.loop) { st[k] = 0; continue; }
         if (g_sceneLook.dead[k]) {
             if (now - g_sceneLook.at[k] < 5000) { st[k] = 0; continue; }
             g_sceneLook.dead[k] = false;
-            g_sceneLook.pushed[k] = 0; g_sceneLook.moved[k] = 0; g_sceneLook.at[k] = now;
-        } else if (now - g_sceneLook.at[k] > 1500) {
-            if (g_sceneLook.pushed[k] > 20 && g_sceneLook.moved[k] < 1.5f) { g_sceneLook.dead[k] = true; st[k] = 0; }
-            g_sceneLook.pushed[k] = 0; g_sceneLook.moved[k] = 0; g_sceneLook.at[k] = now;
+            restart(k);
+        } else if (now - g_sceneLook.at[k] > 600) {
+            bool pushedMost = g_sceneLook.frames[k] >= 10 && g_sceneLook.pushed[k] > 0.6f * g_sceneLook.frames[k];
+            bool closing = a < g_sceneLook.e0[k] - 3.0f;
+            float run = g_sceneLook.run[k];
+            float baseRun = remainderf(g_bodyYaw - g_sceneUserTurn - g_sceneLook.base0, 65536.0f) * 360.0f / 65536.0f;
+            if (k == 0 && pushedMost && !closing && fabsf(run) > 6.0f && baseRun * run > 0.0f && fabsf(baseRun) > 0.5f * fabsf(run)) {
+                g_sceneLook.loop = true; st[k] = 0;
+                Log("camera: scene look - the game's camera turned %.0f deg in %.1f s and the view %.0f deg with it, %.0f deg still to go (the stick turns what the view follows) - its yaw left alone in this scene",
+                    run, (now - g_sceneLook.at[k]) / 1000.0f, baseRun, e);
+            } else if (pushedMost && (g_sceneLook.moved[k] < 1.0f || (!closing && a > 5.0f && !(k == 0 && g_sceneLook.user)))) {
+                if (++g_sceneLook.stuck[k] >= 2) {
+                    g_sceneLook.dead[k] = true; st[k] = 0; g_sceneLook.stuck[k] = 0;
+                    Log("camera: scene look - the game's camera does not come nearer (%s %.0f deg off, it moved %.1f deg) - that stick off 5 s",
+                        k ? "pitch" : "yaw", e, g_sceneLook.moved[k]);
+                }
+            } else {
+                g_sceneLook.stuck[k] = 0;
+            }
+            restart(k);
+            if (g_sceneLook.dead[k]) g_sceneLook.at[k] = now;
         }
     }
     static DWORD logAt;
     if (now - logAt > 1000) {
         logAt = now;
-        Log("camera: scene look - game camera %.0f / %.0f, wanted %.0f / %.0f, head %.0f / %.0f (yaw / pitch, deg), stick %.2f %.2f",
-            deg(cur[0]), deg(cur[1]), deg(want[0]), deg(want[1]), deg(head.yaw), deg(head.pitch), st[0], st[1]);
+        Log("camera: scene look - game camera %.0f / %.0f, wanted %.0f / %.0f, head %.0f / %.0f (yaw / pitch, deg), stick %.2f %.2f%s%s%s",
+            deg(cur[0]), deg(cur[1]), deg(want[0]), deg(want[1]), deg(head.yaw), deg(head.pitch), st[0], st[1],
+            g_sceneLook.loop ? " (yaw left alone: it turned the view)" : "", g_sceneLook.dead[0] ? " (yaw off)" : "",
+            g_sceneLook.dead[1] ? " (pitch off)" : "");
     }
     g_sceneStick[0] = st[0]; g_sceneStick[1] = st[1];
     g_sceneStickTick = now;
@@ -1252,6 +1303,7 @@ static bool FirstPerson(uintptr_t cam, TPOV* pov, const VREyeView& eye)
             if (boneCalm > 30) boneFollowing = false;
         }
     }
+    int pawnYawRaw = pawnYaw;
     if (boneOk) pawnYaw = (pawnYaw + (int)boneFollow) & 0xFFFF;
     // SnapTurnDegrees > 0: a flick of the right stick past 0.7 turns by that much at once (again after it is back
     // under 0.3); else the smooth turn. (Round 3: in first-person scenes too - it was thrown away there.)
@@ -1290,9 +1342,21 @@ static bool FirstPerson(uintptr_t cam, TPOV* pov, const VREyeView& eye)
         // turn the world to the game's camera in one frame - a sudden turn in the headset.
         if (eye.eye == 0) {
             float t = stickTurn();
-            if (t != 0.0f) { sceneTurn = fmodf(sceneTurn + t + 65536.0f, 65536.0f); g_bodyYaw = fmodf(g_bodyYaw + t + 65536.0f, 65536.0f); }
+            if (t != 0.0f) {
+                sceneTurn = fmodf(sceneTurn + t + 65536.0f, 65536.0f);
+                g_bodyYaw = fmodf(g_bodyYaw + t + 65536.0f, 65536.0f);
+                g_sceneUserTurn = fmodf(g_sceneUserTurn + t + 65536.0f, 65536.0f);
+            }
         }
         float target = fmodf((float)((pawnYaw + g_sceneYawOff) & 0xFFFF) + sceneTurn, 65536.0f);
+        static DWORD yawLogAt;
+        if (eye.eye == 0 && GetTickCount() - yawLogAt > 1000) {   // what the scene's view yaw is made of
+            yawLogAt = GetTickCount();
+            auto dg = [](float uu) { return remainderf(uu, 65536.0f) * 360.0f / 65536.0f; };
+            Log("camera: scene yaw - %s %.0f + %s %.0f%s + line-up %.0f + own turn %.0f = %.0f, the body %.0f",
+                g_scenePuppet ? "puppet" : "pawn", dg((float)pawnYawRaw), faceOk ? "face" : "pelvis", boneOk ? dg(boneFollow) : 0.0f,
+                boneFollowing ? " (following)" : "", dg((float)g_sceneYawOff), dg(sceneTurn), dg(target), dg(g_bodyYaw));
+        }
         if (g_cfg.cutsceneTurnTime <= 0.01f) {
             g_bodyYaw = target;
             g_turnDt = 0.0f;
@@ -1608,6 +1672,7 @@ static bool FirstPerson(uintptr_t cam, TPOV* pov, const VREyeView& eye)
 
     Mat3 body = RotatorToMat(0, (int)g_bodyYaw & 0xFFFF, 0);
     TPOV gamePov = *pov;   // (the game's own camera)
+    if (scene) { g_sceneGamePov = gamePov; g_scenePC = pc; g_sceneGameTick = GetTickCount(); }
     // the game zooms (the sniper's LT) by narrowing its FOV - VR keeps the headset's, so the zoom is noted here and
     // shown in the scope lens instead (vr.cpp)
     if (eye.eye == 0 && !scene && !vehicle) {
@@ -2125,6 +2190,15 @@ static void __fastcall HookSetFromPOV(void* self, void* edx, const TPOV* pov)
             controller = g_headPov; // native body/animation follows the head, never the gun hand
             pov = &controller;
         } else pov = &g_aimPov;
+    } else if (pov && g_scene && (uintptr_t)self - 0x10 == g_scenePC && GetTickCount() - g_sceneGameTick < 250) {
+        // Headset 2026-11-17, item 15 ("touching the stick by accident, the head starts turning right without end"):
+        // in a first-person scene the PC got the head's view, and a pawn the player still drives faces the PC - but
+        // the scene's view yaw is the pawn's (+ the face's turn, the line-up, the player's own stick turn): the pawn
+        // turned after the view, the view after the pawn, for ever, as fast as the gap (a touch of the stick) made it.
+        // The PC gets the game's own camera there (as without the mod; SceneLook turns that one to the gaze).
+        static bool told;
+        if (!told) { told = true; Log("camera: a first-person scene - the PC takes the game's own camera, not the head's view"); }
+        pov = &g_sceneGamePov;
     }
     g_origSetFromPOV(self, edx, pov);
 }
