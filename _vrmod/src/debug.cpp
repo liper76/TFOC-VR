@@ -1286,6 +1286,19 @@ static void RunLine(const char* line)
         GfxQueue(line);
     } else if (!strncmp(line, "projscan", 8)) {
         ProjScan();
+    } else if (sscanf_s(line, "fakeleverscene %f %f %255s %31s", &s[0], &s[1], a, 256u, cmd, 32u) >= 3) {
+        // fakeleverscene <lever s> <view s> <actor> [actor2]: a by-hand lever's pull with the game's camera on <actor>,
+        // then the scene it sets off (<actor>, from its half <actor2>), then the pawn's view (camera.cpp, item 23)
+        extern volatile DWORD g_fakeLeverUntil, g_fakeLeverViewUntil, g_fakeLeverCutAt;
+        extern volatile uintptr_t g_fakeLeverCam, g_fakeLeverCam2;
+        uintptr_t c1 = ActorArg(a), c2 = cmd[0] ? ActorArg(cmd) : 0;
+        DWORD n = GetTickCount();
+        g_fakeLeverUntil = n + (DWORD)(s[0] * 1000.0f);
+        g_fakeLeverViewUntil = g_fakeLeverUntil + (DWORD)(s[1] * 1000.0f);
+        g_fakeLeverCutAt = g_fakeLeverUntil + (DWORD)(s[1] * 500.0f);
+        g_fakeLeverCam2 = c2;
+        g_fakeLeverCam = c1;
+        Log("debug: fakeleverscene - the lever %.1f s, its scene %.1f s on %08X then %08X", s[0], s[1], (unsigned)c1, (unsigned)c2);
     } else if (sscanf_s(line, "fakescene %f", &v) == 1) {
         extern volatile DWORD g_fakeSceneUntil;
         g_fakeSceneUntil = GetTickCount() + (DWORD)(v * 1000.0f);

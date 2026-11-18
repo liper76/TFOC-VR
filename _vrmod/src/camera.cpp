@@ -301,6 +301,10 @@ static bool g_sceneAlign;              // just entered: line the head's forward 
 static int g_sceneYawOff;              // the scene's body yaw - the pawn's (a lying robot's yaw means nothing)
 static int g_sceneFrames;
 volatile DWORD g_fakeSceneUntil;       // debug `fakescene <s>`: treat the player's own view as a scripted one
+// debug `fakeleverscene <lever s> <view s> <actor> [actor2]`: a by-hand lever's pull (the game's camera on <actor>),
+// then the scene it sets off (<actor>, from its half <actor2>), then the pawn's view again
+volatile DWORD g_fakeLeverUntil, g_fakeLeverViewUntil, g_fakeLeverCutAt;
+volatile uintptr_t g_fakeLeverCam, g_fakeLeverCam2;
 volatile DWORD g_frameLogUntil;         // debug `framelog <s>`: the pawn and the view every frame
 volatile LONG g_dbgStallMs;             // debug `stall <ms>`: the game thread sleeps once (a hitch, for physics tests)
 volatile DWORD g_posLogUntil;          // debug `poslog <s>`: log the pawn, body, head and aim yaw
@@ -1177,20 +1181,59 @@ static bool FirstPerson(uintptr_t cam, TPOV* pov, const VREyeView& eye)
     // "the hand disappears, it is not on the handle": the scene hid the hands and the lever lost the hand).
     // The game's camera stays on the lever's a moment after its pull (0.5 - 1 s, MockXR OBJ06): no scene either (the
     // scene look turned the robot 7 - 10 deg after each pull - item 14: "nothing moves the player").
+    const DWORD tick = GetTickCount();
+    if (g_fakeLeverCam && pawn && eye.eye == 0) {
+        uintptr_t want = tick < g_fakeLeverViewUntil ? (g_fakeLeverCam2 && tick >= g_fakeLeverCutAt ? g_fakeLeverCam2 : g_fakeLeverCam) : pawn;
+        if (tick >= g_fakeLeverViewUntil) g_fakeLeverCam = 0;
+        if (ReadU32(cam + g_fp.viewTarget) != want) *(volatile uint32_t*)(cam + g_fp.viewTarget) = (uint32_t)want;
+    }
     const uintptr_t viewTarget = ReadU32(cam + g_fp.viewTarget);
     static uintptr_t leverCam;
-    static DWORD leverCamAt;
-    bool leverOn = pawn && !fake && g_cfg.leverByHand && LeverInteractionActive() && viewTarget != pawn;
-    if (leverOn) { leverCam = viewTarget; leverCamAt = GetTickCount(); }
-    bool leverView = leverOn || (pawn && !fake && leverCam && viewTarget == leverCam && GetTickCount() - leverCamAt < 2500);
+    static DWORD leverCamAt, leverEndAt, leverFollowAt;
+    static bool leverActWas, leverFollow;
+    bool leverAct = pawn && !fake && g_cfg.leverByHand && (LeverInteractionActive() || tick < g_fakeLeverUntil);
+    bool leverOn = leverAct && viewTarget != pawn;
+    if (leverOn) { leverCam = viewTarget; leverCamAt = tick; }
+    if (leverAct) leverFollow = false;
+    else if (leverActWas) leverEndAt = tick;
+    leverActWas = leverAct;
+    // [VR] Headset 2026-11-17, item 23 ("in Vortex's scene, when he pulled the lever that drops the bridge's supports,
+    // the camera must not fly away from Vortex's face"): the pull's end cuts to the game's camera on what it did -
+    // CameraActor_8844 for 2.2 s after the ridge's lever (TnInteractLever_540), a 52 s cinematic after the bridge's
+    // (TnInteractLever_1092) - and CutsceneGameCamera (L04) gave those to the game's camera. A scripted view that is on
+    // when a by-hand lever's interaction ends, or comes within 1.5 s of it, is the lever's own scene: the player's own
+    // eyes through all its cuts, until the view is the pawn's again (at most 2 min).
+    if (!leverAct && pawn && !fake && viewTarget && viewTarget != pawn) {
+        if (!leverFollow && leverEndAt && tick - leverEndAt < 1500) {
+            leverFollow = true;
+            leverFollowAt = tick;
+            leverEndAt = 0;
+        }
+        if (leverFollow && tick - leverFollowAt > 120000) {
+            leverFollow = false;
+            Log("camera: the lever's scene goes on past 2 min - left to the scripted views' own rules");
+        }
+        if (leverFollow) {
+            if (viewTarget != leverCam && leverCam && eye.eye == 0) {
+                char vn[64] = "?";
+                ObjName(viewTarget, vn, sizeof vn);
+                Log("camera: the lever's scene cut to %s - still the player's own eyes", vn);
+            }
+            leverCam = viewTarget;
+            leverCamAt = tick;
+        }
+    } else if (!leverAct) leverFollow = false;
+    bool leverView = leverOn || (pawn && !fake && leverCam && viewTarget == leverCam && (leverFollow || tick - leverCamAt < 2500));
     if (!leverView) leverCam = 0;
-    static bool leverViewWas, leverOnWas;
-    if ((leverView != leverViewWas || leverOn != leverOnWas) && eye.eye == 0) {
+    static bool leverViewWas, leverOnWas, leverFollowWas;
+    if ((leverView != leverViewWas || leverOn != leverOnWas || leverFollow != leverFollowWas) && eye.eye == 0) {
         leverViewWas = leverView;
         leverOnWas = leverOn;
+        leverFollowWas = leverFollow;
         char vn[64] = "?";
         ObjName(viewTarget, vn, sizeof vn);
         Log("camera: the lever's scripted view %s (view target %s)", leverOn ? "kept in first person (the player's own eyes)" :
+            leverFollow ? "- the scene its pull set off: still the player's own eyes" :
             leverView ? "on after its pull - still the player's own eyes" : "over", vn);
     }
     if (pawn && !leverView && (fake || ReadU32(cam + g_fp.viewTarget) != pawn)) {

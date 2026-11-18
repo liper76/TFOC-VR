@@ -208,6 +208,25 @@
     lever 0.04 -> 0.27 -> 0.49 over ~1 s; a slow glide to the end lags behind the hand, at 0.90 the game finishes it.
     Log: "lever: the hand at .. wants .. -> .. at +0.50/s".
 23. Vortex's scene (he pulls the lever that drops the bridge's supports): the camera must not leave Vortex's head.
+    Done (MockXR, simulated - `/c/tmp_vr/t23.sh`). The headset log: the pull's end cut to the game's camera on what
+    it did - CameraActor_8844 (L04a_Ridge_Design_m) for 2.2 s after the ridge's lever TnInteractLever_540, a 52 s
+    cinematic (view target 4AF03F00, skipped twice) after the bridge's TnInteractLever_1092 - and the L04
+    `CutsceneGameCamera` rule gave both to the game's camera ("first person off"). Now (camera.cpp FirstPerson) a
+    scripted view that is on when a by-hand lever's interaction ends, or comes within 1.5 s of it, is the lever's own
+    scene: the player's own eyes through all its cuts ("camera: the lever's scene cut to ..."), until the view target
+    is the pawn again (at most 2 min, then the scripted views' own rules); one such scene per lever end. In the game's
+    cinematic mode the eyes follow the robot's animated head (the special-move path), the arms the game's. The L04
+    rule stays for every other scene. Not reproduced with the real lever: at the Continue save (checkpoint 06) Kismet
+    keeps TnInteractLever_1092 hidden and uncollidable until later objectives (SeqEvent_RemoteEvent_13170 / _4924,
+    "Started_Checkpoint_06A/06B" from GameplayStarted, then the objectives' events), and poking bHidden /
+    bCollideActors does not make the game take it. Debug `fakeleverscene <lever s> <view s> <actor> [actor2]` writes
+    the camera's ViewTarget: a by-hand lever's pull with the game's camera on <actor>, then its scene (<actor>, from
+    its half <actor2>), then the pawn. MockXR L04a: `fakeleverscene 3 8 CameraActor_3814 CameraActor_4651` (both in
+    L04a_Bridge_Vig_m) -> "kept in first person", "the scene its pull set off: still the player's own eyes", the cut
+    to 4651 kept, "over" at the pawn's view, no "first person off", the pawn's yaw 270 throughout; the control
+    `fakeleverscene 0 5 CameraActor_3814` (no lever) -> "the game's camera (CutsceneGameCamera)", first person off
+    for 5 s as before. Headset: pull the bridge's lever and watch the supports fall from Vortex's eyes; the log
+    should show "the scene its pull set off".
 Then: "Next, after the user's headset test" below.
 
 ## Next, after the user's headset test (the user's message of 2026-11-17)
