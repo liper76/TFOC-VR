@@ -54,6 +54,16 @@
    still trail: LegsStrideHold up (the pelvis then goes ahead - the belt into view looking down, the 2026-11-16
    complaint); `LegsUnderHead=0` is the game's poses as they are. Debug: `legsunder <0|1> [hold]`.
 7. Vehicles: hitting things sometimes throws the vehicle very hard.
+   NOT REPRODUCED (MockXR, 2026-11-18). The user's headset log (tfocvr_headset.log): 72 game frames/s (144 Hz
+   presents), the physics variable step; in vehicle form hitches of 137-313 ms, nearly all at a transformation.
+   Probe (`/c/tmp_vr/ram7.sh`, `ram7b.sh`, L03b Jazz's car at boost into the wall at y 85257, debug `framelog`):
+   the car at 1630 u/s stops dead at the wall (no bounce, z within -22..+34). A long frame is cut to 5 substeps of
+   1/60 s (a 226 ms frame moved the car 134 units = 83 ms of travel), so a hitch gives no big physics step. A train
+   of 300 ms hitches (debug `stall 300`) through the impact: no throw; held against the wall the car climbs 13-34
+   units and settles back. With the substeps raised to 24 (the whole frame simulated, debug `physsub 24`,
+   `[General] PhysicsMaxSubSteps`, 0 = the game's 5) it climbs to +73 - worse, so the game's 5 stays.
+   Not seen: rams into enemies / destructibles / other vehicles, or at a transformation by a wall. Ask the user
+   what was hit and when (boosting? just transformed?); then `framelog` + `ram7.sh` on that.
 8. The sniper scope: "it worked fine" - bring back the old one (the lens of 2026-11-16 is not wanted).
    DONE 2026-11-18: `[Input] Scope=0` is the default again - the game's own scope picture on the reticle layer, as
    before 2026-11-16 (the lens stays as Scope=1). MockXR: `scopeany 1` + LT shows no lens (the native picture needs
@@ -146,11 +156,31 @@
     at 2.5 s, put back to be taken again only at 6 s.
 17. Vehicles' view: the follow of the vehicle's heading was not to be removed - wanted: the right stick turns the
     view while driving and some seconds later it eases back to the vehicle's heading (as in GTA).
+    Done (MockXR, `/c/tmp_vr/veh17.sh`): the view (camera.cpp g_bodyYaw) eases to the vehicle's heading again
+    (`[VR] VehicleViewFollow=0.3` s; 0 = no follow); the right stick adds a look aside on top of it (g_vehLook),
+    which `VehicleViewReturn=2.5` s after the stick eases back (0.4 s). Both in the VR menu. A look aside never
+    steers: the aim the game steers by has the look taken off it, the boost arrow is read against the heading.
+    Steering by the gaze / the boost arrow is then a held turn: off the heading it keeps turning (the view after
+    it), ahead it goes straight - the rate is ~ the angle / VehicleViewFollow, up to the vehicle's own most (car,
+    arrow 30 deg: ~78 deg/s; Vortex 40 deg: ~130 deg/s - if too twitchy in the headset: a dead zone or a softer
+    gain). MockXR L03b: the stick 0.6 s -> the view 150 deg aside, held ~2 s, back in ~1.5 s; against a wall the
+    look did not turn the car; boost with the arrow 30 deg right -> turning 264 -> 108 deg in 2 s, the view
+    25-38 deg behind; the arrow ahead -> straight. Debug `state` also logs the eyes in the pawn's frame and its pitch.
 18. Flying vehicles: steered by the left hand too - now it tries to follow the left hand's turn while held, and
     pitch (up / down) cannot be done.
+    Done (MockXR, `/c/tmp_vr/fly18.sh`, L04a Vortex): the boost steering (LT) in a flyer (weapons.cpp g_flying: the
+    form IsA TnPlaneForm; `WeaponsFlyingForm()`) no longer pins the aim to the heading with a synthetic stick (the
+    car's way, `WeaponsNitro()` now cars only): the aim is the arrow's yaw AND pitch, the game flies there. Without
+    LT the gaze steers as before (up 25 -> pitch ~27-30, climbing). LT, the arrow 30 up -> pitch 30, climbing ~1100
+    u/s; 30 down -> pitch -30, descending; 40 left -> turning ~130 deg/s; ahead -> straight.
 19. Every calibration except the weapon's (body sizes, the camera on the vehicle, ...) is per character.
 20. Flying vehicles: the camera at the nose (the cockpit), not the body's middle - turning right, the nose comes
     into the face.
+    Done (MockXR): the seat was read along the view's yaw - with the view turned off the heading the eyes swung
+    around the vehicle's middle. Now the seat (camera.cpp, vseat) is along the vehicle's own heading (eased in /
+    out 0.25 s at a transformation): Vortex, the seat base 400 forward - the view turned by the stick (body yaw 2 vs
+    the pawn's 271 deg), the eyes stayed 400 forward / ~0 right of the pawn. The seat's place itself is the per-
+    vehicle seat calibration (Menu + B in vehicle form) - put it at the nose there if it is not.
 21. Det-pack: when it is planted a model shows in the right hand and the det-pack goes where the right hand is, not
     on the marker.
     Done (MockXR): the game's plant attaches [1] to the player's hand socket and plays its arm; [1] is kept on its

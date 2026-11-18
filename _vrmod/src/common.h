@@ -12,6 +12,7 @@
 struct Config {
     float fpsLimit = 0.0f;          // 0 = leave game default
     bool physicsVariableStep = true;
+    int physicsMaxSubSteps = 0;      // the physics' substeps a frame at most (0 = the game's 5: a longer frame is cut)
     int shotFromHand = 1;
     int handsStopAtWalls = 1;            // hands and the gun stop at walls (camera.cpp WallStop)
     float wallGunLength = 45.0f;         // cm from the gun hand's grip to the barrel's end, for the walls
@@ -164,7 +165,8 @@ struct Config {
     int menuInWorld = 1;            // a menu pausing the game (the store, the pause menu): the frozen world in stereo, the menu on the panel
     int storeScreen = 1;            // ... and the store's menu on the Teletraan's console (StoreScreenAt), not before the eyes
     float storeScreenAt[4] = { 30.0f, 0.0f, -25.0f, 1.4f };   // its place: UU before the console's surface, UU right, UU up from the eyes; its width (m)
-    float vehicleViewFollow = 0.3f; // (unused since 2026-11-15: no view follow in a vehicle - the steering aims at world directions)
+    float vehicleViewFollow = 0.3f; // vehicle form: the view eases to the vehicle's heading, s (0 = no follow)
+    float vehicleViewReturn = 2.5f; // ... and the right stick's look aside eases back to it this many s after the stick
     int   vehicleRoofClamp = 1;     // the vehicle's eyes / chase pivot come down under a low roof (narrow tunnels)
     int   chaseCollide = 1;         // the chase camera stops at walls and ceilings (pulled in towards the vehicle)
     int   chaseAutoFirstPerson = 1; // ... and goes to the driver's seat while it is pulled in under 40% of its distance
@@ -387,7 +389,8 @@ bool CameraVehicleSeatNow(float rel[3]);  // camera.cpp: the driver's seat in us
 bool BodyVehicleSeatShift(float out[3]);  // body.cpp: the seat's move with the vehicle's tilt (world axes, uu)
 bool BodyVehicleSeatDefault(float v[3]);  // body.cpp: this vehicle's own seat when the ini has none (forward up right)
 bool WeaponsVehicleForm();               // weapons.cpp: vehicle form in first person
-bool WeaponsNitro();                     // weapons.cpp: the car's nitro is on (TnCarForm._Boosting; true if not known)
+bool WeaponsNitro();                     // weapons.cpp: the car's nitro is on (TnCarForm._Boosting; true if not known; never a flyer)
+bool WeaponsFlyingForm();                // weapons.cpp: the vehicle form flies (TnPlaneForm: jets, the Vortex helicopter)
 bool WeaponsMountedTurret(uintptr_t pawn); // weapons.cpp: the gun in hand is a fixed turret's (the turret turns with the pawn)
 bool WeaponsTurretAim(uintptr_t pawn, int& pitch, int& yaw); // weapons.cpp: where the mounted turret points
 bool WeaponsTurretMuzzle(uintptr_t pawn, float out[3]);      // weapons.cpp: the mounted turret's barrel tips (their middle)

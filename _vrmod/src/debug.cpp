@@ -401,6 +401,12 @@ static void State()
     Log("state: pawn %08X %s (%s)", (unsigned)pawn, path, cn);
     Log("state: at %.0f %.0f %.0f, pawn yaw %.1f, body yaw %.1f, health %.0f", p[0], p[1], p[2],
         (float)(yaw & 0xFFFF) * 360.0f / 65536.0f, CameraBodyYawDeg(), hp);
+    float er[3], ea[3][3];
+    if (pawn && CameraHeadPose(er, ea)) {   // the eyes in the pawn's own yaw frame (a vehicle's seat: forward right up)
+        float y = (float)(yaw & 0xFFFF) * 6.2831853f / 65536.0f, c = cosf(y), s = sinf(y);
+        Log("state: the eyes %.0f forward, %.0f right, %.0f up from the pawn (its yaw); its pitch %.1f", er[0] * c + er[1] * s,
+            -er[0] * s + er[1] * c, er[2], (float)(short)(uint16_t)(ReadU32(pawn + OffRot()) & 0xFFFF) * 360.0f / 65536.0f);
+    }
     Log("state: first person %d, scene %d, menu has the pad %d, in hand \"%s\", aim hits %.1f m, T.E.C.H. %u (1 offensive, 2 defensive)",
         CameraFirstPersonPawn() != 0, CameraSceneOn(), UIMenuCapturesInput(), hand, CameraAimHitMeters(), WeaponsEquipmentSlots());
     static int descOff = PropOffset("TransGame.SeqAct_TnSetCurrentObjective.Description");
@@ -1286,6 +1292,11 @@ static void RunLine(const char* line)
     } else if (sscanf_s(line, "framelog %f", &v) == 1) {   // framelog <s>: the pawn and the view every frame
         extern volatile DWORD g_frameLogUntil;
         g_frameLogUntil = GetTickCount() + (DWORD)(v * 1000.0f);
+    } else if (sscanf_s(line, "physsub %f", &v) == 1) {   // physsub <n>: PhysicsMaxSubSteps (0 = the game's)
+        g_cfg.physicsMaxSubSteps = (int)v;
+    } else if (sscanf_s(line, "stall %f", &v) == 1) {   // stall <ms>: the game thread sleeps once (a hitch)
+        extern volatile LONG g_dbgStallMs;
+        InterlockedExchange(&g_dbgStallMs, (LONG)v);
     } else if (sscanf_s(line, "drawlog %f", &v) == 1) {   // drawlog <s>: the eyes, the robot and its hands at the draw
         extern volatile DWORD g_drawLogUntil;
         g_drawLogUntil = GetTickCount() + (DWORD)(v * 1000.0f);

@@ -252,6 +252,7 @@ static void PreferGamepad(uintptr_t cam)
 // ---- first person ----
 static float g_turnInput;             // right stick x, from the XInput proxy
 static float g_bodyYaw;               // our own body yaw (rotator units)
+static float g_vehLook;               // vehicle form: the right stick's look aside on top of the vehicle's heading (UU)
 static bool g_bodyInit;
 static Vec3 g_vehRef;                 // VehicleHeadLeash: the head's flat room offset taken off the vehicle's seat (body axes, m)
 static struct { float rel[3]; DWORD tick; } g_seatPoint;   // VehicleSeatOnMesh: the seat from the pawn (world, uu)
@@ -300,6 +301,7 @@ static int g_sceneYawOff;              // the scene's body yaw - the pawn's (a l
 static int g_sceneFrames;
 volatile DWORD g_fakeSceneUntil;       // debug `fakescene <s>`: treat the player's own view as a scripted one
 volatile DWORD g_frameLogUntil;         // debug `framelog <s>`: the pawn and the view every frame
+volatile LONG g_dbgStallMs;             // debug `stall <ms>`: the game thread sleeps once (a hitch, for physics tests)
 volatile DWORD g_posLogUntil;          // debug `poslog <s>`: log the pawn, body, head and aim yaw
 volatile DWORD g_drawLogUntil;         // debug `drawlog <s>`: the eyes, the robot and its hands at the draw (body.cpp)
 static volatile LONG g_faceYaw = -1;   // debug `face`: the body turns to this yaw (rotator units) on the next frame
@@ -1303,23 +1305,41 @@ static bool FirstPerson(uintptr_t cam, TPOV* pov, const VREyeView& eye)
     } else if (eye.eye == 0) {
         float turn = stickTurn();
         static DWORD vehicleLookAt;
+        static bool following;
         if (fabsf(turn) > 0.01f) vehicleLookAt = GetTickCount();
-        // No view follow in a vehicle: both steering modes aim at a world direction (the gaze; under boost the
-        // arrow over the left controller) - turning the view with the vehicle turned that direction with it, and
-        // a held glance or a held arrow turned the vehicle forever. The right stick still turns the view (and so
-        // the arrow and the gaze with it).
-        (void)vehicleLookAt;
         LONG face = InterlockedExchange(&g_faceYaw, -1);
-        if (face >= 0) { g_bodyYaw = (float)face; turn = 0.0f; Log("camera: body faces %.1f deg", face * 360.0f / 65536.0f); }
-        g_bodyYaw = fmodf(g_bodyYaw + turn + 65536.0f, 65536.0f);
+        if (face >= 0) { g_bodyYaw = (float)face; turn = 0.0f; g_vehLook = 0.0f; Log("camera: body faces %.1f deg", face * 360.0f / 65536.0f); }
+        // [VR] VehicleViewFollow / VehicleViewReturn (user, 2026-11-17: "I did not ask to remove the follow of the
+        // vehicle's heading ... as in GTA"): in vehicle form the view eases to the vehicle's heading (VehicleViewFollow
+        // s; the chase camera too); the right stick looks aside on top of it (g_vehLook), and VehicleViewReturn s after
+        // the stick was last used that look eases back to the heading. The steering (the gaze's, the arrow's) takes
+        // the stick's look off, so a look aside never steers; the follow makes the arrow / the gaze a held turn: off
+        // the vehicle's heading it keeps turning, ahead it goes straight.
+        bool follow = WeaponsVehicleForm() && pawnYawOk && g_cfg.vehicleViewFollow > 0.01f && face < 0;
+        if (follow) {
+            if (!following) Log("camera: the view follows the vehicle's heading (%.2f s; the stick's look back after %.1f s)",
+                g_cfg.vehicleViewFollow, g_cfg.vehicleViewReturn);
+            float head = g_bodyYaw - g_vehLook;
+            head += remainderf((float)pawnYaw - head, 65536.0f) * (1.0f - expf(-g_turnDt / g_cfg.vehicleViewFollow));
+            g_vehLook = remainderf(g_vehLook + turn, 65536.0f);
+            if (g_vehLook != 0.0f && GetTickCount() - vehicleLookAt > (DWORD)(fmaxf(g_cfg.vehicleViewReturn, 0.0f) * 1000.0f)) {
+                g_vehLook *= expf(-g_turnDt / 0.4f);
+                if (fabsf(g_vehLook) < 15.0f) g_vehLook = 0.0f;
+            }
+            g_bodyYaw = fmodf(head + g_vehLook + 131072.0f, 65536.0f);
+        } else {
+            g_vehLook = 0.0f;
+            g_bodyYaw = fmodf(g_bodyYaw + turn + 65536.0f, 65536.0f);
+        }
+        following = follow;
         g_turnDt = 0.0f;
     }
     keptYaw = g_bodyYaw;
     keptYawAt = GetTickCount();
     float yr = g_bodyYaw * kUURotToRad;
     // The eye base: the robot's eyes; in vehicle form the driver's seat (VehicleEyeHeight/Forward) or the chase camera
-    // (VehicleCamera=1: ChaseDistance behind, ChaseHeight up, along the body's yaw - it never turns with the vehicle,
-    // the vehicle steers towards the aim). Transforming glides the eyes there (about half a second); the chase camera
+    // (VehicleCamera=1: ChaseDistance behind, ChaseHeight up, along the body's yaw - which follows the vehicle's heading,
+    // VehicleViewFollow). The seat is along the vehicle's own heading. Transforming glides the eyes there (about half a second); the chase camera
     // catches up with the vehicle smoothly. Made on the left eye; the right eye of the pair follows any pawn motion.
     bool vehicle = !scene && WeaponsVehicleForm();
     if (eye.eye == 0) VehicleViewRefresh();
@@ -1434,6 +1454,16 @@ static bool FirstPerson(uintptr_t cam, TPOV* pov, const VREyeView& eye)
         seat += ((seated ? 1.0f : 0.0f) - seat) * (1.0f - expf(-pdt / 0.25f));
         if (seat < 0.002f) seat = 0.0f;
         float oy = yr, of = g_baseFwd, ou = g_baseUp;
+        // [VR] the driver's seat is the vehicle's own (user, 2026-11-17: "the camera at the nose, the cockpit ... turning
+        // right the nose comes into my face"): set along the vehicle's heading, not the view's - the view turned
+        // (the stick's look, the follow's lag) swung a seat 300 uu forward round the vehicle's middle. (body.cpp
+        // VehicleSeatCompose reads it in the vehicle's frame too.) The chase camera stays behind along the view.
+        static float vseat;
+        bool inSeat = vehicle && !chase && pawnYawOk;
+        vseat += ((inSeat ? 1.0f : 0.0f) - vseat) * (1.0f - expf(-pdt / 0.25f));
+        if (vseat < 0.002f) vseat = 0.0f;
+        if (vseat > 0.998f) vseat = 1.0f;
+        if (vseat > 0.0f && pawnYawOk) oy = yr + remainderf(pawnYaw * kUURotToRad - yr, 6.2831853f) * vseat;
         if (seat > 0.0f && pawnYawOk) {
             oy = yr + remainderf(pawnYaw * kUURotToRad - yr, 6.2831853f) * seat;
             // ... and pitches with it (the pawn's pitch is the gun's too): the robot leans over the gun as it aims
@@ -1725,9 +1755,15 @@ static bool FirstPerson(uintptr_t cam, TPOV* pov, const VREyeView& eye)
         aim.pitch = (int)(atan2f(t.z, sqrtf(t.x * t.x + t.y * t.y)) / kUURotToRad) & 0xFFFF;   // (the game limits it)
         aim.yaw = (int)(atan2f(t.y, t.x) / kUURotToRad) & 0xFFFF;
         aim.roll = 0;
+        // the stick's look aside (VehicleViewReturn) is not a steer: the aim (only the steering's while the right hand
+        // shoots) goes where it would without it
+        if (independentShot) aim.yaw = (aim.yaw - (int)g_vehLook) & 0xFFFF;
         if (boostSteer) {
-            // Boost turns only through synthetic stick input; never feed hand pitch/yaw into native vehicle pose.
-            aim.pitch = 0;
+            // A car under boost turns only through the synthetic stick (xinput_proxy.cpp), no hand pitch.
+            // [VR] a flying vehicle (user, 2026-11-17: "steered by the left hand too ... pitch cannot be done") goes
+            // where the arrow points, its pitch too, as it goes where the gaze points without the trigger: the game
+            // steers it to the aim (the synthetic stick is for cars only - WeaponsNitro).
+            if (!WeaponsFlyingForm()) aim.pitch = 0;
             // [VR] the nitro over (or not on yet) with the trigger held: the car steers itself to its aim - the
             // arrow's way (pinned to its own heading it did not turn at all: "sometimes a very big delay")
             if (WeaponsNitro()) aim.yaw = pawnYawOk ? pawnYaw : (int)g_bodyYaw;
@@ -1790,7 +1826,7 @@ static bool FirstPerson(uintptr_t cam, TPOV* pov, const VREyeView& eye)
                     rateAt = nowQ; rateYaw = vyaw;
                 }
                 float ahead = rate * fminf(fmaxf(g_cfg.boostSteerLead, 0.0f), 1.5f);
-                float off = remainderf(atan2f(forward.y, forward.x) - vyaw * kUURotToRad - ahead, 6.2831853f);
+                float off = remainderf(atan2f(forward.y, forward.x) - g_vehLook * kUURotToRad - vyaw * kUURotToRad - ahead, 6.2831853f);
                 static float lastSide = 1.0f;
                 // straight back is ambiguous: keep the side the turn began on, never flip across 180 degrees
                 if (fabsf(off) < 2.9670597f) lastSide = off > 0 ? 1.0f : -1.0f;
@@ -1895,6 +1931,10 @@ static bool FirstPerson(uintptr_t cam, TPOV* pov, const VREyeView& eye)
         g_moveYawDelta = g_cfg.moveByHead || grapple ? 0.0f : (short)(uint16_t)((aim.yaw - pov->yaw) & 0xFFFF) * kUURotToRad;
     } else {
         g_moveYawDelta = 0.0f;
+    }
+    if (eye.eye == 0 && g_dbgStallMs > 0) {   // debug `stall <ms>`
+        LONG ms = InterlockedExchange(&g_dbgStallMs, 0);
+        if (ms > 0 && ms < 5000) Sleep((DWORD)ms);
     }
     if (eye.eye == 0 && g_frameLogUntil && GetTickCount() < g_frameLogUntil) {   // debug `framelog <s>`: every frame
         static LARGE_INTEGER f, last;

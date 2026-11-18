@@ -107,6 +107,7 @@ DWORD g_seenAt;
 bool g_formsKnown;                 // TnPawn._CurrentForm / _RobotForm read
 volatile bool g_robot;             // the pawn is in robot form (TnPawn._CurrentForm is its _RobotForm)
 static volatile int g_nitro = -1;  // the car's nitro is on (TnCarForm._Boosting); -1 = not known (no car form / field)
+static volatile bool g_flying;     // the vehicle form flies (a TnPlaneForm: the jets, the Vortex helicopter)
 std::mutex g_equipmentMutex;
 uintptr_t g_equipmentPawn;
 DWORD g_equipmentTick;
@@ -544,7 +545,9 @@ void WeaponsUpdate(uintptr_t pawn)
                 strcpy_s(g_formName, name);
                 g_formVersion++;
             }
-            if (form) Log("weapons: the vehicle form is %s (class %s, archetype %s)", name, cls, arch[0] ? arch : "?");
+            static uintptr_t planeCls = FindObject("TransGame.TnPlaneForm");
+            g_flying = form && planeCls && IsA(form, planeCls);
+            if (form) Log("weapons: the vehicle form is %s (class %s, archetype %s)%s", name, cls, arch[0] ? arch : "?", g_flying ? " - it flies" : "");
         }
     }
     int kinds[2] = { kTechGeneric, kTechGeneric };
@@ -818,7 +821,8 @@ bool WeaponsIsTurretPart(uintptr_t pawn, uintptr_t actor)
 // vehicle form in first person (the forms were told apart)
 bool WeaponsVehicleForm() { return g_formsKnown && !g_robot && GetTickCount() - g_seenAt < 500; }
 // the car's nitro is on (or, not known, the left trigger is taken for it)
-bool WeaponsNitro() { return WeaponsVehicleForm() && g_nitro != 0; }
+bool WeaponsNitro() { return WeaponsVehicleForm() && g_nitro != 0 && !g_flying; }
+bool WeaponsFlyingForm() { return WeaponsVehicleForm() && g_flying; }
 
 // vr.cpp: the class of the weapon in hand (its grip section); returns a number that changes with it
 int WeaponsInHandName(char* out, int n)

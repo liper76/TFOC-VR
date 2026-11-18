@@ -1095,11 +1095,19 @@ static void ApplyPhysicsStep()
     if (!ok || !(step > 0.001f && step < 0.1f)) return;   // (not the struct as known)
     uint32_t want = g_cfg.physicsVariableStep ? (flags & ~1u) : (flags | 1u);
     if (want != flags) *(volatile uint32_t*)(wi + offTiming) = want;
+    static int gameSubs;
+    int subs = (int)ReadU32(wi + offTiming + 8);
+    if (subs < 1 || subs > 100) subs = 0;   // (not the struct as known)
+    if (subs && !gameSubs) gameSubs = subs;
+    int wantSubs = g_cfg.physicsMaxSubSteps > 0 ? (g_cfg.physicsMaxSubSteps < 100 ? g_cfg.physicsMaxSubSteps : 100) : gameSubs;
+    if (subs && wantSubs && subs != wantSubs) *(volatile int*)(wi + offTiming + 8) = subs = wantSubs;
     static uintptr_t toldWi;
     static uint32_t toldFlags = ~0u;
-    if (wi != toldWi || want != toldFlags) {
-        toldWi = wi; toldFlags = want;
-        Log("vr: physics %s step (%.4f s)", want & 1 ? "fixed" : "variable", step);
+    static int toldSubs = -1;
+    if (wi != toldWi || want != toldFlags || subs != toldSubs) {
+        toldWi = wi; toldFlags = want; toldSubs = subs;
+        Log("vr: physics %s step (%.4f s), %d substeps a frame at most (%.3f s)", want & 1 ? "fixed" : "variable", step, subs,
+            step * (float)subs);
     }
 }
 
@@ -5077,6 +5085,8 @@ static const SettingItem kSettings[] = {
     { nullptr, L"@seat", L"\x041D\x0430\x0441\x0442\x0440\x043E\x0438\x0442\x044C \x043C\x0435\x0441\x0442\x043E \x0432 \x0442\x0440\x0430\x043D\x0441\x043F\x043E\x0440\x0442\x0435", L"Adjust the vehicle seat", 0, 0, 0, 0 },
     { nullptr, L"@seatreset", L"\x0421\x0431\x0440\x043E\x0441\x0438\x0442\x044C \x043C\x0435\x0441\x0442\x043E \x044D\x0442\x043E\x0433\x043E \x0442\x0440\x0430\x043D\x0441\x043F\x043E\x0440\x0442\x0430", L"Reset this vehicle's seat", 0, 0, 0, 0 },
     { L"VR", L"VehicleHeadLeash", L"\x041C\x0430\x0448\x0438\x043D\x0430: \x0433\x043E\x043B\x043E\x0432\x0430 \x043E\x0442 \x0441\x0438\x0434\x0435\x043D\x044C\x044F, \x043C (-1 \x043D\x0435\x0442)", L"Vehicle: head leash, m (-1 off)", 0.15f, 0.05f, -1, 1 },
+    { L"VR", L"VehicleViewFollow", L"\x041C\x0430\x0448\x0438\x043D\x0430: \x0432\x0438\x0434 \x0437\x0430 \x043C\x0430\x0448\x0438\x043D\x043E\x0439, \x0441 (0 \x043D\x0435\x0442)", L"Vehicle: view follows the vehicle, s (0 off)", 0.3f, 0.1f, 0, 3 },
+    { L"VR", L"VehicleViewReturn", L"\x041C\x0430\x0448\x0438\x043D\x0430: \x0432\x0438\x0434 \x043D\x0430\x0437\x0430\x0434 \x043F\x043E\x0441\x043B\x0435 \x0441\x0442\x0438\x043A\x0430, \x0441", L"Vehicle: view back after the stick, s", 2.5f, 0.5f, 0, 10 },
     { L"VR", L"Reticle", L"\x041A\x043E\x043B\x044C\x0446\x043E \x043F\x0440\x0438\x0446\x0435\x043B\x0430", L"Aim ring", 1, 1, 0, 1 },
     { L"VR", L"ReticleSize", L"\x0420\x0430\x0437\x043C\x0435\x0440 \x043F\x0440\x0438\x0446\x0435\x043B\x0430 \x0438\x0433\x0440\x044B", L"Game crosshair size", 0.3f, 0.05f, 0.1f, 3 },
     { L"VR", L"NearClip", L"\x0411\x043B\x0438\x0436\x043D\x044F\x044F \x0433\x0440\x0430\x043D\x0438\x0446\x0430 \x0432\x0438\x0434\x0438\x043C\x043E\x0441\x0442\x0438", L"Near clipping distance", 30, 5, 1, 100 },

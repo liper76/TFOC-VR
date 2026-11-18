@@ -25,6 +25,7 @@ void LoadConfig()
     g_cfg.fpsLimit = IniFloat(ini, L"General", L"FpsLimit", g_cfg.fpsLimit);
     g_cfg.vrFpsLimit = IniFloat(ini, L"General", L"VRFpsLimit", g_cfg.vrFpsLimit);
     g_cfg.physicsVariableStep = IniFloat(ini, L"General", L"PhysicsVariableStep", g_cfg.physicsVariableStep ? 1.0f : 0.0f) != 0.0f;
+    g_cfg.physicsMaxSubSteps = (int)IniFloat(ini, L"General", L"PhysicsMaxSubSteps", (float)g_cfg.physicsMaxSubSteps);
     g_cfg.shotFromHand = (int)IniFloat(ini, L"VR", L"ShotFromHand", (float)g_cfg.shotFromHand);
     g_cfg.handsStopAtWalls = (int)IniFloat(ini, L"VR", L"HandsStopAtWalls", (float)g_cfg.handsStopAtWalls);
     g_cfg.wallGunLength = IniFloat(ini, L"VR", L"WallGunLength", g_cfg.wallGunLength);
@@ -214,6 +215,7 @@ void LoadConfig()
     g_cfg.chaseHeight = IniFloat(ini, L"VR", L"ChaseHeight", g_cfg.chaseHeight);
     g_cfg.vehicleWorldScale = IniFloat(ini, L"VR", L"VehicleWorldScale", g_cfg.vehicleWorldScale);
     g_cfg.vehicleViewFollow = IniFloat(ini, L"VR", L"VehicleViewFollow", g_cfg.vehicleViewFollow);
+    g_cfg.vehicleViewReturn = IniFloat(ini, L"VR", L"VehicleViewReturn", g_cfg.vehicleViewReturn);
     g_cfg.vehicleHeadLeash = IniFloat(ini, L"VR", L"VehicleHeadLeash", g_cfg.vehicleHeadLeash);
     g_cfg.vehicleSeatOnMesh = (int)IniFloat(ini, L"VR", L"VehicleSeatOnMesh", (float)g_cfg.vehicleSeatOnMesh);
     g_cfg.menuInWorld = (int)IniFloat(ini, L"VR", L"MenuInWorld", (float)g_cfg.menuInWorld);
