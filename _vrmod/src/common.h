@@ -241,6 +241,7 @@ struct VREyeView {
     float renderFovDeg;          // horizontal FOV the game must render with
     float headX, headY, headZ;   // midpoint at the same predicted display time
     VRHandPose aim[2], grip[2];  // the controllers at the same time (0 = left, 1 = right)
+    VRHandPose shot;             // the gun hand's shot ray: aim[1] turned by the gun's AimTurn (aim[1] without one)
 };
 bool VRBeginGameFrame(VREyeView& out);   // game thread: locates the eye this game frame is drawn for (alternating)
 bool VRBeginStereoPair(VREyeView& left, VREyeView& right);   // game thread: both eyes, the frame is drawn twice

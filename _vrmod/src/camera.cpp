@@ -1672,8 +1672,9 @@ static bool FirstPerson(uintptr_t cam, TPOV* pov, const VREyeView& eye)
         g_handTick = GetTickCount();
     }
 
-    // the aim: the right controller's ray, starting at the hand
-    const VRHandPose& a = eye.aim[1];
+    // the aim: the right controller's ray, starting at the hand (turned by the gun's AimTurn: where it shoots, apart
+    // from where the gun model points - vr.cpp ShotPose)
+    const VRHandPose& a = eye.shot;
     if (scene) {
         g_moveYawDelta = 0.0f;
     } else if (vehicle) {

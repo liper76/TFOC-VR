@@ -19,6 +19,18 @@
    wheel's empty slot, robot form; a turret still has its reticle). Log: "vr: reticle hidden: the gun hand is empty"
    / "vr: reticle back: a gun in hand". MockXR L04a: `wheel 1 <last>` + `wheel -1 0` -> hidden, the rifle -> back.
 4. Weapon calibration: also the aim's own direction, apart from the model's (some guns' aim is off the gun), saved.
+   DONE 2026-11-18 (MockXR; the speed and the lines' look are for the headset): `[Weapon.<class>] AimTurn=<right>,<up>`
+   (degrees, +-45) turns the shot ray off the gun's aim pose - the reticle, the shots (camera.cpp: VREyeView.shot,
+   the robot form's shot ray), the "raised" check and the scope lens all follow it; the gun model keeps its own turn
+   (GunGrip). Mirrored when the gun is in the left hand (VR Y, the game's hand swap). In the grip calibration (the
+   same menu entry) the right stick click switches the sticks between the gun and the aim: in aim mode the right
+   stick turns the aim at 8 deg/s at full tilt, a red line shows the shot ray and a white one the gun's own aim (the
+   red one is always shown while calibrating), the hint panel's line 5 says which (red text in aim mode). A saves it
+   with the grip (AimTurn deleted when under 0.05 deg), Y reverts it, the weapon's settings reset deletes it too.
+   Debug: `calibok 4` = the right stick click. MockXR L03b, the assault rifle (aim pose yaw -20): the stick 16.3 right
+   8.4 up -> the red line 36.2 deg right 8 up vs the white 20; the reticle quad at 36.3 / 8.4 from the hand; saved
+   AimTurn=12.38,-6.75 -> the reticle 32.4 right -6.8 up outside calibration; swapped to the left hand 7.6 right (the
+   mirror: 20 - 12.4), -6.8 up.
 5. The pause menu in the world: first it shows full screen, the world and the menu before the eyes only 1-2 s
    later - it should come up that way at once.
    DONE 2026-11-18 (MockXR): the hold (camera.cpp, MenuInWorld) waited for the UI scan (ui.cpp) to find the pause
