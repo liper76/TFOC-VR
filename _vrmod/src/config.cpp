@@ -49,6 +49,17 @@ static float CharFloat(const std::wstring& ini, const std::wstring& csec, const 
     return IniFloat(ini, L"VR", key, def);
 }
 
+static float CharFloatBruticus(const std::wstring& ini, const std::wstring& csec, const wchar_t* key, float brutDef, float def)
+{
+    if (!csec.empty()) {
+        wchar_t buf[64];
+        GetPrivateProfileStringW(csec.c_str(), key, L"", buf, 64, ini.c_str());
+        if (buf[0]) return (float)_wtof(buf);
+        if (!_wcsicmp(csec.c_str(), L"Character.Bruticus")) return brutDef;
+    }
+    return IniFloat(ini, L"VR", key, def);
+}
+
 void LoadConfig()
 {
     std::wstring ini = ModDir() + L"tfocvr.ini";
@@ -83,7 +94,20 @@ void LoadConfig()
     g_cfg.debugDumps = (int)IniFloat(ini, L"Debug", L"Dumps", 0.0f);
     g_cfg.vrEnabled = (int)IniFloat(ini, L"VR", L"Enabled", (float)g_cfg.vrEnabled);
     g_cfg.vrMode = (int)IniFloat(ini, L"VR", L"Mode", (float)g_cfg.vrMode);
-    g_cfg.worldScale = CharFloat(ini, csec, L"WorldScale", kDef.worldScale);
+    g_cfg.worldScale = CharFloatBruticus(ini, csec, L"WorldScale", 660.0f, kDef.worldScale);
+    g_cfg.floorMatchScale = (int)IniFloat(ini, L"VR", L"FloorMatchScale", (float)g_cfg.floorMatchScale);
+    g_cfg.playerHeight = IniFloat(ini, L"VR", L"PlayerHeight", g_cfg.playerHeight);
+    g_cfg.trexFirstPerson = (int)IniFloat(ini, L"VR", L"TRexFirstPerson", (float)g_cfg.trexFirstPerson);
+    g_cfg.transformMode = (int)IniFloat(ini, L"VR", L"TransformMode", (float)g_cfg.transformMode);
+    if (g_cfg.transformMode < 0) g_cfg.transformMode = 0;
+    if (g_cfg.transformMode > 2) g_cfg.transformMode = 2;
+    g_cfg.recoilScale = IniFloat(ini, L"Input", L"RecoilScale", g_cfg.recoilScale);
+    g_cfg.stickCrouch = (int)IniFloat(ini, L"Input", L"StickCrouch", (float)g_cfg.stickCrouch);
+    g_cfg.physLocomotion = (int)IniFloat(ini, L"Input", L"PhysLocomotion", (float)g_cfg.physLocomotion);
+    g_cfg.physClimb = (int)IniFloat(ini, L"Input", L"PhysClimb", (float)g_cfg.physClimb);
+    g_cfg.bonelabSprint = (int)IniFloat(ini, L"Input", L"BonelabSprint", (float)g_cfg.bonelabSprint);
+    g_cfg.physPushback = (int)IniFloat(ini, L"Input", L"PhysPushback", (float)g_cfg.physPushback);
+    g_cfg.physWeight = IniFloat(ini, L"Input", L"PhysWeight", g_cfg.physWeight);
     g_cfg.fovScale = IniFloat(ini, L"VR", L"FovScale", g_cfg.fovScale);
     g_cfg.levelView = (int)IniFloat(ini, L"VR", L"LevelView", (float)g_cfg.levelView);
     g_cfg.renderWidth = (int)IniFloat(ini, L"VR", L"RenderWidth", (float)g_cfg.renderWidth);
@@ -116,6 +140,9 @@ void LoadConfig()
     g_cfg.throwGesture = (int)IniFloat(ini, L"Input", L"ThrowGesture", (float)g_cfg.throwGesture);
     g_cfg.throwSpeed = IniFloat(ini, L"Input", L"ThrowSpeed", g_cfg.throwSpeed);
     g_cfg.grenadeGrab = (int)IniFloat(ini, L"Input", L"GrenadeGrab", (float)g_cfg.grenadeGrab);
+    g_cfg.tech3DHolo = (int)IniFloat(ini, L"Input", L"Tech3DHolo", (float)g_cfg.tech3DHolo);
+    g_cfg.holoWeaponSelect = (int)IniFloat(ini, L"Input", L"HoloWeaponSelect", (float)g_cfg.holoWeaponSelect);
+    g_cfg.wristMenu = (int)IniFloat(ini, L"Input", L"WristMenu", (float)g_cfg.wristMenu);
     g_cfg.techArm = (int)IniFloat(ini, L"Input", L"TechArm", (float)g_cfg.techArm);
     g_cfg.techSound = (int)IniFloat(ini, L"Input", L"TechSound", (float)g_cfg.techSound);
     g_cfg.techSoundVolume = IniFloat(ini, L"Input", L"TechSoundVolume", g_cfg.techSoundVolume);
@@ -125,6 +152,10 @@ void LoadConfig()
     g_cfg.grenadeBelt = (int)IniFloat(ini, L"Input", L"GrenadeBelt", (float)g_cfg.grenadeBelt);
     g_cfg.grenadeScale = IniFloat(ini, L"Input", L"GrenadeScale", g_cfg.grenadeScale);
     g_cfg.cutscenes3D = (int)IniFloat(ini, L"VR", L"Cutscenes3D", (float)g_cfg.cutscenes3D);
+    g_cfg.cutsceneExitGlide = (int)IniFloat(ini, L"VR", L"CutsceneExitGlide", (float)g_cfg.cutsceneExitGlide);
+    g_cfg.immersiveHeadRot = 0; // Removed per user preference (level VR horizon always)
+    g_cfg.immersiveTiltAngle = IniFloat(ini, L"VR", L"ImmersiveTiltAngle", g_cfg.immersiveTiltAngle);
+    g_cfg.motionBlur = (int)IniFloat(ini, L"VR", L"MotionBlur", (float)g_cfg.motionBlur);
     g_cfg.cutsceneFirstPerson = (int)IniFloat(ini, L"VR", L"CutsceneFirstPerson", (float)g_cfg.cutsceneFirstPerson);
     {
         // CutsceneGameCamera: package name starts (a comma list; empty = none); no line = the default (L04)
@@ -134,6 +165,15 @@ void LoadConfig()
             int i = 0;
             for (; b[i] && i < (int)sizeof g_cfg.cutsceneGameCamera - 1; i++) g_cfg.cutsceneGameCamera[i] = b[i] < 128 ? (char)b[i] : '?';
             g_cfg.cutsceneGameCamera[i] = 0;
+        }
+    }
+    {
+        wchar_t b[256] = {};
+        GetPrivateProfileStringW(L"VR", L"CutsceneForceFirstPerson", L"\x01", b, 256, ini.c_str());
+        if (b[0] != 1) {
+            int i = 0;
+            for (; b[i] && i < (int)sizeof g_cfg.cutsceneForceFirstPerson - 1; i++) g_cfg.cutsceneForceFirstPerson[i] = b[i] < 128 ? (char)b[i] : '?';
+            g_cfg.cutsceneForceFirstPerson[i] = 0;
         }
     }
     g_cfg.cutsceneTurnTime = IniFloat(ini, L"VR", L"CutsceneTurnTime", g_cfg.cutsceneTurnTime);
@@ -152,6 +192,8 @@ void LoadConfig()
     g_cfg.scopeUp = IniFloat(ini, L"VR", L"ScopeUp", g_cfg.scopeUp);
     g_cfg.scopeHideGun = (int)IniFloat(ini, L"VR", L"ScopeHideGun", (float)g_cfg.scopeHideGun);
     g_cfg.hudMarkersInEyes = (int)IniFloat(ini, L"HUD", L"MarkersInEyes", (float)g_cfg.hudMarkersInEyes);
+    g_cfg.vrPrompts = (int)IniFloat(ini, L"HUD", L"VRPrompts", (float)g_cfg.vrPrompts);
+    g_cfg.meleeIndicator = (int)IniFloat(ini, L"HUD", L"MeleeIndicator", (float)g_cfg.meleeIndicator);
     {
         wchar_t b[96];
         GetPrivateProfileStringW(L"Input", L"BeltOffset", L"", b, 96, ini.c_str());
@@ -242,19 +284,25 @@ void LoadConfig()
     g_cfg.legThickness = CharFloat(ini, csec, L"LegThickness", kDef.legThickness);
     g_cfg.armSize = CharFloat(ini, csec, L"ArmSize", kDef.armSize);
     g_cfg.armFit = (int)IniFloat(ini, L"VR", L"ArmFit", (float)g_cfg.armFit);
-    g_cfg.armLength = CharFloat(ini, csec, L"ArmLength", kDef.armLength);
+    // Special colossal characters (Bruticus, Grimlock) keep their own natural proportions rather than inheriting
+    // standard humanoid arm/hand/weapon defaults from [VR].
+    const bool colossalChar = wcsstr(csec.c_str(), L"Bruticus") != nullptr || wcsstr(csec.c_str(), L"Grimlock") != nullptr;
+    g_cfg.armLength = colossalChar ? IniFloat(ini, csec.c_str(), L"ArmLength", 0.0f) : CharFloat(ini, csec, L"ArmLength", kDef.armLength);
     g_cfg.shoulderWidth = CharFloat(ini, csec, L"ShoulderWidth", kDef.shoulderWidth);
     g_cfg.shoulderDrop = CharFloat(ini, csec, L"ShoulderDrop", kDef.shoulderDrop);
-    g_cfg.armWidth = CharFloat(ini, csec, L"ArmWidth", kDef.armWidth);
-    g_cfg.upperArmWidth = CharFloat(ini, csec, L"UpperArmWidth", kDef.upperArmWidth);
+    g_cfg.armWidth = colossalChar ? IniFloat(ini, csec.c_str(), L"ArmWidth", 0.90f) : CharFloat(ini, csec, L"ArmWidth", kDef.armWidth);
+    g_cfg.upperArmWidth = colossalChar ? IniFloat(ini, csec.c_str(), L"UpperArmWidth", 0.90f) : CharFloat(ini, csec, L"UpperArmWidth", kDef.upperArmWidth);
     g_cfg.armJoin = (int)IniFloat(ini, L"VR", L"ArmJoin", (float)g_cfg.armJoin);
-    g_cfg.handScale = CharFloat(ini, csec, L"HandScale", kDef.handScale);
-    g_cfg.weaponScale = CharFloat(ini, csec, L"WeaponScale", kDef.weaponScale);
+    g_cfg.handScale = colossalChar ? IniFloat(ini, csec.c_str(), L"HandScale", 0.85f) : CharFloat(ini, csec, L"HandScale", kDef.handScale);
+    g_cfg.weaponScale = colossalChar ? IniFloat(ini, csec.c_str(), L"WeaponScale", 0.90f) : CharFloat(ini, csec, L"WeaponScale", kDef.weaponScale);
     g_cfg.crouchLegs = (int)IniFloat(ini, L"VR", L"CrouchLegs", (float)g_cfg.crouchLegs);
     g_cfg.legsUnderHead = (int)IniFloat(ini, L"VR", L"LegsUnderHead", (float)g_cfg.legsUnderHead);
     g_cfg.legsKeep = (int)IniFloat(ini, L"VR", L"LegsKeep", (float)g_cfg.legsKeep);
     g_cfg.legsStrideHold = IniFloat(ini, L"VR", L"LegsStrideHold", g_cfg.legsStrideHold);
     g_cfg.muzzleFlashScale = IniFloat(ini, L"VR", L"MuzzleFlashScale", g_cfg.muzzleFlashScale);
+    g_cfg.damageVignette = (int)IniFloat(ini, L"VR", L"DamageVignette", (float)g_cfg.damageVignette);
+    g_cfg.handCollision = (int)IniFloat(ini, L"VR", L"HandCollision", (float)g_cfg.handCollision);
+    g_cfg.tightWallApproach = (int)IniFloat(ini, L"VR", L"TightWallApproach", (float)g_cfg.tightWallApproach);
     {
         // the mod's own text (VR menu, weapon wheel): en / ru, or auto = Russian for a Russian, Ukrainian or
         // Belarusian Windows, English otherwise
@@ -270,8 +318,6 @@ void LoadConfig()
     g_cfg.chaseDistance = CharFloat(ini, csec, L"ChaseDistance", kDef.chaseDistance);
     g_cfg.chaseHeight = CharFloat(ini, csec, L"ChaseHeight", kDef.chaseHeight);
     g_cfg.vehicleWorldScale = CharFloat(ini, csec, L"VehicleWorldScale", kDef.vehicleWorldScale);
-    g_cfg.vehicleViewFollow = IniFloat(ini, L"VR", L"VehicleViewFollow", g_cfg.vehicleViewFollow);
-    g_cfg.vehicleViewReturn = IniFloat(ini, L"VR", L"VehicleViewReturn", g_cfg.vehicleViewReturn);
     g_cfg.vehicleHeadLeash = CharFloat(ini, csec, L"VehicleHeadLeash", kDef.vehicleHeadLeash);
     g_cfg.vehicleSeatOnMesh = (int)IniFloat(ini, L"VR", L"VehicleSeatOnMesh", (float)g_cfg.vehicleSeatOnMesh);
     g_cfg.menuInWorld = (int)IniFloat(ini, L"VR", L"MenuInWorld", (float)g_cfg.menuInWorld);
@@ -282,6 +328,19 @@ void LoadConfig()
         float o[4];
         if (swscanf_s(b, L"%f,%f,%f,%f", &o[0], &o[1], &o[2], &o[3]) == 4) memcpy(g_cfg.storeScreenAt, o, sizeof(o));
     }
+    g_cfg.menuRoomMode = (int)IniFloat(ini, L"VR", L"MenuRoomMode", (float)g_cfg.menuRoomMode);
+    if (g_cfg.menuRoomMode < 0) g_cfg.menuRoomMode = 0;
+    if (g_cfg.menuRoomMode > 1) g_cfg.menuRoomMode = 1;
+    g_cfg.menuRoomTheme = (int)IniFloat(ini, L"VR", L"MenuRoomTheme", (float)g_cfg.menuRoomTheme);
+    if (g_cfg.menuRoomTheme < 0) g_cfg.menuRoomTheme = 0;
+    if (g_cfg.menuRoomTheme > 2) g_cfg.menuRoomTheme = 2;
+    g_cfg.menuCurved = (int)IniFloat(ini, L"VR", L"MenuCurved", (float)g_cfg.menuCurved);
+    g_cfg.menuScreenDist = IniFloat(ini, L"VR", L"MenuScreenDist", g_cfg.menuScreenDist);
+    g_cfg.menuScreenWidth = IniFloat(ini, L"VR", L"MenuScreenWidth", g_cfg.menuScreenWidth);
+    g_cfg.menuCurveDeg = IniFloat(ini, L"VR", L"MenuCurveDeg", g_cfg.menuCurveDeg);
+    g_cfg.pauseScreenDist = IniFloat(ini, L"VR", L"PauseScreenDist", g_cfg.pauseScreenDist);
+    g_cfg.pauseScreenWidth = IniFloat(ini, L"VR", L"PauseScreenWidth", g_cfg.pauseScreenWidth);
+    g_cfg.pauseCurveDeg = IniFloat(ini, L"VR", L"PauseCurveDeg", g_cfg.pauseCurveDeg);
     g_cfg.vehicleRoofClamp = (int)IniFloat(ini, L"VR", L"VehicleRoofClamp", (float)g_cfg.vehicleRoofClamp);
     g_cfg.chaseCollide = (int)IniFloat(ini, L"VR", L"ChaseCollide", (float)g_cfg.chaseCollide);
     g_cfg.chaseAutoFirstPerson = (int)IniFloat(ini, L"VR", L"ChaseAutoFirstPerson", (float)g_cfg.chaseAutoFirstPerson);
@@ -291,8 +350,8 @@ void LoadConfig()
     g_cfg.vehicleEyeForward = CharFloat(ini, csec, L"VehicleEyeForward", kDef.vehicleEyeForward);
     g_cfg.moveByHead = (int)IniFloat(ini, L"Input", L"MoveByHead", (float)g_cfg.moveByHead);
     g_cfg.dashAlongHead = (int)IniFloat(ini, L"Input", L"DashAlongHead", (float)g_cfg.dashAlongHead);
-    g_cfg.eyeHeight = CharFloat(ini, csec, L"FirstPersonEyeHeight", kDef.eyeHeight);
-    g_cfg.eyeForward = CharFloat(ini, csec, L"FirstPersonEyeForward", kDef.eyeForward);
+    g_cfg.eyeHeight = CharFloatBruticus(ini, csec, L"FirstPersonEyeHeight", 520.0f, kDef.eyeHeight);
+    g_cfg.eyeForward = CharFloatBruticus(ini, csec, L"FirstPersonEyeForward", 85.0f, kDef.eyeForward);
     g_cfg.turretEyeUp = CharFloat(ini, csec, L"TurretEyeUp", kDef.turretEyeUp);
     g_cfg.keepStickPitch = (int)IniFloat(ini, L"VR", L"KeepStickPitch", (float)g_cfg.keepStickPitch);
     g_cfg.snapTurnDeg = (int)IniFloat(ini, L"Input", L"SnapTurnDegrees", (float)g_cfg.snapTurnDeg);
@@ -310,6 +369,19 @@ void LoadConfig()
     g_cfg.logFps = (int)IniFloat(ini, L"Debug", L"LogFps", 0.0f);
     g_cfg.probeCamera = (int)IniFloat(ini, L"Debug", L"ProbeCamera", 0.0f);
     g_cfg.fakeHmd = (int)IniFloat(ini, L"Debug", L"FakeHmd", 0.0f);
+    g_cfg.netUseTcpDriver = (int)IniFloat(ini, L"Network", L"NetUseTcpDriver", (float)g_cfg.netUseTcpDriver);
+    g_cfg.netSteamAppId = (int)IniFloat(ini, L"Network", L"NetSteamAppId", (float)g_cfg.netSteamAppId);
+    g_cfg.netGamePort = (int)IniFloat(ini, L"Network", L"NetGamePort", (float)g_cfg.netGamePort);
+    g_cfg.netTunnelPort = (int)IniFloat(ini, L"Network", L"NetTunnelPort", (float)g_cfg.netTunnelPort);
+    g_cfg.netControlPort = (int)IniFloat(ini, L"Network", L"NetControlPort", (float)g_cfg.netControlPort);
+    g_cfg.netQueryPort = (int)IniFloat(ini, L"Network", L"NetQueryPort", (float)g_cfg.netQueryPort);
+    g_cfg.netPosePort = (int)IniFloat(ini, L"Network", L"NetPosePort", (float)g_cfg.netPosePort);
+    g_cfg.netBridgePosePort = (int)IniFloat(ini, L"Network", L"NetBridgePosePort", (float)g_cfg.netBridgePosePort);
+    {
+        wchar_t waddr[96] = {};
+        GetPrivateProfileStringW(L"Network", L"NetDirectAddr", L"", waddr, 96, ini.c_str());
+        if (waddr[0]) WideCharToMultiByte(CP_UTF8, 0, waddr, -1, g_cfg.netDirectAddr, sizeof g_cfg.netDirectAddr, nullptr, nullptr);
+    }
 }
 
 void ConfigReloadIfChanged()

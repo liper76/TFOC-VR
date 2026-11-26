@@ -19,23 +19,23 @@
 
 namespace {
 
-// a class or property in TransGame or TransContent (TnAbilityControlArtillery is TransContent's, the marker TransGame's)
+// a class or property in TransContent or TransGame (TnAbilityControlArtillery is TransContent's, the marker TransGame's)
 uintptr_t FindClass(const char* name)
 {
     char path[160];
-    sprintf_s(path, "TransGame.%s", name);
-    if (uintptr_t c = FindObject(path)) return c;
     sprintf_s(path, "TransContent.%s", name);
+    if (uintptr_t c = FindObject(path)) return c;
+    sprintf_s(path, "TransGame.%s", name);
     return FindObject(path);
 }
 
 int Prop(const char* name, uint32_t* mask = nullptr)
 {
     char path[160];
-    sprintf_s(path, "TransGame.%s", name);
+    sprintf_s(path, "TransContent.%s", name);
     int o = PropOffset(path, mask);
     if (o >= 0) return o;
-    sprintf_s(path, "TransContent.%s", name);
+    sprintf_s(path, "TransGame.%s", name);
     return PropOffset(path, mask);
 }
 
@@ -48,7 +48,7 @@ bool IsObject(uintptr_t p)
 }
 
 struct {
-    bool ok;
+    bool baseOk, ok;
     int tries;
     DWORD at;
     uintptr_t cls;   // TransGame.TnAbilityControlArtillery
@@ -59,23 +59,30 @@ struct {
     int translation;
 } g;
 
-// the offsets, once (a lookup can be slow: at most 20 tries, 3 s apart, until the class is there)
-bool Resolve()
+// Cheap base offsets resolved once (no full GObjects scan on maps without artillery).
+bool ResolveBase()
 {
-    if (g.ok) return true;
-    DWORD now = GetTickCount();
-    if (g.tries >= 20 || (g.tries && now - g.at < 3000)) return false;
-    g.at = now;
-    g.tries++;
-    g.cls = FindClass("TnAbilityControlArtillery");
-    if (!g.cls) {
-        if (g.tries == 20) Log("designator: no TnAbilityControlArtillery class (20 tries) - off");
-        return false;
-    }
+    if (g.baseOk) return true;
+    static bool tried;
+    if (tried) return false;
+    tried = true;
     g.manager = PropOffset("TransGame.TnPawn.AbilityManager");
     g.abilities = PropOffset("TransGame.TnAbilityManager.Abilities");
     g.managerOwner = PropOffset("TransGame.TnAbilityManager.OwnerPawn");
     g.owner = PropOffset("TransGame.TnAbility.OwnerPawn");
+    g.baseOk = g.manager > 0 && g.abilities > 0 && g.managerOwner > 0 && g.owner > 0;
+    return g.baseOk;
+}
+
+// Resolve artillery-specific offsets ONLY when the pawn actually owns an artillery/Metroplex ability.
+bool Resolve()
+{
+    if (g.ok) return true;
+    DWORD now = GetTickCount();
+    if (g.at && now - g.at < 3000u) return false;
+    g.at = now;
+    g.tries++;
+    g.cls = FindClass("TnAbilityControlArtillery");
     g.resource = PropOffset("TransGame.TnAbility.CurrentResource");
     g.resourceData = PropOffset("TransGame.TnAbility.CurrentResourceData");
     g.required = PropOffset("TransGame.TnAbility.AbilityResourceData.ResourceRequired");
@@ -86,14 +93,14 @@ bool Resolve()
     g.absR = PropOffset("Engine.PrimitiveComponent.AbsoluteRotation", &g.absRMask);
     g.absS = PropOffset("Engine.PrimitiveComponent.AbsoluteScale", &g.absSMask);
     g.translation = PropOffset("Engine.PrimitiveComponent.Translation");
-    g.ok = g.manager > 0 && g.abilities > 0 && g.managerOwner > 0 && g.owner > 0 && g.resource > 0 && g.resourceData > 0 &&
+    g.ok = g.baseOk && g.resource > 0 && g.resourceData > 0 &&
            g.required >= 0 && g.active > 0 && g.activeMask && g.marker > 0 && g.laser > 0 && g.absT > 0 && g.absR > 0 &&
            g.absS > 0 && g.translation > 0;
     Log("designator: %s (%u ms, try %d) - InputOverrideActive +0x%X/%X, _ArtilleryMarker +0x%X, _LaserParticleComponent +0x%X, "
         "Absolute +0x%X/%X +0x%X/%X +0x%X/%X, Translation +0x%X", g.ok ? "ready" : "offsets missing - off",
         GetTickCount() - now, g.tries, g.active, g.activeMask, g.marker, g.laser, g.absT, g.absTMask, g.absR, g.absRMask, g.absS,
         g.absSMask, g.translation);
-    if (!g.ok) g.tries = 1000;
+
     return g.ok;
 }
 
@@ -105,9 +112,10 @@ float ReadF(uintptr_t a, bool* ok)
     return f;
 }
 
-// the player's artillery ability (0: none), its resource and what it needs
+// Fast O(4) check on the pawn's own abilities: avoids scanning 70k UObjects on chapters without Metroplex.
 uintptr_t FindAbility(uintptr_t pawn, float& current, float& required)
 {
+    if (!ResolveBase()) return 0;
     uintptr_t m = ReadU32(pawn + g.manager);
     if (!m || ReadU32(m + g.managerOwner) != pawn) return 0;
     uintptr_t data = ReadU32(m + g.abilities);
@@ -115,7 +123,12 @@ uintptr_t FindAbility(uintptr_t pawn, float& current, float& required)
     if (!data || count > capacity || capacity > 64) return 0;
     for (unsigned i = 0; i < count; i++) {
         uintptr_t a = ReadU32(data + i * 4);
-        if (!a || ReadU32(a + g.owner) != pawn || !IsObject(a) || !IsA(a, g.cls)) continue;
+        if (!a || !IsObject(a) || ReadU32(a + g.owner) != pawn) continue;
+        char name[96];
+        bool match = ObjName(ObjClass(a), name, sizeof name) &&
+                     (strstr(name, "ControlMetroplex") || strstr(name, "ControlArtillery"));
+        if (!match && !(g.cls && IsA(a, g.cls))) continue;
+        if (!Resolve()) return 0;
         bool ok1 = false, ok2 = false;
         current = ReadF(a + g.resource, &ok1);
         required = ReadF(a + g.resourceData + g.required, &ok2);
@@ -178,7 +191,7 @@ void DesignatorUpdate(uintptr_t pawn)
     bool has = false, ready = false, active = false;
     uintptr_t ability = 0, comp = 0;
     float current = 0.0f, required = 0.0f;
-    if (pawn && g_cfg.designator && Resolve()) {
+    if (pawn && g_cfg.designator) {
         ability = FindAbility(pawn, current, required);
         if (ability) {
             has = true;

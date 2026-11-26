@@ -42,6 +42,172 @@ static XINPUT_GAMEPAD g_dbgPad;
 static bool g_dbgActive;
 static uintptr_t g_exeLo, g_exeHi;
 
+// ---- Lightweight QPC per-phase frame-time profiler (zero cost when off; debug `perflog <sec> [csv]`) ----
+volatile long g_perfActive = 0;
+struct PerfFrameRow {
+    double timeS;
+    double totalMs;
+    double phaseMs[kPerfCount];
+};
+static std::mutex g_perfMutex;
+static std::vector<PerfFrameRow> g_perfRows;
+static double g_perfAccumUs[kPerfCount];
+static LARGE_INTEGER g_perfFreq, g_perfStart, g_perfLastFrame;
+static double g_perfDurS = 0.0;
+static std::string g_perfCsvPath;
+
+static void PerfFlushLocked()
+{
+    g_perfActive = 0;
+    if (g_perfRows.empty()) {
+        Log("perf: finished (0 frames recorded)");
+        return;
+    }
+    static const char* const kNames[kPerfCount] = {
+        "view", "weapons", "pull_gren", "ui", "gfx", "body", "eye0", "eye1", "xr_wait", "xr_end"
+    };
+    FILE* f = fopen(g_perfCsvPath.c_str(), "w");
+    if (f) {
+        fprintf(f, "frame,time_s,total_ms,view_ms,weapons_ms,pull_gren_ms,ui_ms,gfx_ms,body_ms,eye0_ms,eye1_ms,xr_wait_ms,xr_end_ms,hitch\n");
+        for (size_t i = 0; i < g_perfRows.size(); ++i) {
+            const auto& r = g_perfRows[i];
+            fprintf(f, "%zu,%.4f,%.3f", i, r.timeS, r.totalMs);
+            for (int p = 0; p < kPerfCount; ++p) fprintf(f, ",%.3f", r.phaseMs[p]);
+            fprintf(f, ",%d\n", r.totalMs > 11.11 ? 1 : 0);
+        }
+        fclose(f);
+    }
+    std::vector<double> totals;
+    totals.reserve(g_perfRows.size());
+    double sumTot = 0.0, maxTot = 0.0;
+    int hitches11 = 0, hitches16 = 0;
+    double pSum[kPerfCount] = {}, pMax[kPerfCount] = {};
+    for (const auto& r : g_perfRows) {
+        if (r.totalMs > 0.0) {
+            totals.push_back(r.totalMs);
+            sumTot += r.totalMs;
+            if (r.totalMs > maxTot) maxTot = r.totalMs;
+            if (r.totalMs > 11.11) hitches11++;
+            if (r.totalMs > 16.67) hitches16++;
+        }
+        for (int p = 0; p < kPerfCount; ++p) {
+            pSum[p] += r.phaseMs[p];
+            if (r.phaseMs[p] > pMax[p]) pMax[p] = r.phaseMs[p];
+        }
+    }
+    std::sort(totals.begin(), totals.end());
+    auto pct = [&](double q) -> double {
+        if (totals.empty()) return 0.0;
+        size_t idx = (size_t)(q * (double)(totals.size() - 1));
+        return totals[idx];
+    };
+    double avgTot = totals.empty() ? 0.0 : sumTot / (double)totals.size();
+    Log("perf: %zu frames -> %s | avg %.2f ms, p50 %.2f, p95 %.2f, p99 %.2f, max %.2f ms | >11.1ms: %d, >16.7ms: %d",
+        g_perfRows.size(), g_perfCsvPath.c_str(), avgTot, pct(0.50), pct(0.95), pct(0.99), maxTot, hitches11, hitches16);
+    char buf[512] = "";
+    int len = 0;
+    const double nf = (double)g_perfRows.size();
+    for (int p = 0; p < kPerfCount; ++p) {
+        len += sprintf_s(buf + len, sizeof buf - len, "%s%s=%.2f(max %.2f)", p ? ", " : "", kNames[p], pSum[p] / nf, pMax[p]);
+    }
+    Log("perf: phases avg(max) ms: %s", buf);
+    g_perfRows.clear();
+}
+
+void PerfBegin(float seconds, const char* csvPath)
+{
+    std::lock_guard<std::mutex> lock(g_perfMutex);
+    if (seconds <= 0.0f) {
+        if (g_perfActive) PerfFlushLocked();
+        return;
+    }
+    QueryPerformanceFrequency(&g_perfFreq);
+    QueryPerformanceCounter(&g_perfStart);
+    g_perfLastFrame.QuadPart = 0;
+    memset(g_perfAccumUs, 0, sizeof g_perfAccumUs);
+    g_perfRows.clear();
+    g_perfRows.reserve((size_t)(seconds * 150.0f) + 64);
+    g_perfDurS = (double)seconds;
+    if (csvPath && *csvPath) {
+        g_perfCsvPath = csvPath;
+    } else {
+        std::wstring wp = ModDir() + L"tfocvr_perf.csv";
+        g_perfCsvPath.assign(wp.begin(), wp.end());
+    }
+    g_perfActive = 1;
+    Log("perf: recording %.1f s -> %s", seconds, g_perfCsvPath.c_str());
+}
+
+void PerfAddUs(PerfPhase phase, double us)
+{
+    if (!g_perfActive || phase < 0 || phase >= kPerfCount) return;
+    std::lock_guard<std::mutex> lock(g_perfMutex);
+    if (!g_perfActive) return;
+    g_perfAccumUs[phase] += us;
+}
+
+void PerfEndFrame()
+{
+    if (!g_perfActive) return;
+    LARGE_INTEGER now;
+    QueryPerformanceCounter(&now);
+    std::lock_guard<std::mutex> lock(g_perfMutex);
+    if (!g_perfActive || !g_perfFreq.QuadPart) return;
+    double elapsedS = (now.QuadPart - g_perfStart.QuadPart) / (double)g_perfFreq.QuadPart;
+    double totMs = g_perfLastFrame.QuadPart ? (now.QuadPart - g_perfLastFrame.QuadPart) * 1000.0 / (double)g_perfFreq.QuadPart : 0.0;
+    g_perfLastFrame = now;
+    PerfFrameRow row = {};
+    row.timeS = elapsedS;
+    row.totalMs = totMs;
+    for (int p = 0; p < kPerfCount; ++p) {
+        row.phaseMs[p] = g_perfAccumUs[p] * 0.001;
+        g_perfAccumUs[p] = 0.0;
+    }
+    g_perfRows.push_back(row);
+    if (elapsedS >= g_perfDurS) PerfFlushLocked();
+}
+
+static void StereoAuditDump()
+{
+    uintptr_t lpCls = FindObject("Engine.LocalPlayer");
+    int ppChainOff = PropOffset("Engine.LocalPlayer.PlayerPostProcess");
+    int curPPOff = PropOffset("Engine.LocalPlayer.CurrentPPInfo");
+    int ovPPOff = PropOffset("Engine.LocalPlayer.bOverridePostProcessSettings");
+    int mbOnOff = PropOffset("Engine.PostProcessVolume.PostProcessSettings.bEnableMotionBlur");
+    int mbAmtOff = PropOffset("Engine.PostProcessVolume.PostProcessSettings.MotionBlur_Amount");
+    int dofOnOff = PropOffset("Engine.PostProcessVolume.PostProcessSettings.bEnableDOF");
+    int bloomOnOff = PropOffset("Engine.PostProcessVolume.PostProcessSettings.bEnableBloom");
+    int effArrOff = PropOffset("Engine.PostProcessChain.Effects");
+    uint32_t showMask = 0;
+    int showOff = PropOffset("Engine.PostProcessEffect.bShowInGame", &showMask);
+    Log("stereoaudit: LP.PlayerPostProcess +%X, CurrentPPInfo +%X, bOverride +%X | PPSettings mbOn +%X mbAmt +%X dof +%X bloom +%X | Chain.Effects +%X bShow +%X/%X",
+        ppChainOff, curPPOff, ovPPOff, mbOnOff, mbAmtOff, dofOnOff, bloomOnOff, effArrOff, showOff, showMask);
+    if (!lpCls || ppChainOff < 0) return;
+    for (uint32_t i = 0, n = ObjCount(); i < n; ++i) {
+        uintptr_t o = ObjAt(i);
+        if (!o || !IsA(o, lpCls)) continue;
+        char on[128] = "";
+        ObjName(o, on, sizeof on);
+        if (!strncmp(on, "Default__", 9)) continue;
+        uintptr_t chain = ReadU32(o + ppChainOff);
+        char cn[160] = "-";
+        if (chain) ObjPath(chain, cn, sizeof cn);
+        Log("stereoaudit: LocalPlayer %08X (%s) chain=%08X (%s)", (unsigned)o, on, (unsigned)chain, cn);
+        if (chain && effArrOff >= 0) {
+            uint32_t data = ReadU32(chain + effArrOff), cnt = ReadU32(chain + effArrOff + 4);
+            for (uint32_t k = 0; k < cnt && k < 24 && data; ++k) {
+                uintptr_t e = ReadU32(data + k * 4);
+                if (!e) continue;
+                char en[160] = "", ec[64] = "";
+                ObjPath(e, en, sizeof en);
+                ObjName(ObjClass(e), ec, sizeof ec);
+                int sh = (showOff >= 0 && showMask) ? ((ReadU32(e + showOff) & showMask) ? 1 : 0) : -1;
+                Log("stereoaudit:   effect[%u] %s (%s) bShowInGame=%d", k, en, ec, sh);
+            }
+        }
+    }
+}
+
 bool DebugGetPad(XINPUT_GAMEPAD& out)
 {
     std::lock_guard<std::mutex> lock(g_dbgMutex);
@@ -1284,6 +1450,30 @@ static void RunLine(const char* line)
         GrepObjects(a, v > 0 ? (int)v : 50);
     } else if (!strncmp(line, "gfx", 3)) {
         GfxQueue(line);
+    } else if (!strncmp(line, "mp ", 3) || !_stricmp(line, "mp")) {
+        NetHandleCommand(line + (strlen(line) >= 3 ? 3 : 2));
+    } else if (sscanf_s(line, "switchlevel %255s", a, 256u) == 1) {
+        GfxQueueSwitchLevel(a);
+    } else if (!strncmp(line, "console ", 8) && line[8]) {
+        GfxQueueConsoleCommand(line + 8);
+    } else if (sscanf_s(line, "checkpoint %255s", a, 256u) == 1) {
+        GfxQueueCheckpoint(a);
+    } else if (sscanf_s(line, "causeevent %255s", a, 256u) == 1) {
+        GfxQueueCauseEvent(a);
+    } else if (sscanf_s(line, "playanim %255s", a, 256u) == 1) {
+        BodyDebugPlayAnim(a);
+    } else if (!strncmp(line, "kick", 4)) {
+        VRDebugKick();
+    } else if (!strncmp(line, "meleecd", 7)) {
+        int mh = 1, mms = 1200;
+        sscanf_s(line + 7, "%d %d", &mh, &mms);
+        VRDebugMeleeCd(mh, mms);
+    } else if (!strncmp(line, "physloc", 7)) {
+        CameraDebugPhysLoc(line + 7);
+    } else if (!strncmp(line, "xformmode", 9)) {
+        int m = atoi(line + 9);
+        if (m >= 0 && m <= 2) g_cfg.transformMode = m;
+        Log("debug: TransformMode = %d (0=Classic, 1=1P Limbs, 2=3P Orbit)", g_cfg.transformMode);
     } else if (!strncmp(line, "projscan", 8)) {
         ProjScan();
     } else if (sscanf_s(line, "fakeleverscene %f %f %255s %31s", &s[0], &s[1], a, 256u, cmd, 32u) >= 3) {
@@ -1319,6 +1509,10 @@ static void RunLine(const char* line)
     } else if (sscanf_s(line, "poslog %f", &v) == 1) {
         extern volatile DWORD g_posLogUntil;
         g_posLogUntil = GetTickCount() + (DWORD)(v * 1000.0f);
+    } else if (sscanf_s(line, "panocap %63s %f %f %f %f", a, 64u, &s[0], &s[1], &s[2], &s[3]) >= 1) {
+        // panocap <prefix> [x y z yawDeg]: capture 6 cubemap faces cleanly for VR menu rooms
+        int got = sscanf_s(line, "panocap %63s %f %f %f %f", a, 64u, &s[0], &s[1], &s[2], &s[3]);
+        CameraQueuePanoCap(a, got >= 4, got >= 4 ? s[0] : 0.0f, got >= 4 ? s[1] : 0.0f, got >= 4 ? s[2] : 0.0f, got >= 5 ? s[3] : 0.0f);
     } else if (!strncmp(line, "armparts", 8)) {
         BodyDebugParts();
     } else if (!strncmp(line, "composelog", 10)) {
@@ -1389,6 +1583,8 @@ static void RunLine(const char* line)
         PullDebug((int)v);
     } else if (sscanf_s(line, "calibok %f", &v) == 1) {   // the grip adjustment: A, saves (3: Y, back to how it was)
         VRDebugCalib(1, (int)v);
+    } else if (sscanf_s(line, "tpose %f", &v) == 1) {     // T-Pose body/arm auto-calibration: 1 open, 2 capture, 0 cancel
+        VRDebugTPose((int)v);
     } else if (!strncmp(line, "calib", 5)) {   // the grip adjustment: Menu + B
         VRDebugCalib(0, 0);
     } else if (!strncmp(line, "binds", 5)) {
@@ -1405,8 +1601,16 @@ static void RunLine(const char* line)
     } else if (sscanf_s(line, "wheel %f %f", &v, &ms) == 2) {   // open the weapon wheel of a hand on a slot (hand -1: choose)
         VRDebugWheel((int)v, (int)ms);
         ms = 0;
-    } else if (sscanf_s(line, "settings %f", &v) == 1) {   // open (1) / close (0) the VR settings menu
-        VRDebugSettings((int)v);
+    } else if (!strncmp(line, "settings ", 9)) {
+        int a = 0, b = -1, c = -1;
+        int n = sscanf_s(line + 9, "%d %d %d", &a, &b, &c);
+        if (n == 3 && a) VRDebugSettingsTabView(b, c);
+        else if (n == 2 && a) VRDebugSettingsTab(b);
+        else if (n >= 1) VRDebugSettings(a);
+    } else if (!strncmp(line, "flatshot ", 9)) {
+        const char* p = line + 9;
+        while (*p == ' ') ++p;
+        VRDebugFlatShot(p);
     } else if (sscanf_s(line, "legsunder %f", &v) == 1) {   // [VR] LegsUnderHead on / off [LegsStrideHold]
         float hold = -1.0f;
         sscanf_s(line, "legsunder %*f %f", &hold);
@@ -1421,6 +1625,26 @@ static void RunLine(const char* line)
         Log("debug: PlantByHand %d, PlantGameMesh %d", g_cfg.plantByHand, g_cfg.plantGameMesh);
     } else if (sscanf_s(line, "showbody %f", &v) == 1) {
         BodyDebugShowBody((int)v);
+    } else if (sscanf_s(line, "vrik3p %f", &v) == 1) {
+        g_dbgVrik3P = (int)v;
+        Log("debug: vrik3p %d", g_dbgVrik3P);
+    } else if (sscanf_s(line, "motionblur %f", &v) == 1) {
+        g_cfg.motionBlur = v != 0.0f ? 1 : 0;
+        Log("debug: MotionBlur %d", g_cfg.motionBlur);
+    } else if (!strncmp(line, "perflog", 7)) {
+        float secs = 5.0f;
+        char csv[260] = "";
+        sscanf_s(line + 7, "%f %259s", &secs, csv, 260u);
+        PerfBegin(secs, csv[0] ? csv : nullptr);
+    } else if (!strncmp(line, "stereoaudit", 11)) {
+        StereoAuditDump();
+    } else if (!strncmp(line, "cprops ", 7)) {
+        char clsN[128] = "", filt[128] = "";
+        int np = sscanf_s(line + 7, "%127s %127s", clsN, 128u, filt, 128u);
+        if (np >= 1) {
+            uintptr_t cObj = FindObject(clsN);
+            EngineDumpClassProps(cObj, np >= 2 ? filt : "");
+        }
     } else if (sscanf_s(line, "eyes %f %f", &v, &ms) == 2) {   // first-person eye height / forward (Unreal units)
         CameraSetEyes(v, ms);
         ms = 0;
@@ -1544,6 +1768,7 @@ static VOID WINAPI ExitProcessHook(UINT code)
     char at[MAX_PATH + 16];
     Log("exit: the game ends its process (code %u), called from %s", code, ModuleAt(_ReturnAddress(), at, sizeof(at)));
     LogMemory("at the exit");
+    NetShutdown();
     g_origExitProcess(code);
 }
 

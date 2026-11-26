@@ -12,22 +12,30 @@
 #include "common.h"
 #include <math.h>
 #include <string.h>
+#include <unordered_map>
 
 bool ActorsReady(uintptr_t pawn);                        // pull.cpp
 bool ActorAlive(uintptr_t a);
 bool ActorPos(uintptr_t a, float out[3]);
 void ForEachActor(bool (*fn)(uintptr_t actor, void* ctx), void* ctx);
 bool ActorMoveTo(uintptr_t a, const float p[3]);
+bool WorldLineClear(uintptr_t source, const float a[3], const float b[3], bool pawns = false);
 
 namespace {
 
-const int kOffDisabled = 0x2E0;        // TnInteractBase._Disabled (mask 2); a PropOffset lookup of TnInteractBase stalls
-const uint32_t kMaskDisabled = 2;
-const int kOffBaseMesh = 0x2E4;        // TnInteractBase.BaseMesh: hidden SkeletalMeshComponent, the ghost and [1] hang on it
-const int kOffAttached = 0x2E8;        // TnInteractBase.AttachedMeshes (data, num): [0] the ghost, [1] the real det-pack
+int g_offDisabled = -1;
+uint32_t g_maskDisabled = 0;
+int g_offBaseMesh = -1;
+int g_offAttached = -1;
 
+int DisabledOff() { return g_offDisabled >= 0 ? g_offDisabled : 0x2E0; }
+uint32_t DisabledMask() { return (g_offDisabled >= 0 && g_maskDisabled) ? g_maskDisabled : 2u; }
+int BaseMeshOff() { return g_offBaseMesh >= 0 ? g_offBaseMesh : 0x2E4; }
+int AttachedOff() { return g_offAttached >= 0 ? g_offAttached : 0x2E8; }
+
+enum { kMaxSites = 64 };
 struct Site { uintptr_t actor; float home[3]; bool done; DWORD doneAt; bool natOk; float nat[16]; };   // (nat: [1]'s own LocalToWorld)
-Site g_sites[8];
+Site g_sites[kMaxSites];
 int g_nSites;
 DWORD g_scanAt;
 
@@ -47,6 +55,13 @@ struct {
 bool Offsets()
 {
     if (g_off.ready) return true;
+    static DWORD s_tryAt = 0;
+    DWORD now = GetTickCount();
+    if (s_tryAt && now - s_tryAt < 3000) return false;
+    s_tryAt = now ? now : 1;
+    g_offDisabled = PropOffset("TransGame.TnInteractBase._Disabled", &g_maskDisabled);
+    g_offBaseMesh = PropOffset("TransGame.TnInteractBase.BaseMesh");
+    g_offAttached = PropOffset("TransGame.TnInteractBase.AttachedMeshes");
     g_off.hiddenGame = PropOffset("Engine.PrimitiveComponent.HiddenGame", &g_off.hiddenMask);
     g_off.bHidden = PropOffset("Engine.Actor.bHidden", &g_off.bHiddenMask);
     g_off.absT = PropOffset("Engine.PrimitiveComponent.AbsoluteTranslation", &g_off.absTMask);
@@ -67,51 +82,75 @@ bool Offsets()
     return true;
 }
 
+static std::unordered_map<uintptr_t, bool> g_detClsCache;
+
 bool IsDetpack(uintptr_t a)
 {
     uintptr_t c = ObjClass(a);
+    if (!c) return false;
+    auto it = g_detClsCache.find(c);
+    if (it != g_detClsCache.end()) return it->second;
+    if (g_detClsCache.size() > 4096) g_detClsCache.clear();
     char n[96] = {};
-    return c && ObjName(c, n, sizeof n) && strstr(n, "TnInteractDetpack");
+    bool match = ObjName(c, n, sizeof n) && strstr(n, "TnInteractDetpack") != nullptr;
+    g_detClsCache[c] = match;
+    return match;
 }
 
 uintptr_t Ghost(uintptr_t actor)
 {
     bool ok = true;
-    uintptr_t data = ReadU32(actor + kOffAttached, &ok);
-    uint32_t num = ReadU32(actor + kOffAttached + 4);
+    uintptr_t data = ReadU32(actor + AttachedOff(), &ok);
+    uint32_t num = ReadU32(actor + AttachedOff() + 4);
     if (!ok || !data || num < 1 || num > 16) return 0;
     uintptr_t ghost = ReadU32(data, &ok);
     return ok ? ghost : 0;
 }
 
-// the game would plant it now: enabled, the ghost shown
-bool Armed(const Site& s)
+// the game would plant it now: enabled, the ghost shown (or active _UseableInteract candidate fallback)
+bool Armed(const Site& s, uintptr_t candidate = 0, bool* outGhostMissing = nullptr)
 {
+    if (outGhostMissing) *outGhostMissing = false;
     bool ok = true;
-    if (!ActorAlive(s.actor)) return false;
-    if (ReadU32(s.actor + kOffDisabled, &ok) & kMaskDisabled || !ok) return false;
+    if (!ActorAlive(s.actor) || !IsDetpack(s.actor)) return false;
+    if ((ReadU32(s.actor + DisabledOff(), &ok) & DisabledMask()) || !ok) return false;
     if (g_off.bHidden >= 0 && g_off.bHiddenMask && (ReadU32(s.actor + g_off.bHidden) & g_off.bHiddenMask)) return false;
     uintptr_t ghost = Ghost(s.actor);
-    if (!ghost || g_off.hiddenGame < 0) return false;
-    return !(ReadU32(ghost + g_off.hiddenGame) & g_off.hiddenMask);
+    if (ghost && g_off.hiddenGame >= 0 && !(ReadU32(ghost + g_off.hiddenGame) & g_off.hiddenMask)) return true;
+    if (candidate && s.actor == candidate) {
+        if (outGhostMissing) *outGhostMissing = true;
+        return true;
+    }
+    return false;
 }
 
-void Scan()
+int NoteDetpackActor(uintptr_t a, bool priority = false)
 {
-    for (int i = 0; i < g_nSites; i++) if (!ActorAlive(g_sites[i].actor)) { if (g_cur == i) g_cur = -1; g_sites[i].actor = 0; }
-    ForEachActor([](uintptr_t a, void*) -> bool {
-        if (!IsDetpack(a)) return true;
-        int free = -1;
-        for (int i = 0; i < g_nSites; i++) { if (g_sites[i].actor == a) return true; if (!g_sites[i].actor && free < 0) free = i; }
-        if (free < 0 && g_nSites < 8) free = g_nSites++;
-        if (free < 0) return false;
-        Site& s = g_sites[free];
-        s = {};
-        s.actor = a;
-        ActorPos(a, s.home);
-        Log("plant: det-pack site %08X at %.0f %.0f %.0f", (unsigned)a, s.home[0], s.home[1], s.home[2]);
-        return true;
-    }, nullptr);
+    if (!a || !IsDetpack(a) || !ActorAlive(a)) return -1;
+    int free = -1;
+    for (int i = 0; i < g_nSites; i++) {
+        if (g_sites[i].actor == a) return i;
+        if (g_sites[i].actor && (!ActorAlive(g_sites[i].actor) || !IsDetpack(g_sites[i].actor))) {
+            if (g_cur == i) g_cur = -1;
+            g_sites[i].actor = 0;
+        }
+        if (!g_sites[i].actor && free < 0) free = i;
+    }
+    if (free < 0 && g_nSites < kMaxSites) free = g_nSites++;
+    if (free < 0 && priority) {
+        for (int i = 0; i < g_nSites; i++) {
+            if (i != g_cur && g_sites[i].done) { free = i; break; }
+        }
+        if (free < 0) free = (g_cur == 0 && g_nSites > 1) ? 1 : 0;
+    }
+    if (free < 0) return -1;
+    Site& s = g_sites[free];
+    s = {};
+    s.actor = a;
+    ActorPos(a, s.home);
+    Log("plant: det-pack site %08X at %.0f %.0f %.0f (%s)", (unsigned)a, s.home[0], s.home[1], s.home[2],
+        priority ? "candidate" : "shared scan");
+    return free;
 }
 
 float Dist(const float a[3], const float b[3])
@@ -177,6 +216,8 @@ struct {
     DWORD placedAt;      // put on its place: held there, the use held for the game
     DWORD pressAt;       // the use held again (once, 2.5 s on)
     DWORD gameAt;        // the game took it (attached it to the player's hand): held there till the game hides it
+    bool sawPawn;        // saw it attached to TnPlayerPawn before returning to the site
+    bool holdDone;       // walk target / use conditions restored already for this placement
     uint32_t owner;      // its Owner as last seen (the site's; the player's once the game took it)
 } g_show;
 
@@ -190,6 +231,7 @@ uintptr_t SceneInfo(uintptr_t c) { return g_off.sceneInfo >= 0 ? ReadU32(c + g_o
 
 float Len3(const float* v) { return sqrtf(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]); }
 float Dot3(const float* a, const float* b) { return a[0] * b[0] + a[1] * b[1] + a[2] * b[2]; }
+void Cross3(const float* a, const float* b, float* o) { o[0] = a[1] * b[2] - a[2] * b[1]; o[1] = a[2] * b[0] - a[0] * b[2]; o[2] = a[0] * b[1] - a[1] * b[0]; }
 
 bool OwnMesh(uintptr_t m, uintptr_t actor)
 {
@@ -201,8 +243,8 @@ bool OwnMesh(uintptr_t m, uintptr_t actor)
 uintptr_t Real(uintptr_t actor)
 {
     bool ok = true;
-    uintptr_t data = ReadU32(actor + kOffAttached, &ok);
-    uint32_t num = ReadU32(actor + kOffAttached + 4);
+    uintptr_t data = ReadU32(actor + AttachedOff(), &ok);
+    uint32_t num = ReadU32(actor + AttachedOff() + 4);
     if (!ok || !data || num < 2 || num > 16) return 0;
     uintptr_t m = ReadU32(data + 8, &ok);
     return ok && OwnMesh(m, actor) ? m : 0;
@@ -215,10 +257,10 @@ bool Kept()
 {
     if (!g_show.mesh || !ActorAlive(g_show.actor)) return false;
     bool ok = true;
-    uintptr_t data = ReadU32(g_show.actor + kOffAttached, &ok);
-    uint32_t num = ReadU32(g_show.actor + kOffAttached + 4);
-    if (!ok || !data || num < 2 || num > 16) return false;
-    if (ReadU32(data + 8, &ok) != g_show.mesh || !ok) return g_show.mesh == ReadU32(g_show.actor + kOffBaseMesh);
+    uintptr_t data = ReadU32(g_show.actor + AttachedOff(), &ok);
+    uint32_t num = ReadU32(g_show.actor + AttachedOff() + 4);
+    if (!ok || !data || num < 2 || num > 16) return g_show.mesh == ReadU32(g_show.actor + BaseMeshOff());
+    if (ReadU32(data + 8, &ok) != g_show.mesh || !ok) return g_show.mesh == ReadU32(g_show.actor + BaseMeshOff());
     char cls[64] = {};
     return ObjName(ObjClass(g_show.mesh), cls, sizeof cls) && strstr(cls, "MeshComponent");
 }
@@ -306,16 +348,41 @@ void HoldUpdate(uintptr_t actor, uintptr_t pawn)
     int siteYaw = (int)ReadU32(actor + rotation + 4), pawnYaw = (int)ReadU32(pawn + rotation + 4);
     float a = (siteYaw & 0xFFFF) * (6.2831853f / 65536.0f), c = cosf(a), s = sinf(a);
     float b = (pawnYaw & 0xFFFF) * (6.2831853f / 65536.0f);
-    float dx = p[0] - at[0] + 5.0f * cosf(b), dy = p[1] - at[1] + 5.0f * sinf(b);
-    float xy[2] = { dx * c + dy * s, -dx * s + dy * c };   // (5 uu ahead of the player, in the site's own axes)
+    float tw[3] = { p[0] + 5.0f * cosf(b), p[1] + 5.0f * sinf(b), p[2] };
+    if (!WorldLineClear(pawn, p, tw, false)) { tw[0] = p[0]; tw[1] = p[1]; tw[2] = p[2]; }
+    float dx = tw[0] - at[0], dy = tw[1] - at[1];
+    float xy[2] = { dx * c + dy * s, -dx * s + dy * c };   // (in the site's own axes)
     int yaw = (int16_t)(pawnYaw - siteYaw);
-    memcpy((void*)(actor + loc), xy, sizeof xy);
-    *(volatile int*)(actor + rot + 4) = yaw;
+    float hLen2 = g_hold.loc[0] * g_hold.loc[0] + g_hold.loc[1] * g_hold.loc[1];
+    // Test true wall plane at g_show.spot (normal pointing toward g_show.home) so standing chest-flush
+    // between site.home and g_show.spot with Boneworks tight hitbox is always accepted on the front side.
+    bool sameSide = true;
+    float wf[2] = { g_show.home[0] - g_show.spot[0], g_show.home[1] - g_show.spot[1] };
+    float wLen = sqrtf(wf[0] * wf[0] + wf[1] * wf[1]);
+    if (g_show.actor == actor && wLen > 10.0f) {
+        float inFront = ((p[0] - g_show.spot[0]) * wf[0] + (p[1] - g_show.spot[1]) * wf[1]) / wLen;
+        sameSide = (inFront > 8.0f);
+    } else if (hLen2 >= 100.0f) {
+        sameSide = (xy[0] * g_hold.loc[0] + xy[1] * g_hold.loc[1] > 0.0f) &&
+                   (xy[0] * xy[0] + xy[1] * xy[1] > 10.0f * 10.0f);
+    }
+    bool clear = sameSide;
+    if (clear) {
+        memcpy((void*)(actor + loc), xy, sizeof xy);
+        *(volatile int*)(actor + rot + 4) = yaw;
+    } else {
+        memcpy((void*)(actor + loc), g_hold.loc, sizeof g_hold.loc);
+        *(volatile int*)(actor + rot + 4) = g_hold.yaw;
+    }
     static DWORD toldAt;
     if (GetTickCount() - toldAt > 1000) {
         toldAt = GetTickCount();
-        Log("plant: the walk's target held at the player's (%.0f %.0f in the site's axes, yaw %+.0f deg)", xy[0], xy[1],
-            yaw * 360.0f / 65536.0f);
+        if (clear)
+            Log("plant: the walk's target held at the player's (%.0f %.0f in the site's axes, yaw %+.0f deg)", xy[0], xy[1],
+                yaw * 360.0f / 65536.0f);
+        else
+            Log("plant: player too close or occluded (%.0f %.0f) - holding authored walk target (%.0f %.0f)",
+                xy[0], xy[1], g_hold.loc[0], g_hold.loc[1]);
     }
 }
 
@@ -353,7 +420,7 @@ void PutBack(bool hide, const char* why)
 bool ShowStart(Site& s, float* radius)
 {
     if (!g_cfg.plantGameMesh || !ShowFields()) return false;
-    uintptr_t base = ReadU32(s.actor + kOffBaseMesh);
+    uintptr_t base = ReadU32(s.actor + BaseMeshOff());
     uintptr_t m = Real(s.actor);
     bool useBase = !m;
     if (useBase) m = OwnMesh(base, s.actor) ? base : 0;
@@ -369,15 +436,36 @@ bool ShowStart(Site& s, float* radius)
         if (ghost) memcpy(gl, (void*)(ghost + g_off.l2w), sizeof gl);
         if (base) memcpy(bl, (void*)(base + g_off.l2w), sizeof bl);
         bool ghostOk = ghost && Dist(gl + 12, s.home) < 800.0f && Len3(gl) > 1e-3f && Len3(gl + 8) > 1e-3f;
-        // its own place: [1]'s own (taken once, as the game has it: on the wall at the ghost), else the ghost's
-        if (!useBase && !s.natOk && !(ReadU32(m + g_off.absT) & g_off.absTMask) && Len3(own) > 1e-3f && Len3(own + 8) > 1e-3f &&
-            Dist(own + 12, s.home) < 800.0f && (!ghostOk || Dist(own + 12, gl + 12) < 60.0f)) {
+        bool ownOk = !useBase && !(ReadU32(m + g_off.absT) & g_off.absTMask) && Len3(own) > 1e-3f && Len3(own + 8) > 1e-3f &&
+                     Dist(own + 12, s.home) < 800.0f && (!ghostOk || Dist(own + 12, gl + 12) < 60.0f);
+        const float* refSpot = ghostOk ? (gl + 12) : ownOk ? (own + 12) : (s.nat + 12);
+        float F[3] = { refSpot[0] - s.home[0], refSpot[1] - s.home[1], 0.0f }, U[3] = { 0, 0, 1 };
+        float fl = Len3(F);
+        if (fl < 1.0f) { F[0] = 1.0f; F[1] = 0.0f; fl = 1.0f; }
+        F[0] /= fl; F[1] /= fl;
+        bool ownAligned = false;
+        if (ownOk) {
+            float os = Len3(own);
+            float ox[3] = { own[0] / os, own[1] / os, own[2] / os };
+            ownAligned = fabsf(Dot3(ox, F)) > 0.5f;
+        }
+        // Prefer AttachedMeshes[1]'s authored FX_Socket transform when already aligned perpendicular to the wall;
+        // otherwise take the live ghost transform and apply the +90 deg StaticMesh->SkeletalMesh yaw alignment below.
+        if (ownAligned) {
+            memcpy(tl, own, sizeof tl);
             memcpy(s.nat, own, sizeof s.nat);
             s.natOk = true;
-        }
-        if (!useBase && s.natOk) memcpy(tl, s.nat, sizeof tl);
-        else if (ghostOk) memcpy(tl, gl, sizeof tl);
-        else {
+        } else if (ghostOk) {
+            memcpy(tl, gl, sizeof tl);
+            memcpy(s.nat, gl, sizeof s.nat);
+            s.natOk = true;
+        } else if (s.natOk) {
+            memcpy(tl, s.nat, sizeof tl);
+        } else if (ownOk) {
+            memcpy(tl, own, sizeof tl);
+            memcpy(s.nat, own, sizeof s.nat);
+            s.natOk = true;
+        } else {
             Log("plant: the det-pack's own place unknown ([1] at %.0f %.0f %.0f, the ghost %08X at %.0f %.0f %.0f)", own[12], own[13],
                 own[14], (unsigned)ghost, gl[12], gl[13], gl[14]);
             return false;
@@ -399,13 +487,26 @@ bool ShowStart(Site& s, float* radius)
         if (!(g_show.s3d > 0.01f && g_show.s3d < 100.0f)) g_show.s3d = 1.0f;
         g_show.nscale = Len3(tl);
         for (int i = 0; i < 3; i++) { g_show.spot[i] = tl[12 + i]; g_show.ax[i] = tl[i] / g_show.nscale; g_show.az[i] = tl[8 + i] / Len3(tl + 8); }
-        RotFrom(g_show.ax, g_show.az, g_show.nrot);
         // the wall's frame: from the site's origin (where the game has the player plant it) to its place, level
-        float F[3] = { g_show.spot[0] - s.home[0], g_show.spot[1] - s.home[1], 0 }, U[3] = { 0, 0, 1 };
-        float fl = Len3(F);
-        if (fl < 1.0f) { F[0] = 1; F[1] = 0; fl = 1; }
+        F[0] = g_show.spot[0] - s.home[0]; F[1] = g_show.spot[1] - s.home[1]; F[2] = 0.0f;
+        fl = Len3(F);
+        if (fl < 1.0f) { F[0] = 1.0f; F[1] = 0.0f; fl = 1.0f; }
         F[0] /= fl; F[1] /= fl;
         float R[3] = { -F[1], F[0], 0 };
+        // AP_DetPack_STAT (ghost / BaseMesh) has its wall-normal along local +Y while AP_DetPack_SKEL (AttachedMeshes[1]
+        // on FX_Socket) has its front normal along local -Y (-90 deg yaw around Z, pointing out of the wall -F toward
+        // the player). Align ax with -F so AttachedMeshes[1]'s front faces the player when floating and on the wall.
+        if (!useBase && fabsf(Dot3(g_show.ax, F)) < 0.5f) {
+            float ay[3];
+            Cross3(g_show.az, g_show.ax, ay);
+            float ayl = Len3(ay);
+            if (ayl > 1e-3f) {
+                ay[0] /= ayl; ay[1] /= ayl; ay[2] /= ayl;
+                if (Dot3(ay, F) > 0.0f) { ay[0] = -ay[0]; ay[1] = -ay[1]; ay[2] = -ay[2]; }
+                memcpy(g_show.ax, ay, sizeof ay);
+            }
+        }
+        RotFrom(g_show.ax, g_show.az, g_show.nrot);
         g_show.cx[0] = Dot3(g_show.ax, F); g_show.cx[1] = Dot3(g_show.ax, R); g_show.cx[2] = Dot3(g_show.ax, U);
         g_show.cz[0] = Dot3(g_show.az, F); g_show.cz[1] = Dot3(g_show.az, R); g_show.cz[2] = Dot3(g_show.az, U);
         if (useBase && ghostOk) {
@@ -437,6 +538,7 @@ bool ShowStart(Site& s, float* radius)
         *(volatile uint32_t*)(m + g_off.reattach) = ReadU32(m + g_off.reattach) | g_off.reattachMask;
     g_show.on = true;
     g_show.placedAt = g_show.pressAt = g_show.gameAt = 0;
+    g_show.holdDone = false;
     uintptr_t before = SceneInfo(m);
     PinGhost();
     ActorMoveTo(s.actor, s.home);
@@ -454,7 +556,7 @@ void ShowAt(const float t[3], const int r[3], float k)
     memcpy((void*)(m + g_off.translation), t, 3 * sizeof(float));
     memcpy((void*)(m + g_off.rotation), r, 3 * sizeof(int));
     PinGhost();
-    ActorMoveTo(g_show.actor, g_show.home);
+    if (!g_show.placedAt) ActorMoveTo(g_show.actor, g_show.home);
 }
 
 // let go on its place: put there exactly, held there through the game's plant
@@ -536,8 +638,16 @@ void Placed(uintptr_t pawn, DWORD now)
         if (owner) ObjName(owner, on, sizeof on);
         Log("plant: the det-pack attached to %s (%.1f s after it was put on its place)", on, (now - g_show.placedAt) * 0.001f);
         g_show.owner = owner;
+        if (owner && owner != g_show.actor) g_show.sawPawn = true;
     }
     if (!g_show.gameAt) {
+        if (pawn) {
+            static const int physOff = PropOffset("Engine.Actor.physics");
+            if (physOff >= 0 && *(uint8_t*)(pawn + physOff) == 4) {
+                // Never leave pawn in PHYS_Flying (from climbing) during det-pack activation — land immediately.
+                *(volatile uint8_t*)(pawn + physOff) = 2;
+            }
+        }
         if (armed && owner == g_show.actor) {
             HoldUpdate(g_show.actor, pawn);
             if (!g_show.pressAt && now - g_show.placedAt > 2500) {
@@ -551,13 +661,55 @@ void Placed(uintptr_t pawn, DWORD now)
             Log("plant: the game took the det-pack (%.1f s) - held on its place through its plant", (now - g_show.placedAt) * 0.001f);
         }
     }
+    if (g_show.gameAt && !g_show.sawPawn && !g_show.holdDone && now - g_show.gameAt > 2500) {
+        g_show.holdDone = true;
+        Log("plant: game took site without attaching to pawn in 2.5 s - restoring authored walk target");
+        HoldEnd("attach watchdog");
+    }
+    if (g_show.gameAt && !g_show.sawPawn && now - g_show.gameAt > 6000) {
+        PutBack(true, "attach timeout");
+        return;
+    }
     if (g_show.gameAt && (ReadU32(g_show.mesh + g_off.hiddenGame) & g_off.hiddenMask)) {
         Log("plant: the game hid the det-pack (%.1f s on)", (now - g_show.gameAt) * 0.001f);
         PutBack(false, "the plant is over");
         return;
     }
-    if (g_show.gameAt && now - g_show.gameAt > 15000) { PutBack(true, "the plant took over 15 s"); return; }
-    ShowAt(g_show.spot, g_show.nrot, 1.0f);
+    if (g_show.gameAt && g_show.sawPawn && owner == g_show.actor && !g_show.holdDone) {
+        g_show.holdDone = true;
+        HoldEnd("attached back to site");
+        Log("plant: det-pack back on site (%.1f s on) - freeing player movement immediately", (now - g_show.gameAt) * 0.001f);
+    }
+    // Eliminate post-plant movement freeze: once the det-pack is officially re-attached onto the site (holdDone),
+    // clear UE3's IgnoreMoveInput lock on PlayerController so you can turn and run away immediately without ever
+    // aborting the initial 0.4 s attachment handoff!
+    if (g_show.gameAt && g_show.holdDone && pawn) {
+        static int oCtrl = -2, oIgnMove = -2, oPhys = -2;
+        if (oCtrl == -2) {
+            oCtrl    = PropOffset("Engine.Pawn.Controller");
+            oIgnMove = PropOffset("Engine.PlayerController.bIgnoreMoveInput");
+            oPhys    = PropOffset("Engine.Actor.physics");
+            Log("plant: free-move offsets ctrl=+0x%X ignMove=+0x%X phys=+0x%X", oCtrl, oIgnMove, oPhys);
+        }
+        if (oCtrl > 0 && oIgnMove > 0) {
+            uintptr_t ctrl = ReadU32(pawn + oCtrl);
+            if (ctrl && ObjClass(ctrl)) {
+                uint8_t curIgn = *(volatile uint8_t*)(ctrl + oIgnMove);
+                if (curIgn != 0) *(volatile uint8_t*)(ctrl + oIgnMove) = 0;
+            }
+        }
+        if (oPhys > 0 && g_show.sawPawn && owner == g_show.actor) {
+            uint8_t ph = *(volatile uint8_t*)(pawn + oPhys);
+            if (ph == 0) *(volatile uint8_t*)(pawn + oPhys) = 1; // PHYS_Walking if frozen in PHYS_None
+        }
+    }
+    if (g_show.gameAt && now - g_show.gameAt > 15000) { PutBack(false, "the plant took over 15 s"); return; }
+    float drawSpot[3] = { g_show.spot[0], g_show.spot[1], g_show.spot[2] };
+    float curPos[3];
+    if (ActorPos(g_show.actor, curPos)) {
+        for (int i = 0; i < 3; i++) drawSpot[i] += curPos[i] - g_show.home[i];
+    }
+    ShowAt(drawSpot, g_show.nrot, 1.0f);
 }
 
 }   // namespace
@@ -570,22 +722,43 @@ void PlantUpdate(uintptr_t pawn)
         Off(g_cur < 0 ? nullptr : !pawn ? "no first-person pawn" : "not in robot form");
         return;
     }
-    if (now - g_scanAt > 1000) { g_scanAt = now; Scan(); }
+    for (int i = 0; i < g_nSites; i++) {
+        if (g_sites[i].actor && (!ActorAlive(g_sites[i].actor) || !IsDetpack(g_sites[i].actor))) {
+            if (g_cur == i) { Off("site removed"); }
+            g_sites[i].actor = 0;
+        }
+    }
+    static int oCand = -2;
+    if (oCand == -2) oCand = PropOffset("TransGame.TnPawn._UseableInteract");
+    uintptr_t candidate = oCand > 0 ? ReadU32(pawn + oCand) : 0;
+    if (candidate) NoteDetpackActor(candidate, true);
     float loc[3];
     if (!ActorPos(pawn, loc)) return;
     float s = g_cfg.worldScale;
     // A ghost still shown after the plant was let go of can be taken again, including after walking out and back.
     for (int i = 0; i < g_nSites; i++)
-        if (g_sites[i].done && !(g_show.mesh && g_show.actor == g_sites[i].actor) && now - g_sites[i].doneAt > 1000 && Armed(g_sites[i])) {
+        if (g_sites[i].done && !(g_show.mesh && g_show.actor == g_sites[i].actor) && now - g_sites[i].doneAt > 1000 &&
+            Armed(g_sites[i], candidate)) {
             g_sites[i].done = false;
             Log("plant: the det-pack was not planted - it can be taken again");
         }
     if (g_cur < 0) {
         float best = g_cfg.plantNear * s;
+        static uintptr_t s_loggedCandFallback = 0;
         for (int i = 0; i < g_nSites; i++) {
             if (!g_sites[i].actor || g_sites[i].done) continue;
+            ActorPos(g_sites[i].actor, g_sites[i].home);
             float d = Dist(loc, g_sites[i].home);
-            if (d < best && Armed(g_sites[i])) { best = d; g_cur = i; }
+            bool ghostMissing = false;
+            if ((d < best || (candidate && g_sites[i].actor == candidate && g_cur < 0)) &&
+                Armed(g_sites[i], candidate, &ghostMissing)) {
+                if (ghostMissing && s_loggedCandFallback != g_sites[i].actor) {
+                    s_loggedCandFallback = g_sites[i].actor;
+                    Log("plant: active _UseableInteract det-pack %08X has hidden/missing Ghost — activating fallback",
+                        (unsigned)g_sites[i].actor);
+                }
+                if (d < best || g_sites[i].actor == candidate) { best = d; g_cur = i; }
+            }
         }
         if (g_cur >= 0) {
             Log("plant: a det-pack spot %.1f m away - the det-pack floats by the player, a grip at it takes it", best / s);
@@ -596,7 +769,8 @@ void PlantUpdate(uintptr_t pawn)
     }
     if (g_cur < 0) return;
     Site& site = g_sites[g_cur];
-    if (!Armed(site)) { Off("the game's plant is off"); return; }
+    ActorPos(site.actor, site.home);
+    if (!Armed(site, candidate)) { Off("the game's plant is off"); return; }
     if (Dist(loc, site.home) > (g_cfg.plantNear + 2.0f) * s) { Off("walked away"); return; }
     float local[3];
     if (!CameraWorldToVR(g_show.mesh && g_show.actor == site.actor ? g_show.spot : site.home, local)) return;   // (vr.cpp lets it go after 400 ms without news)
@@ -613,5 +787,25 @@ void PlantUpdate(uintptr_t pawn)
     }
 }
 
+void PlantResetSites(bool forceIfActive)
+{
+    g_detClsCache.clear();
+    if (forceIfActive || g_show.mesh == 0) {
+        Off("level transition");
+        memset(g_sites, 0, sizeof g_sites);
+        g_nSites = 0;
+        g_cur = -1;
+        return;
+    }
+    for (int i = 0; i < g_nSites; i++) {
+        if (g_sites[i].actor && (!ActorAlive(g_sites[i].actor) || !IsDetpack(g_sites[i].actor))) {
+            if (g_cur == i) g_cur = -1;
+            g_sites[i].actor = 0;
+        }
+    }
+}
+
+void PlantNoteActor(uintptr_t actor) { NoteDetpackActor(actor, false); }
 bool PlantBlocksUse() { return g_cfg.plantByHand && g_blockUse; }
 bool PlantWantInteract() { return GetTickCount() < g_xUntil; }
+bool PlantBusy() { return g_cfg.plantByHand && (g_show.on || g_show.placedAt != 0 || GetTickCount() < g_xUntil); }

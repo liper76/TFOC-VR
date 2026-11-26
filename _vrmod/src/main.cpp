@@ -94,6 +94,7 @@ static DWORD WINAPI InitThread(LPVOID)
     CameraStart();
     BodyStart();
     InputBlockInstall();
+    NetStart();
     return 0;
 }
 
@@ -124,6 +125,16 @@ BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, LPVOID)
         Log("TFOC VR mod loaded (build %s %s)", __DATE__, __TIME__);
         LogModule();
         LoadConfig();
+        {
+            wchar_t flatEnv[16] = {};
+            const wchar_t* cmdLine = GetCommandLineW();
+            bool flatArg = cmdLine && (wcsstr(cmdLine, L"-flat") || wcsstr(cmdLine, L"-novr"));
+            bool flatEnvSet = (GetEnvironmentVariableW(L"TFOCVR_FLAT", flatEnv, 16) > 0 && flatEnv[0] == L'1');
+            if (flatArg || flatEnvSet) {
+                g_cfg.vrEnabled = 0;
+                Log("config: flatscreen PC mode requested (-flat / TFOCVR_FLAT=1)");
+            }
+        }
         Log("config: vr=%d mode=%d camera=%d aim=%d stereoPerFrame=%d singleThread=%d render %dx%d scale %.2f max %d "
             "worldScale %.0f eyes %.0f/%.0f controllers %d",
             g_cfg.vrEnabled, g_cfg.vrMode, g_cfg.cameraMode, g_cfg.aimMode, g_cfg.stereoPerFrame, g_cfg.singleThreadRender,

@@ -72,6 +72,8 @@ static int __stdcall HookDoFrame(void* bink)
     EnterCriticalSection(&g_cs);
     int i = Find(bink);
     bool skippable = i >= 0 && g_mv[i].skippable;
+    char mvName[64] = "";
+    if (i >= 0) strcpy_s(mvName, g_mv[i].name);
     LeaveCriticalSection(&g_cs);
     if (skippable) g_movieTick = now;
     int r = g_origDoFrame(bink);
@@ -80,7 +82,7 @@ static int __stdcall HookDoFrame(void* bink)
     if (skippable && g_skip) {
         InterlockedExchange(&g_skip, 0);
         unsigned* f = (unsigned*)((char*)bink + kBinkFrames);
-        Log("movie: %s skipped at frame %u of %u", g_mv[i].name, f[1], f[0]);
+        Log("movie: %s skipped at frame %u of %u", mvName, f[1], f[0]);
         if (f[0] > 1) f[1] = f[0];
     }
     return r;

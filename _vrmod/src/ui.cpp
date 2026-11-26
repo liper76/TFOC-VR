@@ -8,32 +8,108 @@
 #include "common.h"
 #include <unordered_map>
 #include <mutex>
+#include <atomic>
 #include <algorithm>
 #include <vector>
 
 namespace {
 
+struct MovieEntry {
+    uintptr_t ptr;
+    uintptr_t cls;
+};
+
 std::mutex g_mutex;
-std::vector<uintptr_t> g_movies;    // live movie players (not class defaults)
+std::vector<uintptr_t> g_movies;        // live validated movie players (for UIMoviePlayers)
+std::vector<MovieEntry> g_movieEntries; // game-thread-only tracked movie players with class verification
+std::atomic<bool> g_capturesInput{ false };
 std::unordered_map<uintptr_t, bool> g_isMovieClass;
 DWORD g_scanAt;
-int g_flags = -2;                   // GFxMoviePlayer's bool dword (bMovieIsOpen 1, bCaptureInput 0x400)
-uintptr_t g_shown;                  // the capturing movie last logged
+int g_flags = -2;                       // GFxMoviePlayer's bool dword (bMovieIsOpen 1, bCaptureInput 0x400)
+uintptr_t g_shown;                      // the capturing movie last logged
+
+// Validate tracked GFxMoviePlayer instances on the game thread every tick (zero cross-thread UAF!).
+// Any object freed or recycled by UE3 GC is pruned immediately; real Scaleform bool dwords only use low bits
+// (e.g. 0x0000049B), never high garbage/float bits (e.g. 0xC3E28EEF).
+void RefreshLiveCaptureState()
+{
+    if (g_flags <= 0) {
+        g_capturesInput.store(false, std::memory_order_relaxed);
+        return;
+    }
+    bool pruned = false;
+    uintptr_t capPtr = 0;
+    uint32_t capFlags = 0;
+    for (size_t i = 0; i < g_movieEntries.size(); ) {
+        const MovieEntry& e = g_movieEntries[i];
+        if (!IsLiveObject(e.ptr) || ObjClass(e.ptr) != e.cls) {
+            g_movieEntries.erase(g_movieEntries.begin() + i);
+            pruned = true;
+            continue;
+        }
+        bool ok = false;
+        uint32_t f = ReadU32(e.ptr + g_flags, &ok);
+        if (ok && (f & 0xFFFF0000u) == 0 && (f & 0x401u) == 0x401u) {
+            if (!capPtr) { capPtr = e.ptr; capFlags = f; }
+        }
+        ++i;
+    }
+    if (pruned) {
+        std::vector<uintptr_t> live;
+        live.reserve(g_movieEntries.size());
+        for (const auto& e : g_movieEntries) live.push_back(e.ptr);
+        std::lock_guard<std::mutex> lock(g_mutex);
+        g_movies = std::move(live);
+    }
+    if (capPtr) {
+        if (capPtr != g_shown) {
+            Log("ui: a menu takes the pad (%08X, flags %X)", (unsigned)capPtr, capFlags);
+            g_shown = capPtr;
+        }
+        g_capturesInput.store(true, std::memory_order_relaxed);
+    } else {
+        if (g_shown) {
+            Log("ui: no menu takes the pad");
+            g_shown = 0;
+        }
+        g_capturesInput.store(false, std::memory_order_relaxed);
+    }
+}
 
 // class -> parent class, from the class defaults (Default__X's archetype is Default__<parent of X>); engine.cpp's
 // IsA looks each default up by name, far too slow for every class of a full scan
+// Time-sliced parent class table build (<= 0.9 ms per tick via batched ObjRun) — never stalls the game thread!
 std::unordered_map<uintptr_t, uintptr_t> g_parent;
+bool g_parentBuilding = false;
+uint32_t g_parentCursor = 0;
 
-void BuildParents()
+bool StepBuildParents(LARGE_INTEGER freq, LARGE_INTEGER start, LONGLONG budget)
 {
-    g_parent.clear();
-    char name[256];
-    for (uint32_t i = 0, n = ObjCount(); i < n; i++) {
-        uintptr_t o = ObjAt(i);
-        if (!o || !ObjName(o, name, sizeof name) || strncmp(name, "Default__", 9)) continue;
-        uintptr_t arch = ObjArchetype(o);
-        if (uintptr_t c = ObjClass(o)) g_parent[c] = arch ? ObjClass(arch) : 0;
+    uint32_t n = ObjCount();
+    if (!g_parentBuilding) {
+        g_parentBuilding = true;
+        g_parentCursor = 0;
     }
+    static uintptr_t pObjs[512];
+    static uint16_t pIds[512];
+    char name[128];
+    LARGE_INTEGER now;
+    while (g_parentCursor < n) {
+        uint32_t got = ObjRun(g_parentCursor, 512, pObjs, pIds);
+        if (!got) { g_parentCursor = n; break; }
+        for (uint32_t k = 0; k < got; k++) {
+            uintptr_t o = pObjs[k];
+            if (!o || !ObjName(o, name, sizeof name) || strncmp(name, "Default__", 9)) continue;
+            uintptr_t arch = ObjArchetype(o);
+            if (uintptr_t c = ClassById(pIds[k])) g_parent[c] = arch ? ObjClass(arch) : 0;
+        }
+        g_parentCursor += got;
+        QueryPerformanceCounter(&now);
+        if (now.QuadPart - start.QuadPart >= budget) return false;
+    }
+    g_parentBuilding = false;
+    g_parentCursor = 0;
+    return true;
 }
 
 bool DerivesFrom(uintptr_t c, uintptr_t base)
@@ -74,7 +150,9 @@ void UIScanStep()
         if (f > 0) Log("ui: GFxMoviePlayer.bMovieIsOpen +%X", f);
         g_flags = f;
     }
-    if (g_flags <= 0) return;
+    if (g_flags <= 0) { g_capturesInput.store(false, std::memory_order_relaxed); return; }
+    // Always validate currently tracked movie players right now on the game thread (even between 500 ms rescans!)
+    RefreshLiveCaptureState();
     // class id -> is a movie player, checked once per round against the class table (ids are reused after loads)
     static uintptr_t idClass[0x2000];
     static int8_t idMovie[0x2000];
@@ -95,6 +173,10 @@ void UIScanStep()
     QueryPerformanceFrequency(&freq);
     QueryPerformanceCounter(&start);
     const LONGLONG budget = freq.QuadPart / 1000;   // 1 ms
+    if (g_parentBuilding) {
+        if (!StepBuildParents(freq, start, budget)) return;
+        built = true;
+    }
     static uintptr_t objs[512];
     static uint16_t ids[512];
     while (cursor < n) {
@@ -112,7 +194,15 @@ void UIScanStep()
                     else {
                         auto it = g_isMovieClass.find(c);
                         if (it == g_isMovieClass.end()) {
-                            if (!built && !g_parent.count(c)) { BuildParents(); built = true; }   // a class not seen yet
+                            if (!built && !g_parent.count(c)) {
+                                if (!StepBuildParents(freq, start, budget)) {
+                                    // Resume parent table next tick without losing this class ID
+                                    idRound[id] = 0;
+                                    cursor += k;
+                                    return;
+                                }
+                                built = true;
+                            }
                             it = g_isMovieClass.emplace(c, DerivesFrom(c, base)).first;
                         }
                         idMovie[id] = it->second ? 1 : -1;
@@ -140,16 +230,31 @@ void UIScanStep()
     }
     for (uintptr_t m : found) {   // (the names of the menus that take the pad, for the log)
         static uintptr_t told;
+        if (!IsLiveObject(m)) continue;
         uint32_t f = ReadU32(m + g_flags);
-        if ((f & 1) && (f & 0x400) && m != told) {
+        if ((f & 0xFFFF0000u) == 0 && (f & 0x401u) == 0x401u && m != told) {
             char path[256] = "";
             ObjPath(m, path, sizeof path);
             Log("ui: %08X is %s", (unsigned)m, path);
             told = m;
         }
     }
-    std::lock_guard<std::mutex> lock(g_mutex);
-    g_movies = found;
+    g_movieEntries.clear();
+    g_movieEntries.reserve(found.size());
+    std::vector<uintptr_t> live;
+    live.reserve(found.size());
+    for (uintptr_t m : found) {
+        if (!IsLiveObject(m)) continue;
+        uintptr_t c = ObjClass(m);
+        if (!c) continue;
+        g_movieEntries.push_back({ m, c });
+        live.push_back(m);
+    }
+    {
+        std::lock_guard<std::mutex> lock(g_mutex);
+        g_movies = std::move(live);
+    }
+    RefreshLiveCaptureState();
 }
 
 
@@ -160,19 +265,9 @@ std::vector<uintptr_t> UIMoviePlayers()
     return g_movies;
 }
 
-// A Scaleform menu that captures the pad is open (any thread).
+// A Scaleform menu that captures the pad is open (any thread, lock-free & UAF-safe).
 bool UIMenuCapturesInput()
 {
     if (g_flags <= 0) return false;
-    std::lock_guard<std::mutex> lock(g_mutex);
-    for (uintptr_t m : g_movies) {
-        bool ok = false;
-        uint32_t f = ReadU32(m + g_flags, &ok);
-        if (ok && (f & 1) && (f & 0x400)) {
-            if (m != g_shown) { Log("ui: a menu takes the pad (%08X, flags %X)", (unsigned)m, f); g_shown = m; }
-            return true;
-        }
-    }
-    if (g_shown) { Log("ui: no menu takes the pad"); g_shown = 0; }
-    return false;
+    return g_capturesInput.load(std::memory_order_relaxed);
 }

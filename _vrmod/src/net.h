@@ -1,0 +1,159 @@
+// Multiplayer & Escalation session manager (IpDrv.TcpNetDriver + Steam Spacewar sidecar IPC)
+#pragma once
+#include <string>
+#include <vector>
+#include <stdint.h>
+
+struct NetLobbyInfo {
+    uint64_t lobbyId = 0;
+    int members = 0;
+    int maxMembers = 4;
+    std::string mode;
+    std::string map;
+    std::string host;
+};
+
+enum NetServerSource { kSrvSteam = 0, kSrvLan = 1, kSrvSaved = 2 };
+
+struct NetServerEntry {
+    NetServerSource source = kSrvSteam;
+    std::string id;         // "steam:<lobbyId>", "lan:<ip>:<port>", "saved:<ip>:<port>"
+    std::string name;       // host persona or custom saved name
+    std::string mode;       // "SV", "TDM", "DOM", "CTF", "HH", "DM", or ""
+    std::string map;        // UE3 package name e.g. "ESC_Ark_BASE_m", or ""
+    std::string address;    // "ip:port" for LAN/Saved, empty for Steam
+    uint64_t lobbyId = 0;   // Steam Spacewar lobby ID
+    int players = 0;
+    int maxPlayers = 0;
+    int pingMs = -1;        // >= 0 measured UDP RTT ms, -1 = P2P / unprobed
+    bool online = true;     // false for unprobed saved IP (still 1-click joinable)
+    bool isLocalSelf = false;
+};
+
+struct NetUiState {
+    bool bridgeOnline = false;
+    bool busy = false;
+    uint32_t appId = 480;
+    bool tcpDriver = false;
+    int gameNetMode = 0;      // 0=Standalone, 1=DedicatedServer, 2=ListenServer, 3=Client
+    std::string steamName;
+    uint64_t steamId = 0;
+    std::string role;         // "IDLE", "HOST", "CLIENT"
+    uint64_t lobbyId = 0;
+    int members = 0;
+    int maxMembers = 4;
+    int peers = 0;
+    uint64_t txPkts = 0, rxPkts = 0;
+    int selMode = 0;          // 0=SV Co-op, 1=SV Solo, 2=TDM, 3=DOM, 4=CTF, 5=HH, 6=DM
+    int selMap = 0;           // index into Escalation (4) or MP (10) map table
+    int selLobby = 0;
+    std::vector<NetLobbyInfo> lobbies;
+    int serverFilter = 0;     // 0=All, 1=Steam, 2=LAN, 3=Saved
+    std::vector<NetServerEntry> servers;
+    int countSteam = 0, countLan = 0, countSaved = 0;
+    std::wstring noteRu;
+    std::wstring noteEn;
+    uint32_t version = 0;
+};
+
+NetUiState NetGetUiState();
+uint32_t NetUiVersion();
+void NetUiStepMode(int dir);
+void NetUiStepMap(int dir);
+void NetUiStepLobby(int dir);
+void NetUiHost();
+void NetUiUpdateServer();
+bool NetIsHostingServer();
+std::string NetGetCurrentHostUrl();
+void NetUiRefreshLobbies();
+void NetUiRefreshServers();
+void NetUiSetServerFilter(int filter);
+bool NetUiConnectServer(const std::string& serverId);
+bool NetUiConnectServerFiltered(int filteredIdx);
+bool NetUiAddSavedServer(const std::string& addr, const std::string& name);
+void NetUiJoinLobby();
+void NetUiInvite();
+void NetUiDirectJoin();
+void NetUiLeave();
+std::wstring NetModeLabel(int modeIdx, bool en);
+std::wstring NetMapLabel(int modeIdx, int mapIdx, bool en);
+std::wstring NetFormatServerModeMap(const std::string& modeTag, const std::string& mapPkg, const std::string& fallbackAddr, bool en);
+
+constexpr uint32_t kVrPoseMagic = 0x50525654u; // 'TVRP'
+enum VrPoseFlags : uint8_t {
+    kVrPoseHeadOk     = 1 << 0,
+    kVrPoseLeftOk     = 1 << 1,
+    kVrPoseRightOk    = 1 << 2,
+    kVrPoseInVehicle  = 1 << 3,
+    kVrPoseHasWeapon  = 1 << 4,
+    kVrPoseWeaponLeft = 1 << 5,
+    kVrPoseBruticus   = 1 << 6,
+};
+
+#pragma pack(push, 1)
+struct VrNetPosePkt {
+    uint32_t magic;
+    uint8_t  version;
+    uint8_t  flags;
+    uint16_t seq;
+    uint64_t senderId;
+    uint32_t nameHash;
+    float    pawnLoc[3];
+    float    bodyYawRad;
+    float    standEyeM;
+    float    crouchFrac;
+    float    headQ[4];
+    float    handFromHeadM[2][3];
+    float    handQ[2][4];
+    uint8_t  fingerCurl[2][4];
+};
+#pragma pack(pop)
+
+struct NetRemotePose {
+    VrNetPosePkt prev;
+    VrNetPosePkt curr;
+    unsigned long prevTick = 0;
+    unsigned long currTick = 0;
+};
+
+void NetPublishLocalVRPose(const VrNetPosePkt& pkt);
+bool NetHasRemotePoses();
+int  NetGetRemotePoses(NetRemotePose* out, int maxCount);
+int  NetRemoteIkSimMode();   // 0=off, 1=wave, 2=crouch, 3=tall
+
+constexpr uint32_t kVrBossMagic = 0x42525654u; // 'TVRB'
+enum VrBossPhase : uint8_t {
+    kBossOff        = 0,
+    kBossWaiting    = 1,
+    kBossActive     = 2,
+    kBossHuntersWin = 3,
+    kBossBruticusWin = 4,
+};
+
+#pragma pack(push, 1)
+struct VrNetBossPkt {
+    uint32_t magic;
+    uint32_t seq;
+    uint32_t bossNameHash;
+    uint8_t  version;
+    uint8_t  phase;
+    uint8_t  flags;
+    uint8_t  bossKills;
+    uint16_t timeLeftSec;
+    uint16_t timeTotalSec;
+    float    bossHp;
+    float    bossHpMax;
+    float    bossShield;
+    float    bossShieldMax;
+    uint8_t  huntersAlive;
+    uint8_t  huntersTotal;
+    uint8_t  pad[2];
+    char     bossName[24];
+};
+#pragma pack(pop)
+static_assert(sizeof(VrNetBossPkt) == 64, "VrNetBossPkt must be 64 bytes");
+
+void NetPublishBossState(const VrNetBossPkt& pkt);
+bool NetGetBossState(VrNetBossPkt& out);
+bool NetIsBossModeHost();
+void NetClearBossState();

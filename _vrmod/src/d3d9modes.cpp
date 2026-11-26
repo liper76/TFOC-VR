@@ -114,7 +114,7 @@ static void HookViewportResize()
 void D3D9ModesInstall()
 {
     if (Enabled()) HookViewportResize();
-    if (!Enabled() && !g_cfg.singleThreadRender) return;
+    // Always hook Direct3DCreate9 so SingleThreadPatch() notifies InitThread even in flatscreen PC mode (VR.Enabled=0).
     MH_STATUS s = MH_CreateHookApi(L"d3d9", "Direct3DCreate9", (void*)HookCreate9, (void**)&g_origCreate9);
     if (s == MH_OK) s = MH_EnableHook(MH_ALL_HOOKS);
     Log("d3d9: Direct3DCreate9 hook %s", s == MH_OK ? "ok" : "FAILED");
@@ -158,19 +158,15 @@ static void DxtBlock(const uint8_t* b, int fmt, uint32_t out[16])
     }
 }
 
-// A UTexture2D's top mip as straight RGBA, read on the game thread (it renders there): Texture.Resource (the
-// FTexture2DResource) -> its TextureRHI (+0x14) -> the D3D9 texture the RHI object holds just before that pointer
-// (found by debug texprobe 2026-11-18: [vtable, refs, IDirect3DTexture9*] then the RHI pointer's target). The UI icons
-// are DXT5 64x64 in the managed pool, so LockRect reads them. False if anything does not look as expected.
-bool GameTexturePixels(uintptr_t tex2d, std::vector<uint32_t>& rgba, int& w, int& h)
+static IDirect3DTexture9* GameD3D9Texture(uintptr_t tex2d)
 {
     static const int ro = PropOffset("Engine.Texture.Resource");
-    if (ro <= 0 || !g_dev || !tex2d) return false;
+    if (ro <= 0 || !g_dev || !tex2d) return nullptr;
     static uintptr_t lo, hi;
     if (!lo) {
         HMODULE m = nullptr;
         if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-                                (LPCWSTR) * (void**)g_dev, &m) || !m) return false;
+                                (LPCWSTR) * (void**)g_dev, &m) || !m) return nullptr;
         lo = (uintptr_t)m;
         auto nt = (IMAGE_NT_HEADERS*)(lo + ((IMAGE_DOS_HEADER*)lo)->e_lfanew);
         hi = lo + nt->OptionalHeader.SizeOfImage;
@@ -181,15 +177,125 @@ bool GameTexturePixels(uintptr_t tex2d, std::vector<uint32_t>& rgba, int& w, int
     uintptr_t d3d = ok && rhi ? ReadU32(rhi - 4, &ok) : 0;
     uintptr_t vt = ok && d3d ? ReadU32(d3d, &ok) : 0;
     uintptr_t qi = ok && vt >= lo && vt < hi ? ReadU32(vt, &ok) : 0;   // (IUnknown::QueryInterface, in the module too)
-    if (!ok || qi < lo || qi >= hi) return false;
+    if (!ok || qi < lo || qi >= hi) return nullptr;
     IDirect3DTexture9* t = nullptr;
-    if (FAILED(((IUnknown*)d3d)->QueryInterface(__uuidof(IDirect3DTexture9), (void**)&t)) || !t) return false;
+    if (FAILED(((IUnknown*)d3d)->QueryInterface(__uuidof(IDirect3DTexture9), (void**)&t))) return nullptr;
+    return t;
+}
+
+static int DxtFormatCode(D3DFORMAT f)
+{
+    if (f == D3DFMT_DXT1) return 1;
+    if (f == D3DFMT_DXT2 || f == D3DFMT_DXT3) return 3;
+    if (f == D3DFMT_DXT4 || f == D3DFMT_DXT5) return 5;
+    if (f == D3DFMT_A8R8G8B8) return 32;
+    if (f == D3DFMT_X8R8G8B8) return 24;
+    return 0;
+}
+
+static void EncodeDxtBlock(const uint32_t px[16], int fmt, uint8_t* out)
+{
+    auto pack565 = [](int r, int g, int b) -> uint16_t {
+        return (uint16_t)(((r * 31 + 127) / 255) << 11 | ((g * 63 + 127) / 255) << 5 | ((b * 31 + 127) / 255));
+    };
+    auto unpack = [](unsigned c, int o[3]) {
+        o[0] = (int)((c >> 11 & 31) * 255 / 31);
+        o[1] = (int)((c >> 5 & 63) * 255 / 63);
+        o[2] = (int)((c & 31) * 255 / 31);
+    };
+    if (fmt == 3) {
+        for (int i = 0; i < 8; i++) {
+            int a0 = (int)((px[i * 2] >> 24 & 255) * 15 + 127) / 255;
+            int a1 = (int)((px[i * 2 + 1] >> 24 & 255) * 15 + 127) / 255;
+            out[i] = (uint8_t)((a0 & 15) | ((a1 & 15) << 4));
+        }
+    } else if (fmt == 5) {
+        int aMin = 255, aMax = 0;
+        for (int i = 0; i < 16; i++) {
+            int a = (int)(px[i] >> 24 & 255);
+            if (a < aMin) aMin = a;
+            if (a > aMax) aMax = a;
+        }
+        out[0] = (uint8_t)aMax;
+        out[1] = (uint8_t)aMin;
+        int pal[8] = { aMax, aMin };
+        if (aMax > aMin) {
+            for (int k = 1; k < 7; k++) pal[k + 1] = ((7 - k) * aMax + k * aMin) / 7;
+        } else {
+            for (int k = 2; k < 8; k++) pal[k] = aMax;
+        }
+        uint64_t bits = 0;
+        if (aMax > aMin) {
+            for (int i = 0; i < 16; i++) {
+                int a = (int)(px[i] >> 24 & 255), best = 0, bestD = 9999;
+                for (int k = 0; k < 8; k++) {
+                    int d = abs(a - pal[k]);
+                    if (d < bestD) { bestD = d; best = k; }
+                }
+                bits |= (uint64_t)best << (3 * i);
+            }
+        }
+        for (int k = 0; k < 6; k++) out[2 + k] = (uint8_t)(bits >> (8 * k));
+    }
+
+    int mn[3] = { 255, 255, 255 }, mx[3] = { 0, 0, 0 };
+    bool anyVis = false, anyAlpha = false;
+    for (int i = 0; i < 16; i++) {
+        int a = (int)(px[i] >> 24 & 255);
+        if (fmt == 1 && a < 128) { anyAlpha = true; continue; }
+        if (fmt != 1 && a < 16) continue;
+        anyVis = true;
+        int c[3] = { (int)(px[i] & 255), (int)(px[i] >> 8 & 255), (int)(px[i] >> 16 & 255) };
+        for (int k = 0; k < 3; k++) { if (c[k] < mn[k]) mn[k] = c[k]; if (c[k] > mx[k]) mx[k] = c[k]; }
+    }
+    if (!anyVis) { mn[0] = mn[1] = mn[2] = mx[0] = mx[1] = mx[2] = 0; }
+    uint16_t c0 = pack565(mx[0], mx[1], mx[2]), c1 = pack565(mn[0], mn[1], mn[2]);
+    if (anyAlpha) {
+        if (c0 > c1) { uint16_t tmp = c0; c0 = c1; c1 = tmp; }
+    } else {
+        if (c0 < c1) { uint16_t tmp = c0; c0 = c1; c1 = tmp; }
+        else if (c0 == c1) c0 = (c0 < 0xFFFF) ? (uint16_t)(c0 + 1) : c0, c1 = (c0 == c1 && c1 > 0) ? (uint16_t)(c1 - 1) : c1;
+    }
+    int p[4][3];
+    unpack(c0, p[0]); unpack(c1, p[1]);
+    if (c0 > c1) {
+        for (int k = 0; k < 3; k++) { p[2][k] = (2 * p[0][k] + p[1][k]) / 3; p[3][k] = (p[0][k] + 2 * p[1][k]) / 3; }
+    } else {
+        for (int k = 0; k < 3; k++) { p[2][k] = (p[0][k] + p[1][k]) / 2; p[3][k] = 0; }
+    }
+    const int palN = (c0 <= c1) ? 3 : 4;
+    uint32_t idx = 0;
+    for (int i = 0; i < 16; i++) {
+        int a = (int)(px[i] >> 24 & 255);
+        if (anyAlpha && a < 128) { idx |= 3u << (2 * i); continue; }
+        int c[3] = { (int)(px[i] & 255), (int)(px[i] >> 8 & 255), (int)(px[i] >> 16 & 255) };
+        int best = 0, bestD = 0x7FFFFFFF;
+        for (int k = 0; k < palN; k++) {
+            int dr = c[0] - p[k][0], dg = c[1] - p[k][1], db = c[2] - p[k][2];
+            int d = dr * dr + dg * dg + db * db;
+            if (d < bestD) { bestD = d; best = k; }
+        }
+        idx |= (uint32_t)best << (2 * i);
+    }
+    uint8_t* cb = (fmt == 1) ? out : out + 8;
+    cb[0] = (uint8_t)(c0 & 255); cb[1] = (uint8_t)(c0 >> 8);
+    cb[2] = (uint8_t)(c1 & 255); cb[3] = (uint8_t)(c1 >> 8);
+    cb[4] = (uint8_t)(idx & 255); cb[5] = (uint8_t)(idx >> 8 & 255);
+    cb[6] = (uint8_t)(idx >> 16 & 255); cb[7] = (uint8_t)(idx >> 24 & 255);
+}
+
+// A UTexture2D's top mip as straight RGBA, read on the game thread (it renders there): Texture.Resource (the
+// FTexture2DResource) -> its TextureRHI (+0x14) -> the D3D9 texture the RHI object holds just before that pointer
+// (found by debug texprobe 2026-11-18: [vtable, refs, IDirect3DTexture9*] then the RHI pointer's target). The UI icons
+// are DXT5 64x64 in the managed pool, so LockRect reads them. False if anything does not look as expected.
+bool GameTexturePixels(uintptr_t tex2d, std::vector<uint32_t>& rgba, int& w, int& h)
+{
+    IDirect3DTexture9* t = GameD3D9Texture(tex2d);
+    if (!t) return false;
     D3DSURFACE_DESC d = {};
     bool done = false;
     if (SUCCEEDED(t->GetLevelDesc(0, &d)) && d.Width >= 4 && d.Height >= 4 && d.Width <= 1024 && d.Height <= 1024) {
-        const int fmt = d.Format == D3DFMT_DXT1 ? 1 : d.Format == D3DFMT_DXT2 || d.Format == D3DFMT_DXT3 ? 3 :
-                        d.Format == D3DFMT_DXT4 || d.Format == D3DFMT_DXT5 ? 5 :
-                        d.Format == D3DFMT_A8R8G8B8 ? 32 : d.Format == D3DFMT_X8R8G8B8 ? 24 : 0;
+        const int fmt = DxtFormatCode(d.Format);
         D3DLOCKED_RECT lr = {};
         if (fmt && SUCCEEDED(t->LockRect(0, &lr, nullptr, D3DLOCK_READONLY))) {
             w = (int)d.Width; h = (int)d.Height;
@@ -213,6 +319,89 @@ bool GameTexturePixels(uintptr_t tex2d, std::vector<uint32_t>& rgba, int& w, int
             }
             t->UnlockRect(0);
             done = true;
+        }
+    }
+    t->Release();
+    return done;
+}
+
+static bool WriteTextureAllMips(IDirect3DTexture9* dst, int fmt, int levels, const uint32_t* rgba, int w, int h)
+{
+    std::vector<uint32_t> cur(rgba, rgba + (size_t)w * h), nxt;
+    int mw = w, mh = h;
+    for (int lvl = 0; lvl < levels; lvl++) {
+        D3DLOCKED_RECT lr = {};
+        if (FAILED(dst->LockRect((UINT)lvl, &lr, nullptr, 0))) return false;
+        uint8_t* pBits = (uint8_t*)lr.pBits;
+        if (fmt <= 5) {
+            const int bs = fmt == 1 ? 8 : 16;
+            const int bw = (mw + 3) / 4, bh = (mh + 3) / 4;
+            for (int by = 0; by < bh; by++) {
+                for (int bx = 0; bx < bw; bx++) {
+                    uint32_t px[16];
+                    for (int i = 0; i < 16; i++) {
+                        int sx = bx * 4 + (i % 4), sy = by * 4 + (i / 4);
+                        if (sx >= mw) sx = mw - 1;
+                        if (sy >= mh) sy = mh - 1;
+                        px[i] = cur[(size_t)sy * mw + sx];
+                    }
+                    EncodeDxtBlock(px, fmt, pBits + by * lr.Pitch + bx * bs);
+                }
+            }
+        } else {
+            for (int y = 0; y < mh; y++) {
+                uint32_t* row = (uint32_t*)(pBits + y * lr.Pitch);
+                for (int x = 0; x < mw; x++) {
+                    uint32_t c = cur[(size_t)y * mw + x];
+                    uint32_t R = c & 255, G = (c >> 8) & 255, B = (c >> 16) & 255, A = fmt == 32 ? (c >> 24 & 255) : 255;
+                    row[x] = B | (G << 8) | (R << 16) | (A << 24);
+                }
+            }
+        }
+        dst->UnlockRect((UINT)lvl);
+        if (lvl + 1 >= levels) break;
+        int nw = mw > 1 ? mw / 2 : 1, nh = mh > 1 ? mh / 2 : 1;
+        nxt.assign((size_t)nw * nh, 0);
+        for (int y = 0; y < nh; y++) {
+            int y0 = y * 2, y1 = (y0 + 1 < mh) ? y0 + 1 : y0;
+            for (int x = 0; x < nw; x++) {
+                int x0 = x * 2, x1 = (x0 + 1 < mw) ? x0 + 1 : x0;
+                uint32_t p00 = cur[(size_t)y0 * mw + x0], p10 = cur[(size_t)y0 * mw + x1];
+                uint32_t p01 = cur[(size_t)y1 * mw + x0], p11 = cur[(size_t)y1 * mw + x1];
+                uint32_t r = ((p00 & 255) + (p10 & 255) + (p01 & 255) + (p11 & 255) + 2) >> 2;
+                uint32_t g = (((p00 >> 8) & 255) + ((p10 >> 8) & 255) + ((p01 >> 8) & 255) + ((p11 >> 8) & 255) + 2) >> 2;
+                uint32_t b = (((p00 >> 16) & 255) + ((p10 >> 16) & 255) + ((p01 >> 16) & 255) + ((p11 >> 16) & 255) + 2) >> 2;
+                uint32_t a = (((p00 >> 24) & 255) + ((p10 >> 24) & 255) + ((p01 >> 24) & 255) + ((p11 >> 24) & 255) + 2) >> 2;
+                nxt[(size_t)y * nw + x] = r | (g << 8) | (b << 16) | (a << 24);
+            }
+        }
+        cur.swap(nxt);
+        mw = nw; mh = nh;
+    }
+    return true;
+}
+
+bool GameTextureWriteRGBA(uintptr_t tex2d, const uint32_t* rgba, int w, int h)
+{
+    if (!rgba || w <= 0 || h <= 0) return false;
+    IDirect3DTexture9* t = GameD3D9Texture(tex2d);
+    if (!t) return false;
+    D3DSURFACE_DESC d = {};
+    bool done = false;
+    if (SUCCEEDED(t->GetLevelDesc(0, &d)) && (int)d.Width == w && (int)d.Height == h) {
+        const int fmt = DxtFormatCode(d.Format);
+        const int levels = (int)t->GetLevelCount();
+        if (fmt && levels > 0) {
+            if (d.Pool == D3DPOOL_MANAGED || d.Pool == D3DPOOL_SYSTEMMEM) {
+                done = WriteTextureAllMips(t, fmt, levels, rgba, w, h);
+            } else {
+                IDirect3DTexture9* sys = nullptr;
+                if (SUCCEEDED(g_dev->CreateTexture(d.Width, d.Height, (UINT)levels, 0, d.Format, D3DPOOL_SYSTEMMEM, &sys, nullptr)) && sys) {
+                    if (WriteTextureAllMips(sys, fmt, levels, rgba, w, h) && SUCCEEDED(g_dev->UpdateTexture(sys, t)))
+                        done = true;
+                    sys->Release();
+                }
+            }
         }
     }
     t->Release();

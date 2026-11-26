@@ -48,9 +48,17 @@ static inline Mat3 RotatorToMat(int pitch, int yaw, int roll)
 static inline void MatToRotator(const Mat3& r, int& pitch, int& yaw, int& roll)
 {
     Vec3 X = r.col(0), Y = r.col(1), Z = r.col(2);
-    float p = atan2f(X.z, sqrtf(X.x * X.x + X.y * X.y));
-    float y = atan2f(X.y, X.x);
-    float ro = atan2f(-Y.z, Z.z);
+    float horiz = sqrtf(X.x * X.x + X.y * X.y);
+    float p = atan2f(X.z, horiz);
+    float y, ro;
+    if (horiz < 1e-4f) {
+        // Vertical pole (+-90 deg pitch during somersaults): solve yaw uniquely from Y with roll = 0 (zero snap!)
+        y = atan2f(-Y.x, Y.y);
+        ro = 0.0f;
+    } else {
+        y = atan2f(X.y, X.x);
+        ro = atan2f(-Y.z, Z.z);
+    }
     pitch = (int)lroundf(p / kUURotToRad) & 0xFFFF;
     yaw = (int)lroundf(y / kUURotToRad) & 0xFFFF;
     roll = (int)lroundf(ro / kUURotToRad) & 0xFFFF;

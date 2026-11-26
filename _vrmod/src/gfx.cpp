@@ -2,6 +2,8 @@
 // written by path in a movie's view. The movies are the GFxMoviePlayer objects ui.cpp finds; a player's pMovie
 // (+0x30) is the native FGFxMovie, which holds the GFxMovieView.
 #include "common.h"
+#include "vricons.h"
+#include "vrprompts.h"
 #include "MinHook.h"
 #include <string>
 #include <vector>
@@ -9,8 +11,13 @@
 #include <stdlib.h>
 #include <stdio.h>
 #include <algorithm>
+#include <math.h>
+#include <wctype.h>
+#include <atomic>
 
 extern volatile long g_rtTrace;   // hud.cpp: debug "rttrace <n>"
+void GfxIconsCommand(const char* arg);
+void LogCursorCheck();
 
 namespace {
 
@@ -53,20 +60,24 @@ bool InExe(uintptr_t a)
 uintptr_t HudPlayer()
 {
     static int hudOff = -1, movieOff = -1;
+    static uintptr_t gfxCls = 0;
     static DWORD triedAt;
-    if ((hudOff <= 0 || movieOff <= 0) && (!triedAt || GetTickCount() - triedAt > 2000)) {   // (none before the classes load)
+    if ((hudOff <= 0 || movieOff <= 0 || !gfxCls) && (!triedAt || GetTickCount() - triedAt > 2000)) {   // (none before the classes load)
         triedAt = GetTickCount() | 1;
-        hudOff = PropOffset("Engine.PlayerController.myHUD");
-        movieOff = PropOffset("TransGame.TnHUD.HudMovie");
+        if (hudOff <= 0) hudOff = PropOffset("Engine.PlayerController.myHUD");
+        if (movieOff <= 0) movieOff = PropOffset("TransGame.TnHUD.HudMovie");
+        if (!gfxCls) gfxCls = FindObject("GFxMoviePlayer", FindObject("Class"));
         if (hudOff > 0 && movieOff > 0) Log("gfx: PlayerController.myHUD +%X, TnHUD.HudMovie +%X", hudOff, movieOff);
     }
     uintptr_t pc = CameraPlayerController();
-    if (!pc || hudOff <= 0 || movieOff <= 0) return 0;
+    if (!pc || !IsLiveObject(pc) || hudOff <= 0 || movieOff <= 0) return 0;
     bool ok = true;
     uintptr_t hud = ReadU32(pc + hudOff, &ok);
-    if (!ok || !hud) return 0;
+    if (!ok || !hud || !IsLiveObject(hud)) return 0;
     uintptr_t m = ReadU32(hud + movieOff, &ok);
-    return ok ? m : 0;
+    if (!ok || !m || !IsLiveObject(m)) return 0;
+    if (gfxCls && !IsA(m, gfxCls)) return 0;
+    return m;
 }
 
 // The HUD movie's post-process chains (Hud_GFX's SwfMovie.PostProcessChains: [0] the low-health tunnel,
@@ -87,7 +98,7 @@ void HoldHudPostProcessOff()
         off = PropOffset("GFxUI.GFxMoviePlayer.CurrentPostProcessChainIndex");
     }
     uintptr_t hud = off > 0 ? HudPlayer() : 0;
-    if (!hud) return;
+    if (!hud || !IsLiveObject(hud)) return;
     bool ok = true;
     int32_t idx = (int32_t)ReadU32(hud + off, &ok);
     if (!ok || idx == -1) return;
@@ -138,11 +149,9 @@ const char* Str(const GFxValue& v)
 const wchar_t* WStr(const GFxValue& v)
 {
     if ((v.type & 0xF) != 5 || !v.p) return nullptr;
-    __try {
-        return (v.type & 0x40) ? *(const wchar_t**)v.p : v.w;
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        return nullptr;
-    }
+    // In Scaleform GFx 3.3, BOTH unmanaged (0x05) and managed (0x45) VT_StringW store const wchar_t* directly in v.w
+    // (managed VT_StringW places the GASStringNode* 4 bytes BEFORE the wide string buffer at ((void**)v.p)[-1]).
+    return v.w;
 }
 
 void Release(GFxValue& v)
@@ -289,13 +298,24 @@ void LogMovies()
 }
 
 void* FindDrawnStoreView();
+std::atomic<bool> g_dbgShowCursor{ false };
 
 void Run(const std::string& line)
 {
     char cmd[16] = {}, target[256] = {};
     int used = 0;
     if (!strncmp(line.c_str(), "gfxmovies", 9)) { LogMovies(); return; }
+    if (!strncmp(line.c_str(), "gfxicons", 8)) { ::GfxIconsCommand(line.c_str() + 8); return; }
     if (sscanf_s(line.c_str(), "gfxview %x", &used) == 1) { g_viewOff = used; Log("gfx: view at FGFxMovie+%X", used); return; }
+    if (!strncmp(line.c_str(), "gfx showcursor", 14)) {
+        g_dbgShowCursor = (atoi(line.c_str() + 14) != 0);
+        Log("gfx: dbgShowCursor = %d", g_dbgShowCursor.load() ? 1 : 0);
+        return;
+    }
+    if (!strncmp(line.c_str(), "gfx cursorcheck", 15)) {
+        ::LogCursorCheck();
+        return;
+    }
     if (sscanf_s(line.c_str(), "%15s %255s %n", cmd, (unsigned)sizeof(cmd), target, (unsigned)sizeof(target), &used) < 2) return;
     const char* value = line.c_str() + used;
     char movie[64] = "Hud_GFX";
@@ -430,13 +450,101 @@ bool FindClips(void* view)
     return true;
 }
 
-// the views drawn lately (the store's movie player is not among ui.cpp's)
-struct { void* view; DWORD at; } g_drawn[8];
+// the views drawn lately (tracks draw order per frame so topmost modals receive laser input, plus hides NewCursor)
+enum : uint8_t { kViewInteractive = 0, kViewHud = 1, kViewCursor = 2, kViewSkip = 3 };
+struct DrawnEntry {
+    void* view;
+    DWORD at;
+    DWORD classifiedAt;
+    uint32_t frameSeq;
+    uint32_t drawOrder;
+    uint8_t kind;
+};
+DrawnEntry g_drawn[16];
+uint32_t g_gfxFrameSeq = 1;
+uint32_t g_gfxLastOrderSeq = 0;
+uint32_t g_gfxDrawOrder = 0;
+std::atomic<bool> g_menuPtrActive{ false };
+std::atomic<bool> g_gfxMenuHover{ false };
+bool g_loggedCursorHide = false;
+
+uint8_t ClassifyDrawnView(void* view)
+{
+    if (!view) return kViewSkip;
+    if (view == ViewOf(HudPlayer())) return kViewHud;
+    char n[128] = "";
+    for (uintptr_t m : UIMoviePlayers()) {
+        if (!m || !IsLiveObject(m)) continue;
+        if (ViewOf(m) != view) continue;
+        uintptr_t info = ReadU32(m + kPlayerInfo);
+        if (info && IsLiveObject(info) && ObjName(info, n, sizeof n)) {
+            if (strstr(n, "Cursor") || !_stricmp(n, "NewCursor")) return kViewCursor;
+            if (strstr(n, "Saving") || strstr(n, "Loading") || strstr(n, "Fade") ||
+                strstr(n, "Notifies") || !_stricmp(n, "Hud_GFX"))
+                return strstr(n, "Hud") ? kViewHud : kViewSkip;
+        }
+        break;
+    }
+    GFxValue v = {};
+    bool hasCursorMc = CallGet(view, "_root.cursor_mc", &v) && (v.type & 0xF) >= 6;
+    Release(v);
+    if (hasCursorMc) return kViewCursor;
+    GFxValue sv = {};
+    bool hasSaving = CallGet(view, "_root.saving_mc", &sv) && (sv.type & 0xF) >= 6;
+    Release(sv);
+    if (hasSaving) return kViewSkip;
+    return kViewInteractive;
+}
+
+DrawnEntry& NoteDrawn(void* view)
+{
+    DWORD now = GetTickCount();
+    if (g_gfxLastOrderSeq != g_gfxFrameSeq) {
+        g_gfxLastOrderSeq = g_gfxFrameSeq;
+        g_gfxDrawOrder = 0;
+    }
+    uint32_t order = ++g_gfxDrawOrder;
+    int slot = -1;
+    int oldest = 0;
+    for (int i = 0; i < 16; i++) {
+        if (g_drawn[i].view == view) { slot = i; break; }
+        if (now - g_drawn[i].at > now - g_drawn[oldest].at) oldest = i;
+    }
+    if (slot < 0) {
+        slot = oldest;
+        g_drawn[slot].view = view;
+        g_drawn[slot].kind = ClassifyDrawnView(view);
+        g_drawn[slot].classifiedAt = now;
+    } else {
+        const bool gapRestart = (now - g_drawn[slot].at > 200u);
+        const bool recheckInteractive = (g_drawn[slot].kind == kViewInteractive && now - g_drawn[slot].classifiedAt > 250u);
+        if (gapRestart || recheckInteractive) {
+            g_drawn[slot].kind = ClassifyDrawnView(view);
+            g_drawn[slot].classifiedAt = now;
+        } else if (g_drawn[slot].kind == kViewInteractive && view == ViewOf(HudPlayer())) {
+            g_drawn[slot].kind = kViewHud;
+        }
+    }
+    g_drawn[slot].at = now;
+    g_drawn[slot].frameSeq = g_gfxFrameSeq;
+    g_drawn[slot].drawOrder = order;
+    return g_drawn[slot];
+}
+
+bool IsViewRecentlyDrawn(void* view, DWORD maxAgeMs)
+{
+    if (!view) return false;
+    DWORD now = GetTickCount();
+    for (const auto& d : g_drawn)
+        if (d.view == view && now - d.at <= maxAgeMs) return true;
+    return false;
+}
 
 void* FindDrawnStoreView()
 {
+    DWORD now = GetTickCount();
     for (auto& d : g_drawn) {
-        if (!d.view || GetTickCount() - d.at > 500) continue;
+        if (!d.view || d.kind != kViewInteractive || now - d.at > 500) continue;
         GFxValue f = {};
         bool has = CallGet(d.view, "_global.buttonCloseStore", &f) && (f.type & 0xF) >= 6;
         Release(f);
@@ -445,22 +553,17 @@ void* FindDrawnStoreView()
     return nullptr;
 }
 
-void NoteDrawn(void* view)
-{
-    DWORD now = GetTickCount();
-    int slot = 0;
-    for (int i = 0; i < 8; i++) {
-        if (g_drawn[i].view == view) { g_drawn[i].at = now; return; }
-        if (now - g_drawn[i].at > now - g_drawn[slot].at) slot = i;
-    }
-    g_drawn[slot] = { view, now };
-}
-
 void __fastcall HookDisplay(void* view, void* edx)
 {
-    NoteDrawn(view);
+    if (VRPanoCapHideOverlay()) return;
+    DrawnEntry& entry = NoteDrawn(view);
+    if (entry.kind == kViewCursor && g_menuPtrActive.load() && !g_dbgShowCursor.load()) {
+        if (!g_loggedCursorHide) { g_loggedCursorHide = true; Log("gfx: hiding native flash mouse cursor while VR laser is active"); }
+        return;
+    }
     if (g_rtTrace > 0)
-        Log("gfx: display %p (the HUD's %p) eye %d, split %d", view, ViewOf(HudPlayer()), VRDrawEye(), (int)HudSplitActive());
+        Log("gfx: display %p (the HUD's %p, kind %u, order %u) eye %d, split %d",
+            view, ViewOf(HudPlayer()), (unsigned)entry.kind, entry.drawOrder, VRDrawEye(), (int)HudSplitActive());
     if (!HudSplitActive()) { g_origDisplay(view, edx); return; }
     void* hud = ViewOf(HudPlayer());
     if (view != hud || !FindClips(view)) {
@@ -556,11 +659,26 @@ void __fastcall HookDisplay(void* view, void* edx)
 
 }  // namespace
 
+void GfxBeginFrame()
+{
+    g_gfxFrameSeq++;
+    g_gfxDrawOrder = 0;
+}
+
+bool GfxMenuPointerHover()
+{
+    return g_gfxMenuHover.load();
+}
+
+void InstallValue2ASValueHook();
+
 void GfxInstall()
 {
     static bool done;
-    if (done || !g_cfg.vrHud) return;
+    if (done) return;
     done = true;
+    InstallValue2ASValueHook();
+    if (!g_cfg.vrHud) return;
     // push ebp; mov ebp, esp; sub esp, 0x1A8
     static const uint8_t sig[] = { 0x55, 0x8B, 0xEC, 0x81, 0xEC, 0xA8, 0x01, 0x00, 0x00 };
     uint8_t* fn = (uint8_t*)GetModuleHandleW(nullptr) + kRvaDisplay;
@@ -623,21 +741,962 @@ bool GfxStoreBuyNode()
     return false;
 }
 
+namespace {
+struct MenuPointerSample {
+    float u, v;
+    bool pressed;
+    float wheel;
+    bool active;
+    DWORD at;
+};
+std::vector<MenuPointerSample> g_menuPointer;
+constexpr size_t kHandleEvent = 0xB4 / sizeof(void*);
+constexpr size_t kNotifyMouseState = 0xBC / sizeof(void*);
+constexpr size_t kHitTest = 0xC0 / sizeof(void*);
+constexpr size_t kSetMouseCursorCount = 0xE0 / sizeof(void*);
+constexpr size_t kGetMouseCursorCount = 0xE4 / sizeof(void*);
+constexpr uintptr_t kRvaHandleEvent = 0xC45A80;
+constexpr uintptr_t kRvaNotifyMouseState = 0xC45EF0;
+constexpr uintptr_t kRvaHitTest = 0xC46070;
+
+struct GFxMouseEvent {
+    uint32_t Type;
+    float x;
+    float y;
+    float ScrollDelta;
+    uint32_t Button;
+    uint32_t MouseIndex;
+};
+using HandleEventFn = bool(__thiscall*)(void*, const GFxMouseEvent*);
+using NotifyMouseStateFn = void(__thiscall*)(void*, float, float, unsigned, unsigned);
+using HitTestFn = bool(__thiscall*)(void*, float, float, int, unsigned);
+using SetMouseCursorCountFn = void(__thiscall*)(void*, unsigned);
+using GetMouseCursorCountFn = unsigned(__thiscall*)(void*);
+
+struct MenuMouseState {
+    void* view;
+    bool cursorEnabledHere;
+    bool pressed;
+    bool loggedVp;
+    bool hasOpenUv;
+    bool movedSinceOpen;
+    float openU, openV;
+    float pressU, pressV;
+    DWORD pressAt;
+    float lastU, lastV;
+    float lastVpX, lastVpY;
+    float lastStageX, lastStageY;
+    bool lastHover;
+};
+MenuMouseState g_menuMouse;
+
+bool IsReadablePtr(const void* p, size_t sz)
+{
+    if (!p || (uintptr_t)p < 0x10000u) return false;
+    MEMORY_BASIC_INFORMATION mbi = {};
+    if (!VirtualQuery(p, &mbi, sizeof mbi)) return false;
+    if (mbi.State != MEM_COMMIT) return false;
+    const DWORD prot = mbi.Protect & 0xFF;
+    if (prot == PAGE_NOACCESS || (mbi.Protect & PAGE_GUARD)) return false;
+    const uintptr_t end = (uintptr_t)mbi.BaseAddress + mbi.RegionSize;
+    return (uintptr_t)p + sz <= end;
+}
+
+bool IsValidMenuMovie(void* view)
+{
+    if (!view || view == ViewOf(HudPlayer()) || !IsReadablePtr(view, 0x100)) return false;
+    __try {
+        void** vtable = *reinterpret_cast<void***>(view);
+        if (!IsReadablePtr(vtable, (kGetMouseCursorCount + 1) * sizeof(void*))) return false;
+        uintptr_t base = (uintptr_t)GetModuleHandleW(nullptr);
+        if (reinterpret_cast<uintptr_t>(vtable[kNotifyMouseState]) != base + kRvaNotifyMouseState)
+            return false;
+        const float* viewport = reinterpret_cast<const float*>(static_cast<const char*>(view) + 0x78);
+        return viewport[0] > 0.0f && viewport[1] > 0.0f;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+void* FindTargetMenuView(bool storeActive)
+{
+    const DWORD now = GetTickCount();
+    static int oFlags = -2;
+    if (oFlags == -2) oFlags = PropOffset("GFxUI.GFxMoviePlayer.bMovieIsOpen");
+    const std::vector<uintptr_t> players = UIMoviePlayers();
+    auto viewCapturesInput = [&](void* view) -> bool {
+        if (!view || oFlags < 0) return false;
+        for (uintptr_t m : players) {
+            if (!m || !IsLiveObject(m) || ViewOf(m) != view) continue;
+            uint32_t fl = ReadU32(m + oFlags);
+            if ((fl & 0x401u) == 0x401u) return true; // bMovieIsOpen | bCaptureInput
+        }
+        return false;
+    };
+    void* bestCap = nullptr;
+    uint32_t bestCapFrame = 0, bestCapOrder = 0;
+    void* best = nullptr;
+    uint32_t bestFrame = 0, bestOrder = 0;
+    for (const auto& d : g_drawn) {
+        if (!d.view || d.kind != kViewInteractive || now - d.at > 300) continue;
+        if (!IsValidMenuMovie(d.view)) continue;
+        if (viewCapturesInput(d.view)) {
+            if (!bestCap || d.frameSeq > bestCapFrame || (d.frameSeq == bestCapFrame && d.drawOrder > bestCapOrder)) {
+                bestCap = d.view;
+                bestCapFrame = d.frameSeq;
+                bestCapOrder = d.drawOrder;
+            }
+        }
+        if (!best || d.frameSeq > bestFrame || (d.frameSeq == bestFrame && d.drawOrder > bestOrder)) {
+            best = d.view;
+            bestFrame = d.frameSeq;
+            bestOrder = d.drawOrder;
+        }
+    }
+    if (bestCap) return bestCap;
+    if (best) return best;
+    return storeActive ? FindDrawnStoreView() : nullptr;
+}
+
+double MovieNumber(void* view, const char* path)
+{
+    GFxValue value = {};
+    const bool ok = CallGet(view, path, &value) && (value.type & 0xF) == 3;
+    const double number = ok ? value.n : 0;
+    Release(value);
+    return number;
+}
+
+bool NotifyMenuMouse(void* view, float u, float v, bool pressed, float wheelDelta, bool resetCursor,
+                     float* outStageX = nullptr, float* outStageY = nullptr, bool* outHover = nullptr)
+{
+    if (outHover) *outHover = false;
+    __try {
+        uintptr_t base = (uintptr_t)GetModuleHandleW(nullptr);
+        void** vtable = *reinterpret_cast<void***>(view);
+        auto notify = reinterpret_cast<NotifyMouseStateFn>(vtable[kNotifyMouseState]);
+        if (reinterpret_cast<uintptr_t>(notify) != base + kRvaNotifyMouseState)
+            return false;
+        auto setCount = reinterpret_cast<SetMouseCursorCountFn>(vtable[kSetMouseCursorCount]);
+        auto getCount = reinterpret_cast<GetMouseCursorCountFn>(vtable[kGetMouseCursorCount]);
+        if (!InExe(reinterpret_cast<uintptr_t>(setCount)) || !InExe(reinterpret_cast<uintptr_t>(getCount)))
+            return false;
+        const int* vp = reinterpret_cast<const int*>(static_cast<const char*>(view) + 0x40);
+        const float* viewport = reinterpret_cast<const float*>(static_cast<const char*>(view) + 0x78);
+        if (!(viewport[0] > 0.0f && viewport[1] > 0.0f)) return false;
+        if (!g_menuMouse.loggedVp) {
+            g_menuMouse.loggedVp = true;
+            Log("gfx: menu view %p GViewport buf=%dx%d rect=(%d,%d %dx%d) stageXform=(%.3f,%.3f %.1f,%.1f)",
+                view, vp[0], vp[1], vp[2], vp[3], vp[4], vp[5], viewport[0], viewport[1], viewport[2], viewport[3]);
+        }
+        if (!getCount(view) && !resetCursor) {
+            setCount(view, 1);
+            g_menuMouse.cursorEnabledHere = true;
+        }
+        float x = -1.0f, y = -1.0f;
+        if (u >= 0.0f && v >= 0.0f) {
+            if (vp[0] > 0 && vp[0] <= 16384 && vp[1] > 0 && vp[1] <= 16384) {
+                x = u * (float)vp[0] - (float)vp[2];
+                y = v * (float)vp[1] - (float)vp[3];
+            } else {
+                const float width = (float)MovieNumber(view, "Stage.width");
+                const float height = (float)MovieNumber(view, "Stage.height");
+                if (width <= 0.0f || height <= 0.0f) return false;
+                x = (u * width - viewport[2]) / viewport[0];
+                y = (v * height - viewport[3]) / viewport[1];
+            }
+        }
+        g_menuMouse.lastU = u;
+        g_menuMouse.lastV = v;
+        g_menuMouse.lastVpX = x;
+        g_menuMouse.lastVpY = y;
+        g_menuMouse.lastStageX = x >= 0.0f ? (x * viewport[0] + viewport[2]) : -1.0f;
+        g_menuMouse.lastStageY = y >= 0.0f ? (y * viewport[1] + viewport[3]) : -1.0f;
+        if (outStageX) *outStageX = g_menuMouse.lastStageX;
+        if (outStageY) *outStageY = g_menuMouse.lastStageY;
+        if (getCount(view)) {
+            notify(view, x, y, pressed ? 1u : 0u, 0);
+            if (x >= 0.0f && y >= 0.0f) {
+                if (fabsf(wheelDelta) > 0.01f && reinterpret_cast<uintptr_t>(vtable[kHandleEvent]) == base + kRvaHandleEvent) {
+                    auto handleEvent = reinterpret_cast<HandleEventFn>(vtable[kHandleEvent]);
+                    GFxMouseEvent ev = { 4u, x, y, wheelDelta, 0u, 0u };
+                    handleEvent(view, &ev);
+                }
+                if (outHover && reinterpret_cast<uintptr_t>(vtable[kHitTest]) == base + kRvaHitTest) {
+                    auto hitTest = reinterpret_cast<HitTestFn>(vtable[kHitTest]);
+                    *outHover = hitTest(view, x, y, 3, 0);
+                    g_menuMouse.lastHover = *outHover;
+                }
+            }
+        }
+        if (resetCursor && g_menuMouse.cursorEnabledHere) setCount(view, 0);
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+void MenuMouseTick(const std::vector<MenuPointerSample>& samples)
+{
+    if (samples.empty() && !g_menuMouse.view) return;
+    bool anyActive = false;
+    for (const auto& s : samples) if (s.active) { anyActive = true; break; }
+    const bool storeActive = StoreInUse() && CameraHeldPair();
+    const bool menuActive = storeActive || CameraHeldPair() || !CameraInGameplay() || anyActive;
+    void* view = menuActive ? FindTargetMenuView(storeActive) : nullptr;
+    if (!menuActive || !view || view != g_menuMouse.view) {
+        // Only reset a view that is still alive and drew within the last 120 ms (avoids UAF on freed movies!)
+        if (g_menuMouse.view && IsViewRecentlyDrawn(g_menuMouse.view, 120) && IsValidMenuMovie(g_menuMouse.view)) {
+            if (g_menuMouse.pressed) NotifyMenuMouse(g_menuMouse.view, -1.0f, -1.0f, true, 0.0f, false);
+            NotifyMenuMouse(g_menuMouse.view, -1.0f, -1.0f, false, 0.0f, true);
+        }
+        g_menuMouse = {};
+        g_gfxMenuHover = false;
+        if (!menuActive || !view) return;
+        g_menuMouse.view = view;
+    }
+    if (!view || samples.empty()) return;
+
+    const DWORD now = GetTickCount();
+    for (const auto& sample : samples) {
+        if (now - sample.at > 500) continue;
+        if (!sample.active) {
+            if (g_menuMouse.pressed) NotifyMenuMouse(view, -1.0f, -1.0f, true, 0.0f, false);
+            NotifyMenuMouse(view, -1.0f, -1.0f, false, 0.0f, false);
+            g_menuMouse.pressed = false;
+            g_gfxMenuHover = false;
+            continue;
+        }
+        const bool inside = sample.u >= 0.0f && sample.v >= 0.0f;
+        float u = inside ? sample.u : -1.0f;
+        float v = inside ? sample.v : -1.0f;
+        if (!g_menuMouse.hasOpenUv) {
+            g_menuMouse.hasOpenUv = true;
+            if (!inside) {
+                g_menuMouse.movedSinceOpen = true;
+            } else {
+                g_menuMouse.openU = u;
+                g_menuMouse.openV = v;
+            }
+        }
+        if (!g_menuMouse.movedSinceOpen && inside) {
+            const float du = u - g_menuMouse.openU;
+            const float dv = v - g_menuMouse.openV;
+            if (du * du + dv * dv > 0.008f * 0.008f || sample.pressed || fabsf(sample.wheel) > 0.01f)
+                g_menuMouse.movedSinceOpen = true;
+            else
+                continue;
+        }
+        if (!inside && g_menuMouse.pressed) NotifyMenuMouse(view, u, v, true, 0.0f, false);
+        const bool pressed = inside && sample.pressed;
+        if (pressed && !g_menuMouse.pressed) {
+            g_menuMouse.pressU = u;
+            g_menuMouse.pressV = v;
+            g_menuMouse.pressAt = now;
+        } else if (pressed && g_menuMouse.pressed && (now - g_menuMouse.pressAt < 90)) {
+            float du = u - g_menuMouse.pressU, dv = v - g_menuMouse.pressV;
+            if (du * du + dv * dv < 0.018f * 0.018f) {
+                u = g_menuMouse.pressU;
+                v = g_menuMouse.pressV;
+            }
+        }
+        float stageX = -1.0f, stageY = -1.0f;
+        bool hover = false;
+        if (NotifyMenuMouse(view, u, v, pressed, sample.wheel, false, &stageX, &stageY, &hover)) {
+            g_gfxMenuHover = hover;
+            if (g_menuMouse.pressed != pressed)
+                Log("gfx: menu ray %s at stage %.1f %.1f (uv %.3f %.3f hover=%d)",
+                    pressed ? "press" : "release", stageX, stageY, u, v, hover ? 1 : 0);
+            g_menuMouse.pressed = pressed;
+        }
+    }
+}
+}
+
+void LogCursorCheck()
+{
+    void* view = g_menuMouse.view ? g_menuMouse.view : FindTargetMenuView(StoreInUse());
+    if (!view || !IsValidMenuMovie(view)) {
+        Log("gfx: cursorcheck no active menu view");
+        return;
+    }
+    const double xm = MovieNumber(view, "_root._xmouse");
+    const double ym = MovieNumber(view, "_root._ymouse");
+    const float* xf = reinterpret_cast<const float*>(static_cast<const char*>(view) + 0x78);
+    // In Stage coordinates, _root._xmouse aligns with vpX * xf[0] + xf[2] (or root local)
+    double injX = g_menuMouse.lastStageX;
+    double injY = g_menuMouse.lastStageY;
+    Log("gfx: cursorcheck uv=(%.4f,%.4f) vp=(%.1f,%.1f) xform=(%.3f,%.3f,%.1f,%.1f) injectedStage=(%.1f,%.1f) actualMouse=(%.1f,%.1f) delta=(%.2f,%.2f) hover=%d",
+        g_menuMouse.lastU, g_menuMouse.lastV, g_menuMouse.lastVpX, g_menuMouse.lastVpY,
+        xf[0], xf[1], xf[2], xf[3],
+        injX, injY, xm, ym, xm - injX, ym - injY, g_menuMouse.lastHover ? 1 : 0);
+}
+
+void MenuPointer(float uFull, float vFull, bool pressed, float wheelDelta, bool active)
+{
+    g_menuPtrActive = active;
+    static float lastU = -1.0f, lastV = -1.0f;
+    static bool wasPressed = false, wasActive = false;
+    bool wheelNow = fabsf(wheelDelta) > 0.01f;
+    if (active == wasActive && pressed == wasPressed && !wheelNow &&
+        fabsf(uFull - lastU) <= 0.0003f && fabsf(vFull - lastV) <= 0.0003f)
+        return;
+    std::lock_guard<std::mutex> lock(g_lock);
+    const MenuPointerSample sample = { uFull, vFull, pressed, wheelDelta, active, GetTickCount() };
+    if (pressed == wasPressed && active == wasActive && !wheelNow &&
+        !g_menuPointer.empty() && g_menuPointer.back().pressed == pressed &&
+        g_menuPointer.back().active == active && fabsf(g_menuPointer.back().wheel) <= 0.01f)
+        g_menuPointer.back() = sample;
+    else
+        g_menuPointer.push_back(sample);
+    lastU = uFull;
+    lastV = vFull;
+    wasPressed = pressed;
+    wasActive = active;
+}
+
+void StorePointer(float u, float v, bool pressed)
+{
+    MenuPointer(u, v, pressed, 0.0f, true);
+}
+
 void GfxQueue(const char* line)
 {
     std::lock_guard<std::mutex> g(g_lock);
     g_queue.push_back(line);
 }
 
-// game thread, each camera update: the queued gfx commands
+// ---- VR adaptation of ALL in-game HUD prompts, tutorials, store & button icons ----
+// Universal Scaleform GFx 3.3 choke-point: GFxMovieRoot::GFxValue2ASValue (RVA 0xBD8E20) is called by
+// SetVariable, SetVariableArray, Invoke, ObjectInterface::SetMember, SetElement, PushBack, Invoke —
+// catching 100% of strings pushed from Unreal Engine 3 (ContextualCommands, Tutorials, Store, Pause, Minigames).
+static const uintptr_t kRvaValue2ASValue = 0xBD8E20;
+typedef void(__fastcall* Value2ASValueFn)(void* movieRoot, void* edx, const GFxValue* src, void* dst);
+Value2ASValueFn g_origValue2ASValue = nullptr;
+bool g_value2ASInstalled = false;
+SetVariableFn g_origSetVar = nullptr;
+InvokeFn g_origInvoke = nullptr;
+bool g_promptHooksInstalled = false;
+thread_local bool g_inPromptHook = false;
+static volatile long g_promptTrace = 0;
+
+static bool ContainsCstrCI(const char* hay, const char* needle)
+{
+    if (!hay || !needle || !*needle) return false;
+    const size_t nl = strlen(needle);
+    for (const char* p = hay; *p; p++) {
+        size_t j = 0;
+        while (j < nl && p[j] && tolower((unsigned char)p[j]) == tolower((unsigned char)needle[j])) j++;
+        if (j == nl) return true;
+    }
+    return false;
+}
+
+static void LogAdaptedPrompt(const char* srcKind, const std::string& before, const std::string& after)
+{
+    static int logged = 0;
+    if (logged < 60 || g_promptTrace > 0) {
+        logged++;
+        Log("gfx: VR prompt [%s]: %.120s -> %.160s", srcKind, before.c_str(), after.c_str());
+    }
+}
+
+void __fastcall HookValue2ASValue(void* movieRoot, void* edx, const GFxValue* src, void* dst)
+{
+    if (!g_inPromptHook && g_cfg.vrPrompts && src) {
+        const unsigned t = src->type & 0x8F;
+        if (t == 4) {
+            const char* s = Str(*src);
+            if (s && *s) {
+                if (g_promptTrace > 0 && (strchr(s, '{') || strstr(s, "<img") || vrprompt::NeedsCheckA(s))) {
+                    InterlockedDecrement(&g_promptTrace);
+                    Log("gfx: trace A (t=%X): %.160s", src->type, s);
+                }
+                if (vrprompt::NeedsCheckA(s)) {
+                    std::string adapted;
+                    if (vrprompt::RewritePromptUtf8(s, adapted)) {
+                        LogAdaptedPrompt("A", s, adapted);
+                        GFxValue nv = {};
+                        nv.type = 4;
+                        nv.s = adapted.c_str();
+                        g_inPromptHook = true;
+                        g_origValue2ASValue(movieRoot, edx, &nv, dst);
+                        g_inPromptHook = false;
+                        return;
+                    }
+                }
+            }
+        } else if (t == 5) {
+            const wchar_t* ws = WStr(*src);
+            if (ws && *ws) {
+                if (g_promptTrace > 0 && (wcschr(ws, L'{') || wcsstr(ws, L"<img") || vrprompt::NeedsCheckW(ws))) {
+                    char brief[180] = {};
+                    WideCharToMultiByte(CP_UTF8, 0, ws, -1, brief, sizeof brief, nullptr, nullptr);
+                    InterlockedDecrement(&g_promptTrace);
+                    Log("gfx: trace W (t=%X): %.160s", src->type, brief);
+                }
+                if (vrprompt::NeedsCheckW(ws)) {
+                    int n = WideCharToMultiByte(CP_UTF8, 0, ws, -1, nullptr, 0, nullptr, nullptr);
+                    if (n > 1) {
+                        std::string u8((size_t)(n - 1), 0);
+                        WideCharToMultiByte(CP_UTF8, 0, ws, -1, &u8[0], n, nullptr, nullptr);
+                        std::string adapted;
+                        if (vrprompt::RewritePromptUtf8(u8, adapted)) {
+                            int wn = MultiByteToWideChar(CP_UTF8, 0, adapted.c_str(), -1, nullptr, 0);
+                            if (wn > 1) {
+                                std::wstring wa((size_t)(wn - 1), 0);
+                                MultiByteToWideChar(CP_UTF8, 0, adapted.c_str(), -1, &wa[0], wn);
+                                LogAdaptedPrompt("W", u8, adapted);
+                                GFxValue nv = {};
+                                nv.type = 5;
+                                nv.w = wa.c_str();
+                                g_inPromptHook = true;
+                                g_origValue2ASValue(movieRoot, edx, &nv, dst);
+                                g_inPromptHook = false;
+                                return;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    g_origValue2ASValue(movieRoot, edx, src, dst);
+}
+
+void InstallValue2ASValueHook()
+{
+    if (g_value2ASInstalled) return;
+    // push ebp; mov ebp, esp; mov eax, [ebp+8]; sub esp, 0x10; push esi
+    static const uint8_t sig[] = { 0x55, 0x8B, 0xEC, 0x8B, 0x45, 0x08, 0x83, 0xEC, 0x10, 0x56 };
+    uint8_t* fn = (uint8_t*)GetModuleHandleW(nullptr) + kRvaValue2ASValue;
+    bool ok = !memcmp(fn, sig, sizeof sig) &&
+              MH_CreateHook(fn, (void*)&HookValue2ASValue, (void**)&g_origValue2ASValue) == MH_OK &&
+              MH_EnableHook(fn) == MH_OK;
+    g_value2ASInstalled = ok;
+    Log("gfx: universal GFxValue2ASValue VR prompt hook %s (RVA +0x%X)", ok ? "installed" : "SKIPPED", (unsigned)kRvaValue2ASValue);
+}
+
+bool __fastcall HookSetVariable(void* view, void* edx, const char* path, const GFxValue* v, int setType)
+{
+    if (!g_value2ASInstalled && !g_inPromptHook && g_cfg.vrPrompts && v && path) {
+        const unsigned t = v->type & 0xF;
+        if (t == 4) {
+            const char* s = Str(*v);
+            if (s && vrprompt::NeedsCheckA(s)) {
+                std::string adapted;
+                if (vrprompt::RewritePromptUtf8(s, adapted)) {
+                    GFxValue nv = {}; nv.type = 4; nv.s = adapted.c_str();
+                    g_inPromptHook = true;
+                    bool r = g_origSetVar(view, edx, path, &nv, setType);
+                    g_inPromptHook = false;
+                    return r;
+                }
+            }
+        } else if (t == 5) {
+            const wchar_t* ws = WStr(*v);
+            if (ws && vrprompt::NeedsCheckW(ws)) {
+                int n = WideCharToMultiByte(CP_UTF8, 0, ws, -1, nullptr, 0, nullptr, nullptr);
+                if (n > 1) {
+                    std::string u8((size_t)(n - 1), 0);
+                    WideCharToMultiByte(CP_UTF8, 0, ws, -1, &u8[0], n, nullptr, nullptr);
+                    std::string adapted;
+                    if (vrprompt::RewritePromptUtf8(u8, adapted)) {
+                        int wn = MultiByteToWideChar(CP_UTF8, 0, adapted.c_str(), -1, nullptr, 0);
+                        if (wn > 1) {
+                            std::wstring wa((size_t)(wn - 1), 0);
+                            MultiByteToWideChar(CP_UTF8, 0, adapted.c_str(), -1, &wa[0], wn);
+                            GFxValue nv = {}; nv.type = 5; nv.w = wa.c_str();
+                            g_inPromptHook = true;
+                            bool r = g_origSetVar(view, edx, path, &nv, setType);
+                            g_inPromptHook = false;
+                            return r;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    return g_origSetVar(view, edx, path, v, setType);
+}
+
+bool __fastcall HookInvoke(void* view, void* edx, const char* method, GFxValue* result, const GFxArg* args, unsigned n)
+{
+    if (!g_value2ASInstalled && !g_inPromptHook && g_cfg.vrPrompts && args && n > 0 && n <= 16) {
+        bool any = false;
+        for (unsigned i = 0; i < n; i++) {
+            unsigned t = args[i].type & 0xF;
+            if (t == 4 && vrprompt::NeedsCheckA(Str(args[i]))) { any = true; break; }
+            if (t == 5 && vrprompt::NeedsCheckW(WStr(args[i]))) { any = true; break; }
+        }
+        if (any) {
+            GFxArg copy[16];
+            std::string u8s[16];
+            std::wstring ws2[16];
+            bool changed = false;
+            for (unsigned i = 0; i < n; i++) {
+                copy[i] = args[i];
+                unsigned t = args[i].type & 0xF;
+                if (t == 4) {
+                    const char* s = Str(args[i]);
+                    if (s && vrprompt::RewritePromptUtf8(s, u8s[i])) {
+                        copy[i].iface = nullptr; copy[i].type = 4; copy[i].s = u8s[i].c_str(); changed = true;
+                    }
+                } else if (t == 5) {
+                    const wchar_t* ws = WStr(args[i]);
+                    if (ws && vrprompt::NeedsCheckW(ws)) {
+                        int sz = WideCharToMultiByte(CP_UTF8, 0, ws, -1, nullptr, 0, nullptr, nullptr);
+                        if (sz > 1) {
+                            std::string u8((size_t)(sz - 1), 0);
+                            WideCharToMultiByte(CP_UTF8, 0, ws, -1, &u8[0], sz, nullptr, nullptr);
+                            std::string adapted;
+                            if (vrprompt::RewritePromptUtf8(u8, adapted)) {
+                                int wn = MultiByteToWideChar(CP_UTF8, 0, adapted.c_str(), -1, nullptr, 0);
+                                if (wn > 1) {
+                                    ws2[i].resize((size_t)(wn - 1));
+                                    MultiByteToWideChar(CP_UTF8, 0, adapted.c_str(), -1, &ws2[i][0], wn);
+                                    copy[i].iface = nullptr; copy[i].type = 5; copy[i].w = ws2[i].c_str();
+                                    changed = true;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if (changed) {
+                g_inPromptHook = true;
+                bool r = g_origInvoke(view, edx, method, result, copy, n);
+                g_inPromptHook = false;
+                return r;
+            }
+        }
+    }
+    return g_origInvoke(view, edx, method, result, args, n);
+}
+
+// ---- Dynamic context-aware VR vector/pictogram Texture2D icon patcher ----
+// Discovers UI_GFxButtonIcons_p.*, UI_GFxGamepadButtons_p.*, UI_GFxHud_p.MarkerAssassinate*, UI_GFxStore_p.categoryIconDPad*
+// in <= 0.8 ms time-slices, caches pointers + dimensions, and hot-swaps context-sensitive icons (<0.25 ms total)
+// whenever the player switches form/character (Robot / Vehicle / Turret / Bruticus / Grimlock / T-Rex / Sword Duel).
+struct CachedVRIconTex {
+    uintptr_t tex;
+    int w, h;
+    VRBtnSlot slot;
+    VRIconKind lastKind;
+    int lastEn;
+    char path[128];
+};
+static CachedVRIconTex g_iconCache[96] = {};
+static int g_iconCacheN = 0;
+static int g_lastIconProfile = -1;
+static int g_lastIconEnglish = -1;
+static bool g_forceIconRefresh = false;
+
+static bool WriteCachedIcon(CachedVRIconTex& c, VRIconProfile prof, bool en, bool logIt)
+{
+    if (!c.tex || c.slot == kSlotNone) return false;
+    const VRIconSpec sp = SpecForSlot(c.slot, prof, en);
+    if (!g_forceIconRefresh && c.lastKind == sp.kind && c.lastEn == (en ? 1 : 0)) return false;
+    std::vector<uint32_t> badge;
+    if (!vricon::RenderVRIconRGBA(c.w, c.h, sp.kind, sp.labelLarge, sp.labelSmall, badge)) return false;
+    bool wrote = GameTextureWriteRGBA(c.tex, badge.data(), c.w, c.h);
+    if (wrote) {
+        c.lastKind = sp.kind;
+        c.lastEn = en ? 1 : 0;
+    }
+    if (logIt)
+        Log("gfx: VR icon patched %s (%dx%d, kind=%d, prof=%d) -> %s", c.path, c.w, c.h, (int)sp.kind, (int)prof, wrote ? "ok" : "FAIL");
+    return wrote;
+}
+
+static void PatchButtonIconTextures()
+{
+    if (!g_cfg.vrPrompts) return;
+    static bool s_initialDone = false;
+    static bool s_scanning = false;
+    static uint32_t s_cursor = 0;
+    static DWORD lastScanAt = 0;
+    static uint32_t lastObjCount = 0;
+    static uintptr_t s_texClass = 0;
+    static DWORD s_texTryAt = 0;
+    const DWORD now = GetTickCount();
+    const uint32_t n = ObjCount();
+    if (!n) return;
+
+    if (!s_texClass) {
+        if (s_texTryAt && now - s_texTryAt < 5000) return;
+        s_texTryAt = now ? now : 1;
+        s_texClass = FindObject("Engine.Texture2D");
+        if (!s_texClass) return;
+    }
+
+    // Check if previously cached textures were invalidated by a map reload
+    if (g_iconCacheN > 0 && ObjClass(g_iconCache[0].tex) != s_texClass) {
+        g_iconCacheN = 0;
+        s_initialDone = false;
+        s_scanning = false;
+        g_lastIconProfile = -1;
+    }
+
+    const VRIconProfile curProf = ActiveVRIconProfile();
+    const bool curEn = g_cfg.english != 0;
+
+    // Fast dynamic hot-swap on form / character / language switch (zero GObjects scan, <0.25 ms!)
+    if (g_iconCacheN > 0 && (g_forceIconRefresh || (int)curProf != g_lastIconProfile || (curEn ? 1 : 0) != g_lastIconEnglish)) {
+        int swapped = 0;
+        for (int i = 0; i < g_iconCacheN; i++) {
+            if (ObjClass(g_iconCache[i].tex) != s_texClass) continue;
+            if (WriteCachedIcon(g_iconCache[i], curProf, curEn, false)) swapped++;
+        }
+        g_lastIconProfile = (int)curProf;
+        g_lastIconEnglish = curEn ? 1 : 0;
+        g_forceIconRefresh = false;
+        if (swapped > 0)
+            Log("gfx: VR icons hot-swapped %d/%d textures for profile=%d (%s)", swapped, g_iconCacheN, (int)curProf, curEn ? "EN" : "RU");
+    }
+
+    if (!s_scanning) {
+        if (s_initialDone && g_iconCacheN >= 36 && ObjClass(g_iconCache[0].tex) == s_texClass) return;
+        const uint32_t diff = n > lastObjCount ? (n - lastObjCount) : (lastObjCount - n);
+        if (s_initialDone) {
+            if (diff <= 5000 || (now - lastScanAt < 15000)) return;
+        } else {
+            if (lastScanAt && (now - lastScanAt < 2500)) return;
+        }
+        lastScanAt = now;
+        lastObjCount = n;
+        s_cursor = 0;
+        s_scanning = true;
+    }
+
+    // Time-sliced <= 0.8 ms per game tick so discovering UI textures NEVER hitches!
+    LARGE_INTEGER freq, t0, t1;
+    QueryPerformanceFrequency(&freq);
+    QueryPerformanceCounter(&t0);
+    const LONGLONG budget = (freq.QuadPart * 8) / 10000;   // 0.8 ms
+
+    std::vector<uint32_t> px;
+    static uintptr_t objs[512];
+    static uint16_t cids[512];
+    static uint16_t s_texCid = 0xFFFF;
+    if (s_texCid < 0x2000 && ClassById(s_texCid) != s_texClass) s_texCid = 0xFFFF;
+
+    while (s_cursor < n) {
+        const uint32_t got = ObjRun(s_cursor, std::min(512u, n - s_cursor), objs, cids);
+        if (!got) { s_cursor = n; break; }
+        for (uint32_t k = 0; k < got; k++) {
+            const uintptr_t o = objs[k];
+            if (!o) continue;
+            if (s_texCid != 0xFFFF) {
+                if (cids[k] != s_texCid) continue;
+            } else {
+                if (ClassById(cids[k]) != s_texClass) continue;
+                s_texCid = cids[k];
+            }
+            bool already = false;
+            for (int j = 0; j < g_iconCacheN; j++) if (g_iconCache[j].tex == o) { already = true; break; }
+            if (already) continue;
+            char nm[96] = {};
+            if (!ObjName(o, nm, sizeof nm)) continue;
+            if (!ContainsCstrCI(nm, "Gamepad") && !ContainsCstrCI(nm, "Xbox") && !ContainsCstrCI(nm, "Button") &&
+                !ContainsCstrCI(nm, "Assassinate") && !ContainsCstrCI(nm, "DPad"))
+                continue;
+            char path[256] = {};
+            ObjPath(o, path, sizeof path);
+            if (!ContainsCstrCI(path, "ButtonIcons") && !ContainsCstrCI(path, "GFxButton") &&
+                !ContainsCstrCI(path, "GFxGamepadButtons") && !ContainsCstrCI(path, "MarkerAssassinate") &&
+                !ContainsCstrCI(path, "categoryIconDPad") &&
+                !(ContainsCstrCI(path, "UI_") && (ContainsCstrCI(path, "Gamepad") || ContainsCstrCI(path, "Xbox360"))))
+                continue;
+            VRBtnSlot slot = vrprompt::SlotForTexturePath(path);
+            if (slot == kSlotNone) continue;
+            int w = 0, h = 0;
+            if (!GameTexturePixels(o, px, w, h)) continue;
+            if (g_iconCacheN < (int)(sizeof g_iconCache / sizeof g_iconCache[0])) {
+                CachedVRIconTex& c = g_iconCache[g_iconCacheN++];
+                c.tex = o;
+                c.w = w;
+                c.h = h;
+                c.slot = slot;
+                c.lastKind = (VRIconKind)-1;
+                c.lastEn = -1;
+                _snprintf_s(c.path, _TRUNCATE, "%s", path);
+                WriteCachedIcon(c, curProf, curEn, true);
+            }
+        }
+        s_cursor += got;
+        QueryPerformanceCounter(&t1);
+        if (t1.QuadPart - t0.QuadPart >= budget) return;
+    }
+    s_scanning = false;
+    s_initialDone = true;
+    g_lastIconProfile = (int)curProf;
+    g_lastIconEnglish = curEn ? 1 : 0;
+}
+
+// Debug helper: writes an uncompressed 32-bit BGRA BMP contact sheet of all 29 VR icons (64x64 RU + 32x32 compact).
+static bool DumpVRIconContactSheet(const char* outPath)
+{
+    if (!outPath || !*outPath) return false;
+    const int cols = 8;
+    const int rows = (kVRIcoCount + cols - 1) / cols;
+    const int cellW = 112, cellH = 84;
+    const int W = cols * cellW + 16, H = rows * cellH + 16;
+    std::vector<uint32_t> img((size_t)W * H, 0xFF141A24u); // dark slate BGRA
+
+    static const wchar_t* const kNamesRu[kVRIcoCount] = {
+        L"\x041F\x0420\x042B\x0416. A", L"\x0412\x0417\x041C\x0410\x0425", L"\x041C\x0415\x0427",
+        L"\x0423\x0414\x0410\x0420", L"\x0413\x0420\x0418\x041F / X", L"\x0414\x0423\x0413\x0410 B/Y",
+        L"\x0414\x041E\x0411\x0418\x0422\x042C Y", L"\x0413\x0420\x0423\x0414\x042C/L3", L"\x0420\x042B\x0412\x041E\x041A R3",
+        L"\x041F\x0418\x041D\x041E\x041A R3", L"\x041F\x0420\x0418\x0426\x0415\x041B", L"\x0411\x0423\x0421\x0422 LT",
+        L"\x0429\x0418\x0422 LT", L"\x0412\x0418\x041D\x0422 LT", L"\x041E\x0413\x041E\x041D\x042C RT",
+        L"\x0425\x0412\x0410\x0422 RT", L"\x0423\x041C\x0415\x041D\x0418\x0415 B", L"\x0412\x041E\x041B\x041D\x0410 B",
+        L"\x0423\x0412\x041E\x0420. B", L"\x041F\x041E\x042F\x0421 L", L"\x041F\x041E\x042F\x0421 R",
+        L"\x0427\x0410\x0421\x042B", L"\x0425\x041E\x0414\x042C\x0411\x0410", L"\x041F\x041E\x0412\x041E\x0420.",
+        L"\x041B\x0415\x0412\x041E L", L"\x041F\x0420\x0410\x0412\x041E L", L"\x041C\x0415\x041D\x042E",
+        L"\x0424\x041E\x041A\x0423\x0421", L"\x041B\x0410\x0417\x0415\x0420"
+    };
+    static const wchar_t* const kSmall[kVRIcoCount] = {
+        L"A", nullptr, nullptr, nullptr, L"X", L"Y", L"Y", L"L3", L"R3", L"R3",
+        L"LT", L"LT", L"LT", L"LT", L"RT", L"RT", L"B", L"B", L"B", nullptr,
+        nullptr, nullptr, L"L", L"R", L"L", L"L", nullptr, nullptr, nullptr
+    };
+
+    auto blit = [&](const std::vector<uint32_t>& src, int sw, int sh, int ox, int oy) {
+        for (int y = 0; y < sh; y++) {
+            for (int x = 0; x < sw; x++) {
+                uint32_t c = src[(size_t)y * sw + x];
+                uint32_t sr = c & 255, sg = (c >> 8) & 255, sb = (c >> 16) & 255, sa = (c >> 24) & 255;
+                if (!sa) continue;
+                uint32_t& dst = img[(size_t)(oy + y) * W + (ox + x)];
+                uint32_t db = dst & 255, dg = (dst >> 8) & 255, dr = (dst >> 16) & 255;
+                uint32_t r = (dr * (255 - sa) + sr * sa) / 255;
+                uint32_t g = (dg * (255 - sa) + sg * sa) / 255;
+                uint32_t b = (db * (255 - sa) + sb * sa) / 255;
+                dst = b | (g << 8) | (r << 16) | 0xFF000000u;
+            }
+        }
+    };
+
+    std::vector<uint32_t> ico64, ico32;
+    for (int i = 0; i < kVRIcoCount; i++) {
+        int col = i % cols, row = i / cols;
+        int bx = 8 + col * cellW, by = 8 + row * cellH;
+        vricon::RenderVRIconRGBA(64, 64, (VRIconKind)i, kNamesRu[i], kSmall[i], ico64);
+        vricon::RenderVRIconRGBA(32, 32, (VRIconKind)i, kNamesRu[i], kSmall[i], ico32);
+        blit(ico64, 64, 64, bx + 4, by + 10);
+        blit(ico32, 32, 32, bx + 74, by + 26);
+    }
+
+    FILE* f = fopen(outPath, "wb");
+    if (!f) return false;
+    const uint32_t pixelBytes = (uint32_t)(W * H * 4);
+    const uint32_t fileBytes = 54 + pixelBytes;
+    uint8_t hdr[54] = {};
+    hdr[0] = 'B'; hdr[1] = 'M';
+    *(uint32_t*)(hdr + 2) = fileBytes;
+    *(uint32_t*)(hdr + 10) = 54;
+    *(uint32_t*)(hdr + 14) = 40;
+    *(int32_t*)(hdr + 18) = W;
+    *(int32_t*)(hdr + 22) = -H; // top-down
+    *(uint16_t*)(hdr + 26) = 1;
+    *(uint16_t*)(hdr + 28) = 32;
+    *(uint32_t*)(hdr + 34) = pixelBytes;
+    fwrite(hdr, 1, 54, f);
+    fwrite(img.data(), 1, pixelBytes, f);
+    fclose(f);
+    return true;
+}
+
+static void RunVRPromptSelfTest()
+{
+    static const char* const kSamples[] = {
+        "\xD0\x98\xD1\x81\xD0\xBF\xD0\xBE\xD0\xBB\xD1\x8C\xD0\xB7\xD1\x83\xD0\xB9\xD1\x82\xD0\xB5 {RStick} \xD1\x87\xD1\x82\xD0\xBE\xD0\xB1\xD1\x8B \xD0\xBE\xD1\x81\xD0\xBC\xD0\xBE\xD1\x82\xD1\x80\xD0\xB5\xD1\x82\xD1\x8C\xD1\x81\xD1\x8F",
+        "\xD0\x9D\xD0\xB0\xD0\xB6\xD0\xBC\xD0\xB8\xD1\x82\xD0\xB5 {ButtonR3} \xD1\x87\xD1\x82\xD0\xBE\xD0\xB1\xD1\x8B \xD0\xBD\xD0\xB0\xD0\xBD\xD0\xB5\xD1\x81\xD1\x82\xD0\xB8 \xD1\x83\xD0\xB4\xD0\xB0\xD1\x80",
+        "\xD0\x9D\xD0\xB0\xD0\xB6\xD0\xBC\xD0\xB8\xD1\x82\xD0\xB5 {ButtonL1} \xD1\x87\xD1\x82\xD0\xBE\xD0\xB1\xD1\x8B \xD1\x81\xD0\xBE\xD0\xB2\xD0\xB5\xD1\x80\xD1\x88\xD0\xB8\xD1\x82\xD1\x8C \xD1\x80\xD1\x8B\xD0\xB2\xD0\xBE\xD0\xBA",
+        "\xD0\x9D\xD0\xB0\xD0\xB6\xD0\xBC\xD0\xB8\xD1\x82\xD0\xB5 {ButtonL3} \xD0\xB4\xD0\xBB\xD1\x8F \xD1\x82\xD1\x80\xD0\xB0\xD0\xBD\xD1\x81\xD1\x84\xD0\xBE\xD1\x80\xD0\xBC\xD0\xB0\xD1\x86\xD0\xB8\xD0\xB8",
+        "\xD0\xA3\xD0\xB4\xD0\xB5\xD1\x80\xD0\xB6\xD0\xB8\xD0\xB2\xD0\xB0\xD0\xB9\xD1\x82\xD0\xB5 {ButtonL2} \xD0\xB4\xD0\xBB\xD1\x8F \xD1\x83\xD1\x81\xD0\xBA\xD0\xBE\xD1\x80\xD0\xB5\xD0\xBD\xD0\xB8\xD1\x8F",
+        "\xD0\x9D\xD0\xB0\xD0\xB6\xD0\xBC\xD0\xB8\xD1\x82\xD0\xB5 {ButtonX} \xD1\x87\xD1\x82\xD0\xBE\xD0\xB1\xD1\x8B \xD0\xBF\xD0\xBE\xD1\x82\xD1\x8F\xD0\xBD\xD1\x83\xD1\x82\xD1\x8C \xD1\x80\xD1\x8B\xD1\x87\xD0\xB0\xD0\xB3",
+        "\xD0\x9D\xD0\xB0\xD0\xB6\xD0\xBC\xD0\xB8\xD1\x82\xD0\xB5 {DpadLeft}, \xD1\x87\xD1\x82\xD0\xBE\xD0\xB1\xD1\x8B \xD0\xB1\xD1\x80\xD0\xBE\xD1\x81\xD0\xB8\xD1\x82\xD1\x8C \xD0\xB2\xD0\xBE \xD0\xB2\xD1\x80\xD0\xB0\xD0\xB3\xD0\xB0 \xD0\x9F\xD1\x80\xD0\xBE\xD1\x81\xD1\x82\xD1\x80\xD0\xB0\xD0\xBD\xD1\x81\xD1\x82\xD0\xB2\xD0\xB5\xD0\xBD\xD0\xBD\xD1\x8B\xD0\xB9 \xD0\xB4\xD0\xB5\xD1\x86\xD0\xB8\xD0\xBC\xD0\xB0\xD1\x82\xD0\xBE\xD1\x80",
+        "\xD0\x9D\xD0\xB0\xD0\xB6\xD0\xBC\xD0\xB8\xD1\x82\xD0\xB5 {ButtonL1} \xD1\x87\xD1\x82\xD0\xBE\xD0\xB1\xD1\x8B \xD0\xBE\xD1\x82\xD0\xBA\xD0\xBB\xD0\xBE\xD0\xBD\xD0\xB8\xD1\x82\xD1\x8C\xD1\x81\xD1\x8F \xD0\xB2\xD0\xBB\xD0\xB5\xD0\xB2\xD0\xBE, \xD0\xB8\xD0\xBB\xD0\xB8 {ButtonR1} \xD1\x87\xD1\x82\xD0\xBE\xD0\xB1\xD1\x8B \xD0\xBE\xD1\x82\xD0\xBA\xD0\xBB\xD0\xBE\xD0\xBD\xD0\xB8\xD1\x82\xD1\x8C\xD1\x81\xD1\x8F \xD0\xB2\xD0\xBF\xD1\x80\xD0\xB0\xD0\xB2\xD0\xBE",
+        "\xD0\x9D\xD0\xB0\xD0\xB6\xD0\xBC\xD0\xB8\xD1\x82\xD0\xB5 {ButtonB} \xD1\x87\xD1\x82\xD0\xBE\xD0\xB1\xD1\x8B \xD1\x83\xD0\xB4\xD0\xB0\xD1\x80\xD0\xB8\xD1\x82\xD1\x8C. \xD0\x9D\xD0\xB0\xD0\xB6\xD0\xBC\xD0\xB8\xD1\x82\xD0\xB5 {ButtonR2} \xD1\x87\xD1\x82\xD0\xBE\xD0\xB1\xD1\x8B \xD0\xB8\xD1\x81\xD0\xBF\xD0\xBE\xD0\xBB\xD1\x8C\xD0\xB7\xD0\xBE\xD0\xB2\xD0\xB0\xD1\x82\xD1\x8C \xD0\xBE\xD0\xB3\xD0\xBD\xD0\xB5\xD0\xBC\xD0\xB5\xD1\x82",
+        "\xD0\x9D\xD0\xB0\xD0\xB6\xD0\xBC\xD0\xB8\xD1\x82\xD0\xB5 {ButtonB} \xD1\x87\xD1\x82\xD0\xBE\xD0\xB1\xD1\x8B \xD0\xBD\xD0\xB0\xD0\xBD\xD0\xB5\xD1\x81\xD1\x82\xD0\xB8 \xD0\xBB\xD0\xB5\xD0\xB3\xD0\xBA\xD0\xB8\xD0\xB9 \xD1\x83\xD0\xB4\xD0\xB0\xD1\x80. \xD0\x9D\xD0\xB0\xD0\xB6\xD0\xBC\xD0\xB8\xD1\x82\xD0\xB5 {ButtonY} \xD1\x87\xD1\x82\xD0\xBE\xD0\xB1\xD1\x8B \xD0\xBD\xD0\xB0\xD0\xBD\xD0\xB5\xD1\x81\xD1\x82\xD0\xB8 \xD1\x81\xD0\xB8\xD0\xBB\xD1\x8C\xD0\xBD\xD1\x8B\xD0\xB9 \xD1\x83\xD0\xB4\xD0\xB0\xD1\x80",
+        "\xD0\xA3\xD0\xB4\xD0\xB5\xD1\x80\xD0\xB6\xD0\xB8\xD0\xB2\xD0\xB0\xD0\xB9\xD1\x82\xD0\xB5 {ButtonX} \xD1\x87\xD1\x82\xD0\xBE\xD0\xB1\xD1\x8B \xD0\xB2\xD0\xB7\xD1\x8F\xD1\x82\xD1\x8C \xD0\x9B\xD0\xB8\xD0\xBD\xD0\xB5\xD0\xB9\xD0\xBD\xD1\x8B\xD0\xB9 \xD0\xB1\xD0\xBB\xD0\xB0\xD1\x81\xD1\x82\xD0\xB5\xD1\x80",
+        "\xD0\x9D\xD0\xB0\xD0\xB6\xD0\xBC\xD0\xB8\xD1\x82\xD0\xB5 {ButtonX} \xD1\x87\xD1\x82\xD0\xBE\xD0\xB1\xD1\x8B \xD0\xBF\xD0\xB5\xD1\x80\xD0\xB5\xD0\xB7\xD0\xB0\xD1\x80\xD1\x8F\xD0\xB4\xD0\xB8\xD1\x82\xD1\x8C \xD0\xBE\xD1\x80\xD1\x83\xD0\xB6\xD0\xB8\xD0\xB5",
+        "\xD0\x94\xD0\xBB\xD1\x8F \xD0\xBF\xD0\xB5\xD1\x80\xD0\xB5\xD0\xBC\xD0\xB5\xD1\x89\xD0\xB5\xD0\xBD\xD0\xB8\xD1\x8F \xD0\xB8\xD1\x81\xD0\xBF\xD0\xBE\xD0\xBB\xD1\x8C\xD0\xB7\xD1\x83\xD0\xB9\xD1\x82\xD0\xB5 {ls}, \xD0\xB0 \xD0\xB4\xD0\xBB\xD1\x8F \xD0\xBE\xD0\xB1\xD0\xB7\xD0\xBE\xD1\x80\xD0\xB0 - {rs}."
+    };
+    Log("gfx: VR prompt self-test (English=%d, cachedIcons=%d, profile=%d):", g_cfg.english, g_iconCacheN, (int)ActiveVRIconProfile());
+    for (size_t i = 0; i < sizeof kSamples / sizeof kSamples[0]; i++) {
+        std::string out;
+        bool ok = vrprompt::RewritePromptUtf8(kSamples[i], out);
+        Log("gfx:   [%u] %s => %s", (unsigned)i, ok ? "REWRITTEN" : "KEEP", ok ? out.c_str() : kSamples[i]);
+    }
+}
+
+void GfxIconsCommand(const char* arg)
+{
+    while (arg && *arg == ' ') arg++;
+    if (!arg || !*arg) {
+        Log("gfx: gfxicons cached=%d profile=%d hook2AS=%d trace=%ld", g_iconCacheN, (int)ActiveVRIconProfile(),
+            g_value2ASInstalled ? 1 : 0, g_promptTrace);
+        return;
+    }
+    if (!strncmp(arg, "dump ", 5)) {
+        bool ok = DumpVRIconContactSheet(arg + 5);
+        Log("gfx: gfxicons dump '%s' -> %s", arg + 5, ok ? "ok" : "FAIL");
+    } else if (!strncmp(arg, "test", 4)) {
+        RunVRPromptSelfTest();
+    } else if (!strncmp(arg, "refresh", 7)) {
+        g_forceIconRefresh = true;
+        Log("gfx: gfxicons refresh queued");
+    } else if (!strncmp(arg, "trace", 5)) {
+        int n = atoi(arg + 5);
+        InterlockedExchange(&g_promptTrace, n > 0 ? n : 40);
+        Log("gfx: gfxicons trace=%ld", g_promptTrace);
+    }
+}
+
+void EnsurePromptHooks()
+{
+    if (!g_value2ASInstalled) InstallValue2ASValueHook();
+    if (g_promptHooksInstalled) return;
+    void* view = ViewOf(HudPlayer());
+    if (!view) return;
+    uintptr_t vt = ReadU32((uintptr_t)view);
+    if (!vt) return;
+    void* fnSet = (void*)(uintptr_t)ReadU32(vt + kVtSetVariable);
+    void* fnInv = (void*)(uintptr_t)ReadU32(vt + kVtInvoke);
+    if (!fnSet || !fnInv) return;
+    bool ok1 = MH_CreateHook(fnSet, (void*)&HookSetVariable, (void**)&g_origSetVar) == MH_OK && MH_EnableHook(fnSet) == MH_OK;
+    bool ok2 = MH_CreateHook(fnInv, (void*)&HookInvoke, (void**)&g_origInvoke) == MH_OK && MH_EnableHook(fnInv) == MH_OK;
+    g_promptHooksInstalled = true;
+    Log("gfx: VR prompt adaptation hooks installed (Value2AS %s, SetVariable %s, Invoke %s)",
+        g_value2ASInstalled ? "ok" : "skip", ok1 ? "ok" : "skip", ok2 ? "ok" : "skip");
+}
+
+static std::string g_pendingSwitchLevel;
+static std::string g_pendingClientTravel;
+static std::string g_pendingServerTravel;
+static std::vector<std::string> g_pendingConsoleCmds;
+static std::vector<std::string> g_pendingCheckpoints;
+static std::vector<std::string> g_pendingCauseEvents;
+static int g_pendingBrutPreload = 0;   // 0=none, 1=preload, 2=preload+boss balance
+
+void GfxQueueBruticusPreload(bool applyBossBalance)
+{
+    std::lock_guard<std::mutex> g(g_lock);
+    int want = applyBossBalance ? 2 : 1;
+    if (want > g_pendingBrutPreload) g_pendingBrutPreload = want;
+}
+
+void GfxQueueSwitchLevel(const char* url)
+{
+    if (!url || !*url) return;
+    std::lock_guard<std::mutex> g(g_lock);
+    g_pendingSwitchLevel = url;
+}
+
+void GfxQueueClientTravel(const char* url)
+{
+    if (!url || !*url) return;
+    std::lock_guard<std::mutex> g(g_lock);
+    g_pendingClientTravel = url;
+}
+
+void GfxQueueServerTravel(const char* url)
+{
+    if (!url || !*url) return;
+    std::lock_guard<std::mutex> g(g_lock);
+    g_pendingServerTravel = url;
+}
+
+void GfxQueueConsoleCommand(const char* cmd)
+{
+    if (!cmd || !*cmd) return;
+    std::lock_guard<std::mutex> g(g_lock);
+    g_pendingConsoleCmds.push_back(cmd);
+}
+
+void GfxQueueCheckpoint(const char* arg)
+{
+    if (!arg || !*arg) return;
+    std::lock_guard<std::mutex> g(g_lock);
+    g_pendingCheckpoints.push_back(arg);
+}
+
+void GfxQueueCauseEvent(const char* evName)
+{
+    if (!evName || !*evName) return;
+    std::lock_guard<std::mutex> g(g_lock);
+    g_pendingCauseEvents.push_back(evName);
+}
+
+// game thread, each camera update / viewport draw: the queued gfx commands and VR laser pointer
 void GfxTick()
 {
-    if (g_cfg.vrHud) HoldHudPostProcessOff();
+    static uint32_t s_lastAuxSeq = 0;
+    if (s_lastAuxSeq != g_gfxFrameSeq) {
+        s_lastAuxSeq = g_gfxFrameSeq;
+        BodyTickNativeAnims();
+        if (g_cfg.vrHud) HoldHudPostProcessOff();
+        EnsurePromptHooks();
+        PatchButtonIconTextures();
+    }
+    static uintptr_t s_lastPc = 0;
+    uintptr_t curPcNow = CameraPlayerController();
+    if (curPcNow && curPcNow != s_lastPc) {
+        s_lastPc = curPcNow;
+        memset(g_drawn, 0, sizeof g_drawn);
+        g_menuMouse = {};
+        g_loggedCursorHide = false;
+    }
     std::vector<std::string> q;
+    std::vector<MenuPointerSample> pointer;
+    std::string switchUrl, travelUrl, serverTravelUrl;
+    std::vector<std::string> consoleCmds, checkpoints, causeEvents;
+    int brutPreload = 0;
     {
         std::lock_guard<std::mutex> g(g_lock);
-        if (g_queue.empty()) return;
         q.swap(g_queue);
+        pointer.swap(g_menuPointer);
+        switchUrl.swap(g_pendingSwitchLevel);
+        travelUrl.swap(g_pendingClientTravel);
+        serverTravelUrl.swap(g_pendingServerTravel);
+        consoleCmds.swap(g_pendingConsoleCmds);
+        checkpoints.swap(g_pendingCheckpoints);
+        causeEvents.swap(g_pendingCauseEvents);
+        brutPreload = g_pendingBrutPreload;
+        g_pendingBrutPreload = 0;
     }
+    const bool travelPending = !switchUrl.empty() || !travelUrl.empty() || !serverTravelUrl.empty();
+    if (brutPreload > 0 && !travelPending) EnginePreloadBruticus(brutPreload >= 2);
+    for (const auto& cp : checkpoints) EngineCheckpoint(cp.c_str());
+    if (travelPending || !consoleCmds.empty() || !causeEvents.empty()) {
+        uintptr_t pc = CameraPlayerController();
+        if (!pc) {
+            uintptr_t pcCls = FindObject("Engine.PlayerController");
+            for (uint32_t i = 0, cnt = ObjCount(); pcCls && i < cnt; i++) {
+                uintptr_t o = ObjAt(i);
+                if (!o || !IsA(o, pcCls)) continue;
+                char nm[64] = "";
+                if (ObjName(o, nm, sizeof nm) && strncmp(nm, "Default__", 9) != 0) { pc = o; break; }
+            }
+        }
+        if (pc) {
+            for (const auto& ev : causeEvents) EngineCauseEvent(pc, ev.c_str());
+            for (const auto& cc : consoleCmds) EngineConsoleCommand(pc, cc.c_str());
+            if (!serverTravelUrl.empty()) EngineServerTravel(pc, serverTravelUrl.c_str());
+            if (!travelUrl.empty()) EngineClientTravel(pc, travelUrl.c_str());
+            if (!switchUrl.empty()) EngineSwitchLevel(pc, switchUrl.c_str());
+        } else {
+            if (!switchUrl.empty()) Log("gfx: switchlevel \"%s\" failed (no PlayerController)", switchUrl.c_str());
+            if (!travelUrl.empty()) Log("gfx: clienttravel \"%s\" failed (no PlayerController)", travelUrl.c_str());
+            if (!serverTravelUrl.empty()) Log("gfx: servertravel \"%s\" failed (no PlayerController)", serverTravelUrl.c_str());
+            for (const auto& ev : causeEvents) Log("gfx: causeevent \"%s\" failed (no PlayerController)", ev.c_str());
+            for (const auto& cc : consoleCmds) Log("gfx: console \"%s\" failed (no PlayerController)", cc.c_str());
+        }
+    }
+    if (!travelPending) BossModeTick();
+    MenuMouseTick(pointer);
     for (auto& l : q) Run(l);
 }

@@ -50,24 +50,29 @@ bool InitOffsets()
     return true;
 }
 
-// a projectile class (cached by class): 0 no, 1 a projectile, 2 a thrown one (grenade, mine, ...)
-std::unordered_map<uintptr_t, int> g_kind;
+// a projectile class (1-cycle classId cache — zero per-actor ReadProcessMemory during ForEachActor!):
+// 0 no, 1 a projectile, 2 a thrown one (grenade, mine, ...)
+uintptr_t g_projCls[0x2000];
+int8_t g_projCid[0x2000];
 int ProjectileKind(uintptr_t actor)
 {
+    if (actor < 0x10000 || (actor & 3)) return 0;
+    uint16_t cid = (uint16_t)(*(const uint32_t*)(actor + 0x14) & 0x1FFFu);
     uintptr_t c = ObjClass(actor);
     if (!c) return 0;
-    auto it = g_kind.find(c);
-    if (it != g_kind.end()) return it->second;
-    char n[128] = {};
-    int k = 0;
-    if (ObjName(c, n, sizeof n) && strstr(n, "Projectile")) {
-        k = 1;
-        if ((strstr(n, "Grenade") || strstr(n, "Mine") || strstr(n, "Flash") || strstr(n, "Emp") || strstr(n, "EMP") ||
-             strstr(n, "Bomb") || strstr(n, "Equip")) && !strstr(n, "Launcher"))
-            k = 2;
+    if (g_projCls[cid] != c) {
+        char n[128] = {};
+        int k = 0;
+        if (ObjName(c, n, sizeof n) && strstr(n, "Projectile")) {
+            k = 1;
+            if ((strstr(n, "Grenade") || strstr(n, "Mine") || strstr(n, "Flash") || strstr(n, "Emp") || strstr(n, "EMP") ||
+                 strstr(n, "Bomb") || strstr(n, "Equip")) && !strstr(n, "Launcher"))
+                k = 2;
+        }
+        g_projCls[cid] = c;
+        g_projCid[cid] = (int8_t)k;
     }
-    g_kind[c] = k;
-    return k;
+    return g_projCid[cid];
 }
 
 uintptr_t Instigator(uintptr_t a) { return ReadU32(a + g_off.instigator); }
@@ -205,7 +210,7 @@ void GrenadesUpdate(uintptr_t pawn)
     g_prevT = t;
     bool grab = InterlockedExchange(&g_reqGrab, 0) != 0, arm = InterlockedExchange(&g_reqArm, 0) != 0,
          release = InterlockedExchange(&g_reqRelease, 0) != 0;
-    if (!pawn || !g_cfg.grenadeGrab || !WeaponsRobotForm() || !ActorsReady(pawn) || !InitOffsets()) {
+    if (!pawn || !g_cfg.grenadeGrab || !WeaponsRobotForm() || EngineIsNetworkClient(pawn) || !ActorsReady(pawn) || !InitOffsets()) {
         g_state = Idle;
         g_grenade = g_spare = g_fly.actor = 0;
         g_prevValid = false;

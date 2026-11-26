@@ -96,6 +96,10 @@ void Build(float volume)
     // put back: a low click down
     s.clear(); Tone(s, 0, 0.09f, 420, 260, 0.25f, 0.003f, 0.07f); Tone(s, 0, 0.015f, 1600, 1400, 0.08f, 0.001f, 0.01f);
     Pack(g_wav[kSndBack], s, volume);
+    // melee recharged: crisp subtle Energon metallic chime-tick (non-intrusive ready cue)
+    s.clear(); Tone(s, 0, 0.022f, 2200, 2750, 0.09f, 0.002f, 0.018f, 0.15f);
+    Tone(s, 0.018f, 0.055f, 1380, 1840, 0.10f, 0.004f, 0.042f, 0.25f);
+    Pack(g_wav[kSndMeleeReady], s, volume);
     g_builtVolume = volume;
 }
 

@@ -5,10 +5,14 @@
 // whatever order the game uses). The offsets come from the engine's reflection (PropOffset).
 #include "common.h"
 #include "vrmath.h"
+#include <atomic>
 #include <mutex>
 #include <wctype.h>
 #include <algorithm>
 #include <math.h>
+
+bool BodyIsBruticus();   // body.cpp
+bool BodyIsGrimlock();   // body.cpp
 
 namespace {
 
@@ -53,17 +57,23 @@ void DisplayName(const char* cls, wchar_t* out, size_t n)
 }
 
 // Never on the wheel: grenades (their own button), melee weapons, the game's "no weapon", carried objects, the
-// abilities that are weapons in this game (sentries, drones, jammers...) and vehicle weapons.
-bool OffWheelClass(const char* cls)
+// abilities that are weapons in this game (sentries, drones, jammers...). In vehicle form we allow Plane/Vehicle weapons.
+bool OffWheelClass(const char* cls, bool vehicle)
 {
     static const char* const kinds[] = { "Grenade", "Empty", "Axe", "Sword", "Club", "Hammer", "Maul", "Mace", "Staff",
                                          "Dagger", "Spear", "Blade", "Melee", "CarryObject", "Ability", "Sentry", "Drone",
-                                         "Vehicle", "Plane", "Jammer", "Data" };
+                                         "Jammer", "Data" };
     // (TnWeaponGrenadeLauncher is a gun - a heavy one, _WeaponType 2 - the thrown grenades are the GrenadeBag)
-    if (strstr(cls, "GrenadeLauncher") && !strstr(cls, "Vehicle")) return false;
+    if (strstr(cls, "GrenadeLauncher") && (vehicle || !strstr(cls, "Vehicle"))) return false;
     for (const char* k : kinds)
         if (strstr(cls, k)) return true;
+    if (!vehicle && (strstr(cls, "Vehicle") || strstr(cls, "Plane"))) return true;
     return false;
+}
+
+bool IsExplicitVehicleWeapon(const char* cls)
+{
+    return cls && (strstr(cls, "Plane") || strstr(cls, "Vehicle") || strstr(cls, "Car") || strstr(cls, "Tank"));
 }
 
 bool Contains(void* const* arr, int n, void* v) { for (int i = 0; i < n; i++) if (arr[i] == v) return true; return false; }
@@ -101,13 +111,20 @@ void* volatile g_want;             // weapon to switch to (game thread)
 volatile long g_wantIndex = -1;    // ... asked for by the wheel (list index; any thread)
 int g_tries;
 DWORD g_pressAt;
+DWORD g_directAt;                  // time of native EngineSetCurrentWeapon attempt
 void* g_pressFrom;
 volatile long g_pressNext;         // a "next weapon" press wanted by the game thread (read by VR input)
+bool g_holsterOwned;               // mod activated native TnInventoryManager.ForceNoWeapon for Empty Hand
+uintptr_t g_holsterPawn;
+void* g_holsterWeapon;
 DWORD g_seenAt;
 bool g_formsKnown;                 // TnPawn._CurrentForm / _RobotForm read
 volatile bool g_robot;             // the pawn is in robot form (TnPawn._CurrentForm is its _RobotForm)
 static volatile int g_nitro = -1;  // the car's nitro is on (TnCarForm._Boosting); -1 = not known (no car form / field)
 static volatile bool g_flying;     // the vehicle form flies (a TnPlaneForm: the jets, the Vortex helicopter)
+static volatile bool g_tank;       // the vehicle form is a tank / siege tank (TnTankForm)
+static volatile bool g_trex;       // Grimlock's T-Rex dino form (TnTRexForm: 1st-person giant dino VR, not a vehicle)
+static volatile bool g_swordDuel;  // L09 final sword duel (TnWeaponOptimusPrimeSword / TnWeaponMegatronSword)
 std::mutex g_equipmentMutex;
 uintptr_t g_equipmentPawn;
 DWORD g_equipmentTick;
@@ -123,16 +140,21 @@ static uintptr_t g_techKnown[2];   // the ability each slot's kind and icon were
 // over the objects (a class id each), kept by name and checked before use.
 struct GameIcon { char name[64]; uintptr_t tex; };
 static std::vector<GameIcon> g_gameIcons;
+static uint32_t g_gameIconsObjs = 0;
 static void ListGameIcons()
 {
     static uintptr_t texClass = FindObject("Texture2D", FindObject("Class"));
+    uint32_t total = ObjCount();
+    if (!texClass || !total) return;
+    // Never re-scan all 150k objects back-to-back within the same level!
+    if (g_gameIconsObjs && (total > g_gameIconsObjs ? (total - g_gameIconsObjs) : (g_gameIconsObjs - total)) < 4000) return;
+    g_gameIconsObjs = total;
     g_gameIcons.clear();
-    if (!texClass) return;
     DWORD t0 = GetTickCount();
     static uintptr_t objs[4096];
     static uint16_t ids[4096];
     uint16_t texId = 0xFFFF;
-    for (uint32_t first = 0, total = ObjCount(), n; first < total && (n = ObjRun(first, 4096, objs, ids)); first += n)
+    for (uint32_t first = 0, n; first < total && (n = ObjRun(first, 4096, objs, ids)); first += n)
         for (uint32_t i = 0; i < n; i++) {
             if (ids[i] == 0xFFFF || (texId != 0xFFFF ? ids[i] != texId : ClassById(ids[i]) != texClass)) continue;
             texId = ids[i];
@@ -320,6 +342,11 @@ void* CurrentWeapon(uintptr_t pawn)
 
 void UpdateList(uintptr_t pawn)
 {
+    static int weaponTypeOff = -2;
+    if (weaponTypeOff == -2) {
+        weaponTypeOff = PropOffset("TransGame.TnWeapon._WeaponType");
+        Log("weapons: TnWeapon._WeaponType +%X", weaponTypeOff);
+    }
     void* cur = CurrentWeapon(pawn);
     uintptr_t inv = ReadU32(pawn + g_o.invManager);
     void* live[17] = {};
@@ -328,30 +355,54 @@ void UpdateList(uintptr_t pawn)
     if (cur && n < 16 && !Contains(live, n, cur)) live[n++] = cur;   // (the gun in hand is always on the wheel's list)
     // a new weapon picked up (or one dropped): every one is tried again
     static uintptr_t chainSum;
-    uintptr_t sum = n;
+    const bool vehicle = g_formsKnown && !g_robot;
+    uintptr_t sum = (uintptr_t)n ^ (vehicle ? 0x55AAu : 0u);
     for (int i = 0; i < n; i++) sum = sum * 31 + (uintptr_t)live[i];
     if (sum != chainSum) { chainSum = sum; memset(g_unreachable, 0, sizeof g_unreachable); }
     if (n) Prune(g_unreachable, live, n);
+    auto getWT = [&](void* w) -> uint8_t {
+        return (weaponTypeOff > 0 && w) ? (uint8_t)(ReadU32((uintptr_t)w + weaponTypeOff) & 0xFF) : 0;
+    };
+    bool hasExplicitVeh = false;
+    if (vehicle) {
+        for (int i = 0; i < n; i++) {
+            char cls[128];
+            uint8_t wt = getWT(live[i]);
+            if (ClassName((uintptr_t)live[i], cls, sizeof cls) && !OffWheelClass(cls, true) &&
+                (IsExplicitVehicleWeapon(cls) || wt == 6)) {
+                hasExplicitVeh = true;
+                break;
+            }
+        }
+    }
     WeaponList l;
     void* ptrs[8] = {};
     char text[512] = {}, left[512] = {};
     for (int i = 0; i < n && l.count < 8; i++) {
         char cls[128];
         if (!ClassName((uintptr_t)live[i], cls, sizeof cls)) continue;
-        if (OffWheelClass(cls) || Unreachable(live[i])) {
+        uint8_t wt = getWT(live[i]);
+        bool skip = OffWheelClass(cls, vehicle) || Unreachable(live[i]);
+        // In robot form, exclude vehicle/mounted weapons (wt >= 3, e.g. TnWeaponSwindleRockets t6, turrets t8) unless actively held
+        if (!skip && !vehicle && wt >= 3 && live[i] != cur) skip = true;
+        if (!skip && vehicle && hasExplicitVeh && !IsExplicitVehicleWeapon(cls) && wt != 6 && live[i] != cur) skip = true;
+        if (skip) {
             if (strlen(left) + strlen(cls) + 3 < sizeof left) { if (left[0]) strcat_s(left, ", "); strcat_s(left, cls); }
             continue;
         }
         if (live[i] == cur) l.current = l.count;
+        l.weaponType[l.count] = wt;
         DisplayName(cls, l.name[l.count], 40);
         ptrs[l.count++] = live[i];
-        if (strlen(text) + strlen(cls) + 3 < sizeof text) { if (text[0]) strcat_s(text, ", "); strcat_s(text, cls); }
+        char tag[160];
+        sprintf_s(tag, "%s(t%u)", cls, (unsigned)wt);
+        if (strlen(text) + strlen(tag) + 3 < sizeof text) { if (text[0]) strcat_s(text, ", "); strcat_s(text, tag); }
     }
     memcpy(g_listWeapon, ptrs, sizeof ptrs);
     static char shown[1100];
     char all[1100];
-    sprintf_s(all, "%s%s%s (in hand: %s)", text[0] ? text : "nothing", left[0] ? "; left out: " : "", left,
-              cur ? "a weapon" : "nothing");
+    sprintf_s(all, "%s%s%s (in hand: %s%s)", text[0] ? text : "nothing", left[0] ? "; left out: " : "", left,
+              cur ? "a weapon" : "nothing", vehicle ? ", vehicle" : "");
     if (strcmp(all, shown)) {
         strcpy_s(shown, all);
         Log("weapons: the wheel lists %s", all);
@@ -360,30 +411,95 @@ void UpdateList(uintptr_t pawn)
     g_list = l;
 }
 
+void UpdateEmptyHand(uintptr_t pawn, bool robot, DWORD now)
+{
+    static int forceOff = -2;
+    static uint32_t forceMask;
+    if (forceOff == -2) {
+        forceOff = PropOffset("TransGame.TnInventoryManager.ForceNoWeapon", &forceMask);
+        Log("weapons: TnInventoryManager.ForceNoWeapon +%X/%X", forceOff, forceMask);
+    }
+    if (forceOff <= 0 || !forceMask) return;
+    uintptr_t inv = (pawn && g_o.invManager > 0) ? ReadU32(pawn + g_o.invManager) : 0;
+    if (!inv || !IsLiveObject(inv)) { g_holsterOwned = false; g_holsterWeapon = nullptr; return; }
+    // Bruticus's flamethrower, Grimlock's sword/shield, L09 sword duel, and mounted turrets do not use standard
+    // TnArmAttachmentManager holstering; drive native game holster/draw for all standard Cybertronians!
+    void* cur = CurrentWeapon(pawn);
+    char curCls[96] = "", charNm[64] = "";
+    if (cur && IsLiveObject((uintptr_t)cur)) ClassName((uintptr_t)cur, curCls, sizeof curCls);
+    BodyCharacterName(charNm, sizeof charNm);
+    const bool specialChar = BodyIsBruticus() || BodyIsGrimlock() ||
+                             strstr(charNm, "Bruticus") || strstr(charNm, "Grimlock") ||
+                             strstr(curCls, "Bruticus") || strstr(curCls, "Grimlock");
+    bool wantEmpty = robot && !specialChar && !WeaponsSwordDuel() &&
+                     !WeaponsMountedTurret(pawn) && !WeaponsTransforming() && !CameraSceneOn() &&
+                     !CameraGrappleActive() && VRRightEmpty();
+    if (g_holsterOwned && pawn != g_holsterPawn) {
+        g_holsterOwned = false;
+        g_holsterWeapon = nullptr;
+    }
+    if (wantEmpty && !g_holsterOwned) {
+        uint32_t bits = ReadU32(inv + forceOff);
+        if (!(bits & forceMask) && cur && IsLiveObject((uintptr_t)cur)) {
+            g_holsterOwned = true;
+            g_holsterPawn = pawn;
+            g_holsterWeapon = cur;
+            *(volatile uint32_t*)(inv + forceOff) = bits | forceMask;
+            EngineSetCurrentWeapon(inv, 0);
+            Log("weapons: native empty-hand holster ON (saved %08X)", (unsigned)(uintptr_t)cur);
+        }
+    } else if (!wantEmpty && g_holsterOwned) {
+        uint32_t bits = ReadU32(inv + forceOff);
+        *(volatile uint32_t*)(inv + forceOff) = bits & ~forceMask;
+        void* restore = g_want ? g_want : g_holsterWeapon;
+        if (robot && restore && IsLiveObject((uintptr_t)restore)) {
+            if (EngineSetCurrentWeapon(inv, (uintptr_t)restore)) {
+                g_directAt = now;
+                g_pressAt = now;
+                g_pressFrom = CurrentWeapon(pawn);
+            }
+        }
+        Log("weapons: native empty-hand holster OFF (restoring %08X)", (unsigned)(uintptr_t)restore);
+        g_holsterOwned = false;
+        g_holsterWeapon = nullptr;
+    }
+}
+
 void UpdateSwitch(uintptr_t pawn, DWORD now)
 {
-    long wi = InterlockedExchange(&g_wantIndex, -1);
-    if (wi >= 0 && wi < 8 && g_listWeapon[wi]) {
-        g_want = g_listWeapon[wi];
-        g_tries = 10;
-        g_pressAt = 0;
-    }
     void* want = g_want;
     if (!want) return;
     void* cur = CurrentWeapon(pawn);
-    if (cur == want) { g_want = nullptr; return; }
-    if (g_formsKnown && !g_robot) { g_pressAt = 0; return; }   // (not in robot form: the presses would be lost - wait, no try counted)
+    if (cur == want) { g_want = nullptr; g_directAt = 0; return; }
     // back where we started (a whole round of "next weapon") or out of tries: that weapon cannot be reached this
     // way - stop, and leave it out of the wheel from now on
-    if (g_tries <= 0 || (g_pressAt && cur == g_switchStart && cur != g_pressFrom)) {
+    if (g_tries <= 0 || (g_pressAt && !g_directAt && cur == g_switchStart && cur != g_pressFrom)) {
         MarkUnreachable(want);
         char cls[128] = "?";
         ClassName((uintptr_t)want, cls, sizeof cls);
         Log("weapons: cannot switch to %s (%d presses) - left out of the wheel for 15 s", cls, 10 - g_tries);
         g_want = nullptr;
+        g_directAt = 0;
         return;
     }
-    if (!g_pressAt) g_switchStart = cur;
+    if (!g_pressAt) {
+        g_switchStart = cur;
+        // Try native Engine.InventoryManager.SetCurrentWeapon directly first for an instant single-step switch
+        // with the game's full authentic Cybertronian transformation animation.
+        uintptr_t inv = ReadU32(pawn + g_o.invManager);
+        if (inv && ObjClass(inv) && EngineSetCurrentWeapon(inv, (uintptr_t)want)) {
+            g_directAt = now;
+            g_pressAt = now;
+            g_pressFrom = cur;
+            return;
+        }
+    }
+    // Wait up to 650 ms for direct SetCurrentWeapon's equip/unequip animation before falling back to Y pulse.
+    if (g_directAt) {
+        if (now - g_directAt < 650) return;
+        g_directAt = 0;
+        if (cur != g_pressFrom) { g_pressFrom = cur; g_pressAt = now; return; }
+    }
     // one press at a time: wait until the weapon has changed (or a second has passed)
     if (g_pressAt && cur == g_pressFrom && now - g_pressAt < 2000) return;
     if (g_pressAt && now - g_pressAt < 250) return;
@@ -405,12 +521,11 @@ static int g_formVersion;        // changes with it
 // The flash is a HmParticleSystemComponent spawned under the pawn by its HmParticleEffectManagerComponent (it is in
 // none of the actor's component arrays); its Template (+0x1E4) is named "...MuzzleFlash...". Found by a sliced scan of
 // the object list (a few objects per camera update) and scaled once - the component keeps the scale.
-static void FlashScan(uintptr_t pawn)
+static void FlashScan(uintptr_t pawn, bool robot, uintptr_t formObj)
 {
     if (g_cfg.muzzleFlashScale <= 0.0f || fabsf(g_cfg.muzzleFlashScale - 1.0f) < 0.01f) return;
     static int tmplOff = -2, scaleOff = -2;
     static uintptr_t cls;
-    static DWORD foundAt;
     if (tmplOff == -2) {
         tmplOff = PropOffset("Engine.ParticleSystemComponent.Template");
         scaleOff = PropOffset("Engine.PrimitiveComponent.Scale");
@@ -418,24 +533,64 @@ static void FlashScan(uintptr_t pawn)
         if (scaleOff <= 0) scaleOff = 0x1A8;
         Log("weapons: muzzle flash: Template +%X, Scale +%X", tmplOff, scaleOff);
     }
-    if (GetTickCount() - foundAt < 30000) return;   // (one found: nothing new for a while)
-    if (!cls && !(cls = FindObject("HM_Engine.HmParticleSystemComponent"))) return;
+    static DWORD s_clsTryAt = 0;
+    if (!cls) {
+        DWORD now = GetTickCount();
+        if (s_clsTryAt && now - s_clsTryAt < 10000) return;
+        s_clsTryAt = now ? now : 1;
+        cls = FindObject("HM_Engine.HmParticleSystemComponent");
+        if (!cls) return;
+    }
     static uint32_t cursor;
-    static uintptr_t lastPawn;
-    if (pawn != lastPawn) { lastPawn = pawn; cursor = 0; }   // (a new pawn or level: from the start)
+    static uintptr_t lastPawn, s_lastScanWep;
+    static DWORD s_scanUntil = 0;
+    const DWORD now = GetTickCount();
+    uintptr_t curWep = (uintptr_t)CurrentWeapon(pawn);
+    if (pawn != lastPawn) { lastPawn = pawn; cursor = 0; s_lastScanWep = curWep; s_scanUntil = now + 2000; }
+    else if (curWep != s_lastScanWep) { s_lastScanWep = curWep; s_scanUntil = now + 2000; }
+    const bool wantScan = !robot || WeaponsAnimActive() || (s_scanUntil && (int)(s_scanUntil - now) > 0);
+    if (!wantScan) return;
     uint32_t n = ObjCount();
-    for (int k = 0; k < 128 && cursor < n; k++, cursor++) {   // (a slice: the object list in ~15 s)
+    const float targetRobot = fminf(fmaxf(g_cfg.muzzleFlashScale, 0.05f), 2.0f);
+    // Vehicle / Swindle turret flashes sit close to the seat/hood and blind in VR: cap them aggressively
+    const float targetScale = robot ? targetRobot : fminf(targetRobot, 0.18f);
+    static uintptr_t loggedT[8];
+    static int loggedN = 0;
+    static uintptr_t cachedComps[32];
+    static int cachedN = 0;
+    // Keep previously discovered pooled muzzle flash components clamped while active
+    for (int ci = 0; ci < cachedN; ci++) {
+        uintptr_t o = cachedComps[ci];
+        if (!o || !IsLiveObject(o) || ObjClass(o) != cls) continue;
+        float was = *(float*)(o + scaleOff);
+        if (fabsf(was - targetScale) > 0.02f) *(float*)(o + scaleOff) = targetScale;
+    }
+    for (int k = 0; k < 256 && cursor < n; k++, cursor++) {
         uintptr_t o = ObjAt(cursor);
-        if (!o || ObjClass(o) != cls || ObjOuter(o) != pawn) continue;
+        if (!o || ObjClass(o) != cls) continue;
+        uintptr_t outer = ObjOuter(o);
+        if (outer != pawn && (!curWep || outer != curWep) && (!formObj || outer != formObj)) continue;
         uintptr_t t = ReadU32(o + tmplOff);
         char name[128] = "";
         if (!t || !ObjName(t, name, sizeof name)) continue;
-        if (!strstr(name, "Muzzle") && !strstr(name, "Flash")) continue;
+        bool isFlash = strstr(name, "Muzzle") || strstr(name, "Flash");
+        if (!isFlash && !robot)
+            isFlash = strstr(name, "Turret") || strstr(name, "Tracer") || strstr(name, "Auto") ||
+                      strstr(name, "Cannon") || strstr(name, "Fire");
+        if (!isFlash) continue;
+        bool known = false;
+        for (int ci = 0; ci < cachedN; ci++) if (cachedComps[ci] == o) { known = true; break; }
+        if (!known && cachedN < 32) cachedComps[cachedN++] = o;
         float was = *(float*)(o + scaleOff);
-        *(float*)(o + scaleOff) = fminf(fmaxf(g_cfg.muzzleFlashScale, 0.05f), 2.0f);
-        foundAt = GetTickCount();
-        Log("weapons: muzzle flash %s: scale %.2f -> %.2f", name, was, *(float*)(o + scaleOff));
-        return;
+        if (fabsf(was - targetScale) > 0.02f) {
+            *(float*)(o + scaleOff) = targetScale;
+            bool seen = false;
+            for (int li = 0; li < loggedN; li++) if (loggedT[li] == t) { seen = true; break; }
+            if (!seen && loggedN < 8) {
+                loggedT[loggedN++] = t;
+                Log("weapons: muzzle flash %s (%s): scale %.2f -> %.2f", name, robot ? "robot" : "vehicle", was, targetScale);
+            }
+        }
     }
     if (cursor >= n) cursor = 0;
 }
@@ -447,6 +602,10 @@ static void FlashScan(uintptr_t pawn)
 // robot it fades in over its last 0.35 s.
 static volatile float g_bodyWeight = 1.0f;
 static volatile bool g_transforming;
+static std::atomic<float> g_xformProg{ 0.0f };
+static std::atomic<float> g_xformEnv{ 0.0f };
+static std::atomic<bool>  g_xformToVeh{ false };
+static std::atomic<float> g_xformDur{ 1.0f };
 static void TransformUpdate(uintptr_t pawn, bool robot, uint32_t robotFormObj, DWORD now)
 {
     static int curT = -2, activeOff, durOff, remOff, targetOff;
@@ -462,6 +621,9 @@ static void TransformUpdate(uintptr_t pawn, bool robot, uint32_t robotFormObj, D
     }
     float want = robot ? 1.0f : 0.0f;
     bool active = false;
+    float prog = 0.0f;
+    float durVal = g_xformDur.load(std::memory_order_relaxed);
+    bool toVeh = g_xformToVeh.load(std::memory_order_relaxed);
     uint32_t t = curT > 0 ? ReadU32(pawn + curT) : 0;
     if (t && activeOff > 0 && durOff > 0 && remOff > 0 && targetOff > 0) {
         bool ok1 = false, ok2 = false, ok3 = false;
@@ -472,25 +634,76 @@ static void TransformUpdate(uintptr_t pawn, bool robot, uint32_t robotFormObj, D
             float dur, rem;
             memcpy(&dur, &db, 4); memcpy(&rem, &rb, 4);
             if (!(dur > 0.0f && dur < 30.0f) || !(rem >= 0.0f && rem <= dur + 0.01f)) active = false;
-            else if (robotFormObj && target == robotFormObj) want = std::min(std::max((0.35f - rem) / 0.35f, 0.0f), 1.0f);   // -> robot
-            else want = 1.0f - std::min(std::max((dur - rem) / 0.25f, 0.0f), 1.0f);                                         // -> vehicle
+            else {
+                durVal = dur;
+                prog = std::min(std::max((dur - rem) / dur, 0.0f), 1.0f);
+                toVeh = !(robotFormObj && target == robotFormObj);
+                if (!toVeh) want = std::min(std::max((0.35f - rem) / 0.35f, 0.0f), 1.0f);   // -> robot
+                else want = 1.0f - std::min(std::max((dur - rem) / 0.25f, 0.0f), 1.0f);     // -> vehicle
+            }
             static DWORD told;
-            if (now - told > 400) { told = now; Log("weapons: transforming to %s, %.2f of %.2f s left, body edits x%.2f", target == robotFormObj ? "robot" : "vehicle", rem, dur, want); }
+            if (active && now - told > 400) {
+                told = now;
+                Log("weapons: transforming to %s, %.2f of %.2f s left (p=%.2f), body edits x%.2f",
+                    toVeh ? "vehicle" : "robot", rem, dur, prog, want);
+            }
         }
     }
-    if (active != g_transforming) Log("weapons: transformation %s", active ? "started" : "over");
+    if (active != g_transforming) Log("weapons: transformation %s (mode=%d, to=%s)", active ? "started" : "over", g_cfg.transformMode, toVeh ? "vehicle" : "robot");
     g_transforming = active;
     // (smoothed: no pop at either end)
     static DWORD at;
-    float dt = at ? std::min((now - at) / 1000.0f, 0.1f) : 0.1f;
+    float dt = at ? std::min((now - at) / 1000.0f, 0.1f) : 0.016f;
     at = now;
     float w = g_bodyWeight;
     w += (want - w) * std::min(dt / 0.06f, 1.0f);
     if (fabsf(w - want) < 0.01f) w = want;
     g_bodyWeight = w;
+
+    // Smooth transformation progress & release envelope so bone cutout, NearClip, camera arc, and visor never pop!
+    float env = g_xformEnv.load(std::memory_order_relaxed);
+    if (active) {
+        env = std::min(env + dt / 0.08f, 1.0f);
+        g_xformProg.store(prog, std::memory_order_relaxed);
+        g_xformToVeh.store(toVeh, std::memory_order_relaxed);
+        g_xformDur.store(durVal, std::memory_order_relaxed);
+    } else if (env > 0.0f) {
+        env = std::max(env - dt / 0.18f, 0.0f);
+        g_xformProg.store(1.0f, std::memory_order_relaxed);
+    } else {
+        g_xformProg.store(0.0f, std::memory_order_relaxed);
+    }
+    g_xformEnv.store(env, std::memory_order_relaxed);
 }
 float WeaponsBodyWeight() { return GetTickCount() - g_seenAt < 500 ? g_bodyWeight : 1.0f; }
 bool WeaponsTransforming() { return g_transforming && GetTickCount() - g_seenAt < 500; }
+float WeaponsTransformProgress() { return GetTickCount() - g_seenAt < 500 ? g_xformProg.load(std::memory_order_relaxed) : 0.0f; }
+float WeaponsTransformEnvelope() { return GetTickCount() - g_seenAt < 500 ? g_xformEnv.load(std::memory_order_relaxed) : 0.0f; }
+bool WeaponsTransformToVehicle() { return g_xformToVeh.load(std::memory_order_relaxed); }
+float WeaponsTransformDuration() { return g_xformDur.load(std::memory_order_relaxed); }
+
+static volatile LONG g_shotSeq = 0;
+static volatile LONG g_shotHeavy = 0;
+static std::atomic<DWORD> g_liveAnimUntil{0};
+static std::atomic<bool> g_reloadingNow{false};
+
+unsigned WeaponsShotCount(bool* isHeavy)
+{
+    if (isHeavy) *isHeavy = (InterlockedCompareExchange(&g_shotHeavy, 0, 0) != 0);
+    return (unsigned)InterlockedCompareExchange(&g_shotSeq, 0, 0);
+}
+
+bool WeaponsReloading()
+{
+    return g_reloadingNow.load(std::memory_order_relaxed);
+}
+
+bool WeaponsAnimActive()
+{
+    if (g_reloadingNow.load(std::memory_order_relaxed)) return true;
+    const DWORD u = g_liveAnimUntil.load(std::memory_order_relaxed);
+    return u != 0 && (int)(u - GetTickCount()) > 0;
+}
 
 // Game thread, once per eye pair while first person runs.
 void WeaponsUpdate(uintptr_t pawn)
@@ -505,7 +718,7 @@ void WeaponsUpdate(uintptr_t pawn)
         Log("weapons: TnPawn._CurrentForm +%X, _RobotForm +%X", curForm, robotForm);
     }
     bool robot = curForm > 0 && robotForm > 0 && ReadU32(pawn + robotForm) && ReadU32(pawn + curForm) == ReadU32(pawn + robotForm);
-    if (robot) FlashScan(pawn);   // (the flash particles in front of the eyes: MuzzleFlashScale)
+    FlashScan(pawn, robot, curForm > 0 ? ReadU32(pawn + curForm) : 0);
     g_formsKnown = curForm > 0 && robotForm > 0 && ReadU32(pawn + robotForm);
     if (robot != g_robot) Log("weapons: %s form", robot ? "robot" : "vehicle");
     g_robot = robot;
@@ -546,8 +759,13 @@ void WeaponsUpdate(uintptr_t pawn)
                 g_formVersion++;
             }
             static uintptr_t planeCls = FindObject("TransGame.TnPlaneForm");
+            static uintptr_t tankCls = FindObject("TransGame.TnTankForm");
+            static uintptr_t trexCls = FindObject("TransGame.TnTRexForm");
             g_flying = form && planeCls && IsA(form, planeCls);
-            if (form) Log("weapons: the vehicle form is %s (class %s, archetype %s)%s", name, cls, arch[0] ? arch : "?", g_flying ? " - it flies" : "");
+            g_tank = form && ((tankCls && IsA(form, tankCls)) || strstr(cls, "Tank") != nullptr);
+            g_trex = form && ((trexCls && IsA(form, trexCls)) || strstr(cls, "TRex") != nullptr);
+            if (form) Log("weapons: the alt form is %s (class %s, archetype %s)%s", name, cls, arch[0] ? arch : "?",
+                g_trex ? " [GRIMLOCK T-REX]" : g_flying ? " - it flies" : g_tank ? " [TANK]" : "");
         }
     }
     int kinds[2] = { kTechGeneric, kTechGeneric };
@@ -561,9 +779,22 @@ void WeaponsUpdate(uintptr_t pawn)
     }
     TransformUpdate(pawn, robot, robotForm > 0 ? ReadU32(pawn + robotForm) : 0, now);
     UpdateList(pawn);
+    {
+        long wi = InterlockedExchange(&g_wantIndex, -1);
+        if (wi >= 0 && wi < 8 && g_listWeapon[wi]) {
+            g_want = g_listWeapon[wi];
+            g_tries = 10;
+            g_pressAt = 0;
+            g_directAt = 0;
+        }
+    }
+    UpdateEmptyHand(pawn, robot, now);
     UpdateSwitch(pawn, now);
     // the class in hand (its grip section)
     static void* handOf = (void*)1;
+    static int s_ammoOff = -2, s_wtypeOff = -2;
+    static void* s_ammoWep = nullptr;
+    static int s_prevAmmo = -1;
     void* cur = CurrentWeapon(pawn);
     if (cur != handOf) {
         handOf = cur;
@@ -574,9 +805,127 @@ void WeaponsUpdate(uintptr_t pawn)
             strcpy_s(g_handName, cls);
             g_handVersion++;
         }
+        bool duel = (strstr(cls, "OptimusPrimeSword") != nullptr || strstr(cls, "MegatronSword") != nullptr);
+        if (duel != g_swordDuel) {
+            g_swordDuel = duel;
+            Log("weapons: L09 final sword duel mode %s (%s)", duel ? "ON" : "OFF", cls[0] ? cls : "none");
+        }
         Log("weapons: in hand %s", cls[0] ? cls : "nothing");
     }
+    // Track actual shots fired from ammo consumption on TnWeapon (instant 0.02 ms UClass walk, zero FindObject stall!)
+    if (cur && robot) {
+        if (s_ammoOff == -2) {
+            s_ammoOff = -1;
+            uintptr_t wCls = ObjClass((uintptr_t)cur);
+            char propNm[96] = "";
+            int off = EngineFindPropOnClass(wCls, "_AmmoClipCount", "IntProperty", propNm, sizeof propNm);
+            if (off < 0) off = EngineFindPropOnClass(wCls, "ClipCount", "IntProperty", propNm, sizeof propNm);
+            if (off < 0) off = EngineFindPropOnClass(wCls, "Ammo", "IntProperty", propNm, sizeof propNm);
+            if (off < 0) off = EngineFindPropOnClass(wCls, "Clip", "IntProperty", propNm, sizeof propNm);
+            if (off > 0) {
+                s_ammoOff = off;
+                Log("weapons: recoil shot tracker using %s +0x%X", propNm, off);
+            } else {
+                Log("weapons: recoil shot tracker: no IntProperty ammo on class (using trigger+rumble fallback)");
+            }
+            s_wtypeOff = PropOffset("TransGame.TnWeapon._WeaponType");
+        }
+        if (s_ammoOff > 0) {
+            bool okA = false;
+            int ammo = (int)ReadU32((uintptr_t)cur + s_ammoOff, &okA);
+            if (okA && ammo >= 0 && ammo < 9999) {
+                const DWORD nowW = GetTickCount();
+                if (cur == s_ammoWep && s_prevAmmo > ammo && s_prevAmmo - ammo <= 10) {
+                    bool heavy = false;
+                    if (s_wtypeOff > 0) {
+                        uint8_t wt = (uint8_t)(ReadU32((uintptr_t)cur + s_wtypeOff) & 0xFF);
+                        heavy = (wt == 2);
+                    }
+                    InterlockedExchange(&g_shotHeavy, heavy ? 1 : 0);
+                    InterlockedIncrement(&g_shotSeq);
+                    g_liveAnimUntil.store(nowW + 450, std::memory_order_relaxed);
+                } else if (cur == s_ammoWep && ammo > s_prevAmmo && s_prevAmmo >= 0) {
+                    g_liveAnimUntil.store(nowW + 500, std::memory_order_relaxed);
+                }
+                s_ammoWep = cur;
+                s_prevAmmo = ammo;
+            }
+        }
+        // Protect FreezeGunShape from sampling mid-fire / mid-reload poses:
+        // TFOC drives reloads via Actor.Timers ('WeaponReloaded') rather than CachedReloadTimer.
+        {
+            static int s_fireOff = -2, s_relTimerOff = -2;
+            static int s_timersOff = -2, s_tmFuncOff = -2, s_tmRateOff = -2, s_tmCountOff = -2, s_tmSz = 0;
+            static uint32_t s_fireMask = 0;
+            if (s_fireOff == -2) {
+                s_fireOff = PropOffset("TransGame.TnWeapon.bIsFiring", &s_fireMask);
+                s_relTimerOff = PropOffset("TransGame.TnWeapon.CachedReloadTimer");
+                s_timersOff = PropOffset("Engine.Actor.Timers");
+                s_tmFuncOff = PropOffset("Engine.Actor.TimerData.FuncName");
+                s_tmRateOff = PropOffset("Engine.Actor.TimerData.Rate");
+                s_tmCountOff = PropOffset("Engine.Actor.TimerData.Count");
+                uintptr_t tdStruct = FindObject("Engine.Actor.TimerData");
+                s_tmSz = tdStruct ? (int)(ReadU32(tdStruct + 0x34) & 0xFFFF) : 0;
+                Log("weapons: reload tracker Timers+%X (sz=%d FuncName+%X Rate+%X Count+%X)",
+                    s_timersOff, s_tmSz, s_tmFuncOff, s_tmRateOff, s_tmCountOff);
+            }
+            bool firingNow = s_fireOff > 0 && s_fireMask && (ReadU32((uintptr_t)cur + s_fireOff) & s_fireMask) != 0;
+            float relT = 0.0f;
+            if (s_relTimerOff > 0) {
+                uint32_t u = ReadU32((uintptr_t)cur + s_relTimerOff);
+                memcpy(&relT, &u, sizeof relT);
+            }
+            bool reloadTimerNow = (isfinite(relT) && relT > 0.0f && relT < 30.0f);
+            char relFn[64] = "";
+            if (s_timersOff > 0 && s_tmFuncOff >= 0 && s_tmSz >= 16 && s_tmSz <= 128) {
+                uintptr_t tData = ReadU32((uintptr_t)cur + s_timersOff);
+                uint32_t tNum = ReadU32((uintptr_t)cur + s_timersOff + 4);
+                if (tData >= 0x10000 && tNum > 0 && tNum <= 32) {
+                    for (uint32_t ti = 0; ti < tNum; ++ti) {
+                        uintptr_t elem = tData + ti * s_tmSz;
+                        float rate = 1.0f;
+                        if (s_tmRateOff >= 0) {
+                            uint32_t ru = ReadU32(elem + s_tmRateOff);
+                            memcpy(&rate, &ru, 4);
+                        }
+                        if (!isfinite(rate) || rate <= 0.0f) continue;
+                        uint32_t fnVal = ReadU32(elem + s_tmFuncOff);
+                        char fnStr[64] = "";
+                        if (!fnVal || !FNameStr(fnVal, fnStr, sizeof fnStr)) continue;
+                        bool hasReload = !_stricmp(fnStr, "WeaponReloaded");
+                        if (!hasReload) {
+                            char low[64] = "";
+                            for (size_t k = 0; fnStr[k] && k + 1 < sizeof low; ++k) {
+                                low[k] = (char)tolower((unsigned char)fnStr[k]);
+                                low[k + 1] = 0;
+                            }
+                            hasReload = (strstr(low, "reload") != nullptr);
+                        }
+                        if (hasReload) {
+                            reloadTimerNow = true;
+                            strcpy_s(relFn, fnStr);
+                            break;
+                        }
+                    }
+                }
+            }
+            static bool s_wasReloading = false;
+            if (reloadTimerNow != s_wasReloading) {
+                s_wasReloading = reloadTimerNow;
+                Log("weapons: reload %s (timer=%s)", reloadTimerNow ? "started" : "finished", relFn[0] ? relFn : "-");
+            }
+            g_reloadingNow.store(reloadTimerNow, std::memory_order_relaxed);
+            if (firingNow || reloadTimerNow) {
+                g_liveAnimUntil.store(GetTickCount() + 350, std::memory_order_relaxed);
+            }
+        }
+    } else {
+        g_reloadingNow.store(false, std::memory_order_relaxed);
+        s_ammoWep = nullptr;
+        s_prevAmmo = -1;
+    }
 }
+
 
 void WeaponsGetList(WeaponList& out)
 {
@@ -588,6 +937,7 @@ void WeaponsSelect(int index) { g_wantIndex = index; }
 
 // robot form in first person (first person runs: the list is fresh)
 bool WeaponsRobotForm() { return g_robot && GetTickCount() - g_seenAt < 500; }
+bool WeaponsSwordDuel() { return g_swordDuel && g_robot && GetTickCount() - g_seenAt < 500; }
 
 static volatile unsigned g_equipmentFake;   // debug "tech fake <bits> [kind kind]": these slots taken as full (test runs)
 static volatile int g_equipmentFakeKind[2] = { -1, -1 };   // ... and shown as these kinds (-1: the real item's)
@@ -624,6 +974,8 @@ bool WeaponsMountedTurret(uintptr_t pawn)
 // ---- the fixed turret the player is mounted on (TnMountableTurretBase) ----
 void ForEachActor(bool (*fn)(uintptr_t actor, void* ctx), void* ctx);   // pull.cpp
 static int g_mountWeaponOff = -2, g_desiredAimOff;
+static int g_turInUseOff = -1, g_turAbleOff = -1, g_turAimAllowOff = -1, g_turUsersOff = -1;
+static uint32_t g_turInUseMask = 0, g_turAbleMask = 0, g_turAimAllowMask = 0;
 
 static void ResolveTurretOffsets()
 {
@@ -632,7 +984,14 @@ static void ResolveTurretOffsets()
     g_desiredAimOff = PropOffset("TransGame.TnMountableTurretBase.DesiredAimRotation");
     if (g_mountWeaponOff <= 0) g_mountWeaponOff = 0x384;
     if (g_desiredAimOff <= 0) g_desiredAimOff = 0x394;
-    Log("weapons: turret MountedWeapon +%X, DesiredAimRotation +%X", g_mountWeaponOff, g_desiredAimOff);
+    g_turInUseOff = PropOffset("TransGame.TnMountableTurretBase.TurretInUse", &g_turInUseMask);
+    g_turAbleOff = PropOffset("TransGame.TnMountableTurretBase.AbleToFire", &g_turAbleMask);
+    g_turAimAllowOff = PropOffset("TransGame.TnMountableTurretBase.IsAimingAllowed", &g_turAimAllowMask);
+    g_turUsersOff = PropOffset("TransGame.TnMountableTurretBase.Users");
+    Log("weapons: turret MountedWeapon +%X DesiredAim +%X InUse +%X/%X Able +%X/%X AimAllow +%X/%X Users +%X",
+        g_mountWeaponOff, g_desiredAimOff,
+        g_turInUseOff, g_turInUseMask, g_turAbleOff, g_turAbleMask,
+        g_turAimAllowOff, g_turAimAllowMask, g_turUsersOff);
 }
 
 // the turret whose MountedWeapon is the gun in hand (found by a scan; cached by the caller)
@@ -653,14 +1012,100 @@ static uintptr_t FindTurret(uintptr_t weapon)
 static uintptr_t MountedTurretActor(uintptr_t pawn)
 {
     ResolveTurretOffsets();
-    if (!WeaponsMountedTurret(pawn)) return 0;
     static uintptr_t turret;
     static DWORD at;
-    if (!turret || GetTickCount() - at > 1000) {
+    if (!WeaponsMountedTurret(pawn)) { turret = 0; return 0; }
+    char cls[128] = "";
+    bool valid = turret && IsLiveObject(turret) && ClassName(turret, cls, sizeof cls) && strstr(cls, "TnMountable");
+    if (!valid || GetTickCount() - at > 1000) {
         turret = FindTurret((uintptr_t)CurrentWeapon(pawn));
         at = GetTickCount();
     }
     return turret;
+}
+
+uintptr_t WeaponsMountedTurretActor(uintptr_t pawn)
+{
+    return MountedTurretActor(pawn);
+}
+
+bool WeaponsTurretReady(uintptr_t pawn)
+{
+    uintptr_t t = MountedTurretActor(pawn);
+    if (!t) return false;
+    bool inUse = (g_turInUseOff <= 0 || !g_turInUseMask || (ReadU32(t + g_turInUseOff) & g_turInUseMask) != 0);
+    bool able = (g_turAbleOff <= 0 || !g_turAbleMask || (ReadU32(t + g_turAbleOff) & g_turAbleMask) != 0);
+    bool aimAllow = (g_turAimAllowOff <= 0 || !g_turAimAllowMask || (ReadU32(t + g_turAimAllowOff) & g_turAimAllowMask) != 0);
+    return inUse && able && aimAllow;
+}
+
+bool WeaponsTurretEntering(uintptr_t pawn)
+{
+    return WeaponsMountedTurret(pawn) && !WeaponsTurretReady(pawn);
+}
+
+bool WeaponsTurretMounting(uintptr_t pawn)
+{
+    if (WeaponsMountedTurret(pawn)) return true;
+    if (WeaponsTransforming() || BodyIsBruticus() || BodyIsGrimlock() || WeaponsTRexForm()) return false;
+    if (!pawn || !IsLiveObject(pawn)) return false;
+    ResolveTurretOffsets();
+    if (g_turInUseOff <= 0 || !g_turInUseMask) return false;
+    if ((uintptr_t)CurrentWeapon(pawn) != 0) return false;
+    const DWORD now = GetTickCount();
+    static uintptr_t s_resPawn = 0;
+    static DWORD s_resTick = 0;
+    static bool s_resVal = false;
+    if (pawn == s_resPawn && now == s_resTick) return s_resVal;
+    static int oLoc = -2;
+    if (oLoc == -2) oLoc = PropOffset("Engine.Actor.Location");
+    if (oLoc < 0) return false;
+    float pLoc[3] = {};
+    if (!ReadMem(pawn + oLoc, pLoc, 12)) return false;
+
+    static uintptr_t s_turActors[16] = {};
+    static int s_turN = 0;
+    static DWORD s_turScanAt = 0;
+    static uintptr_t s_turPawn = 0;
+    static uintptr_t s_turCidCls[0x2000] = {};
+    static int8_t s_turCidMatch[0x2000] = {};
+    if (pawn != s_turPawn || now - s_turScanAt >= 400u) {
+        s_turPawn = pawn;
+        s_turScanAt = now;
+        s_turN = 0;
+        struct ScanCtx { uintptr_t* out; int* n; uintptr_t* cidCls; int8_t* cidMatch; } ctx = {
+            s_turActors, &s_turN, s_turCidCls, s_turCidMatch
+        };
+        ForEachActor([](uintptr_t a, void* v) -> bool {
+            ScanCtx& c = *(ScanCtx*)v;
+            if (*c.n >= 16 || a < 0x10000 || (a & 3)) return *c.n < 16;
+            uint16_t cid = (uint16_t)(*(const uint32_t*)(a + 0x14) & 0x1FFFu);
+            uintptr_t cls = ClassByIdFast(cid);
+            if (!cls) return true;
+            if (c.cidCls[cid] != cls) {
+                char nm[128] = {};
+                c.cidMatch[cid] = (ObjName(cls, nm, sizeof nm) && strstr(nm, "TnMountable")) ? 1 : 0;
+                c.cidCls[cid] = cls;
+            }
+            if (c.cidMatch[cid] == 1) c.out[(*c.n)++] = a;
+            return *c.n < 16;
+        }, &ctx);
+    }
+
+    bool hit = false;
+    for (int i = 0; i < s_turN; ++i) {
+        uintptr_t a = s_turActors[i];
+        if (!a || !IsLiveObject(a)) continue;
+        if ((ReadU32(a + g_turInUseOff) & g_turInUseMask) == 0) continue;
+        float tLoc[3] = {};
+        if (!ReadMem(a + oLoc, tLoc, 12)) continue;
+        float dx = tLoc[0] - pLoc[0], dy = tLoc[1] - pLoc[1], dz = tLoc[2] - pLoc[2];
+        if (dx * dx + dy * dy + dz * dz <= 360.0f * 360.0f) { hit = true; break; }
+    }
+    s_resPawn = pawn;
+    s_resTick = now;
+    s_resVal = hit;
+    return hit;
 }
 
 // [VR] the muzzle (user, 2026-11-15: the turret's shots must leave the barrels, along them). The barrel tips are
@@ -673,6 +1118,10 @@ struct MuzzleSocket { uintptr_t comp, socket; int bone, rank; };
 MuzzleSocket g_muzzles[8];
 int g_muzzleN;
 uintptr_t g_muzzlesOf;
+MuzzleSocket g_screenSock;
+MuzzleSocket g_userAttachSock;
+bool g_hasScreenSock;
+bool g_hasUserAttachSock;
 
 bool ReadFloatsW(uintptr_t a, float* out, int n)
 {
@@ -736,6 +1185,10 @@ void ScanMuzzles(uintptr_t turret, uintptr_t gun)
     static const int socketName = PropOffset("Engine.SkeletalMeshSocket.SocketName");
     g_muzzleN = 0;
     g_muzzlesOf = turret;
+    g_screenSock = {};
+    g_userAttachSock = {};
+    g_hasScreenSock = false;
+    g_hasUserAttachSock = false;
     if (components < 0 || meshOff < 0 || sockets < 0 || socketName < 0) return;
     MuzzleSocket all[64];
     int n = 0, best = 1;
@@ -768,6 +1221,10 @@ void ScanMuzzles(uintptr_t turret, uintptr_t gun)
                 bool placed = SocketWorld(s, w);
                 Log("weapons: muzzle scan:     socket %s, bone %d, %s %.0f %.0f %.0f, rank %d", nm, s.bone,
                     placed ? "at" : "no place", w[0], w[1], w[2], s.rank);
+                if (placed) {
+                    if (!_stricmp(nm, "ScreenSocket")) { g_screenSock = s; g_hasScreenSock = true; }
+                    else if (!_stricmp(nm, "UserAttachSocket")) { g_userAttachSock = s; g_hasUserAttachSock = true; }
+                }
                 if (!placed || !s.rank) continue;
                 all[n++] = s;
                 if (s.rank > best) best = s.rank;
@@ -776,7 +1233,8 @@ void ScanMuzzles(uintptr_t turret, uintptr_t gun)
     }
     for (int i = 0; i < n && g_muzzleN < 8; i++)
         if (all[i].rank == best) g_muzzles[g_muzzleN++] = all[i];
-    Log("weapons: muzzle: %d socket(s) of rank %d", g_muzzleN, best);
+    Log("weapons: muzzle: %d socket(s) of rank %d (screen=%d user=%d)",
+        g_muzzleN, best, g_hasScreenSock ? 1 : 0, g_hasUserAttachSock ? 1 : 0);
 }
 }
 
@@ -809,6 +1267,54 @@ bool WeaponsTurretAim(uintptr_t pawn, int& pitch, int& yaw)
     yaw = (int)(short)(uint16_t)ReadU32(turret + g_desiredAimOff + 4);
     return true;
 }
+
+bool WeaponsTurretSeat(uintptr_t pawn, float outEyePos[3], int& outPitch, int& outYaw)
+{
+    uintptr_t turret = MountedTurretActor(pawn);
+    if (!turret) return false;
+    if (turret != g_muzzlesOf) ScanMuzzles(turret, (uintptr_t)CurrentWeapon(pawn));
+    outPitch = (int)(short)(uint16_t)ReadU32(turret + g_desiredAimOff);
+    outYaw = (int)(short)(uint16_t)ReadU32(turret + g_desiredAimOff + 4);
+
+    const float u2r = 6.2831853f / 65536.0f;
+    float p = (float)outPitch * u2r, y = (float)outYaw * u2r;
+    float cp = cosf(p), sp = sinf(p), cy = cosf(y), sy = sinf(y);
+    float aimFwd[3] = { cp * cy, cp * sy, sp };
+
+    float anchor[3] = {};
+    bool haveAnchor = false;
+    bool fromScreen = false;
+    if (g_hasScreenSock && SocketWorld(g_screenSock, anchor)) {
+        haveAnchor = true;
+        fromScreen = true;
+    } else if (g_hasUserAttachSock && SocketWorld(g_userAttachSock, anchor)) {
+        haveAnchor = true;
+    } else {
+        float muz[3] = {};
+        if (WeaponsTurretMuzzle(pawn, muz)) {
+            anchor[0] = muz[0] - aimFwd[0] * 140.0f;
+            anchor[1] = muz[1] - aimFwd[1] * 140.0f;
+            anchor[2] = muz[2] - aimFwd[2] * 140.0f;
+            haveAnchor = true;
+        }
+    }
+    if (!haveAnchor) return false;
+
+    const float ws = CameraWorldScale();
+    const float extraUp = (g_cfg.turretEyeUp - 0.35f) * ws;
+    float backDist = fromScreen ? 95.0f : 45.0f;
+    float upDist = fromScreen ? (65.0f + extraUp) : (190.0f + extraUp);
+    outEyePos[0] = anchor[0] - aimFwd[0] * backDist;
+    outEyePos[1] = anchor[1] - aimFwd[1] * backDist;
+    outEyePos[2] = anchor[2] - aimFwd[2] * backDist + upDist;
+
+    // Guarantee clear sightline above screen/barrels regardless of character skeleton height
+    float muzW[3] = {};
+    float clearZ = anchor[2] + 38.0f;
+    if (WeaponsTurretMuzzle(pawn, muzW) && muzW[2] + 38.0f > clearZ) clearZ = muzW[2] + 38.0f;
+    if (fromScreen && outEyePos[2] < clearZ) outEyePos[2] = clearZ;
+    return isfinite(outEyePos[0]) && isfinite(outEyePos[1]) && isfinite(outEyePos[2]);
+}
 // An actor the aim's trace met is the mounted turret itself: the turret, its gun, or any other mountable / mounted piece.
 bool WeaponsIsTurretPart(uintptr_t pawn, uintptr_t actor)
 {
@@ -818,11 +1324,13 @@ bool WeaponsIsTurretPart(uintptr_t pawn, uintptr_t actor)
     if (!ClassName(actor, cls, sizeof cls)) return false;
     return strstr(cls, "Mountable") || strstr(cls, "TnWeaponMounted") || strstr(cls, "Turret");
 }
-// vehicle form in first person (the forms were told apart)
-bool WeaponsVehicleForm() { return g_formsKnown && !g_robot && GetTickCount() - g_seenAt < 500; }
+// vehicle form in first person (the forms were told apart; excludes Grimlock T-Rex which uses dedicated 1st-person dino VR)
+bool WeaponsVehicleForm() { return g_formsKnown && !g_robot && !g_trex && GetTickCount() - g_seenAt < 500; }
+bool WeaponsTRexForm() { return g_formsKnown && !g_robot && g_trex && GetTickCount() - g_seenAt < 500; }
 // the car's nitro is on (or, not known, the left trigger is taken for it)
-bool WeaponsNitro() { return WeaponsVehicleForm() && g_nitro != 0 && !g_flying; }
+bool WeaponsNitro() { return WeaponsVehicleForm() && g_nitro != 0 && !g_flying && !g_tank; }
 bool WeaponsFlyingForm() { return WeaponsVehicleForm() && g_flying; }
+bool WeaponsTankForm() { return WeaponsVehicleForm() && g_tank; }
 
 // vr.cpp: the class of the weapon in hand (its grip section); returns a number that changes with it
 int WeaponsInHandName(char* out, int n)
