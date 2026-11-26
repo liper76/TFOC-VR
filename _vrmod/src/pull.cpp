@@ -2319,9 +2319,15 @@ static bool IsThrowableCanisterActor(uintptr_t actor)
     if (!actor || !Alive(actor)) return false;
     static uintptr_t s_throwCls = 0;
     static uint32_t s_throwCnt = 0;
+    static DWORD s_throwTry = 0;
     if (!s_throwCls || !IsLiveObject(s_throwCls)) {
+        // A level without the class changes the object count nearly every frame: retry the lookup at most every 2 s.
         uint32_t oc = ObjCount();
-        if (oc != s_throwCnt) { s_throwCnt = oc; s_throwCls = FindObject("TransGame.TnThrowableDestructibleActor"); }
+        DWORD now = GetTickCount();
+        if (oc != s_throwCnt && (!s_throwTry || now - s_throwTry > 2000u)) {
+            s_throwCnt = oc; s_throwTry = now;
+            s_throwCls = FindObject("TransGame.TnThrowableDestructibleActor");
+        }
     }
     static uintptr_t s_cidCls[0x2000] = {};
     static int8_t s_cidThrow[0x2000] = {};
@@ -2345,14 +2351,27 @@ static bool IsExplosiveGrabCanister(uintptr_t actor)
 {
     if (!actor || !Alive(actor)) return false;
     if (IsThrowableCanisterActor(actor)) return true;
-    struct CacheEntry { uintptr_t actor; uintptr_t cls; int8_t res; };
-    static CacheEntry s_cache[32] = {};
-    static int s_next = 0;
+    // Called per target per frame by Bruticus's and Grimlock's loops (up to 160 targets near him). A 32-entry ring
+    // here thrashed with more targets than that, and each miss walked two class property chains uncached plus an
+    // ObjPath - thousands of ReadProcessMemory calls a frame, the 75-200 ms "pull / grenades" frames of Grimlock's
+    // freezes (headset 2026-11-27). Now one entry per actor (the class guards a reused address) and the property
+    // lookups once per class.
+    struct CacheEntry { uintptr_t cls; int8_t res; };
+    static std::unordered_map<uintptr_t, CacheEntry> s_cache;
+    static std::unordered_map<uintptr_t, int> s_dcOff, s_bpOff;
     uintptr_t cls = ObjClass(actor);
-    for (int i = 0; i < 32; ++i) {
-        if (s_cache[i].actor == actor && s_cache[i].cls == cls)
-            return s_cache[i].res == 1;
-    }
+    auto hit = s_cache.find(actor);
+    if (hit != s_cache.end() && hit->second.cls == cls) return hit->second.res == 1;
+    if (s_cache.size() > 4096) s_cache.clear();
+    auto classOff = [](std::unordered_map<uintptr_t, int>& m, uintptr_t c, const char* prop) -> int {
+        if (!c) return -1;
+        auto it = m.find(c);
+        if (it != m.end()) return it->second;
+        if (m.size() > 1024) m.clear();
+        int off = EngineFindPropOnClass(c, prop, "ObjectProperty");
+        m[c] = off;
+        return off;
+    };
     bool res = false;
     static int oDc = -2, oBp = -2;
     if (oDc == -2) {
@@ -2363,13 +2382,13 @@ static bool IsExplosiveGrabCanister(uintptr_t actor)
     }
     uintptr_t dc = (oDc > 0) ? ReadU32(actor + oDc) : 0;
     if (!dc && cls) {
-        int off = EngineFindPropOnClass(cls, "DestructibleComponent", "ObjectProperty");
+        int off = classOff(s_dcOff, cls, "DestructibleComponent");
         if (off > 0) dc = ReadU32(actor + off);
     }
     if (dc && IsLiveObject(dc)) {
         uintptr_t bp = (oBp > 0) ? ReadU32(dc + oBp) : 0;
         if (!bp) {
-            int bo = EngineFindPropOnClass(ObjClass(dc), "Blueprint", "ObjectProperty");
+            int bo = classOff(s_bpOff, ObjClass(dc), "Blueprint");
             if (bo > 0) bp = ReadU32(dc + bo);
         }
         if (bp && IsLiveObject(bp)) {
@@ -2383,8 +2402,7 @@ static bool IsExplosiveGrabCanister(uintptr_t actor)
         ObjPath(actor, nm, sizeof nm);
         res = (strstr(nm, "Canister") != nullptr || strstr(nm, "canister") != nullptr);
     }
-    s_cache[s_next] = { actor, cls, res ? (int8_t)1 : (int8_t)0 };
-    s_next = (s_next + 1) & 31;
+    s_cache[actor] = { cls, res ? (int8_t)1 : (int8_t)0 };
     return res;
 }
 

@@ -3865,6 +3865,15 @@ static void UpdateInput()
         Log("vr: pad buttons %04X (%s)", p.wButtons, gameplay ? "gameplay" : "menu");
         g_in.logged = p.wButtons;
     }
+    {   // the left trigger squeezed or let go: what reached the pad (a squeeze the mod swallowed shows as pad 0)
+        static int s_ltWas = -1;
+        const float ltRaw = GetFloat(xr.trigger[0]);
+        const int ltNow = (ltRaw > 0.5f ? 1 : 0) | (p.bLeftTrigger > 60 ? 2 : 0);
+        if (ltNow != s_ltWas) {
+            s_ltWas = ltNow;
+            Log("vr: left trigger %.2f -> pad %d (%s)", ltRaw, (int)p.bLeftTrigger, gameplay ? "gameplay" : "menu");
+        }
+    }
     g_fireTriggerDown = IsMountedTurretNow(now) ? std::max(p.bRightTrigger, p.bLeftTrigger) : p.bRightTrigger;
     std::lock_guard<std::mutex> lock(g_padMutex);
     g_pad = p;

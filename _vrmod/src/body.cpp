@@ -2108,7 +2108,11 @@ void ArmsIK(uintptr_t comp, float* a, int n, bool liveDrawRefresh = false)
         lensHidWas = lensHides;
         Log("body: the gun %s for the lens", lensHides ? "hidden" : "back");
     }
-    if (!liveDrawRefresh && !g_isBruticus) {
+    // Grimlock's sword (robot form) is sized and hidden by its own block below, like Bruticus's flamethrower: his arm
+    // attachment manager holds no weapon (weapon 0 here), so this block restored and unhid the sword every frame and
+    // his block shrank and hid it again - a reattach of every sword component per frame and ~140 log lines a second
+    // while his hand was empty (the freezes, headset 2026-11-27).
+    if (!liveDrawRefresh && !g_isBruticus && !(g_isGrimlock && !WeaponsTRexForm())) {
         const bool hideWeaponNow = weapon && (lensHides || putAway);
         SizeGun(weapon, hideWeaponNow ? 0.001f : 1.0f);
         SetEmptyHandWeaponHidden(weapon, hideWeaponNow, comp, gunSide);
