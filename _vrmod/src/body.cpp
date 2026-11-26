@@ -870,34 +870,21 @@ float g_bodyTurn;  // ApplyVRBodyFrame's turn of the skeleton this frame (world 
 // Singularity-free VRIK 2-bone solver using the bend-plane normal and wrist-continuity elbow pole so turning the
 // hand sideways ("checking wristwatch" pose) swings the elbow and forearm naturally behind the hand.
 void SolveVRArm(float* a, int n, int s, const Mat3& handRot, Vec3 T, Vec3 bodyFwd, Vec3 up, Vec3 out, Vec3 ctrlFwd, Vec3 ctrlUp,
-                float k1, float k2, float& outStretch, float k1Full = 0.0f)
+                float k1, float k2, float& outStretch)
 {
     outStretch = 1.0f;
     const Arm& A = g_arm[s];
     Vec3 S = V3(a + A.shoulder * 8 + 4), E0 = V3(a + A.elbow * 8 + 4), W0 = V3(a + A.hand * 8 + 4);
-    float l1Ref = A.bindOk ? A.l1Ref : Len(Sub(E0, S));
-    float l2Ref = A.bindOk ? A.l2Ref : Len(Sub(W0, E0));
-    float l1 = l1Ref * k1;
-    float l2 = l2Ref * k2;
+    float l1 = (A.bindOk ? A.l1Ref : Len(Sub(E0, S))) * k1;
+    float l2 = (A.bindOk ? A.l2Ref : Len(Sub(W0, E0))) * k2;
     if (l1 < 1e-3f || l2 < 1e-3f) return;
-    if (k1Full <= 1e-3f) k1Full = fmaxf(k1, k2);
-    float l1Max = l1Ref * fmaxf(k1, k1Full * 1.15f);
     Vec3 toT = Sub(T, S);
     float rawDist = Len(toT);
     Vec3 dir = rawDist > 1e-3f ? Scl(toT, 1.0f / rawDist) : bodyFwd;
-    Vec3 S2 = S;
-    // Bridge remaining distance via upper arm first so the visible forearm stays at exact user ArmWidth
-    // and keeps a natural elbow bend instead of locking straight or fattening.
-    float bendLimit = (l1 + l2) * 0.97f;
-    if (rawDist > bendLimit) {
-        float needL1 = rawDist / 0.97f - l2;
-        if (needL1 > l1) l1 = fminf(needL1, l1Max);
-    }
     float reach = (l1 + l2) * 0.998f;
+    Vec3 S2 = S;
     if (rawDist > reach) {
-        float fullSpan = (l1Ref + l2Ref) * fmaxf(k1Full, fmaxf(k1, k2));
-        float protractMax = (g_dbgVrik3P <= 0 && g_cfg.showBody < 2) ? (fullSpan * 0.22f) : (fullSpan * 0.12f);
-        float protract = fminf(rawDist - reach, protractMax);
+        float protract = fminf(rawDist - reach, (l1 + l2) * 0.16f);
         S2 = Add(S, Scl(dir, protract));
         toT = Sub(T, S2);
         rawDist = Len(toT);
@@ -918,14 +905,7 @@ void SolveVRArm(float* a, int n, int s, const Mat3& handRot, Vec3 T, Vec3 bodyFw
             if (rawDist > 1e-3f) dir = Scl(toT, 1.0f / rawDist);
         }
     }
-    float minTri = fabsf(l1 - l2) + 0.5f;
-    if (rawDist < minTri) {
-        S2 = Sub(S2, Scl(dir, minTri - rawDist));
-        toT = Sub(T, S2);
-        rawDist = Len(toT);
-        if (rawDist > 1e-3f) dir = Scl(toT, 1.0f / rawDist);
-    }
-    float dist = fminf(fmaxf(rawDist, minTri), reach);
+    float dist = fminf(fmaxf(rawDist, fabsf(l1 - l2) + 0.5f), reach);
 
     // Wrist-continuity VRIK elbow pole: the forearm flows from the elbow directly into the hand's pointing direction
     // (wristBack = -ctrlFwd) and ulnar edge (-ctrlUp), clamped against inward chest cross-over.
@@ -2582,22 +2562,17 @@ void ArmsIK(uintptr_t comp, float* a, int n, bool liveDrawRefresh = false)
                     MoveSubtree(a, n, A.clav, Mul(cRot, BoneRot(a + A.clav * 8)), clavP);
                 }
             }
-            const int showArm = (g_dbgVrik3P > 0) ? 2 : g_cfg.showBody;
-            const float baseW = fminf(fmaxf(g_cfg.armWidth, 0.15f), 1.8f);
-            const float upperW = fminf(fmaxf(g_cfg.upperArmWidth, 0.15f), 1.8f);
-            const float foreRatio = baseW;
-            float upperRatio = fminf(fmaxf(baseW * upperW, 0.15f), 1.8f);
-            if (showArm < 2) upperRatio = fminf(upperRatio, 1.25f);
+            // the bones' lengths follow the calibrated arm (f) only: ArmWidth / UpperArmWidth are the limbs' thickness
+            // (SizeLimbs), never their length - as at 23:07 (the 00:33 change scaled the lengths by them: stubby
+            // forearms, ballooning upper arms; headset 2026-11-27)
             float stretch = 1.0f;
-            SolveVRArm(a, n, s, handWant, handPos, bodyFwd, up, Scl(right, s ? 1.0f : -1.0f),
-                       rawCtrl.col(0), rawCtrl.col(2), f * upperRatio, f * foreRatio, stretch, f);
+            SolveVRArm(a, n, s, handWant, handPos, bodyFwd, up, Scl(right, s ? 1.0f : -1.0f), rawCtrl.col(0), rawCtrl.col(2), f, f, stretch);
             g_armFit[s] *= stretch;
         } else {
-            float k2 = fminf(fmaxf(g_cfg.armSize, 0.1f), 2.0f);
-            float k1 = k2 * fminf(fmaxf(g_cfg.limbThickness, 0.1f), 2.0f);
+            float k2 = fminf(fmaxf(g_cfg.armSize, 0.1f), 2.0f), k1 = k2 * fminf(fmaxf(g_cfg.limbThickness, 0.1f), 2.0f);
+            if (g_cfg.armJoin != 1) k1 = k2 = 1.0f;
             float stretch = 1.0f;
-            SolveVRArm(a, n, s, handWant, handPos, rawCtrl.col(0), up, Scl(right, s ? 1.0f : -1.0f),
-                       rawCtrl.col(0), rawCtrl.col(2), k1, k2, stretch, 1.0f);
+            SolveVRArm(a, n, s, handWant, handPos, rawCtrl.col(0), up, Scl(right, s ? 1.0f : -1.0f), rawCtrl.col(0), rawCtrl.col(2), k1, k2, stretch);
         }
         // Fallback Grimlock shield +20 deg outward-right tilt on L_Weapon01_Wpn_XW when ShieldMesh isn't HookComposed separately
         if (s == 0 && g_isGrimlock && !WeaponsTRexForm() && A.weapon >= 0 && A.weapon < n &&
@@ -2953,14 +2928,17 @@ void SizeLimbs(float* a, int n)
         const float grimSmooth = g_grimSwordMorph * g_grimSwordMorph * (3.0f - 2.0f * g_grimSwordMorph);
         if (g_armFitOn[s] && g_armSolved[s]) {
             const float f = g_armFit[s];
+            // The arm sizing of 2026-11-26 23:07 (headset 2026-11-27: the later per-segment-ratio rewrite made almost
+            // every character's arms worse): segment length from the solve, width per bone, clamped so plates
+            // never crush into each other or pull the joints apart.
+            const float uLenS = (A.bindOk && A.l1Ref > 1.0f) ? (Len(Sub(E, S)) / A.l1Ref) : f;
+            const float fLenS = (A.bindOk && A.l2Ref > 1.0f) ? (Len(Sub(wrist, E)) / A.l2Ref) : f;
+            const float handEff = hand * (g_isBruticus ? fLenS : 1.0f);
             const float baseW = fminf(fmaxf(g_cfg.armWidth, 0.15f), 1.8f);
             const float upperW = fminf(fmaxf(g_cfg.upperArmWidth, 0.15f), 1.8f);
-            const float foreRatio = baseW;
-            float upperRatio = fminf(fmaxf(baseW * upperW, 0.15f), 1.8f);
-            if (show < 2) upperRatio = fminf(upperRatio, 1.25f);
-            const float uLenS = (A.bindOk && A.l1Ref > 1.0f) ? (Len(Sub(E, S)) / A.l1Ref) : (f * upperRatio);
-            const float fLenS = (A.bindOk && A.l2Ref > 1.0f) ? (Len(Sub(wrist, E)) / A.l2Ref) : (f * foreRatio);
-            const float handEff = hand * (g_isBruticus ? f : 1.0f);
+            float wUpper = uLenS * upperW;
+            if (show < 2) wUpper = fminf(wUpper, uLenS * 1.15f);
+            Vec3 ax1 = Nrm(Sub(E, S)), ax2 = Nrm(Sub(wrist, E));
             int top = A.clav >= 0 && IsUnder(A.shoulder, A.clav) ? A.clav : A.shoulder;
             for (int i = top; i < n; i++) {
                 if (!IsUnder(i, top) || g_gunBone[i]) continue;
@@ -2997,32 +2975,40 @@ void SizeLimbs(float* a, int n)
                     continue;
                 }
                 if (!IsUnder(i, A.shoulder)) {
-                    ShrinkBone(a, i, show < 2 ? g_hideScale : uLenS, S);
+                    ShrinkBone(a, i, show < 2 ? g_hideScale : wUpper, S);
                     continue;
                 }
                 bool fore = IsUnder(i, A.elbow);
-                ShrinkBone(a, i, fore ? fLenS : uLenS, fore ? E : S);
+                float segLenS = fore ? fLenS : uLenS;
+                float rawRatio = fore ? baseW : upperW;
+                if (show < 2 && !fore) rawRatio = fminf(rawRatio, 1.15f);
+                float scaleRatio, radRatio;
+                if (i == A.shoulder || i == A.elbow) {
+                    // Core structural bones stay >= 1.00 of the solved segment length so the joints never pull apart
+                    scaleRatio = fminf(fmaxf(rawRatio, 1.00f), 1.15f);
+                    radRatio = scaleRatio;
+                } else if (g_isBruticus) {
+                    // Interlocking combiner hull plates: radial and scale ratios kept close so plates never interpenetrate
+                    scaleRatio = fminf(fmaxf(rawRatio, 0.85f), 1.15f);
+                    radRatio = fmaxf(fminf(fmaxf(rawRatio, 0.82f), 1.15f), scaleRatio * 0.92f);
+                } else {
+                    scaleRatio = fminf(fmaxf(rawRatio, fore ? 0.78f : 0.72f), 1.35f);
+                    radRatio = fmaxf(fminf(fmaxf(rawRatio, 0.65f), 1.35f), scaleRatio * 0.85f);
+                }
+                float radK = segLenS * radRatio;
+                float scaleK = segLenS * scaleRatio;
+                Vec3 o = fore ? E : S, ax = fore ? ax2 : ax1;
+                float* b = a + i * 8;
+                Vec3 d = Sub(V3(b + 4), o);
+                float t = Dot(d, ax);
+                Vec3 p = Add(o, Add(Scl(ax, t * segLenS), Scl(Sub(d, Scl(ax, t)), radK)));
+                b[4] = p.x; b[5] = p.y; b[6] = p.z;
+                b[7] *= scaleK;
             }
             continue;
         }
+        Vec3 ax1 = Nrm(Sub(E, S)), ax2 = Nrm(Sub(wrist, E));
         const float handEffFb = hand * (g_isBruticus ? 0.44f : 1.0f);
-        float uLenS = (g_armSolved[s] && A.bindOk && A.l1Ref > 1.0f) ? (Len(Sub(E, S)) / A.l1Ref) : k1;
-        float fLenS = (g_armSolved[s] && A.bindOk && A.l2Ref > 1.0f) ? (Len(Sub(wrist, E)) / A.l2Ref) : k2;
-        if (!g_armSolved[s] && (fabsf(k1 - 1.0f) > 1e-3f || fabsf(k2 - 1.0f) > 1e-3f)) {
-            Vec3 dE = Scl(Sub(E, S), k1 - 1.0f);
-            Vec3 dW = Add(dE, Scl(Sub(wrist, E), k2 - 1.0f));
-            for (int i = A.shoulder; i < n; i++) {
-                if (!IsUnder(i, A.shoulder) || g_gunBone[i]) continue;
-                float* b = a + i * 8;
-                if (IsUnder(i, A.hand) || (A.weapon >= 0 && IsUnder(i, A.weapon))) {
-                    b[4] += dW.x; b[5] += dW.y; b[6] += dW.z;
-                } else if (IsUnder(i, A.elbow)) {
-                    b[4] += dE.x; b[5] += dE.y; b[6] += dE.z;
-                }
-            }
-            E = Add(E, dE);
-            wrist = Add(wrist, dW);
-        }
         for (int i = A.shoulder; i < n; i++) {
             if (!IsUnder(i, A.shoulder) || g_gunBone[i]) continue;
             if (g_isGrimlock && s == 1 && A.weapon >= 0 && IsUnder(i, A.weapon)) {
@@ -3047,8 +3033,15 @@ void SizeLimbs(float* a, int n)
             }
             if (g_sk.group[i] == 1 && show < 2) { ShrinkBone(a, i, g_hideScale, S); continue; }
             bool fore = IsUnder(i, A.elbow);
-            float k = fore ? fLenS : uLenS;
-            if (fabsf(k - 1.0f) > 1e-3f) ShrinkBone(a, i, k, fore ? E : S);
+            float k = fore ? k2 : k1;
+            if (fabsf(k - 1) <= 1e-3f) continue;
+            Vec3 o = fore ? E : S, ax = fore ? ax2 : ax1;
+            float* b = a + i * 8;
+            Vec3 d = Sub(V3(b + 4), o);
+            float t = Dot(d, ax);
+            Vec3 p = Add(o, Add(Scl(ax, t), Scl(Sub(d, Scl(ax, t)), k)));
+            b[4] = p.x; b[5] = p.y; b[6] = p.z;
+            b[7] *= k;
         }
     }
     if (show > 0 && fabsf(leg - 1) > 1e-3f) {
@@ -6630,11 +6623,15 @@ static void RefreshSkelAttachments(uintptr_t skelComp, uintptr_t rootComp, uintp
     visited[visitedN++] = skelComp;
     if (ReadU32(skelComp + 0x30) < 0x10000) return;   // Scene must be attached
 
-    // Keep ParentToWorld (+0x150) synchronized with rootComp->LocalToWorld (+0x70) when bTransformFromAnimParent (+0x1F4 & 0x100) is set
+    // Keep ParentToWorld (+0x150) synchronized with rootComp->LocalToWorld (+0x70) for a part that takes its transform
+    // from the root as its anim parent (ParentAnimComponent == root AND bTransformFromAnimParent, +0x1F4 & 0x100) - what
+    // the engine's own SetParentToWorld does. Both are needed: the flag is 1 by default on every SkeletalMeshComponent,
+    // so the flag alone also matched socket-attached parts (Grimlock's sword and shield) and snapped them to the body's
+    // centre (headset 2026-11-27).
     if (utAddr && rootComp && skelComp != rootComp && IsLiveObject(rootComp)) {
         uint32_t animFlags = ReadU32(skelComp + 0x1F4);
         uintptr_t parentAnim = ReadU32(skelComp + 0x298);
-        if ((animFlags & 0x100u) || parentAnim == rootComp) {
+        if ((animFlags & 0x100u) && parentAnim == rootComp) {
             float l2wRoot[16] = {}, p2wCur[16] = {};
             if (ReadMem(rootComp + 0x70, l2wRoot, sizeof l2wRoot) && ReadMem(skelComp + 0x150, p2wCur, sizeof p2wCur)) {
                 if (memcmp(l2wRoot, p2wCur, sizeof l2wRoot) != 0) {
