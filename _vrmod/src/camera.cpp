@@ -540,6 +540,25 @@ static Mat3 RotateBasisToward(const Mat3& R, Vec3 wantFwdUnit, float alpha)
     return RotateVec(R, CScl(k, 1.0f / kl), ang);
 }
 
+static Mat3 RotateAxisToward(const Mat3& R, Vec3 curAxisUnit, Vec3 wantAxisUnit, float alpha)
+{
+    if (alpha <= 1e-4f) return R;
+    Vec3 cur = CNrm(curAxisUnit);
+    Vec3 dst = CNrm(wantAxisUnit);
+    float d = fminf(fmaxf(CDot(cur, dst), -1.0f), 1.0f);
+    float ang = acosf(d) * fminf(fmaxf(alpha, 0.0f), 1.0f);
+    if (ang <= 1e-4f) return R;
+    Vec3 k = CCross(cur, dst);
+    float kl = CLen(k);
+    if (kl < 1e-4f) {
+        Vec3 hint = fabsf(cur.z) < 0.85f ? Vec3{ 0, 0, 1 } : Vec3{ 0, 1, 0 };
+        k = CCross(cur, hint);
+        kl = CLen(k);
+        if (kl < 1e-4f) return R;
+    }
+    return RotateVec(R, CScl(k, 1.0f / kl), ang);
+}
+
 static bool IsDestructibleWallActor(uintptr_t actor)
 {
     if (!actor) return false;
@@ -777,6 +796,8 @@ static Vec3 WallStop(uintptr_t pawn, int h, const Vec3& head, const Vec3& target
     const float halfExt = (gun ? 0.062f : 0.048f) * ws;
     const float kSkin = fmaxf(0.008f * ws, 1.2f);
     const bool isGiant = BodyIsBruticus() || BodyIsGrimlock();
+    const bool isGrimSword = gun && BodyIsGrimlock() && !WeaponsTRexForm() && !VRRightEmpty();
+    const bool isPhysicalSword = isGrimSword || (gun && WeaponsSwordDuel());
     const uintptr_t held0 = PullHeldActor(0), held1 = PullHeldActor(1);
 
     // Reset collider cleanly on pawn change, stale gap, or large teleport/snap-turn
@@ -792,8 +813,9 @@ static Vec3 WallStop(uintptr_t pawn, int h, const Vec3& head, const Vec3& target
         float hp[3] = {}, hn[3] = {};
         if (!WorldHandSweep(pawn, a, b, ext, hp, hn, &hitT, &hitA)) return false;
         if (hitA && (hitA == held0 || hitA == held1)) return false;
-        // Let Bruticus/Grimlock reach into destructible walls, and let all hands touch/push/grab small movable physics props!
-        if ((isGiant && IsDestructibleWallActor(hitA)) || IsMovablePropActor(hitA)) return false;
+        // Let Bruticus/Grimlock bare hands reach into destructible walls, and let hands touch/push/grab movable props;
+        // physical swords still collide solidly with walls, floors, pillars, and destructible cover!
+        if ((!isPhysicalSword && isGiant && IsDestructibleWallActor(hitA)) || IsMovablePropActor(hitA)) return false;
         hitP = { hp[0], hp[1], hp[2] };
         hitN = { hn[0], hn[1], hn[2] };
         return true;
@@ -844,9 +866,70 @@ static Vec3 WallStop(uintptr_t pawn, int h, const Vec3& head, const Vec3& target
         if (!haveN || hn.z > bestN.z) { bestN = hn; haveN = true; }
     }
 
-    // Boneworks / Alyx 3D weapon-model collision: firm controller-locked slide with gentle capped deflection (zero flapping!)
+    // Boneworks / Alyx 3D weapon-model collision:
+    // - Physical Swords (Grimlock Energon Sword / L09 Final Duel): sweep along the TRUE blade axis from hilt to tip so
+    //   the blade physically stops, deflects, slides, and clangs against walls, floors, and pillars (never clips through!)
+    // - Firearms: firm controller-locked slide with gentle capped deflection along barrel F.
     Mat3 curRot = handRot;
-    if (gun && reach > 1.0f) {
+    float swordBladeCtrl[3] = { 0.26f, 0.20f, 0.94f };
+    float swordBladeLen = 0.0f;
+    if (isGrimSword) {
+        if (!BodyGrimSwordBlade(swordBladeCtrl, &swordBladeLen)) {
+            swordBladeCtrl[0] = 0.26f; swordBladeCtrl[1] = 0.20f; swordBladeCtrl[2] = 0.94f;
+        }
+        float bl = sqrtf(swordBladeCtrl[0] * swordBladeCtrl[0] + swordBladeCtrl[1] * swordBladeCtrl[1] + swordBladeCtrl[2] * swordBladeCtrl[2]);
+        if (bl > 1e-4f) { swordBladeCtrl[0] /= bl; swordBladeCtrl[1] /= bl; swordBladeCtrl[2] /= bl; }
+    } else if (isPhysicalSword) {
+        swordBladeCtrl[0] = 1.0f; swordBladeCtrl[1] = 0.0f; swordBladeCtrl[2] = 0.0f;
+    }
+    auto swordAxisWorld = [&](const Mat3& R) -> Vec3 {
+        Vec3 F = CNrm(R.col(0)), Rt = CNrm(R.col(1)), U = CNrm(R.col(2));
+        return CNrm(CAdd(CAdd(CScl(F, swordBladeCtrl[0]), CScl(Rt, swordBladeCtrl[1])), CScl(U, swordBladeCtrl[2])));
+    };
+    if (isPhysicalSword) {
+        const float wsc = fminf(fmaxf(g_cfg.weaponScale, 0.25f), 2.0f);
+        const float bladeLen = fmaxf(swordBladeLen, (isGrimSword ? 1.12f : 0.88f) * ws * wsc);
+        const float bladeExt = fmaxf(0.046f * ws * wsc, 4.0f);
+        const float startOff = 0.08f * ws * wsc;
+        for (int pass = 0; pass < 2; ++pass) {
+            Vec3 B = swordAxisWorld(curRot);
+            Vec3 sPt = CAdd(cur, CScl(B, startOff));
+            Vec3 ePt = CAdd(cur, CScl(B, bladeLen));
+            Vec3 tp = {}, tn = {};
+            float tt = 1.0f;
+            uintptr_t ta = 0;
+            if (!sweepWorld(sPt, ePt, bladeExt, tp, tn, tt, ta) || tt >= 0.992f) break;
+
+            tipWall = true;
+            what2 = ta;
+            if (!haveN || tn.z > bestN.z) { bestN = tn; haveN = true; }
+
+            const float segLen = bladeLen - startOff;
+            const float pen = segLen * (1.0f - tt) + kSkin;
+            const float bDotN = CDot(B, tn);
+            // Push hilt back along surface normal & blade axis so blade rests cleanly on wall/floor surface
+            const float outDist = fminf(fmaxf(-bDotN * pen, 0.30f * pen), bladeLen * 0.72f);
+            Vec3 slideOut = CAdd(CScl(tn, outDist * 0.78f), CScl(B, -pen * 0.24f));
+            Vec3 wanted = CAdd(cur, slideOut);
+            Vec3 chp = {}, chn = {};
+            float cht = 1.0f;
+            uintptr_t cha = 0;
+            if (sweepWorld(cur, wanted, halfExt, chp, chn, cht, cha)) {
+                Vec3 sd = CSub(wanted, cur);
+                float sl = fmaxf(CLen(sd), 1.0f);
+                cur = CAdd(cur, CScl(sd, fmaxf(cht - kSkin / sl, 0.0f)));
+            } else {
+                cur = wanted;
+            }
+            // Deflect blade axis along wall/floor tangent (up to ~60 deg) so the sword physically slides along surfaces!
+            Vec3 bTan = CSub(B, CScl(tn, bDotN));
+            if (CLen(bTan) > 0.12f) {
+                Vec3 wantB = CNrm(CAdd(CNrm(bTan), CScl(tn, 0.14f)));
+                float alpha = fminf(fmaxf(pen / fmaxf(bladeLen * 0.70f, 8.0f), 0.15f), 0.68f);
+                curRot = RotateAxisToward(curRot, B, wantB, alpha);
+            }
+        }
+    } else if (gun && reach > 1.0f) {
         WeaponCollider wc = {};
         const bool hasWC = BodyWeaponCollider(wc);
         const float fwd  = hasWC ? wc.maxX     : reach;
@@ -989,16 +1072,22 @@ static Vec3 WallStop(uintptr_t pawn, int h, const Vec3& head, const Vec3& target
     cur = CAdd(target, st.pushOff);
 
     if (gun && tipWall) {
-        Vec3 targetDir = CNrm(curRot.col(0));
-        float sm = 1.0f - expf(-dt / 0.055f);
+        Vec3 targetDir = isPhysicalSword ? swordAxisWorld(curRot) : CNrm(curRot.col(0));
+        float sm = 1.0f - expf(-dt / (isPhysicalSword ? 0.032f : 0.055f));
         if (st.deflectAmt <= 0.01f) st.deflectDir = targetDir;
         else st.deflectDir = CNrm(CAdd(CScl(st.deflectDir, 1.0f - sm), CScl(targetDir, sm)));
-        st.deflectAmt = fminf(1.0f, st.deflectAmt + dt / 0.055f);
+        st.deflectAmt = fminf(1.0f, st.deflectAmt + dt / (isPhysicalSword ? 0.032f : 0.055f));
     } else {
-        st.deflectAmt = fmaxf(0.0f, st.deflectAmt - dt / 0.090f);
+        st.deflectAmt = fmaxf(0.0f, st.deflectAmt - dt / 0.085f);
     }
     if (outRot) {
-        *outRot = (gun && st.deflectAmt > 0.005f) ? RotateBasisToward(handRot, st.deflectDir, st.deflectAmt) : handRot;
+        if (gun && st.deflectAmt > 0.005f) {
+            *outRot = isPhysicalSword
+                ? RotateAxisToward(handRot, swordAxisWorld(handRot), st.deflectDir, st.deflectAmt)
+                : RotateBasisToward(handRot, st.deflectDir, st.deflectAmt);
+        } else {
+            *outRot = handRot;
+        }
     }
 
     // Update persistent state + smoothed Alyx surface contact normal & press depth (for body.cpp palm conformation)
@@ -1031,18 +1120,28 @@ static Vec3 WallStop(uintptr_t pawn, int h, const Vec3& head, const Vec3& target
         if (rawTouch && !st.touching) {
             Vec3 dApp = CSub(target, prevPos);
             float appSpd = sqrtf(dApp.x * dApp.x + dApp.y * dApp.y + dApp.z * dApp.z) / fmaxf(dt * ws, 0.01f);
-            if (now - st.lastImpactTick >= 240 && appSpd >= 0.45f) {
-                float amp = fminf(fmaxf(0.14f + (appSpd - 0.45f) * 0.14f, 0.14f), 0.36f);
-                VRBuzz(physH, amp, 0.022f);
+            if (now - st.lastImpactTick >= (isPhysicalSword ? 190u : 240u) && appSpd >= (isPhysicalSword ? 0.35f : 0.45f)) {
+                if (isPhysicalSword && tipWall) {
+                    float amp = fminf(fmaxf(0.28f + appSpd * 0.22f, 0.28f), 0.85f);
+                    VRHapticEx(physH, amp, 0.055f, 240.0f);
+                    if (appSpd >= 1.15f) BodyTriggerSwordHitStop(0.045f, 0.22f);
+                } else {
+                    float amp = fminf(fmaxf(0.14f + (appSpd - 0.45f) * 0.14f, 0.14f), 0.36f);
+                    VRBuzz(physH, amp, 0.022f);
+                }
                 st.lastImpactTick = now;
             }
             st.lastSlideAt = cur;
             st.lastSlideTick = now;
-        } else if (rawTouch && now - st.lastSlideTick >= 85) {
+        } else if (rawTouch && now - st.lastSlideTick >= (isPhysicalSword ? 70u : 85u)) {
             Vec3 dv = CSub(cur, st.lastSlideAt);
             float movedM = sqrtf(dv.x * dv.x + dv.y * dv.y + dv.z * dv.z) / fmaxf(ws, 1.0f);
-            if (movedM > 0.035f) {
-                VRBuzz(physH, fminf(0.045f + movedM * 0.9f, 0.11f), 0.012f);
+            if (movedM > (isPhysicalSword ? 0.024f : 0.035f)) {
+                if (isPhysicalSword && tipWall) {
+                    VRHapticEx(physH, fminf(0.10f + movedM * 1.4f, 0.26f), 0.018f, 275.0f);
+                } else {
+                    VRBuzz(physH, fminf(0.045f + movedM * 0.9f, 0.11f), 0.012f);
+                }
                 st.lastSlideAt = cur;
                 st.lastSlideTick = now;
             }

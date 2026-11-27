@@ -966,6 +966,7 @@ static struct PadLogic {
     DWORD yAt = 0;           // Y held since (gameplay, [Input] LeftWheel)
     bool yHeld = false;      // ... long enough: the left hand's wheel, not a tap
     int yPulse = 0;          // a tap of Y: the game's B for a few updates
+    int grimExecPulse = 0;   // Grimlock robot: short B tap -> native Execute (XINPUT_GAMEPAD_Y) for a few updates
     int aPulse = 0;          // the designator's trigger: the game's A (the strike called) for a few updates
     int lxDir = 0;           // Menu + the left stick pushed left (-1) / right (1)
     bool rClickWas = false;
@@ -3216,9 +3217,11 @@ static void UpdateInput()
             calibHeld = true;
             p.bRightTrigger = p.bLeftTrigger = 0;
             p.sThumbLX = p.sThumbLY = p.sThumbRX = p.sThumbRY = 0;
-            p.wButtons &= ~(XINPUT_GAMEPAD_A | XINPUT_GAMEPAD_X);
-            y = lClick = rClick = false;
-            if (b) { g_in.bAt = now; g_in.bHeld = true; }   // (no ability, no wheel)
+            p.wButtons = 0;
+            b = y = lClick = rClick = false;
+            g_in.bAt = 0; g_in.bHeld = false;
+            g_in.yAt = 0; g_in.yHeld = false;
+            g_in.abilityAt = 0; g_in.grimExecPulse = 0; g_in.yPulse = 0; g_in.weaponPulse = 0;
             if (!g_calib.active) g_in.afterMenu = true;   // (the saving A is no jump, a trigger still pulled no shot)
         } else if (g_seatCal.active) {
             // the grips pull the world, A saves, Y undoes, B cancels; nothing reaches the game meanwhile (the vehicle
@@ -3239,9 +3242,11 @@ static void UpdateInput()
             calibHeld = true;
             p.bRightTrigger = p.bLeftTrigger = 0;
             p.sThumbLX = p.sThumbLY = p.sThumbRX = p.sThumbRY = 0;
-            p.wButtons &= ~(XINPUT_GAMEPAD_A | XINPUT_GAMEPAD_X);
-            y = lClick = rClick = false;
-            if (b) { g_in.bAt = now; g_in.bHeld = true; }   // (no ability, no wheel)
+            p.wButtons = 0;
+            b = y = lClick = rClick = false;
+            g_in.bAt = 0; g_in.bHeld = false;
+            g_in.yAt = 0; g_in.yHeld = false;
+            g_in.abilityAt = 0; g_in.grimExecPulse = 0; g_in.yPulse = 0; g_in.weaponPulse = 0;
             if (!g_seatCal.active) g_in.afterMenu = true;   // (the saving A is no jump)
         } else if (g_tpose.active) {
             // VRChat / Boneworks T-Pose auto-calibration: both triggers capture, B cancels
@@ -3262,9 +3267,11 @@ static void UpdateInput()
             calibHeld = true;
             p.bRightTrigger = p.bLeftTrigger = 0;
             p.sThumbLX = p.sThumbLY = p.sThumbRX = p.sThumbRY = 0;
-            p.wButtons &= ~(XINPUT_GAMEPAD_A | XINPUT_GAMEPAD_X);
-            y = lClick = rClick = false;
-            if (b) { g_in.bAt = now; g_in.bHeld = true; }
+            p.wButtons = 0;
+            b = y = lClick = rClick = false;
+            g_in.bAt = 0; g_in.bHeld = false;
+            g_in.yAt = 0; g_in.yHeld = false;
+            g_in.abilityAt = 0; g_in.grimExecPulse = 0; g_in.yPulse = 0; g_in.weaponPulse = 0;
             if (!g_tpose.active) g_in.afterMenu = true;
         } else if (calibHeld && GetFloat(xr.grip[0]) < 0.3f && GetFloat(xr.grip[1]) < 0.3f) {
             calibHeld = false;
@@ -3323,11 +3330,12 @@ static void UpdateInput()
         const bool isDuel = WeaponsSwordDuel();
         const bool mountedTurret = IsMountedTurretNow(now);
         // B:
-        // - Grimlock (robot AND T-Rex): B directly triggers native Execution/Finisher (XINPUT_GAMEPAD_Y)!
+        // - Grimlock T-Rex: B directly triggers native Execution/Finisher (XINPUT_GAMEPAD_Y; no weapon wheel in dino form).
+        // - Grimlock robot: short tap B triggers native Execution/Finisher (XINPUT_GAMEPAD_Y); held 0.35 s opens weapon wheel!
         //   Transform to/from T-Rex is on L3 + chest-spread TransformGesture (like every other Transformer).
         // - Vehicle form, mounted turret, or L09 Final Sword Duel: B directly drives RB (secondary weapon / Dodge).
         // - Normal robot on foot: short tap is ability (RB), held 0.35 s opens weapon selector.
-        if ((isGrim || isTRex) && !cine) {
+        if (isTRex && !cine) {
             if (b) p.wButtons |= XINPUT_GAMEPAD_Y;
             g_in.bAt = 0; g_in.bHeld = false;
         } else if ((WeaponsVehicleForm() || mountedTurret || isDuel) && !cine) {
@@ -3345,7 +3353,9 @@ static void UpdateInput()
             if (WheelIsOpen() && WheelHand() == 1) WheelCloseRight(true);
             else if (!g_in.bHeld) {
                 float grappleTarget[3]; uintptr_t grappleMove;
-                if (CameraGrappleTarget(grappleTarget, grappleMove)) g_in.yPulse = 8;
+                if (isGrim && !isTRex && !cine) {
+                    g_in.grimExecPulse = 10;   // short B tap on Grimlock robot -> native Execution (Y)
+                } else if (CameraGrappleTarget(grappleTarget, grappleMove)) g_in.yPulse = 8;
                 else if (isBrut && !cine && !WheelIsOpen()) {
                     // Bruticus 2-Step Holographic Ground-Slam:
                     // Press #1 opens the 3D ground shockwave trajectory hologram; Press #2 (or RT) confirms & launches!
@@ -3369,6 +3379,10 @@ static void UpdateInput()
             }
             g_in.bAt = 0;
             g_in.bHeld = false;
+        }
+        if (g_in.grimExecPulse > 0) {
+            if (!g_calib.active && !g_seatCal.active && !g_tpose.active) p.wButtons |= XINPUT_GAMEPAD_Y;
+            g_in.grimExecPulse--;
         }
         // Bruticus 2-Step Holographic Ground-Slam: RT fresh press confirms; Y or timeout (8 s) or leaving Bruticus cancels cleanly!
         if (g_brutSlamAimOn.load(std::memory_order_relaxed)) {
@@ -3403,7 +3417,7 @@ static void UpdateInput()
         // In L09 Final Sword Duel, Y sends native Execute QTE (XINPUT_GAMEPAD_Y).
         // On Grimlock robot, holding Y opens the sword selector (since B is now instant Execution); in T-Rex Y is unused.
         const bool wantLeftWheel = !isBrut && !isTRex && !isDuel && !mountedTurret &&
-                                   (isGrim || g_cfg.leftWheel || (WeaponsVehicleForm() && !cine));
+                                   (g_cfg.leftWheel || (WeaponsVehicleForm() && !cine));
         const DWORD yHoldMs = WeaponsVehicleForm() ? 250 : 350;
         if ((isBrut || isTRex) && !cine) {
             g_in.yAt = 0; g_in.yHeld = false;

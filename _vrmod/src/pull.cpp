@@ -2589,6 +2589,9 @@ struct CanisterGrabState {
     uintptr_t throwable = 0;
     Vec3f pedestalPos = {};
     DWORD startAt = 0;
+    DWORD stage2At = 0;
+    DWORD lastThrowPulseAt = 0;
+    int throwTries = 0;
     DWORD pulseUntil = 0;
 };
 static CanisterGrabState g_canisterGrab;
@@ -3947,28 +3950,52 @@ static void BruticusAndKickUpdate(uintptr_t pawn, float dt)
                          : grimShield ? 1.70f
                          : 2.10f;
 
-            if (!handBusyGrab && !handBusyShield && !brutFlameRight && freeHand && spdM >= 0.25f && spdM < minSpd && now - g_brutHands.pushAt[h] >= 75) {
-                const float pushPad = isBrut ? (0.16f * ws) : (0.10f * ws);
-                const float maxPropR = isBrut ? (1.50f * ws) : (0.85f * ws);
+            // (a) Universal gentle hand / physical sword pushing (NO button required, ZERO damage/breakage on light touch!):
+            //     Gently shoves debris chunks, dead corpses, props, AND live enemies when hand or sword blade touches them.
+            if (!handBusyGrab && !handBusyShield && !brutFlameRight && (freeHand || swordBlade) &&
+                effSpdM >= (swordBlade ? 0.15f : 0.25f) && effSpdM < minSpd && now - g_brutHands.pushAt[h] >= (swordBlade ? 60u : 75u)) {
+                const float pushPad = isBrut ? (0.16f * ws) : swordBlade ? (0.16f * ws) : (0.10f * ws);
+                const float maxPropR = isBrut ? (1.50f * ws) : swordBlade ? (1.40f * ws) : (0.85f * ws);
                 for (int i = 0; i < g_brutNearN; i++) {
                     const BrutTarget& t = g_brutNear[i];
-                    if ((t.kind != kBrutChunk && t.kind != kBrutEnemy) || !Alive(t.actor)) continue;
+                    if ((t.kind != kBrutChunk && t.kind != kBrutEnemy && !(swordBlade && t.kind == kBrutDestruct)) || !Alive(t.actor)) continue;
                     if (t.kind == kBrutChunk && t.bRad > maxPropR) continue;
                     if (g_handGrab[1 - h].actor == t.actor || t.actor == g_impale.actor || IsRecentlyThrown(t.actor, 600) || IsActorAttachedToPawn(t.actor, pawn) || (isGrim && IsExplosiveGrabCanister(t.actor))) continue;
-                    if (PointToAABB(curW, t.bOrig, t.bExt) <= pushPad) {
+                    bool touched = false;
+                    if (swordBlade) {
+                        for (int bi = 0; bi < 4; ++bi) {
+                            if (PointToAABB(bladePts[bi], t.bOrig, t.bExt) <= pushPad) { touched = true; break; }
+                        }
+                    } else {
+                        touched = (PointToAABB(curW, t.bOrig, t.bExt) <= pushPad);
+                    }
+                    if (touched) {
                         g_brutHands.pushAt[h] = now;
-                        float mult = (t.kind == kBrutEnemy && !t.isRagdoll) ? (isBrut ? 0.65f : 0.45f)
-                                   : (isBrut ? 1.05f : 0.85f);
-                        Vec3f pushV = { rv.x * mult, rv.y * mult, fmaxf(rv.z * mult * 0.4f, 0.0f) };
+                        const Vec3f& pushSrc = swordBlade ? effVelUU : rv;
+                        if (t.kind == kBrutDestruct) {
+                            // Sword tapping solid destructible cover: metallic tactile feedback + slight resistance
+                            BodyTriggerSwordHitStop(0.025f, 0.38f);
+                            VRHapticEx(h, fminf(0.18f + effSpdM * 0.14f, 0.40f), 0.024f, 235.0f);
+                            break;
+                        }
+                        float mult = (t.kind == kBrutEnemy && !t.isRagdoll) ? (isBrut ? 0.65f : swordBlade ? 0.60f : 0.45f)
+                                   : (isBrut ? 1.05f : swordBlade ? 1.15f : 0.85f);
+                        Vec3f pushV = { pushSrc.x * mult, pushSrc.y * mult, fmaxf(pushSrc.z * mult * 0.5f, swordBlade ? 80.0f : 0.0f) };
                         if (uintptr_t rb = FindActorRBComp(t.actor)) {
-                            EngineRBWake(rb);
+                            if (t.isRagdoll) EngineRBWakeAll(rb);
+                            else EngineRBWake(rb);
                             float lv[3] = { pushV.x, pushV.y, pushV.z };
                             if (t.isRagdoll) EngineRBSetAllBodiesVel(rb, lv, false);
                             else EngineRBSetLinearVelocity(rb, lv);
-                        } else if (t.kind == kBrutChunk) {
+                        } else if (t.kind == kBrutChunk || (swordBlade && t.kind == kBrutEnemy && !PawnIsDead(t.actor) && !IsFriendlyPawn(pawn, t.actor))) {
                             LaunchActor(t.actor, pushV);
                         }
-                        VRBuzz(h, fminf(0.08f + spdM * 0.08f, 0.24f), 0.022f);
+                        if (swordBlade) {
+                            BodyTriggerSwordHitStop(0.032f, 0.34f);
+                            VRHapticEx(h, fminf(0.18f + effSpdM * 0.18f, 0.46f), 0.028f, 205.0f);
+                        } else {
+                            VRBuzz(h, fminf(0.08f + spdM * 0.08f, 0.24f), 0.022f);
+                        }
                         g_brutNearDirty = true;
                         break;
                     }
@@ -4008,14 +4035,16 @@ static void BruticusAndKickUpdate(uintptr_t pawn, float dt)
                         return false;
                     };
                     // Swept box trace along hand/weapon/4-point blade motion against real collision meshes
+                    bool hitWorldWall = false;
                     if (swordBlade) {
                         const float swRad = 0.15f * ws;
                         for (int bi = 3; bi >= 0 && !hit; --bi) {
                             Vec3f prevP = g_brutHands.prevBladeValid ? g_brutHands.prevBladePts[bi] : g_brutHands.prevWorld[h];
                             Vec3f curP = bladePts[bi];
                             if (WorldSweepHit(pawn, prevP, curP, swRad, hitPos, &hitActor, 0x2287u) &&
-                                hitActor && hitActor != pawn && !isRecentlyThrown(hitActor) && BrutKindOf(hitActor) != 0) {
-                                hit = true;
+                                hitActor != pawn && !isRecentlyThrown(hitActor)) {
+                                if (hitActor && BrutKindOf(hitActor) != 0) hit = true;
+                                else hitWorldWall = true;
                             }
                         }
                     } else if (WorldSweepHit(pawn, g_brutHands.prevWorld[h], ahead, (isBrut ? 0.13f : grimShield ? 0.24f : 0.09f) * ws, hitPos, &hitActor, 0x2287u) &&
@@ -4212,6 +4241,14 @@ static void BruticusAndKickUpdate(uintptr_t pawn, float dt)
                                 isBrut ? "Bruticus" : duelSword ? "Final Duel Sword" : grimSword ? "Grimlock Sword" : grimShield ? "Grimlock Shield" : "physical",
                                 h ? "right" : "left", effSpdM, dmg, bladeAlong, cleaveN, (grimShield && grimBlock) ? ", braced" : "",
                                 cn, (unsigned)hitActor, hitPos[0], hitPos[1], hitPos[2]);
+                        }
+                    } else if (swordBlade && hitWorldWall) {
+                        // Fast sword slash striking solid world wall/floor/pillar: metallic clang + brief rebound hit-stop!
+                        static DWORD s_wallClangAt = 0;
+                        if (now - s_wallClangAt >= 260u) {
+                            s_wallClangAt = now;
+                            BodyTriggerSwordHitStop(0.048f, 0.20f);
+                            VRHapticEx(h, fminf(0.45f + effSpdM * 0.14f, 0.88f), 0.060f, 240.0f);
                         }
                     }
                 }
@@ -4675,6 +4712,7 @@ static void BruticusAndKickUpdate(uintptr_t pawn, float dt)
             if (foundCan) {
                 cg.throwable = foundCan;
                 cg.stage = 2;
+                cg.stage2At = now;
                 cg.pulseUntil = 0;
                 char cn[96] = "?"; ClassName(foundCan, cn, sizeof cn);
                 Log("pull: canister handoff stage 1->2 captured %s %08X (after %u ms)", cn, (unsigned)foundCan, (unsigned)(now - cg.startAt));
@@ -4685,10 +4723,17 @@ static void BruticusAndKickUpdate(uintptr_t pawn, float dt)
         } else if (cg.stage == 2) {
             int gState = 0;
             bool okSt = ReadGrabberState(pawn, gState);
-            if ((okSt && gState == 4) || (now - cg.startAt >= 350)) {
-                cg.pulseUntil = now + 70;
+            const int ch2 = (cg.hand == 0 || cg.hand == 1) ? cg.hand : 0;
+            const bool gripNow2 = isGiant ? VRBruticusGrip(ch2) : VRPhysPropGrip(ch2);
+            // Wait until native TnGrabber actually finishes lifting (gState == 4 Hold) OR >= 550 ms after stage 2 capture
+            // (or immediately if player already released grip so the canister never gets stuck!)
+            if ((okSt && gState == 4) || (now - cg.stage2At >= 550u) || (!gripNow2 && now - cg.stage2At >= 220u)) {
+                cg.pulseUntil = now + 130;
+                cg.lastThrowPulseAt = now;
+                cg.throwTries = 1;
                 cg.stage = 3;
-            } else if (now - cg.startAt > 1500) {
+                Log("pull: canister handoff stage 2->3 pulsing native release (gState=%d ok=%d grip=%d)", gState, okSt ? 1 : 0, gripNow2 ? 1 : 0);
+            } else if (now - cg.stage2At > 1800u) {
                 cg = {};
                 g_wantNativeGrabPulse.store(false, std::memory_order_relaxed);
             }
@@ -4718,20 +4763,58 @@ static void BruticusAndKickUpdate(uintptr_t pawn, float dt)
                     Vec3f linV = {}, angV = {};
                     ComputeThrowVel(ch, {}, linV, angV);
                     MarkThrowableThrown(cg.throwable);
-                    LaunchActor(cg.throwable, linV, &angV);
+                    if (uintptr_t rbC = FindActorRBComp(cg.throwable)) {
+                        EngineRBWake(rbC);
+                        float tv[3] = { linV.x, linV.y, linV.z };
+                        float av[3] = { angV.x, angV.y, angV.z };
+                        EngineRBSetLinearVelocity(rbC, tv);
+                        EngineRBSetAngularVelocity(rbC, av);
+                    } else {
+                        LaunchActor(cg.throwable, linV, &angV);
+                    }
                     RegisterThrown(cg.throwable, FindActorRBComp(cg.throwable), kBrutChunk, isBrut,
                                    FindActorRBComp(cg.throwable) != 0, false, cExt, { cOrig.x - cLoc.x, cOrig.y - cLoc.y, cOrig.z - cLoc.z },
                                    cLoc, linV, angV, ws, true);
+                    Log("pull: canister handoff stage 3 released & thrown %08X (|v|=%.0f)",
+                        (unsigned)cg.throwable, sqrtf(linV.x * linV.x + linV.y * linV.y + linV.z * linV.z));
                 }
                 cg = {};
                 g_wantNativeGrabPulse.store(false, std::memory_order_relaxed);
-            } else if (now - cg.startAt > 2000) {
+            } else if (now - cg.lastThrowPulseAt >= 360u && cg.throwTries < 5) {
+                // Retry native RT release pulse if the lift anim wasn't ready on the previous pulse!
+                cg.pulseUntil = now + 130;
+                cg.lastThrowPulseAt = now;
+                cg.throwTries++;
+                Log("pull: canister handoff stage 3 retry RT release pulse #%d", cg.throwTries);
+            } else if (now - cg.stage2At > 2600u) {
                 cg = {};
                 g_wantNativeGrabPulse.store(false, std::memory_order_relaxed);
             }
         }
     } else {
         g_wantNativeGrabPulse.store(false, std::memory_order_relaxed);
+        // Failsafe: if ANY explosive canister is still natively glued to Grimlock's hand while VR grips are released,
+        // automatically fire Stage 3 RT-release so a canister can NEVER stay stuck on the hand!
+        static DWORD s_stuckCheckAt = 0;
+        if (isGrim && !WeaponsTRexForm() && !g_handGrab[0].actor && !g_handGrab[1].actor && now - s_stuckCheckAt >= 140u) {
+            s_stuckCheckAt = now;
+            if (!VRBruticusGrip(0) && !VRBruticusGrip(1)) {
+                uintptr_t att[4] = {};
+                if (FindDestructibleAttachedToPawn(pawn, att, 4) > 0) {
+                    g_canisterGrab = {};
+                    g_canisterGrab.stage = 3;
+                    g_canisterGrab.hand = 0;
+                    g_canisterGrab.throwable = att[0];
+                    g_canisterGrab.startAt = now;
+                    g_canisterGrab.stage2At = now;
+                    g_canisterGrab.pulseUntil = now + 140;
+                    g_canisterGrab.lastThrowPulseAt = now;
+                    g_canisterGrab.throwTries = 1;
+                    g_wantNativeGrabPulse.store(true, std::memory_order_relaxed);
+                    Log("pull: failsafe detaching natively stuck canister %08X (VR grips released)", (unsigned)att[0]);
+                }
+            }
+        }
     }
 
     for (int h = 0; h < 2; h++) {
