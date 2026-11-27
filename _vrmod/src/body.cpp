@@ -1723,6 +1723,92 @@ static bool IsWeaponCustomSlotReloading(uintptr_t comp)
     }
     return false;
 }
+
+// Detects native Grimlock/robot execution custom animations (Grapple_Execution, Grapple_Execution_Robo,
+// Grapple_Execution_RoboHeavy, Assassinate, Finisher) playing on ANY TnRobotAnimator.Players AnimNodeSlot,
+// so VR arms yield cleanly on frame 0 and the native execution plays with animated robot arms.
+static bool ExecutionAnimActiveImpl(uintptr_t pawn)
+{
+    uintptr_t comp = g_robotComp;
+    if (!pawn || !comp || !IsLiveObject(comp)) return false;
+    static int s_formAnimOff = -2, s_playersOff = -2, s_pSlotOff = -2, s_playingOff = -2;
+    static int s_childrenOff = -1, s_customIdxOff = -1, s_abcAnimOff = -1, s_abcSz = 0, s_seqNameOff = -1;
+    static uintptr_t s_seqCls = 0;
+    static uint32_t s_playingMask = 0;
+    if (s_formAnimOff == -2) {
+        s_formAnimOff = PropOffset("TransGame.TnRobotForm._Animator");
+        s_playersOff = PropOffset("TransGame.TnRobotAnimator.Players");
+        s_pSlotOff = PropOffset("TransGame.TnCustomAnimationPlayer.Slot");
+        s_playingOff = PropOffset("Engine.AnimNodeSlot.bIsPlayingCustomAnim", &s_playingMask);
+        s_childrenOff = PropOffset("Engine.AnimNodeBlendBase.Children");
+        s_customIdxOff = PropOffset("Engine.AnimNodeSlot.CustomChildIdx");
+        s_abcAnimOff = PropOffset("Engine.AnimNodeBlendBase.AnimBlendChild.Anim");
+        uintptr_t abcStruct = FindObject("Engine.AnimNodeBlendBase.AnimBlendChild");
+        s_abcSz = abcStruct ? (int)(ReadU32(abcStruct + 0x34) & 0xFFFF) : 0;
+        s_seqNameOff = PropOffset("Engine.AnimNodeSequence.AnimSeqName");
+        s_seqCls = FindObject("Engine.AnimNodeSequence");
+    }
+    static uintptr_t s_cachedComp = 0;
+    static uintptr_t s_slots[12] = {};
+    static int s_slotN = 0;
+    if (s_cachedComp != comp) {
+        s_cachedComp = comp;
+        s_slotN = 0;
+        uintptr_t form = ObjOuter(comp);
+        uintptr_t anim = (form && s_formAnimOff > 0) ? ReadU32(form + s_formAnimOff) : 0;
+        if (anim && IsLiveObject(anim) && s_playersOff > 0 && s_pSlotOff >= 0) {
+            uintptr_t pData = ReadU32(anim + s_playersOff);
+            uint32_t pNum = ReadU32(anim + s_playersOff + 4);
+            for (uint32_t pi = 0; pData >= 0x10000 && pi < pNum && pi < 16 && s_slotN < 12; ++pi) {
+                uintptr_t pl = ReadU32(pData + pi * 4);
+                if (!pl || !IsLiveObject(pl)) continue;
+                uintptr_t sl = ReadU32(pl + s_pSlotOff);
+                if (!sl || !IsLiveObject(sl)) continue;
+                bool dup = false;
+                for (int k = 0; k < s_slotN; ++k) if (s_slots[k] == sl) { dup = true; break; }
+                if (!dup) s_slots[s_slotN++] = sl;
+            }
+        }
+    }
+    bool active = false;
+    char hitSeq[64] = "";
+    if (s_slotN > 0 && s_playingOff > 0 && s_playingMask && s_childrenOff > 0 &&
+        s_abcAnimOff >= 0 && s_abcSz >= 12 && s_abcSz <= 64 && s_seqNameOff > 0 && s_seqCls) {
+        for (int si = 0; si < s_slotN && !active; ++si) {
+            uintptr_t sl = s_slots[si];
+            if (!sl || !IsLiveObject(sl)) continue;
+            if ((ReadU32(sl + s_playingOff) & s_playingMask) == 0) continue;
+            uintptr_t cData = ReadU32(sl + s_childrenOff);
+            uint32_t cNum = ReadU32(sl + s_childrenOff + 4);
+            if (cData < 0x10000 || cNum == 0 || cNum > 16) continue;
+            int idx = (s_customIdxOff > 0) ? (int)ReadU32(sl + s_customIdxOff) : 1;
+            if (idx < 0 || (uint32_t)idx >= cNum) idx = (cNum > 1) ? 1 : 0;
+            // Check CustomChildIdx first, then any custom slot child >= 1
+            for (uint32_t pass = 0; pass < 2 && !active; ++pass) {
+                uint32_t lo = (pass == 0) ? (uint32_t)idx : 1u;
+                uint32_t hi = (pass == 0) ? (uint32_t)(idx + 1) : cNum;
+                for (uint32_t ci = lo; ci < hi && !active; ++ci) {
+                    uintptr_t ch = ReadU32(cData + ci * s_abcSz + s_abcAnimOff);
+                    if (!ch || !IsLiveObject(ch) || !IsA(ch, s_seqCls)) continue;
+                    char seqNm[64] = "";
+                    if (!FNameStr(ReadU32(ch + s_seqNameOff), seqNm, sizeof seqNm) || !seqNm[0]) continue;
+                    if (ContainsCI(seqNm, "Execution") || ContainsCI(seqNm, "Assassinate") ||
+                        ContainsCI(seqNm, "Finisher") || ContainsCI(seqNm, "Grapple_Exec")) {
+                        active = true;
+                        strcpy_s(hitSeq, seqNm);
+                    }
+                }
+            }
+        }
+    }
+    static bool s_wasExec = false;
+    if (active != s_wasExec) {
+        s_wasExec = active;
+        if (active) Log("body: native execution animation active (%s) -> yielding VR arms", hitSeq);
+        else Log("body: native execution animation finished -> resuming VR arms");
+    }
+    return active;
+}
 // The wheel's / wristwatch's empty hand: shows the arm's unarmed forearm+hand mesh (ArmLo) while syncing its
 // LocalToWorld to the robot's main skeletal component and setting bNeedsReattach when toggled.
 // Never zeroes PrimitiveComponent.Scale permanently (which caused left/right arms to vanish in scenes & cutscenes)
@@ -1990,6 +2076,19 @@ static DWORD g_brutRightCtrlAt = 0;
 // (CameraHandPose's axes) and its length from the weapon bone (world uu), for pull.cpp's thrust / impale.
 static Mat3 g_rightCtrlCal = { { { 1, 0, 0 }, { 0, 1, 0 }, { 0, 0, 1 } } };   // calibrated right controller, component space
 static DWORD g_rightCtrlCalAt = 0;
+static Mat3 g_grimRawCtrl = { { { 1, 0, 0 }, { 0, 1, 0 }, { 0, 0, 1 } } };
+static Mat3 g_grimCalCtrl = { { { 1, 0, 0 }, { 0, 1, 0 }, { 0, 0, 1 } } };
+static Vec3 g_grimRawGrip = {}, g_grimCalGrip = {};
+static float g_grimCompScale = 1.0f;
+static DWORD g_grimSwordPoseAt = 0;
+static std::atomic<DWORD> g_swordHitStopUntil{ 0 };
+static std::atomic<float> g_swordHitStopDrag{ 0.18f };
+static void TriggerSwordHitStopImpl(float durationSec, float drag01)
+{
+    DWORD ms = (DWORD)fminf(fmaxf(durationSec * 1000.0f, 15.0f), 180.0f);
+    g_swordHitStopDrag.store(fminf(fmaxf(drag01, 0.05f), 0.90f), std::memory_order_relaxed);
+    g_swordHitStopUntil.store(GetTickCount() + ms, std::memory_order_relaxed);
+}
 static struct { float dir[3]; float len; DWORD at; } g_grimBlade;
 static float g_rawComposeBases[kMaxBones * 8];
 static uintptr_t g_rawComposeComp = 0;
@@ -2208,11 +2307,13 @@ void ArmsIK(uintptr_t comp, float* a, int n, bool liveDrawRefresh = false)
     } else if (!liveDrawRefresh) {
         g_brutFlameMorph = 1.0f;
     }
+    const bool execNow = CameraSpecialMove() || BodyExecutionAnimActive(pawn);
     if (g_isGrimlock && !WeaponsTRexForm()) {
-        const bool holdOut = CameraSpecialMove() || CameraSceneOn() || !VRRightEmpty();
+        const bool holdOut = execNow || CameraSceneOn() || !VRRightEmpty();
         const float targetG = holdOut ? 1.0f : 0.0f;
         if (!liveDrawRefresh) {
-            if (g_grimSwordMorph < targetG) g_grimSwordMorph = fminf(targetG, g_grimSwordMorph + morphDt / 0.18f);
+            if (execNow) g_grimSwordMorph = 1.0f;
+            else if (g_grimSwordMorph < targetG) g_grimSwordMorph = fminf(targetG, g_grimSwordMorph + morphDt / 0.18f);
             else if (g_grimSwordMorph > targetG) g_grimSwordMorph = fmaxf(targetG, g_grimSwordMorph - morphDt / 0.18f);
         }
         const float grimSmooth = g_grimSwordMorph * g_grimSwordMorph * (3.0f - 2.0f * g_grimSwordMorph);
@@ -2226,6 +2327,7 @@ void ArmsIK(uintptr_t comp, float* a, int n, bool liveDrawRefresh = false)
     } else if (!liveDrawRefresh) {
         g_grimSwordMorph = 1.0f;
     }
+    if (execNow) return;
     const uint32_t rawWeapon = weapon;
     if (!liveDrawRefresh) g_rightGunAt = GetTickCount();
     if (putAway) weapon = 0;
@@ -2431,6 +2533,12 @@ void ArmsIK(uintptr_t comp, float* a, int n, bool liveDrawRefresh = false)
             g_brutRightCtrlAt = GetTickCount();
             g_rightCtrlCal = ctrl;
             g_rightCtrlCalAt = GetTickCount();
+            g_grimRawCtrl = rawCtrl;
+            g_grimCalCtrl = ctrl;
+            g_grimRawGrip = rawGrip;
+            g_grimCalGrip = grip;
+            g_grimCompScale = cf.scale;
+            g_grimSwordPoseAt = g_rightCtrlCalAt;
         }
         if (s == 0) {
             g_brutLeftCtrlRot = rawCtrl;
@@ -2657,13 +2765,6 @@ void ArmsIK(uintptr_t comp, float* a, int n, bool liveDrawRefresh = false)
                                 }
                     }
                 }
-                // Grimlock's Energon Sword blade profile (tall forward reach, slim blade width)
-                if (g_isGrimlock && !WeaponsTRexForm() && !VRRightEmpty()) {
-                    minP.x = fminf(minP.x, -0.08f * ws * wsc);
-                    maxP.x = fmaxf(maxP.x,  0.86f * ws * wsc);
-                    minP.y = fmaxf(minP.y, -0.07f * ws * wsc);
-                    maxP.y = fminf(maxP.y,  0.07f * ws * wsc);
-                }
                 WeaponCollider wc = {};
                 wc.valid = true;
                 wc.minX = fmaxf(fminf(minP.x, -0.04f * ws * wsc), -0.32f * ws * wsc);
@@ -2712,18 +2813,19 @@ void ArmsIK(uintptr_t comp, float* a, int n, bool liveDrawRefresh = false)
                 a[A.weapon * 8 + 7] = g_hideScale;
                 PlaceGunPieces(a, A.elbow, A.weapon, 1.0f, false, true);
             }
-            if (WeaponsSwordDuel() && !g_isBruticus) {
-                // L09 Final Duel (Optimus Energon Sword / Megatron Dark Star Saber): attached directly to right hand
-                // bone without TnArmAttachmentManager; export upright slim 3D blade collider for wall sliding!
+            const bool grimSwordOut = g_isGrimlock && !WeaponsTRexForm() && g_grimSwordMorph > 0.25f;
+            if ((WeaponsSwordDuel() || grimSwordOut) && !g_isBruticus) {
+                // L09 Final Duel / Grimlock Energon Sword: attached directly to right hand bone without
+                // TnArmAttachmentManager; export upright slim 3D blade collider for wall sliding!
                 const float wsc = fminf(fmaxf(g_cfg.weaponScale, 0.25f), 2.0f);
                 WeaponCollider wc = {};
                 wc.valid = true;
                 wc.minX = -0.08f * ws * wsc;
-                wc.maxX =  0.72f * ws * wsc;
+                wc.maxX = (grimSwordOut ? 0.86f : 0.72f) * ws * wsc;
                 wc.minY = -0.07f * ws * wsc;
                 wc.maxY =  0.07f * ws * wsc;
                 wc.minZ = -0.08f * ws * wsc;
-                wc.maxZ =  0.78f * ws * wsc;
+                wc.maxZ = (grimSwordOut ? 0.90f : 0.78f) * ws * wsc;
                 wc.halfFwd  = wc.maxX;
                 wc.halfBack = -wc.minX;
                 wc.halfSide = 0.5f * (wc.maxY - wc.minY);
@@ -2774,58 +2876,6 @@ void ArmsIK(uintptr_t comp, float* a, int n, bool liveDrawRefresh = false)
                 g_wristFrameTick[ctl] = GetTickCount();
                 ReleaseSRWLockExclusive(&g_weaponColLock);
             }
-        }
-    }
-    // Grimlock's sword blade axis: the weapon bone to its farthest bone (the tip), in the calibrated controller frame.
-    if (g_isGrimlock && !WeaponsTRexForm()) {
-        const int wb = g_arm[1].weapon;
-        const DWORD nowB = GetTickCount(), ctrlAge = nowB - g_rightCtrlCalAt;
-        int tip = -1, kids = 0;
-        float best = 0.0f;
-        Vec3 dl = {};
-        if (wb >= 0 && wb < n) {
-            Vec3 root = V3(a + wb * 8 + 4);
-            for (int i = wb + 1; i < n; i++) {
-                if (!IsUnder(i, wb)) continue;
-                kids++;
-                float d = Len(Sub(V3(a + i * 8 + 4), root));
-                if (d > best) { best = d; tip = i; }
-            }
-            if (tip >= 0 && best > 4.0f) dl = Mul(Tr(g_rightCtrlCal), Scl(Sub(V3(a + tip * 8 + 4), root), 1.0f / best));
-        }
-        // RB_Grimlock_SKEL has no bones under R_Weapon01_Wpn_XW: the whole sword is skinned to that one bone, so its
-        // blade runs along one of the bone's own axes. That axis is fixed in the controller frame (the sword is locked
-        // to the hand); a level aim holds the blade up out of the fist, so take the bone axis nearest the controller's up.
-        Vec3 boneAx[3] = {};
-        int axPick = -1;
-        if (tip < 0 && wb >= 0 && wb < n) {
-            const Mat3 wr = Mul(Tr(g_rightCtrlCal), BoneRot(a + wb * 8));
-            float bestUp = 0.0f;
-            for (int k = 0; k < 3; k++) {
-                boneAx[k] = wr.col(k);
-                if (fabsf(boneAx[k].z) > fabsf(bestUp)) { bestUp = boneAx[k].z; axPick = k; }
-            }
-            if (axPick >= 0) dl = Scl(boneAx[axPick], bestUp < 0.0f ? -1.0f : 1.0f);
-        }
-        const bool ok = g_grimSwordMorph > 0.95f && ctrlAge < 250 && ((tip >= 0 && best > 4.0f) || axPick >= 0);
-        if (ok) {
-            AcquireSRWLockExclusive(&g_weaponColLock);
-            g_grimBlade.dir[0] = dl.x; g_grimBlade.dir[1] = dl.y; g_grimBlade.dir[2] = dl.z;
-            g_grimBlade.len = tip >= 0 ? best * cf.scale : 0.0f;
-            g_grimBlade.at = nowB;
-            ReleaseSRWLockExclusive(&g_weaponColLock);
-        }
-        static DWORD toldAt = 0;
-        if (nowB - toldAt > 10000) {
-            toldAt = nowB;
-            Log("body: Grimlock sword blade %s: weapon bone %d %s, %d bones under it, tip %d %s %.0f uu, morph %.2f, ctrl %u ms, "
-                "refresh %d, axis in the controller frame %.2f %.2f %.2f", ok ? "ok" : "NOT SET", wb, wb >= 0 && wb < n ? g_sk.name[wb] : "-",
-                kids, tip, tip >= 0 ? g_sk.name[tip] : "-", best * cf.scale, g_grimSwordMorph, (unsigned)ctrlAge, liveDrawRefresh ? 1 : 0,
-                dl.x, dl.y, dl.z);
-            if (axPick >= 0)
-                Log("body: Grimlock sword bone axes in the controller frame: X %.2f %.2f %.2f, Y %.2f %.2f %.2f, Z %.2f %.2f %.2f "
-                    "-> the blade along %c", boneAx[0].x, boneAx[0].y, boneAx[0].z, boneAx[1].x, boneAx[1].y, boneAx[1].z,
-                    boneAx[2].x, boneAx[2].y, boneAx[2].z, "XYZ"[axPick]);
         }
     }
     static bool logged;
@@ -2981,7 +3031,7 @@ static bool DuelBlockAnimActive(uintptr_t robotComp, bool vrik3p = false)
 
 void SizeLimbs(float* a, int n)
 {
-    if (CameraSpecialMove()) return;
+    if (CameraSpecialMove() || BodyExecutionAnimActive(CameraFirstPersonPawn())) return;
     FindArms(g_sk.mesh);
     FindMainChildren();
     const bool grimBlk = g_isGrimlock && !WeaponsTRexForm() && DuelBlockAnimActive(g_robotComp, g_dbgVrik3P > 0);
@@ -3017,8 +3067,14 @@ void SizeLimbs(float* a, int n)
                 if (!IsUnder(i, top) || g_gunBone[i]) continue;
                 bool isGrimSwordBone = g_isGrimlock && s == 1 && A.weapon >= 0 && IsUnder(i, A.weapon);
                 if (isGrimSwordBone) {
-                    float kSw = handEff * grimSmooth + g_hideScale * (1.0f - grimSmooth);
-                    ShrinkBone(a, i, kSw, wrist);
+                    // Anchor sword hilt to the scaled hand position, but size the sword strictly by WeaponScale
+                    // so shrinking HandScale (e.g. [Character.Grimlock] HandScale=0.65) never makes the sword tiny!
+                    const float wSc = fminf(fmaxf(g_cfg.weaponScale, 0.1f), 2.0f);
+                    float* b = a + i * 8;
+                    b[4] = wrist.x + (b[4] - wrist.x) * handEff;
+                    b[5] = wrist.y + (b[5] - wrist.y) * handEff;
+                    b[6] = wrist.z + (b[6] - wrist.z) * handEff;
+                    b[7] *= wSc * grimSmooth + g_hideScale * (1.0f - grimSmooth);
                     continue;
                 }
                 bool isBrutWepBone = g_isBruticus && s == 1 && A.weapon >= 0 && IsUnder(i, A.weapon);
@@ -3085,8 +3141,12 @@ void SizeLimbs(float* a, int n)
         for (int i = A.shoulder; i < n; i++) {
             if (!IsUnder(i, A.shoulder) || g_gunBone[i]) continue;
             if (g_isGrimlock && s == 1 && A.weapon >= 0 && IsUnder(i, A.weapon)) {
-                float kSw = handEffFb * grimSmooth + g_hideScale * (1.0f - grimSmooth);
-                ShrinkBone(a, i, kSw, wrist);
+                const float wSc = fminf(fmaxf(g_cfg.weaponScale, 0.1f), 2.0f);
+                float* b = a + i * 8;
+                b[4] = wrist.x + (b[4] - wrist.x) * handEffFb;
+                b[5] = wrist.y + (b[5] - wrist.y) * handEffFb;
+                b[6] = wrist.z + (b[6] - wrist.z) * handEffFb;
+                b[7] *= wSc * grimSmooth + g_hideScale * (1.0f - grimSmooth);
                 continue;
             }
             if (g_isBruticus && s == 1 && A.weapon >= 0 && IsUnder(i, A.weapon)) {
@@ -5248,6 +5308,142 @@ static void HideRobotTorsoKeepLimbs(float* a, int n)
 
 static void PublishLocalVRPoseIfMP(uintptr_t pawn, bool inVehicle);
 
+// Grimlock's Energon Sword pose (runs right after SizeLimbs in both Compose and drawn-pose refresh):
+// 1) Applies [Weapon.TnWeaponEnergoSword] GunGrip calibration (calibrated ctrl/grip delta over uncalibrated hand pose)
+//    so user weapon-grip calibration works on Grimlock's sword even though TnArmAttachmentManager.weapon == 0.
+// 2) Adds crisp physical blade weight (high-stiffness rotational spring lag <= 9 deg) + 55 ms "blade bite" hit-stop drag
+//    when a slash impacts an enemy (BodyTriggerSwordHitStop).
+// 3) Exports the sword's blade axis in the calibrated controller frame with a locked local bone axis (never flips Z->X
+//    when tilted horizontally during a slash!).
+static void ApplyGrimlockSwordPose(float* a, int n, bool liveDrawRefresh)
+{
+    if (!g_isGrimlock || WeaponsTRexForm()) return;
+    if (CameraSpecialMove() || BodyExecutionAnimActive(CameraFirstPersonPawn())) return;
+    const int wbIdx = g_arm[1].weapon;
+    if (wbIdx < 0 || wbIdx >= n) return;
+    const DWORD nowB = GetTickCount();
+    const DWORD ctrlAge = nowB - g_grimSwordPoseAt;
+    if (g_grimSwordMorph <= 0.01f || ctrlAge >= 250u) return;
+
+    float* wb = a + wbIdx * 8;
+    const Mat3 dCal = Mul(g_grimCalCtrl, Tr(g_grimRawCtrl));
+    const Vec3 pBase = V3(wb + 4);
+    const Vec3 pTgt = Add(g_grimCalGrip, Mul(dCal, Sub(pBase, g_grimRawGrip)));
+    const Mat3 rTgt = Mul(dCal, BoneRot(wb));
+
+    static Mat3 s_swRot = { { { 1, 0, 0 }, { 0, 1, 0 }, { 0, 0, 1 } } };
+    static bool s_swInit = false;
+    static LARGE_INTEGER s_swLastT = {}, s_swFreq = {};
+    if (!liveDrawRefresh) {
+        if (!s_swFreq.QuadPart) QueryPerformanceFrequency(&s_swFreq);
+        LARGE_INTEGER nowQ;
+        QueryPerformanceCounter(&nowQ);
+        float dt = s_swLastT.QuadPart ? (float)((nowQ.QuadPart - s_swLastT.QuadPart) / (double)s_swFreq.QuadPart) : 0.016f;
+        s_swLastT = nowQ;
+        dt = fminf(fmaxf(dt, 0.001f), 0.05f);
+
+        const DWORD stopUntil = g_swordHitStopUntil.load(std::memory_order_relaxed);
+        const bool hitStop = (stopUntil != 0 && (int)(stopUntil - nowB) > 0);
+        const float stopDrag = g_swordHitStopDrag.load(std::memory_order_relaxed);
+
+        // Compute relative rotation from s_swRot -> rTgt (axis-angle)
+        Mat3 dR = Mul(rTgt, Tr(s_swRot));
+        float tr = fminf(fmaxf(dR.m[0][0] + dR.m[1][1] + dR.m[2][2], -1.0f), 3.0f);
+        float ang = acosf(fminf(fmaxf(0.5f * (tr - 1.0f), -1.0f), 1.0f));
+        if (!s_swInit || ang > 1.25f) {
+            s_swRot = rTgt;
+            s_swInit = true;
+        } else if (ang > 1e-4f) {
+            Vec3 ax = { dR.m[2][1] - dR.m[1][2], dR.m[0][2] - dR.m[2][0], dR.m[1][0] - dR.m[0][1] };
+            float axL = Len(ax);
+            if (axL > 1e-4f) {
+                ax = Scl(ax, 1.0f / axL);
+                const float rate = hitStop ? (3.5f + 10.0f * stopDrag) : 34.0f;
+                float step = ang * (1.0f - expf(-dt * rate));
+                const float maxLag = hitStop ? (18.0f * 0.0174533f) : (9.0f * 0.0174533f);
+                if (ang - step > maxLag) step = ang - maxLag;
+                Mat3 nextR = Mul(AxisAngle(ax, step), s_swRot);
+                // Orthonormalize columns
+                Vec3 c0 = Nrm(nextR.col(0));
+                Vec3 c1 = Sub(nextR.col(1), Scl(c0, Dot(nextR.col(1), c0)));
+                if (Len(c1) > 1e-4f) {
+                    c1 = Nrm(c1);
+                    s_swRot = FromCols(c0, c1, Cross(c0, c1));
+                } else {
+                    s_swRot = rTgt;
+                }
+            } else {
+                s_swRot = rTgt;
+            }
+        }
+    }
+    const Mat3 rUse = s_swInit ? s_swRot : rTgt;
+    MoveSubtree(a, n, wbIdx, rUse, pTgt);
+
+    // Export calibrated sword blade axis (locking local bone axis once per skeleton so tilting horizontally never flips Z->X!)
+    static uintptr_t s_grimAxMesh = 0;
+    static int s_grimLockedAxis = -1;
+    static float s_grimLockedSign = 1.0f;
+    if (s_grimAxMesh != g_sk.mesh) {
+        s_grimAxMesh = g_sk.mesh;
+        s_grimLockedAxis = -1;
+        s_grimLockedSign = 1.0f;
+    }
+    int tip = -1, kids = 0;
+    float best = 0.0f;
+    Vec3 dl = {};
+    Vec3 root = V3(a + wbIdx * 8 + 4);
+    for (int i = wbIdx + 1; i < n; i++) {
+        if (!IsUnder(i, wbIdx)) continue;
+        kids++;
+        float d = Len(Sub(V3(a + i * 8 + 4), root));
+        if (d > best) { best = d; tip = i; }
+    }
+    if (tip >= 0 && best > 4.0f) {
+        dl = Mul(Tr(g_grimCalCtrl), Scl(Sub(V3(a + tip * 8 + 4), root), 1.0f / best));
+    }
+    Vec3 boneAx[3] = {};
+    int axPick = -1;
+    if (tip < 0) {
+        const Mat3 wr = Mul(Tr(g_grimCalCtrl), BoneRot(a + wbIdx * 8));
+        for (int k = 0; k < 3; k++) boneAx[k] = wr.col(k);
+        if (s_grimLockedAxis < 0) {
+            float bestUp = 0.0f;
+            int cand = -1;
+            for (int k = 0; k < 3; k++) {
+                if (fabsf(boneAx[k].z) > fabsf(bestUp)) { bestUp = boneAx[k].z; cand = k; }
+            }
+            if (cand >= 0 && fabsf(bestUp) >= 0.72f) {
+                s_grimLockedAxis = cand;
+                s_grimLockedSign = bestUp < 0.0f ? -1.0f : 1.0f;
+            } else if (cand >= 0) {
+                axPick = cand;
+                dl = Scl(boneAx[cand], bestUp < 0.0f ? -1.0f : 1.0f);
+            }
+        }
+        if (s_grimLockedAxis >= 0) {
+            axPick = s_grimLockedAxis;
+            dl = Scl(boneAx[s_grimLockedAxis], s_grimLockedSign);
+        }
+    }
+    const bool ok = g_grimSwordMorph > 0.90f && ((tip >= 0 && best > 4.0f) || axPick >= 0);
+    if (ok) {
+        AcquireSRWLockExclusive(&g_weaponColLock);
+        g_grimBlade.dir[0] = dl.x; g_grimBlade.dir[1] = dl.y; g_grimBlade.dir[2] = dl.z;
+        g_grimBlade.len = tip >= 0 ? best * g_grimCompScale : 0.0f;
+        g_grimBlade.at = nowB;
+        ReleaseSRWLockExclusive(&g_weaponColLock);
+    }
+    static DWORD toldAt = 0;
+    if (!liveDrawRefresh && nowB - toldAt > 10000) {
+        toldAt = nowB;
+        Log("body: Grimlock sword blade %s: weapon bone %d %s (scale %.2f), lockedAxis=%c%s, morph %.2f, axis in cal ctrl %.2f %.2f %.2f",
+            ok ? "ok" : "NOT SET", wbIdx, g_sk.name[wbIdx], wb[7],
+            axPick >= 0 ? "XYZ"[axPick] : '-', s_grimLockedAxis >= 0 ? "(locked)" : "(pending)",
+            g_grimSwordMorph, dl.x, dl.y, dl.z);
+    }
+}
+
 // Bruticus's flamethrower in place of the fist (headset: "the flamethrower should take the hand's place and follow the
 // controller - now only the flame follows it"). Blast Off's barrel is two plates on the forearm, children of the elbow,
 // coaxial with it and ending at the wrist: R_CloudA_ElbowRobo12_XT the collar, R_CloudA_ElbowRobo10_XT the nozzle (the
@@ -5538,6 +5734,7 @@ static void RunRobotVRIK(uintptr_t comp, float* a, int n, bool liveDrawRefresh)
     }
     ArmsIK(comp, a, n, liveDrawRefresh);
     SizeLimbs(a, n);
+    ApplyGrimlockSwordPose(a, n, liveDrawRefresh);
     ApplyBruticusFlamethrowerBarrel(a, n, liveDrawRefresh);
     if (!liveDrawRefresh) AlignBruticusFlamethrowerFX(comp, a, n, s_brutFlameNozzleBone);
     if (!liveDrawRefresh) CacheGiantKickNotifies(comp);
@@ -6377,6 +6574,20 @@ static VrNetPosePkt BuildSimRemotePose(uintptr_t pawn, int simMode)
     return p;
 }
 
+static SRWLOCK g_trexSeatLock = SRWLOCK_INIT;
+static float g_trexSeat[3] = { 320.0f, 390.0f, 0.0f };   // fwd, up, right uu relative to pawn along pawn yaw
+static DWORD g_trexSeatTick = 0;
+
+static bool TRexEyeOffsetImpl(float out[3])
+{
+    if (!out) return false;
+    AcquireSRWLockShared(&g_trexSeatLock);
+    const bool ok = (g_trexSeatTick != 0 && GetTickCount() - g_trexSeatTick < 1200u);
+    if (ok) memcpy(out, g_trexSeat, sizeof g_trexSeat);
+    ReleaseSRWLockShared(&g_trexSeatLock);
+    return ok;
+}
+
 void __fastcall HookCompose(void* comp, void* edx, float arg)
 {
     g_origCompose(comp, edx, arg);
@@ -6444,14 +6655,22 @@ void __fastcall HookCompose(void* comp, void* edx, float arg)
         if (vm && va && CameraFirstPersonPawn() && ResolveVehicleSkeleton(vm)) {
             const bool out3p = g_dbgVrik3P || CameraCutsceneGlideOutside() || CameraTransform3POutside();
             if (WeaponsTRexForm()) {
-                // Stage 7.2: Grimlock T-Rex 1st-person VR — shrink skull/head/jaw bones AND nearby neck bones overlapping eyes
-                // (keep full dino skull visible during external vrik3p / TransformMode=3 3P inspection!).
+                // Stage 7.2: Grimlock T-Rex 1st-person VR:
+                // 1) Track live C_Spine04_Head_XB world position in the pawn's yaw frame to anchor the 1P VR camera
+                //    cleanly at the dinosaur's brow/eyes instead of buried inside the torso!
+                // 2) Shrink skull/head/jaw bones, upper neck bones, AND any mesh bone within 135 uu comp-space (~200 uu world)
+                //    of the actual live camera eye so ZERO torso/shoulder/back geometry ever clips into the lenses.
+                //    (Keep full dino skull intact during external vrik3p / 3P chase / TransformMode=3!)
                 static uintptr_t s_trexMesh = 0;
                 static int s_trexHead = -1, s_trexNeck = -1;
+                static float s_trexSmooth[3] = { 320.0f, 390.0f, 0.0f };
+                static bool s_trexSmoothInit = false;
+                static DWORD s_trexLastMs = 0;
                 if (s_trexMesh != vm) {
                     s_trexMesh = vm;
                     s_trexHead = -1;
                     s_trexNeck = -1;
+                    s_trexSmoothInit = false;
                     std::string hList;
                     for (int i = 0; i < g_vsk.n; i++) {
                         if (ContainsCI(g_vsk.name[i], "Head") || ContainsCI(g_vsk.name[i], "Jaw") ||
@@ -6468,7 +6687,53 @@ void __fastcall HookCompose(void* comp, void* edx, float arg)
                     Log("body: Grimlock T-Rex skeleton %s (%d bones, head=%d, neck=%d) head/neck/jaw=[%s]",
                         g_vsk.meshName, g_vsk.n, s_trexHead, s_trexNeck, hList.c_str());
                 }
-                if (g_cfg.trexFirstPerson && !out3p && s_trexHead >= 0 && vn == g_vsk.n) {
+                CompFrame vcf = {};
+                bool haveVcf = false;
+                float vl2w[16] = {};
+                if (g_off.l2w > 0 && ReadMem((uintptr_t)comp + g_off.l2w, vl2w, sizeof vl2w)) {
+                    Vec3 vx = V3(vl2w), vy = V3(vl2w + 4), vz = V3(vl2w + 8);
+                    vcf.scale = Len(vx);
+                    if (vcf.scale > 1e-4f) {
+                        vcf.rot = FromCols(Nrm(vx), Nrm(vy), Nrm(vz));
+                        vcf.pos = V3(vl2w + 12);
+                        haveVcf = true;
+                    }
+                }
+                if (haveVcf && s_trexHead >= 0 && vn == g_vsk.n) {
+                    float pLoc[3] = {}; int pYaw = 0;
+                    uintptr_t fpPawn = CameraFirstPersonPawn();
+                    if (fpPawn && ReadPawnPlace(fpPawn, pLoc, &pYaw)) {
+                        Vec3 hComp = V3(va + s_trexHead * 8 + 4);
+                        Vec3 hW = Add(vcf.pos, Scl(Mul(vcf.rot, hComp), vcf.scale));
+                        const float yr = (float)pYaw * (6.2831853f / 65536.0f);
+                        const float cy = cosf(yr), sy = sinf(yr);
+                        const float dx = hW.x - pLoc[0], dy = hW.y - pLoc[1], dz = hW.z - pLoc[2];
+                        // Place 1P eyes slightly forward & above head bone (at dino brow/eyes, clear of neck/torso!)
+                        float wantFwd = fminf(fmaxf((dx * cy + dy * sy) + 95.0f, 180.0f), 580.0f);
+                        float wantUp  = fminf(fmaxf(dz + 55.0f, 240.0f), 580.0f);
+                        float wantRgt = fminf(fmaxf((-dx * sy + dy * cy) * 0.25f, -60.0f), 60.0f);
+                        DWORD nowT = GetTickCount();
+                        float dtT = s_trexLastMs ? fminf(fmaxf((float)(nowT - s_trexLastMs) * 0.001f, 0.004f), 0.1f) : 0.016f;
+                        s_trexLastMs = nowT;
+                        if (!s_trexSmoothInit) {
+                            s_trexSmooth[0] = wantFwd; s_trexSmooth[1] = wantUp; s_trexSmooth[2] = wantRgt;
+                            s_trexSmoothInit = true;
+                            Log("body: Grimlock T-Rex live head C_Spine04_Head_XB -> seat fwd=%.0f up=%.0f right=%.0f (compScale=%.2f, raw d=%.0f,%.0f,%.0f)",
+                                wantFwd, wantUp, wantRgt, vcf.scale, dx * cy + dy * sy, -dx * sy + dy * cy, dz);
+                        } else {
+                            float aT = 1.0f - expf(-dtT / 0.22f);
+                            s_trexSmooth[0] += (wantFwd - s_trexSmooth[0]) * aT;
+                            s_trexSmooth[1] += (wantUp  - s_trexSmooth[1]) * aT;
+                            s_trexSmooth[2] += (wantRgt - s_trexSmooth[2]) * aT;
+                        }
+                        AcquireSRWLockExclusive(&g_trexSeatLock);
+                        memcpy(g_trexSeat, s_trexSmooth, sizeof g_trexSeat);
+                        g_trexSeatTick = nowT;
+                        ReleaseSRWLockExclusive(&g_trexSeatLock);
+                    }
+                }
+                const bool trex1P = g_cfg.trexFirstPerson && !out3p && !CameraVehicleChase();
+                if (trex1P && s_trexHead >= 0 && vn == g_vsk.n) {
                     auto isUnderV = [&](int idx, int root) {
                         if (root < 0) return false;
                         for (int c = idx, lim = 0; c >= 0 && lim < 64; c = g_vsk.parent[c], lim++)
@@ -6477,11 +6742,18 @@ void __fastcall HookCompose(void* comp, void* edx, float arg)
                     };
                     const float* t = va + s_trexHead * 8;
                     Vec3 headPos = V3(t + 4);
+                    float eyeW[3] = {}, eyeFwdW[3] = {};
+                    const bool haveEyeC = haveVcf && CameraLiveEyeWorld(eyeW, eyeFwdW);
+                    const Vec3 eyeComp = haveEyeC ? ToComp(vcf, V3(eyeW)) : headPos;
+                    const float eyeClearComp = haveVcf ? (215.0f / fmaxf(vcf.scale, 0.5f)) : 145.0f;
                     for (int i = 0; i < vn; i++) {
                         bool hideB = isUnderV(i, s_trexHead);
+                        Vec3 bp = V3(va + i * 8 + 4);
                         if (!hideB && s_trexNeck >= 0 && isUnderV(i, s_trexNeck)) {
-                            Vec3 bp = V3(va + i * 8 + 4);
-                            if (Len(Sub(bp, headPos)) < 200.0f) hideB = true;
+                            if (Len(Sub(bp, headPos)) < 230.0f) hideB = true;
+                        }
+                        if (!hideB && haveEyeC && Len(Sub(bp, eyeComp)) < eyeClearComp) {
+                            hideB = true;
                         }
                         if (!hideB) continue;
                         float* b = va + i * 8;
@@ -6608,6 +6880,10 @@ void __fastcall HookCompose(void* comp, void* edx, float arg)
 
 void BodyDebugGunSkel(uintptr_t weapon) { GunSkelLog(weapon); }
 
+bool BodyExecutionAnimActive(uintptr_t pawn) { return ExecutionAnimActiveImpl(pawn); }
+void BodyTriggerSwordHitStop(float durationSec, float drag01) { TriggerSwordHitStopImpl(durationSec, drag01); }
+bool BodyTRexEyeOffset(float out[3]) { return TRexEyeOffsetImpl(out); }
+
 // [VR] VehicleSeatOnMesh: the seat's move with the vehicle (world axes, uu) - camera.cpp adds it to the seat
 bool BodyVehicleSeatShift(float out[3])
 {
@@ -6656,7 +6932,12 @@ bool BodyVehicleSeatDefault(float v[3])
         s_kind = kind;
         s_vc = vc;
     }
-    static const float kSeat[5][2] = { { 0, 0 }, { 160.0f, 410.0f }, { 460.0f, 75.0f }, { 0, 0 }, { 170.0f, 100.0f } };
+    if (kind == 1) {
+        if (BodyTRexEyeOffset(v)) return true;
+        v[0] = 320.0f; v[1] = 390.0f; v[2] = 0.0f;
+        return true;
+    }
+    static const float kSeat[5][2] = { { 0, 0 }, { 320.0f, 390.0f }, { 460.0f, 75.0f }, { 0, 0 }, { 170.0f, 100.0f } };
     if (kind == 0 || kind == 3) return false;
     v[0] = kSeat[kind][0]; v[1] = kSeat[kind][1]; v[2] = 0.0f;
     return true;

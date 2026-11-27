@@ -250,7 +250,7 @@ static const char kDefaultIni[] =
     "PhysLocomotion=1\n"
     "; Physical hand climbing & ledge mantling: 0 = off, 1 = ledges/crates/rails (campaign-safe), 2 = free-climb any wall\n"
     "PhysClimb=1\n"
-    "; 1 = Bonelab progressive sprint (full stick forward / double-flick / arm-pump; R3 = pure crisp Dash). 0 = hold R3 to sprint\n"
+    "; 1 = Bonelab progressive sprint (full left stick forward / double-flick / arm-pump; R3 = crisp Dash tap only, never hold R3)\n"
     "BonelabSprint=1\n"
     "; 1 = pushing hands/weapons into solid walls physically pushes the robot body back + body shoves Havok props aside\n"
     "PhysPushback=1\n"

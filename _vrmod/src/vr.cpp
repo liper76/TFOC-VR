@@ -3322,10 +3322,15 @@ static void UpdateInput()
         const bool isTRex = WeaponsTRexForm();
         const bool isDuel = WeaponsSwordDuel();
         const bool mountedTurret = IsMountedTurretNow(now);
-        // B: in vehicle form, mounted turret, T-Rex, or L09 Final Sword Duel (Optimus vs Megatron):
-        // press directly drives RB (secondary weapon / Rage / TnAbilityDodge) with zero weapon-wheel delay!
-        // On foot otherwise (including Grimlock robot form): short tap is ability/Rage, held 0.35 s opens wheel.
-        if ((WeaponsVehicleForm() || mountedTurret || isTRex || isDuel) && !cine) {
+        // B:
+        // - Grimlock (robot AND T-Rex): B directly triggers native Execution/Finisher (XINPUT_GAMEPAD_Y)!
+        //   Transform to/from T-Rex is on L3 + chest-spread TransformGesture (like every other Transformer).
+        // - Vehicle form, mounted turret, or L09 Final Sword Duel: B directly drives RB (secondary weapon / Dodge).
+        // - Normal robot on foot: short tap is ability (RB), held 0.35 s opens weapon selector.
+        if ((isGrim || isTRex) && !cine) {
+            if (b) p.wButtons |= XINPUT_GAMEPAD_Y;
+            g_in.bAt = 0; g_in.bHeld = false;
+        } else if ((WeaponsVehicleForm() || mountedTurret || isDuel) && !cine) {
             static bool s_duelDodgeWas = false;
             if (b) {
                 p.wButtons |= XINPUT_GAMEPAD_RIGHT_SHOULDER;
@@ -3395,12 +3400,14 @@ static void UpdateInput()
             g_in.brutSlamTrigWas = (p.bRightTrigger > 140);
         }
         // Y: on Bruticus NEVER send vanilla game melee (B)! Y is strictly ground-slam cancel (above).
-        // In L09 Final Sword Duel / Grimlock / T-Rex, Y sends native Execute QTE (XINPUT_GAMEPAD_Y).
-        const bool wantLeftWheel = !isBrut && !isGrim && !isTRex && !isDuel && !mountedTurret && (g_cfg.leftWheel || (WeaponsVehicleForm() && !cine));
+        // In L09 Final Sword Duel, Y sends native Execute QTE (XINPUT_GAMEPAD_Y).
+        // On Grimlock robot, holding Y opens the sword selector (since B is now instant Execution); in T-Rex Y is unused.
+        const bool wantLeftWheel = !isBrut && !isTRex && !isDuel && !mountedTurret &&
+                                   (isGrim || g_cfg.leftWheel || (WeaponsVehicleForm() && !cine));
         const DWORD yHoldMs = WeaponsVehicleForm() ? 250 : 350;
-        if (isBrut && !cine) {
+        if ((isBrut || isTRex) && !cine) {
             g_in.yAt = 0; g_in.yHeld = false;
-        } else if ((isDuel || isGrim || isTRex) && !cine) {
+        } else if (isDuel && !cine) {
             if (y) p.wButtons |= XINPUT_GAMEPAD_Y;
             g_in.yAt = 0; g_in.yHeld = false;
         } else if (!wantLeftWheel) {
@@ -3840,7 +3847,7 @@ static void UpdateInput()
         } else if ((isBrut || (isGrim && !isTRex)) && !CameraSceneOn() && !menuBtn && !WheelIsOpen()) {
             const DWORD cdMs = isBrut ? (EngineIsMultiplayer(CameraPlayerPawn()) ? 6500u : 4000u) : 4500u;
             g_kickCdMs.store(cdMs, std::memory_order_relaxed);
-            bool kickBtn = isBrut ? (rClick || lClick) : (lClick || (rClick && !stickMovingKick));
+            bool kickBtn = isBrut ? (rClick || lClick) : (rClick && !stickMovingKick);
             DWORD kAt = g_kickAt.load();
             if (kickBtn && !s_kickBtnWas) {
                 if (!kAt || now - kAt >= cdMs) {
@@ -3898,32 +3905,21 @@ static void UpdateInput()
             g_in.rClickWas = rClick;
         } else {
             s_kickBtnWas = false;
-            const bool bonelabSprintOn = g_cfg.physLocomotion && g_cfg.bonelabSprint && WeaponsRobotForm() &&
-                                         !mountedTurret && !onTurret && !CameraSceneOn();
+            // Sprint is NEVER bound to holding right-stick click (R3) — holding R3 wears out thumbsticks.
+            // Fresh R3 click fires a crisp 150 ms Dash tap only (except T-Rex which has no dash).
             bool dashHead = g_cfg.dashAlongHead && WeaponsRobotForm() && !mountedTurret;
-            if (bonelabSprintOn) {
-                if (rClick && !menuBtn && !g_in.rClickWas) {
-                    g_in.dashAt = now ? now : 1;
-                }
-                const DWORD dashDelay = dashHead ? 60u : 0u;
-                const DWORD dashEnd = dashDelay + 150u;
-                if (g_in.dashAt) {
-                    DWORD el = now - g_in.dashAt;
-                    if (el < dashEnd) {
-                        if (dashHead) g_sprintAt = now;
-                        if (el >= dashDelay) p.wButtons |= XINPUT_GAMEPAD_LEFT_SHOULDER;
-                    } else {
-                        g_in.dashAt = 0;
-                    }
-                }
-            } else {
-                if (rClick && !menuBtn && !g_in.rClickWas && dashHead) g_in.dashAt = now ? now : 1;
-                if (g_in.dashAt && (!dashHead || (!rClick && now - g_in.dashAt > 210))) g_in.dashAt = 0;
-                if (g_in.dashAt) {
-                    g_sprintAt = now;
-                    if (now - g_in.dashAt >= 60) p.wButtons |= XINPUT_GAMEPAD_LEFT_SHOULDER;
-                } else if (rClick && !menuBtn) {
-                    p.wButtons |= XINPUT_GAMEPAD_LEFT_SHOULDER;
+            if (!isTRex && rClick && !menuBtn && !g_in.rClickWas) {
+                g_in.dashAt = now ? now : 1;
+            }
+            const DWORD dashDelay = dashHead ? 60u : 0u;
+            const DWORD dashEnd = dashDelay + 150u;
+            if (g_in.dashAt) {
+                DWORD el = now - g_in.dashAt;
+                if (el < dashEnd) {
+                    if (dashHead) g_sprintAt = now;
+                    if (el >= dashDelay) p.wButtons |= XINPUT_GAMEPAD_LEFT_SHOULDER;
+                } else {
+                    g_in.dashAt = 0;
                 }
             }
             g_in.rClickWas = rClick;
@@ -3948,10 +3944,12 @@ static void UpdateInput()
             const float dtS = s_sprintTick ? fminf((float)(now - s_sprintTick) * 0.001f, 0.1f) : 0.016f;
             s_sprintTick = now;
 
-            const bool canBonelabRun = g_cfg.physLocomotion && g_cfg.bonelabSprint && WeaponsRobotForm() &&
+            // Left-stick auto-sprint (full forward >= 0.45 s, double-flick, or arm-pump) works on foot AND in T-Rex,
+            // never requiring holding R3!
+            const bool canBonelabRun = (WeaponsRobotForm() || isTRex) &&
                                        !WeaponsVehicleForm() && !mountedTurret && !onTurret && !CameraSceneOn() &&
                                        !CameraSpecialMove() && !WheelIsOpen() && !menuBtn && !CameraIsClimbing() &&
-                                       !adsHeld && !fireHeld && !isTRex;
+                                       !adsHeld && !fireHeld;
             if (canBonelabRun) {
                 const float mag = sqrtf(ls.x * ls.x + ls.y * ls.y);
                 const bool fwdFull = (ls.y >= 0.74f && mag >= 0.84f);
@@ -4003,6 +4001,12 @@ static void UpdateInput()
                 const float rate = target > s_sprintVal ? (dtS / 0.34f) : (dtS / 0.16f);
                 if (s_sprintVal < target) s_sprintVal = std::min(target, s_sprintVal + rate);
                 else s_sprintVal = std::max(target, s_sprintVal - rate);
+                // In modes relying on native LB sprint (T-Rex, MP, or PhysLocomotion=0), drive LB from left-stick sprint
+                const bool needsNativeSprintLB = isTRex || !g_cfg.physLocomotion || !g_cfg.bonelabSprint || EngineIsMultiplayer(CameraPlayerPawn());
+                if (needsNativeSprintLB && s_runLatched) {
+                    if (g_cfg.dashAlongHead && WeaponsRobotForm()) g_sprintAt = now;
+                    p.wButtons |= XINPUT_GAMEPAD_LEFT_SHOULDER;
+                }
             } else {
                 s_fwdFullSince = 0;
                 s_flickStage = 0;
@@ -4032,8 +4036,8 @@ static void UpdateInput()
         } else {
             s_turretSteerDir = 0;
         }
-        // Spread both gripped hands sideways from the chest. The left stick click also transforms. What
-        // the grips started there - the equipment in the left hand, the two-handed hold - is dropped, not used
+        // Spread both gripped hands sideways from the chest. The left stick click also transforms.
+        // On Grimlock (robot AND T-Rex), native transform/Rage is RB (XINPUT_GAMEPAD_RIGHT_SHOULDER) rather than L3.
         static int transformPulse;
         if (!isBrut && !isDuel && !onTurret && !WheelIsOpen() && !CameraIsClimbing() && TransformGesture(gripDown && !fuseGrip, grip1Down && !fuseGrip)) {
             transformPulse = 8;
@@ -4041,8 +4045,9 @@ static void UpdateInput()
             DesigBack(now, "transforming");
             g_twoHand = false;
         }
-        if (transformPulse > 0) { p.wButtons |= XINPUT_GAMEPAD_LEFT_THUMB; transformPulse--; }
-        if (lClick && !isBrut && !isGrim && !isDuel) p.wButtons |= XINPUT_GAMEPAD_LEFT_THUMB;
+        const WORD xformBtn = (isGrim || isTRex) ? XINPUT_GAMEPAD_RIGHT_SHOULDER : XINPUT_GAMEPAD_LEFT_THUMB;
+        if (transformPulse > 0) { p.wButtons |= xformBtn; transformPulse--; }
+        if (lClick && !isBrut && !isDuel) p.wButtons |= xformBtn;
     }
 
     bool menu = menuBtn;
@@ -5103,16 +5108,15 @@ static void WheelOpen(int handIndex)
     WeaponList wl;
     WeaponsGetList(wl);
     if (BodyIsBruticus() && !WeaponsVehicleForm()) {
-        // Bruticus right hand has 2 explicit states: Flamethrower (Blast Off arm) <-> Empty Hand (grab/smash).
+        // Bruticus: only real weapon slot (Flamethrower); releasing outside leaves right hand empty for grab/smash.
         static const wchar_t kLabelFlame[] = L"\x041E\x0433\x043D\x0435\x043C\x0451\x0442"; // "Огнемёт"
         WheelAdd(w, 0, Tr(kLabelFlame, L"Flamethrower"), 2);
-        WheelAdd(w, kItemEmpty, Tr(kLabelEmpty, L"Empty hand"), 1);
-        w.current = g_rightEmpty ? 1 : 0;
+        w.current = g_rightEmpty ? -1 : 0;
     } else if (BodyIsGrimlock() && !WeaponsTRexForm() && !WeaponsVehicleForm()) {
+        // Grimlock: only real weapon slot (Energon Sword); releasing outside leaves right hand empty.
         static const wchar_t kLabelSword[] = L"\x041C\x0435\x0447"; // "Меч"
         WheelAdd(w, 0, Tr(kLabelSword, L"Energon Sword"), 1);
-        WheelAdd(w, kItemEmpty, Tr(kLabelEmpty, L"Empty hand"), 1);
-        w.current = g_rightEmpty ? 1 : 0;
+        w.current = g_rightEmpty ? -1 : 0;
     } else {
         for (int i = 0; i < wl.count && w.count < 8; i++) {
             if (i == wl.current && !g_rightEmpty) w.current = w.count;
@@ -5128,10 +5132,6 @@ static void WheelOpen(int handIndex)
             else if (w.current == 1) w.current = 0;
         }
         if (!wl.count) WheelAdd(w, kItemNext, Tr(kLabelNext, L"Next weapon"));   // inventory unknown: still "next weapon"
-        if (!g_cfg.holoWeaponSelect) {
-            if (g_rightEmpty || wl.current < 0) w.current = w.count;
-            WheelAdd(w, kItemEmpty, Tr(kLabelEmpty, L"Empty hand"));
-        }
     }
     // the ring faces the head, upright
     w.center = hand.position;
@@ -8348,11 +8348,10 @@ static bool RenderWeaponHoloArc(const Wheel& w)
             const float tilt = midRad * 0.50f;
             const float ct = cosf(tilt), st = sinf(tilt);
             const float gr = act ? 1.0f : 0.88f, gg = act ? 0.96f : 0.99f, gb = act ? 0.85f : 1.0f;
-            const WeaponIconCache* ic = (w.item[i] == kItemEmpty) ? nullptr : GetWeaponGameIcon(w.label[i]);
+            const WeaponIconCache* ic = GetWeaponGameIcon(w.label[i]);
             if (!ic) {
-                const bool isEmpty = (w.item[i] == kItemEmpty);
-                const bool isSword = !isEmpty && (wcsstr(w.label[i], L"Sword") || wcsstr(w.label[i], L"SWORD") ||
-                                                   wcsstr(w.label[i], L"\x041C\x0435\x0447") || wcsstr(w.label[i], L"\x043C\x0435\x0447"));
+                const bool isSword = (wcsstr(w.label[i], L"Sword") || wcsstr(w.label[i], L"SWORD") ||
+                                      wcsstr(w.label[i], L"\x041C\x0435\x0447") || wcsstr(w.label[i], L"\x043C\x0435\x0447"));
                 const float sc = (n <= 2 ? 1.15f : 0.92f) * (act ? 1.12f : 1.0f);
                 const float radBox = 54.0f * sc;
                 int x0 = std::max(0, (int)floorf(icx - radBox)), x1 = std::min(W - 1, (int)ceilf(icx + radBox));
@@ -8370,15 +8369,7 @@ static bool RenderWeaponHoloArc(const Wheel& w)
                         float rx = (lx * ct + ly * st) / sc;
                         float ry = (-lx * st + ly * ct) / sc;
                         float d = 1e9f;
-                        if (isEmpty) {
-                            float palm = std::max(fabsf(rx) - 13.0f, fabsf(ry - 10.0f) - 13.0f);
-                            float f1 = segDist(rx, ry, -11.0f, -2.0f, -13.0f, -24.0f) - 3.3f;
-                            float f2 = segDist(rx, ry,  -4.0f, -3.0f,  -4.5f, -30.0f) - 3.4f;
-                            float f3 = segDist(rx, ry,   3.5f, -3.0f,   4.5f, -29.0f) - 3.4f;
-                            float f4 = segDist(rx, ry,  11.0f, -1.0f,  13.5f, -22.0f) - 3.1f;
-                            float th = segDist(rx, ry, -12.0f, 12.0f, -25.0f,   1.0f) - 3.6f;
-                            d = std::min({ palm, f1, f2, f3, f4, th });
-                        } else if (isSword) {
+                        if (isSword) {
                             float blade = segDist(rx, ry, -10.0f, 10.0f, 26.0f, -26.0f) - 4.2f;
                             float tip = segDist(rx, ry, 22.0f, -22.0f, 30.0f, -30.0f) - 2.4f;
                             float guard = segDist(rx, ry, -18.0f, 2.0f, -2.0f, 18.0f) - 2.6f;
@@ -8394,9 +8385,9 @@ static bool RenderWeaponHoloArc(const Wheel& w)
                         }
                         float a = clamp01(1.4f - d * 0.65f);
                         if (a < 0.03f) continue;
-                        float cr = isEmpty ? gr : 1.0f;
-                        float cg = isEmpty ? gg : (act ? 0.92f : 0.78f);
-                        float cb = isEmpty ? gb : (act ? 0.65f : 0.38f);
+                        float cr = 1.0f;
+                        float cg = act ? 0.92f : 0.78f;
+                        float cb = act ? 0.65f : 0.38f;
                         int idx = y * W + x;
                         bR[idx] = std::min(1.0f, bR[idx] * (1.0f - a) + cr * a);
                         bG[idx] = std::min(1.0f, bG[idx] * (1.0f - a) + cg * a);

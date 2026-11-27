@@ -1994,6 +1994,92 @@ bool EngineRBSetGravityFactor(uintptr_t primComp, float factor, bool allBodies)
     return SetHavokGravFactorSingle(EngineRBGetBody(primComp, 0), halfVal);
 }
 
+bool EngineRBWakeAll(uintptr_t primComp)
+{
+    uintptr_t pCls = PrimCls();
+    if (!primComp || !IsObj(primComp) || (pCls && !IsA(primComp, pCls))) return false;
+    if (g_imgLo) {
+        static bool init;
+        static uintptr_t smcCls;
+        static int oSkelMesh = -1;
+        if (!init) {
+            init = true;
+            smcCls = FindObject("Engine.SkeletalMeshComponent");
+            oSkelMesh = PropOffset("Engine.SkeletalMeshComponent.SkeletalMesh");
+        }
+        if (smcCls && IsA(primComp, smcCls) && oSkelMesh > 0) {
+            uintptr_t mesh = U32(primComp + oSkelMesh);
+            if (mesh && IsObj(mesh)) {
+                int refIdx = (int)U32(mesh + 0x68);
+                uintptr_t refTable = U32(g_imgLo + 0x1601A60);
+                if (refIdx >= 0 && refTable >= 0x10000) {
+                    uintptr_t bones = U32(refTable + refIdx * 0x20 + 8);
+                    uint32_t nRef = U32(refTable + refIdx * 0x20 + 12);
+                    if (bones >= 0x10000 && nRef > 0) {
+                        if (nRef > 256) nRef = 256;
+                        uintptr_t seenRB[48] = {};
+                        int seenN = 0, woken = 0;
+                        for (uint32_t i = 0; i < nRef; ++i) {
+                            uint32_t fn = U32(bones + i * 0x30 + 0x20);
+                            if (!fn) continue;
+                            uintptr_t rb = EngineRBGetBody(primComp, fn);
+                            if (!rb) continue;
+                            bool dup = false;
+                            for (int k = 0; k < seenN; ++k) if (seenRB[k] == rb) { dup = true; break; }
+                            if (dup) continue;
+                            if (seenN < 48) seenRB[seenN++] = rb;
+                            if (EngineRBWake(primComp, fn)) woken++;
+                        }
+                        if (woken > 0) return true;
+                    }
+                }
+            }
+        }
+    }
+    return EngineRBWake(primComp, 0);
+}
+
+bool EngineRBGetBoneWorldPos(uintptr_t skelComp, uint32_t boneFName, float outPos[3])
+{
+    if (!g_imgLo || !skelComp || !boneFName || !outPos || !IsObj(skelComp)) return false;
+    static bool init;
+    static uintptr_t smcCls;
+    static int oSkelMesh = -1, oL2W = -1;
+    if (!init) {
+        init = true;
+        smcCls = FindObject("Engine.SkeletalMeshComponent");
+        oSkelMesh = PropOffset("Engine.SkeletalMeshComponent.SkeletalMesh");
+        oL2W = PropOffset("Engine.PrimitiveComponent.LocalToWorld");
+    }
+    if (!smcCls || !IsA(skelComp, smcCls) || oSkelMesh <= 0 || oL2W <= 0) return false;
+    uintptr_t mesh = U32(skelComp + oSkelMesh);
+    if (!mesh || !IsObj(mesh)) return false;
+    int refIdx = (int)U32(mesh + 0x68);
+    uintptr_t refTable = U32(g_imgLo + 0x1601A60);
+    if (refIdx < 0 || refTable < 0x10000) return false;
+    uintptr_t bones = U32(refTable + refIdx * 0x20 + 8);
+    uint32_t nRef = U32(refTable + refIdx * 0x20 + 12);
+    uintptr_t sbData = U32(skelComp + 0x268);
+    uint32_t sbNum = U32(skelComp + 0x268 + 4);
+    if (bones < 0x10000 || sbData < 0x10000 || nRef == 0 || sbNum == 0) return false;
+    uint32_t n = nRef < sbNum ? nRef : sbNum;
+    if (n > 256) n = 256;
+    float l2w[16] = {};
+    if (!Rd(skelComp + oL2W, l2w, sizeof l2w)) return false;
+    for (uint32_t i = 0; i < n; ++i) {
+        if (U32(bones + i * 0x30 + 0x20) != boneFName) continue;
+        float atom[8] = {};
+        if (!Rd(sbData + i * 0x20, atom, sizeof atom)) return false;
+        float px = atom[4], py = atom[5], pz = atom[6];
+        if (!isfinite(px) || !isfinite(py) || !isfinite(pz)) return false;
+        outPos[0] = l2w[12] + px * l2w[0] + py * l2w[4] + pz * l2w[8];
+        outPos[1] = l2w[13] + px * l2w[1] + py * l2w[5] + pz * l2w[9];
+        outPos[2] = l2w[14] + px * l2w[2] + py * l2w[6] + pz * l2w[10];
+        return true;
+    }
+    return false;
+}
+
 // Scans a ragdoll SkeletalMeshComponent's SpaceBases + RefSkeleton and returns the dynamic Havok bone closest
 // to `handWorld` (Boneworks-style exact limb/head/torso grab!).
 bool EngineFindClosestRBBone(uintptr_t skelComp, const float handWorld[3], uint32_t& outBoneFName,
@@ -2056,7 +2142,7 @@ bool EngineFindClosestRBBone(uintptr_t skelComp, const float handWorld[3], uint3
             lq[3] = (m10 - m01) / s; lq[0] = (m02 + m20) / s; lq[1] = (m12 + m21) / s; lq[2] = 0.25f * s;
         }
     }
-    float bestD2 = 1e30f;
+    float bestScore = 1e30f;
     uint32_t bestFN = 0;
     float bestW[3] = {}, bestQ[4] = { 0, 0, 0, 1 };
     for (uint32_t i = 0; i < n; ++i) {
@@ -2064,7 +2150,8 @@ bool EngineFindClosestRBBone(uintptr_t skelComp, const float handWorld[3], uint3
         if (!fn) continue;
         // Skip decorative Robo armor bones — PhysicsAsset bodies live on core skeleton bones (_XB / Head / Spine / Arm / Leg)
         char bn[64] = "";
-        if (FNameStr(fn, bn, sizeof bn) && (strstr(bn, "Robo") || strstr(bn, "Cloud"))) continue;
+        bool haveBn = FNameStr(fn, bn, sizeof bn);
+        if (haveBn && (strstr(bn, "Robo") || strstr(bn, "Cloud"))) continue;
         if (!EngineRBIsDynamic(skelComp, fn)) continue;
         float atom[8] = {};   // FBoneAtom: quat[4], pos[3], scale
         if (!Rd(sbData + i * 0x20, atom, sizeof atom)) continue;
@@ -2074,9 +2161,14 @@ bool EngineFindClosestRBBone(uintptr_t skelComp, const float handWorld[3], uint3
         float wy = l2w[13] + px * l2w[1] + py * l2w[5] + pz * l2w[9];
         float wz = l2w[14] + px * l2w[2] + py * l2w[6] + pz * l2w[10];
         float dx = wx - handWorld[0], dy = wy - handWorld[1], dz = wz - handWorld[2];
-        float d2 = dx * dx + dy * dy + dz * dz;
-        if (d2 < bestD2) {
-            bestD2 = d2;
+        float dist = sqrtf(dx * dx + dy * dy + dz * dz);
+        // Prefer torso/hips/spine/head over outer knee/ankle tips when gripping near the middle of a corpse
+        const bool isCore = haveBn && (strstr(bn, "Hips") || strstr(bn, "Spine") || strstr(bn, "Pelvis") ||
+                                       strstr(bn, "Thoracic") || strstr(bn, "Lumbar") || strstr(bn, "Chest") ||
+                                       strstr(bn, "Head"));
+        float score = dist - (isCore ? 120.0f : 0.0f);
+        if (score < bestScore) {
+            bestScore = score;
             bestFN = fn;
             bestW[0] = wx; bestW[1] = wy; bestW[2] = wz;
             // World bone quat = lq * atom.quat

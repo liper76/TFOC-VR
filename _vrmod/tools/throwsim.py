@@ -13,9 +13,9 @@ D2R = math.pi / 180
 CHARS = {
     # k: out speed per m/s of hand, in ws/s; cap: ws/s; g: ws/s^2; pad: hit radius round the target box (ws)
     # tgt: target box half extents (horizontal, vertical) in ws; h0: launch point above the target centre (ws)
-    'Grimlock -> Insecticon': dict(k=560 / 436, cap=3400 / 436, g=1.35 * 980 / 436, pad=0.14,
+    'Grimlock -> Insecticon': dict(k=780 / 436, cap=4600 / 436, g=2.10 * 980 / 436, pad=0.14,
                                    tgt=(0.55, 0.35), h0=0.75, assist=True, splash=0.45),
-    'Bruticus -> soldier':    dict(k=880 / 897, cap=5200 / 897, g=1.35 * 980 / 897, pad=0.16,
+    'Bruticus -> soldier':    dict(k=1250 / 897, cap=7200 / 897, g=2.25 * 980 / 897, pad=0.16,
                                    tgt=(0.12, 0.23), h0=1.15, assist=True, splash=1.0),
     'real life, same box':    dict(k=1.0, cap=99.0, g=9.8, pad=0.14, tgt=(0.55, 0.35), h0=0.75, assist=False),
 }

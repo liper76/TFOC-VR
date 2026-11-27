@@ -1508,11 +1508,18 @@ static void VehicleViewNow(int which, float out[3])
     if (g_vv.editing && g_vv.which == which) { memcpy(out, g_vv.edit, 3 * sizeof(float)); return; }
     if (g_vv.own[which]) { memcpy(out, g_vv.v[which], 3 * sizeof(float)); return; }
     if (!which && BodyVehicleSeatDefault(out)) return;   // (the vehicle's own seat: the Vortex helicopter's over its nose)
+    if (which == 1 && WeaponsTRexForm()) {
+        out[0] = -1050.0f;
+        out[1] = 560.0f;
+        out[2] = 0.0f;
+        return;
+    }
     out[0] = which ? -g_cfg.chaseDistance : g_cfg.vehicleEyeForward;
     out[1] = which ? g_cfg.chaseHeight : g_cfg.vehicleEyeHeight;
     out[2] = 0.0f;
 }
 static bool VehicleViewEditing() { std::lock_guard<std::mutex> lock(g_vvMutex); return g_vv.editing; }
+bool CameraVehicleChase() { return g_vvChaseNow; }
 
 bool CameraVehicleViewBegin(float v[3], int* chase, char* form, int n)
 {
@@ -3697,7 +3704,7 @@ static bool FirstPerson(uintptr_t cam, TPOV* pov, const VREyeView& eye)
         float eyeToFloorUU = s_floorDist + effEyeUp;
         g_lastEyeToFloorUU = fmaxf(eyeToFloorUU, effEyeUp + 120.0f);
         float floorScale = fminf(fmaxf(eyeToFloorUU / fmaxf(floorStandingEyeM, 0.90f), 140.0f), 1400.0f);
-        float want = (vehicle && trex) ? fmaxf(g_cfg.vehicleWorldScale, 200.0f)
+        float want = (vehicle && trex) ? fmaxf(g_cfg.vehicleWorldScale, fminf(floorScale * 0.85f, 380.0f))
                    : (vehicle && g_cfg.vehicleWorldScale > 1.0f) ? g_cfg.vehicleWorldScale
                    : (!vehicle && g_cfg.floorMatchScale) ? floorScale
                    : (!vehicle && BodyIsBruticus() && g_cfg.worldScale < 350.0f) ? g_cfg.worldScale * 3.3f
@@ -3764,7 +3771,8 @@ static bool FirstPerson(uintptr_t cam, TPOV* pov, const VREyeView& eye)
         bool a2 = (oAdj >= 0 && mAdj && (ReadU32(am + oAdj) & mAdj) != 0);
         return a1 || a2;
     };
-    const bool assassinating = !scene && !vehicle && pawnAssassinating(pawn);
+    const bool executing = !scene && !vehicle && BodyExecutionAnimActive(pawn);
+    const bool assassinating = !scene && !vehicle && (pawnAssassinating(pawn) || executing);
     if (eye.eye == 0) {
         bool on = g_cfg.followSpecialMoves && !scene && !vehicle && g_headCalValid && pawnYawOk && !WeaponsMountedTurret(pawn) &&
                   (CameraCinematic() || assassinating);
@@ -6171,7 +6179,8 @@ static void UpdateTightWallCollision(uintptr_t pawn)
         const float hitSlowMul = (hitElapsed < 500u)
             ? (0.66f + 0.34f * ((float)hitElapsed / 500.0f))
             : 1.0f;
-        const float briskMult = g_cfg.bonelabSprint ? sprintMult : 1.18f;
+        const float sp01 = fmaxf(VRBonelabSprint01(), g_pl.dbgSprint01);
+        const float briskMult = g_cfg.bonelabSprint ? (1.0f + (sprintMult - 1.0f) * sp01) : 1.18f;
         const float speedMul = (combatSlow ? 0.76f : briskMult) * hitSlowMul;
         if (!abilityBurst) {
             const float targetGS = g_pl.origGroundSpeed * speedMul;

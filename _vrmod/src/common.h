@@ -314,6 +314,7 @@ void CameraKickThump(float strength = 1.0f);
 uintptr_t EngineRBGetBody(uintptr_t primComp, uint32_t boneName = 0);
 bool EngineRBIsDynamic(uintptr_t primComp, uint32_t boneName = 0);
 bool EngineRBWake(uintptr_t primComp, uint32_t boneName = 0);
+bool EngineRBWakeAll(uintptr_t primComp);
 bool EngineRBSetPosition(uintptr_t primComp, const float posUU[3], uint32_t boneName = 0);
 bool EngineRBSetRotation(uintptr_t primComp, const float quatXYZW[4], uint32_t boneName = 0);
 bool EngineRBSetLinearVelocity(uintptr_t primComp, const float velUU[3], uint32_t boneName = 0);
@@ -322,6 +323,7 @@ bool EngineRBApplyLinearImpulse(uintptr_t primComp, const float impMeters[3], ui
 bool EngineRBSetAllBodiesVel(uintptr_t primComp, const float velUU[3], bool addToCurrent = false);
 bool EngineRBAddVelDelta(uintptr_t primComp, const float dvUU[3], uint32_t boneName = 0);
 bool EngineRBSetGravityFactor(uintptr_t primComp, float factor, bool allBodies = false);
+bool EngineRBGetBoneWorldPos(uintptr_t skelComp, uint32_t boneFName, float outPos[3]);
 bool EngineFindClosestRBBone(uintptr_t skelComp, const float handWorld[3], uint32_t& outBoneFName,
                              float outBoneWorld[3], float outBoneQuat[4], char* outName = nullptr, int outNameCap = 0);
 int  EngineSkelBoneCount(uintptr_t skelComp);
@@ -529,6 +531,9 @@ int  BodyGunSide();                    // body.cpp: the hand the game holds the 
 bool VRHandsSwapped();                 // vr.cpp: the controllers' roles are swapped (index 1 = the left controller, the gun hand)
 bool BodyRightHandFree();              // body.cpp: no gun in the right hand (none given yet)
 bool BodyGunInLeftHand();              // body.cpp: the robot's gun is currently in the left hand (in-game Y hand swap)
+bool BodyExecutionAnimActive(uintptr_t pawn); // body.cpp: true while Grimlock/robot plays a native Grapple_Execution/Assassinate custom anim
+void BodyTriggerSwordHitStop(float durationSec, float drag01 = 0.18f); // body.cpp: brief blade-bite hit-stop on Grimlock sword hit
+bool BodyTRexEyeOffset(float out[3]);  // body.cpp: smoothed 1P T-Rex eye offset from live C_Spine04_Head_XB (fwd, up, right uu)
 float CameraHealthFraction();          // camera.cpp: player health / max health (0..1, 1.0 when unknown/full)
 DWORD CameraLastDamageTick();          // camera.cpp: GetTickCount() when player last took damage
 float CameraLastDamageFrac();          // camera.cpp: fraction of max health lost in last hit (0..1)
@@ -590,6 +595,7 @@ bool WeaponsTransformToVehicle();        // weapons.cpp: true when transforming 
 float WeaponsTransformDuration();        // weapons.cpp: transformation duration in seconds
 bool CameraLiveEyeWorld(float eyeW[3], float fwdW[3]); // camera.cpp: current VR stereo eye midpoint & forward dir in world UU
 bool CameraTransform3POutside();         // camera.cpp: true when TransformMode=3 3P pull-back is outside the character's head
+bool CameraVehicleChase();               // camera.cpp: true when vehicle / T-Rex is currently in 3P chase view
 bool CameraVehicleSeatNow(float rel[3]);  // camera.cpp: the driver's seat in use, from the pawn (world axes, uu)
 bool BodyVehicleSeatShift(float out[3]);  // body.cpp: the seat's move with the vehicle's tilt (world axes, uu)
 bool BodyVehicleSeatDefault(float v[3]);  // body.cpp: this vehicle's own seat when the ini has none (forward up right)
