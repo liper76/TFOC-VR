@@ -67,6 +67,7 @@ struct Config {
     float meleeSpeed = 3.0f;        // hand speed (m/s) that counts as a swing
     int   throwGesture = 1;         // a throw with the free left hand throws a grenade
     float throwSpeed = 2.5f;        // hand speed (m/s) that counts as a throw
+    int   throwAssist = 1;          // thrown things lean towards the enemy you look at (direction and speed)
     int   plantByHand = 1;         // grip near the placement ghost to equip a charge and move it into place
     float plantNear = 5.0f;        // metres: the ghost comes out within this of its spot
     int   transformGesture = 1;    // both grips squeezed together at the chest and the hands spread apart = transform (the left stick click too)

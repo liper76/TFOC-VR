@@ -139,6 +139,7 @@ void LoadConfig()
     g_cfg.meleeSpeed = IniFloat(ini, L"Input", L"MeleeSpeed", g_cfg.meleeSpeed);
     g_cfg.throwGesture = (int)IniFloat(ini, L"Input", L"ThrowGesture", (float)g_cfg.throwGesture);
     g_cfg.throwSpeed = IniFloat(ini, L"Input", L"ThrowSpeed", g_cfg.throwSpeed);
+    g_cfg.throwAssist = (int)IniFloat(ini, L"Input", L"ThrowAssist", (float)g_cfg.throwAssist);
     g_cfg.grenadeGrab = (int)IniFloat(ini, L"Input", L"GrenadeGrab", (float)g_cfg.grenadeGrab);
     g_cfg.tech3DHolo = (int)IniFloat(ini, L"Input", L"Tech3DHolo", (float)g_cfg.tech3DHolo);
     g_cfg.holoWeaponSelect = (int)IniFloat(ini, L"Input", L"HoloWeaponSelect", (float)g_cfg.holoWeaponSelect);

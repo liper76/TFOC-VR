@@ -2101,6 +2101,8 @@ static uintptr_t TargetHitComponent(uintptr_t actor, int kind)
 static bool IsActorAttachedToPawn(uintptr_t actor, uintptr_t pawn);
 static bool IsExplosiveGrabCanister(uintptr_t actor);
 
+static uintptr_t g_smashSkip = 0;   // an actor the next smash leaves alone (a thrown NPC's own landing splash)
+
 static bool BruticusApplySmash(uintptr_t pawn, uintptr_t primaryTarget, const float pos[3], float radius, float damage,
                                float momentum, const Vec3f* pushDir, float pushSpeed, bool isTitan,
                                uintptr_t overrideDamageType)
@@ -2123,7 +2125,7 @@ static bool BruticusApplySmash(uintptr_t pawn, uintptr_t primaryTarget, const fl
     int hitCount = 0;
     uintptr_t hitSet[16] = {};
     auto hitOne = [&](uintptr_t target, int kind, const float hpos[3]) {
-        if (!target || target == pawn || !Alive(target) || hitCount >= 16) return;
+        if (!target || target == pawn || target == g_smashSkip || !Alive(target) || hitCount >= 16) return;
         if (IsActorAttachedToPawn(target, pawn) || (BodyIsGrimlock() && IsExplosiveGrabCanister(target))) return;
         if ((kind & kBrutEnemy) && IsFriendlyPawn(pawn, target)) return;
         for (int k = 0; k < hitCount; k++) if (hitSet[k] == target) return;
@@ -2238,6 +2240,36 @@ static bool BruticusApplySmash(uintptr_t pawn, uintptr_t primaryTarget, const fl
     }
     g_brutNearDirty = true;
     return hitCount > 0;
+}
+
+// A giant's throw that lands on the floor (or a wall) next to an enemy still hurts it: the landing splashes enemies
+// within Bruticus 1.0 ws / Grimlock 0.45 ws of the point at 3/4 of the throw's direct-hit damage (a direct hit stays
+// better). Without it Bruticus' soldiers (0.25 ws wide) took 1 throw in 5 at 5 ws (tools/throwsim.py --mc).
+// Logs only with an enemy within 3 ws of the landing.
+static void ThrowGroundSplash(uintptr_t pawn, float ws, bool bruticus, uintptr_t thrown, const float pos[3], float dmg,
+                              const Vec3f& throwDir, const char* what)
+{
+    const float r = bruticus ? 1.0f * ws : BodyIsGrimlock() ? 0.45f * ws : 0.0f;
+    if (r <= 0.0f || dmg <= 0.0f) return;
+    const Vec3f p = { pos[0], pos[1], pos[2] };
+    float nearest = 1e9f;
+    for (int i = 0; i < g_brutNearN; i++) {
+        const BrutTarget& t = g_brutNear[i];
+        if (t.actor == thrown || t.kind != kBrutEnemy || t.isRagdoll || !Alive(t.actor) || PawnIsDead(t.actor)) continue;
+        if (IsFriendlyPawn(pawn, t.actor)) continue;
+        nearest = fminf(nearest, PointToAABB(p, t.bOrig, t.bExt));
+    }
+    if (nearest > 3.0f * ws) return;
+    bool hit = false;
+    if (nearest <= r) {
+        const Vec3f push = { throwDir.x, throwDir.y, 0.35f };   // out along the throw, a little up (not into the floor)
+        g_smashSkip = thrown;
+        hit = BruticusApplySmash(pawn, 0, pos, r, 0.75f * dmg, bruticus ? 65000.0f : 40000.0f, &push,
+                                 bruticus ? 900.0f : 300.0f, bruticus);
+        g_smashSkip = 0;
+    }
+    Log("pull: thrown %s %08X landed %.2f ws from the nearest enemy -> splash (r %.2f ws, dmg %.0f) %s",
+        what, (unsigned)thrown, nearest / ws, r / ws, 0.75f * dmg, hit ? "hit" : "missed");
 }
 
 static void Mat3ToQuat(const Mat3& m, float q[4])
@@ -2971,65 +3003,130 @@ static void ComputeThrowVel(int h, const Vec3f& offW, Vec3f& outLin, Vec3f& outA
     if (outSpd > maxSpd) outSpd = maxSpd;
     const float gravUU = gravOverride > 0.0f ? gravOverride : (1.35f * 980.0f);   // RegisterThrown's flight gravity
 
-    if (haveHead && vRealM >= 1.4f) {
-        float cosHead = dir.x * headFwd.x + dir.y * headFwd.y + dir.z * headFwd.z;
-        if (cosHead > cosf(26.0f * 0.0174533f)) {
-            // Subtle 18% horizontal yaw alignment toward head gaze within 24 deg
-            float dXY = sqrtf(dir.x * dir.x + dir.y * dir.y);
-            float hXY = sqrtf(headFwd.x * headFwd.x + headFwd.y * headFwd.y);
-            if (dXY > 0.2f && hXY > 0.2f) {
-                float dot2 = (dir.x * headFwd.x + dir.y * headFwd.y) / (dXY * hXY);
-                if (dot2 > cosf(24.0f * 0.0174533f)) {
-                    float nx = dir.x * 0.82f + (headFwd.x / hXY * dXY) * 0.18f;
-                    float ny = dir.y * 0.82f + (headFwd.y / hXY * dXY) * 0.18f;
-                    float nl = sqrtf(nx * nx + ny * ny);
-                    if (nl > 1e-4f) { dir.x = (nx / nl) * dXY; dir.y = (ny / nl) * dXY; }
-                }
+    // Throw assist (menu "Throw aim assist" = [Input] ThrowAssist): a throw at an enemy you look at leans towards the
+    // arc that lands on it. 18% of the heading goes to the gaze's, then, with a target, 28% of the heading and of the
+    // elevation go to the target's arc at this speed and half the missing (or extra) speed is made up. The gate is
+    // horizontal: a lob 40 deg up at an enemy on the floor 10 ws out still counts (the old 3D cones skipped every arc).
+    if (g_cfg.throwAssist && haveHead && vRealM >= 1.4f) {
+        const float D2R = 0.0174533f;
+        const float dXY = sqrtf(dir.x * dir.x + dir.y * dir.y);
+        const float hXY = sqrtf(headFwd.x * headFwd.x + headFwd.y * headFwd.y);
+        if (dXY > 0.2f && hXY > 0.2f) {
+            float dot2 = (dir.x * headFwd.x + dir.y * headFwd.y) / (dXY * hXY);
+            if (dot2 > cosf(24.0f * D2R)) {
+                float nx = dir.x * 0.82f + (headFwd.x / hXY * dXY) * 0.18f;
+                float ny = dir.y * 0.82f + (headFwd.y / hXY * dXY) * 0.18f;
+                float nl = sqrtf(nx * nx + ny * ny);
+                if (nl > 1e-4f) { dir.x = (nx / nl) * dXY; dir.y = (ny / nl) * dXY; }
             }
-            // Ballistic throw-cone target stabilization: find intended target inside gaze & throw cones,
-            // solve exact initial parabolic velocity under gravity, and blend gently (<= 30%)!
+            // The target: an enemy / destructible 2.5..45 ws out (the near list holds 14 ws round a giant), within
+            // 16 deg of the gaze's heading and not far above or below the gaze, within 20 deg of the throw's heading,
+            // thrown -20..+60 deg off the straight line to it, nothing in between. The nearest heading wins, an enemy
+            // before a destructible (MockXR: a crate 16.8 ws out and 3.5 ws up took a throw meant for the floor).
             uintptr_t pawn = CameraFirstPersonPawn();
             float hp[3] = {}, hf[3] = {}, hrH[3] = {};
             if (pawn && HandWorld(pawn, h, hp, hf, hrH)) {
-                Vec3f handW = { hp[0] + offW.x, hp[1] + offW.y, hp[2] + offW.z };
-                float bestCos = cosf(20.0f * 0.0174533f);
-                Vec3f bestTgt = {};
-                bool foundTgt = false;
+                const Vec3f handW = { hp[0] + offW.x, hp[1] + offW.y, hp[2] + offW.z };
+                const float gazePitch = atan2f(headFwd.z, hXY);
+                const float throwPitch = atan2f(dir.z, dXY);
+                const float cos20 = cosf(20.0f * D2R);
+                float bestCosOf[2] = { cos20, cos20 };          // [0] enemies, [1] destructibles
+                const BrutTarget* bestOf[2] = { nullptr, nullptr };
+                int seen = 0, badArc = 0, offLine = 0, blocked = 0, pastHand = 0;
+                // Enemies near the gaze (within 30 deg) and why each was or was not taken, for the log: distance (ws),
+                // heading / pitch off the gaze, the throw's pitch over the line to it, heading off the throw (deg)
+                char eDbg[400] = "";
+                size_t eDbgLen = 0;
+                int eDbgN = 0;
+                // Reach: the assist adds at most 30% speed (half of a 1.6x gap), so a target out of reach even at 1.3x
+                // this speed is not what the throw is for (MockXR: a crate 6.3 ws up, 14.9 ws out, took a 2880 uu/s throw)
+                const float vReach = fminf(1.3f * outSpd, maxSpd), vReach2 = vReach * vReach;
                 for (int i = 0; i < g_brutNearN; ++i) {
                     const BrutTarget& bt = g_brutNear[i];
                     if ((bt.kind != kBrutEnemy && bt.kind != kBrutDestruct) || bt.isRagdoll || !Alive(bt.actor)) continue;
                     if (bt.kind == kBrutEnemy && (PawnIsDead(bt.actor) || IsFriendlyPawn(pawn, bt.actor))) continue;
                     if (g_handGrab[0].actor == bt.actor || g_handGrab[1].actor == bt.actor) continue;
-                    Vec3f toT = { bt.bOrig.x - handW.x, bt.bOrig.y - handW.y, bt.bOrig.z - handW.z };
-                    float d = sqrtf(toT.x * toT.x + toT.y * toT.y + toT.z * toT.z);
-                    if (d < 2.5f * ws || d > 45.0f * ws) continue;
-                    Vec3f uT = { toT.x / d, toT.y / d, toT.z / d };
-                    if (uT.x * headFwd.x + uT.y * headFwd.y + uT.z * headFwd.z < cosf(16.0f * 0.0174533f)) continue;
-                    float cDir = uT.x * dir.x + uT.y * dir.y + uT.z * dir.z;
-                    if (cDir > bestCos && LineClear(pawn, handW, bt.bOrig)) {
-                        bestCos = cDir;
-                        bestTgt = bt.bOrig;
-                        foundTgt = true;
+                    const Vec3f toT = { bt.bOrig.x - handW.x, bt.bOrig.y - handW.y, bt.bOrig.z - handW.z };
+                    const float tH = sqrtf(toT.x * toT.x + toT.y * toT.y);
+                    if (tH < 1.0f) continue;
+                    const float cGaze = (toT.x * headFwd.x + toT.y * headFwd.y) / (tH * hXY);
+                    const float tPitch = atan2f(toT.z, tH);
+                    const float rel = throwPitch - tPitch;
+                    const float cH = (toT.x * dir.x + toT.y * dir.y) / (tH * dXY);
+                    auto note = [&](const char* why) {
+                        if (bt.kind != kBrutEnemy || eDbgN >= 5 || cGaze < 0.866f) return;
+                        const int w = _snprintf_s(eDbg + eDbgLen, sizeof eDbg - eDbgLen, _TRUNCATE,
+                            " %08X %.1fws gaze %.0f/%+.0f arc %+.0f throw %.0f %s;", (unsigned)bt.actor, tH / ws,
+                            acosf(fminf(cGaze, 1.0f)) / D2R, (tPitch - gazePitch) / D2R, rel / D2R,
+                            acosf(fmaxf(fminf(cH, 1.0f), -1.0f)) / D2R, why);
+                        if (w > 0) { eDbgLen += (size_t)w; eDbgN++; }
+                    };
+                    if (tH < 2.5f * ws || tH * tH + toT.z * toT.z > 45.0f * 45.0f * ws * ws) { note("range"); continue; }
+                    if (cGaze < cosf(16.0f * D2R)) { note("gaze"); continue; }
+                    if (fabsf(gazePitch - tPitch) > 35.0f * D2R) { note("gaze pitch"); continue; }
+                    seen++;
+                    if (rel < -20.0f * D2R || rel > 60.0f * D2R) { badArc++; note("arc"); continue; }
+                    if (vReach2 * vReach2 - gravUU * (gravUU * tH * tH + 2.0f * toT.z * vReach2) < 0.0f) {
+                        badArc++; note("out of reach"); continue;
                     }
-                }
-                if (foundTgt) {
-                    Vec3f dp = { bestTgt.x - handW.x, bestTgt.y - handW.y, bestTgt.z - handW.z };
-                    float dist = sqrtf(dp.x * dp.x + dp.y * dp.y + dp.z * dp.z);
-                    float tof = dist / fmaxf(outSpd, 400.0f);
-                    Vec3f bal = { dp.x, dp.y, dp.z + 0.5f * gravUU * tof * tof };
-                    float bLen = sqrtf(bal.x * bal.x + bal.y * bal.y + bal.z * bal.z);
-                    if (bLen > 1.0f) {
-                        Vec3f balDir = { bal.x / bLen, bal.y / bLen, bal.z / bLen };
-                        const float blendW = 0.28f;
-                        dir = {
-                            dir.x * (1.0f - blendW) + balDir.x * blendW,
-                            dir.y * (1.0f - blendW) + balDir.y * blendW,
-                            dir.z * (1.0f - blendW) + balDir.z * blendW
-                        };
-                        float dn = sqrtf(dir.x * dir.x + dir.y * dir.y + dir.z * dir.z);
-                        if (dn > 1e-4f) { dir.x /= dn; dir.y /= dn; dir.z /= dn; }
+                    if (cH <= cos20) { offLine++; note("heading"); continue; }
+                    const int k = bt.kind == kBrutEnemy ? 0 : 1;
+                    if (cH <= bestCosOf[k]) { note("another is nearer the heading"); continue; }
+                    bool clear = LineClear(pawn, handW, bt.bOrig);
+                    if (!clear) {
+                        // a fist pressed into a wall or the floor: try again from 1.2 ws further on
+                        const float s = 1.2f * ws / sqrtf(tH * tH + toT.z * toT.z);
+                        const Vec3f from2 = { handW.x + toT.x * s, handW.y + toT.y * s, handW.z + toT.z * s };
+                        clear = LineClear(pawn, from2, bt.bOrig);
+                        if (clear) pastHand++;
                     }
+                    if (!clear) { blocked++; note("blocked"); continue; }
+                    note("ok");
+                    bestCosOf[k] = cH; bestOf[k] = &bt;
                 }
+                const int bk = bestOf[0] ? 0 : 1;
+                const BrutTarget* best = bestOf[bk];
+                const float bestCos = bestCosOf[bk];
+                if (best) {
+                    const Vec3f toT = { best->bOrig.x - handW.x, best->bOrig.y - handW.y, best->bOrig.z - handW.z };
+                    const float tH = sqrtf(toT.x * toT.x + toT.y * toT.y);
+                    const float g = gravUU;
+                    const float spd0 = outSpd;
+                    // heading: 28% to the target's
+                    float hx = (dir.x / dXY) * 0.72f + (toT.x / tH) * 0.28f;
+                    float hy = (dir.y / dXY) * 0.72f + (toT.y / tH) * 0.28f;
+                    const float hl = sqrtf(hx * hx + hy * hy);
+                    if (hl > 1e-4f) { hx /= hl; hy /= hl; } else { hx = toT.x / tH; hy = toT.y / tH; }
+                    // elevation: 28% to the arc that lands on it at this speed (the low or the high one, whichever is
+                    // nearer the throw's own: a flat throw stays flat, a lob stays a lob); out of reach at this speed
+                    // the elevation stays and the speed below helps
+                    float e = throwPitch, eArc = throwPitch;
+                    const float V2 = outSpd * outSpd;
+                    const float disc = V2 * V2 - g * (g * tH * tH + 2.0f * toT.z * V2);
+                    if (disc >= 0.0f) {
+                        const float sq = sqrtf(disc);
+                        const float eLo = atanf((V2 - sq) / (g * tH)), eHi = atanf((V2 + sq) / (g * tH));
+                        eArc = fabsf(eLo - throwPitch) <= fabsf(eHi - throwPitch) ? eLo : eHi;
+                        e = throwPitch + 0.28f * (eArc - throwPitch);
+                    }
+                    // speed: half the way to the speed that lands on it along that elevation (only within 0.6..1.6x:
+                    // a throw far off the target's arc is meant for somewhere else)
+                    const float ce = cosf(e), se = sinf(e);
+                    const float den = 2.0f * ce * ce * (tH * (se / fmaxf(ce, 1e-3f)) - toT.z);
+                    const float need = den > 1e-3f ? sqrtf(g * tH * tH / den) : 0.0f;
+                    if (need > 0.6f * outSpd && need < 1.6f * outSpd)
+                        outSpd = fminf(outSpd + 0.5f * (need - outSpd), maxSpd);
+                    dir = { hx * ce, hy * ce, se };
+                    Log("pull: throw assist -> %s %08X %.1f ws out, %.1f ws up: heading %.1f deg off, elevation %.1f -> %.1f "
+                        "deg (its arc %s%.1f), speed %.0f -> %.0f uu/s (lands at %.0f; g %.0f; %d in view, %d traced past the hand)",
+                        best->kind == kBrutEnemy ? "enemy" : "destructible", (unsigned)best->actor, tH / ws, toT.z / ws,
+                        acosf(fminf(bestCos, 1.0f)) / D2R, throwPitch / D2R, e / D2R,
+                        disc >= 0.0f ? "" : "out of reach, ", eArc / D2R, spd0, outSpd, need, g, seen, pastHand);
+                } else {
+                    Log("pull: throw assist: no target (%d in view: %d off the throw's arc or reach, %d off its heading, "
+                        "%d blocked; the throw %.0f deg up)", seen, badArc, offLine, blocked, throwPitch / D2R);
+                }
+                if (eDbgN) Log("pull: throw assist: enemies by the gaze (ws, gaze deg/pitch, arc, off the throw):%s", eDbg);
             }
         }
     }
@@ -3121,6 +3218,17 @@ static void UpdateThrownObjects(uintptr_t pawn, float ws, float dt)
             float estSpd = dt > 0.001f ? (moveD / dt) : 0.0f;
             const float objR = fminf(fmaxf(fmaxf(th.halfExt.x, th.halfExt.y), th.halfExt.z), 0.45f * ws);
             const float objSweepR = fminf(fmaxf(objR * 0.55f, 12.0f), 0.25f * ws);
+            // The chunk's first contact with the floor / a wall splashes enemies next to it (ThrowGroundSplash), once;
+            // a plain drop (launch speed ~0) is too slow for it.
+            auto rbLandSplash = [&](const float at[3], const Vec3f& v) {
+                if (th.bounces || th.isRagdoll || th.isExplosive) return;
+                th.bounces = 1;
+                const float vs = sqrtf(v.x * v.x + v.y * v.y + v.z * v.z);
+                const float dmgSpd = fminf(vs, th.launchSpd * 1.15f + 150.0f);
+                if (vs < 1.0f || dmgSpd <= (th.bruticus ? 500.0f : 360.0f)) return;
+                const float dmg = th.bruticus ? 2500.0f : fminf(fmaxf(dmgSpd * 0.13f, 110.0f), 420.0f);
+                ThrowGroundSplash(pawn, ws, th.bruticus, th.actor, at, dmg, { v.x / vs, v.y / vs, v.z / vs }, "chunk");
+            };
 
             // Software-CCD floor/wall tunnel guard: only trigger on fast airborne throws (never during settled rest!)
             if (!th.isRagdoll && rbc && (estSpd > 900.0f || th.isExplosive) && moveD > 8.0f) {
@@ -3142,6 +3250,7 @@ static void UpdateThrownObjects(uintptr_t pawn, float ws, float dt)
                     Vec3f vRef = th.lastVel;
                     float vn = vRef.x * wHitN[0] + vRef.y * wHitN[1] + vRef.z * wHitN[2];
                     if (vn < -350.0f) {
+                        rbLandSplash(wHitP, vRef);
                         Vec3f safeP = {
                             wHitP[0] + wHitN[0] * (objSweepR + 2.0f) - th.boundsOff.x,
                             wHitP[1] + wHitN[1] * (objSweepR + 2.0f) - th.boundsOff.y,
@@ -3263,6 +3372,12 @@ static void UpdateThrownObjects(uintptr_t pawn, float ws, float dt)
                 if (rbc && IsLiveObject(rbc)) EngineRBSetGravityFactor(rbc, 1.0f, th.isRagdoll);
                 th.actor = 0;
             } else {
+                // Havok bounced it off the floor / a wall: the velocity turned or died this frame
+                if (!th.bounces && now - th.at > 35 && th.lastSpd > (th.bruticus ? 700.0f : 420.0f) && moveD > 0.5f && dt > 0.001f &&
+                    curVel.x * th.lastVel.x + curVel.y * th.lastVel.y + curVel.z * th.lastVel.z < 0.35f * th.lastSpd * th.lastSpd) {
+                    const float at[3] = { cur.x + th.boundsOff.x, cur.y + th.boundsOff.y, cur.z + th.boundsOff.z };
+                    rbLandSplash(at, th.lastVel);
+                }
                 th.pos = cur;
                 if (moveD > 1.0f && dt > 0.001f) {
                     th.lastVel = { dx / dt, dy / dt, dz / dt };
@@ -3350,6 +3465,8 @@ static void UpdateThrownObjects(uintptr_t pawn, float ws, float dt)
                 float impDmg = th.bruticus ? fminf(dmgSpd * 1.4f, 2500.0f) : fminf(dmgSpd * 0.45f, 450.0f);
                 if (hitActor && BrutKindOf(hitActor) != 0) {
                     BruticusApplySmash(pawn, hitActor, hitPos, th.bruticus ? 1.4f * ws : 0.45f * ws, impDmg, 65000.0f, &dir, th.bruticus ? 1200.0f : 420.0f, th.bruticus);
+                } else {
+                    ThrowGroundSplash(pawn, ws, th.bruticus, th.actor, hitPos, impDmg, dir, th.kind == kBrutEnemy ? "NPC" : "obj");
                 }
                 if (th.kind == kBrutEnemy && dmgSpd > (th.bruticus ? 700.0f : 550.0f)) {
                     BruticusApplySmash(pawn, th.actor, hitPos, 0.35f * ws, impDmg, 55000.0f, &dir, 0.0f, th.bruticus);

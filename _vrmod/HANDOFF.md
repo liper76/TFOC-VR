@@ -125,8 +125,8 @@
     in uu / `[VR] WorldScale` (200) - for Bruticus uu / 660; the camera's ws is 436 (Grimlock) / 897 (Bruticus). Eyes:
     Grimlock 45 fwd 335 up, Bruticus 85 fwd 520 up. Pitfalls: a wrong `switchlevel` name drops to the front end and
     the next `switchlevel` from there crashes the engine (restart instead); `console playersonly` does nothing here.
-- **Throw aim review** (2026-11-27, analysis only, no code change; user asked whether throws suit VR). Model:
-  `_vrmod/tools/throwsim.py` (`--mc` hit rates, `--speedfix` the proposal) mirrors `ComputeThrowVel` + the thrown-NPC
+- **Throw aim review** (2026-11-27, analysis; the proposal is done, see "Throw aim assist" below). Model:
+  `_vrmod/tools/throwsim.py` (`--mc` hit rates, `--mode off|old|new|splash`) mirrors `ComputeThrowVel` + the thrown-NPC
   flight; the flight matches old MockXR logs to 0.1% (6A21F000: launch 3242 uu/s at 29 deg -> slam 1.417 s later at
   2850 uu/s, model 2850). In player units (ws): Grimlock out speed 1.28x hand, cap at 6.1 m/s of hand, gravity
   3.0 m/s^2; Bruticus 0.98x, cap 5.9 m/s, 1.5 m/s^2. Good: XR velocity, 85 ms pre-release window, no homing.
@@ -138,9 +138,52 @@
   (`BruticusApplySmash` only on a body hit). Proposed (not done): gate the assist by the horizontal angle only, blend
   the speed 50% towards the arc that lands on the locked target (within 0.6-1.6x) -> Grimlock 99 / 97 / 84 / 60%; plus
   a ground-landing splash (Bruticus 1.0 ws, Grimlock 0.45) -> Bruticus 98 / 95 / 81 / 61%.
+- **Throw aim assist** (2026-11-27; MockXR only). User: do the proposal, but the throw assist must be a menu toggle.
+  - Toggle: VR menu tab 3 "Доводка бросков к цели" / "Throw aim assist" = `[Input] ThrowAssist` (default 1,
+    `g_cfg.throwAssist`, default_ini.h). Off: the throw flies exactly as the hand threw it (only the overhand lift
+    +6 / +9 deg stays); no gaze pull, no target blend, no speed change. The splash below is not part of the toggle.
+  - `ComputeThrowVel` (on): 18% of the heading to the gaze within 24 deg (as before). Target from `g_brutNear`: an
+    enemy (a destructible only when no enemy qualifies) 2.5..45 ws out, within 16 deg of the gaze horizontally and
+    35 deg of its pitch, thrown -20..+60 deg off the straight line to it, in reach at 1.3x this speed (the most the
+    speed blend gives), within 20 deg of the throw's heading, the line clear (`LineClear` traces no pawns; a blocked
+    trace is retried from 1.2 ws towards the target, for a fist pressed into a wall). Then 28% of the heading and of
+    the elevation go to the target's arc at this speed (the low or high one, whichever is nearer the throw: a flat
+    throw stays flat, a lob a lob) and half the missing speed is made up when it needs 0.6..1.6x (capped at the body's
+    max). Log: `pull: throw assist -> enemy <addr> X ws out, Y ws up: heading .., elevation a -> b deg (its arc c),
+    speed s0 -> s1 uu/s (lands at need; g ..; N in view, M traced past the hand)` or `throw assist: no target (N in
+    view: x off the throw's arc or reach, y off its heading, z blocked; ...)`, then `throw assist: enemies by the gaze
+    (...)`: up to 5 enemies within 30 deg of the gaze with distance, gaze offsets, arc, heading off the throw and why
+    each was or was not taken (range / gaze / gaze pitch / arc / out of reach / heading / blocked / ok) - read this
+    first when a headset log says the assist missed an enemy.
+  - Landing splash `ThrowGroundSplash` (pull.cpp, after `BruticusApplySmash`): a thrown NPC / object whose first
+    ground contact (dmg speed over 500 Bruticus / 360) is not on an enemy, or a thrown rigid-body chunk's first contact
+    (the CCD guard or a sharp velocity turn), hits every enemy within r (Bruticus 1.0 ws, Grimlock 0.45 ws, other
+    bodies none) with 3/4 of the impact damage; `g_smashSkip` keeps the thrown NPC out of its own splash. Log (only
+    within 3 ws of an enemy): `pull: thrown NPC <addr> landed X ws from the nearest enemy -> splash (r .., dmg ..)
+    hit|missed`. Physical pickups get no splash (a plain drop is fast enough to trigger one; they keep no launch speed).
+  - Limit: `g_brutNear` holds max(14 ws, 2600 uu) round a giant (6.5 ws / 650 uu otherwise), so neither the target
+    nor the splash sees past that; the scan radius was left alone (cost per frame).
+  - Model (`throwsim.py --mc`, VR scatter, 3 / 5 / 8 / 12 ws): Grimlock off 91 / 61 / 37 / 19% -> on 97 / 96 / 82 /
+    59%, + splash 98 / 97 / 89 / 71%; Bruticus off 49 / 21 / 10 / 5% -> on 91 / 61 / 36 / 20%, + splash 98 / 92 / 77
+    / 57%. 16 ws (past the list) unchanged.
+  - MockXR (L08b `Checkpoint_6152`, `/c/tmp_vr/assisttest.sh <hand> <grab enemy> <throw-at enemy> [m/s] [up m/s]`):
+    - Runs 1-2: the assist took a destructible out of reach over the enemy beyond it -> enemies first, then the 1.3x
+      reach gate. The splash fired and logged (`landed 1.20 ws from the nearest enemy -> splash ... missed`). Grab
+      misses there were the script's (fixed with grabseek's retry along the grip log's axis).
+    - Run 3 (5 m/s): `throw assist -> enemy 36D30000 3.4 ws out, -1.2 ws up: heading 6.4 deg off, elevation 22.5 ->
+      12.8 deg (its arc -12.1), speed 2880 -> 2880 uu/s (lands at 1355; ...)`: the elevation blend as designed, no
+      speed change (it needs 0.47x; a fast throw at a near target is not slowed). The body hit another Insecticon in
+      the line 0.4 ws out. Throws b-e found no target: the Insecticons closed to melee (< 2.5 ws, the assist's floor)
+      since the script's back-step had an awk bug (fixed). `landed 2.80 ws ... splash (r 0.45 ws, dmg 338) missed`.
+    - Run 4 (back-step working; B 14 / 20 near-m out, 3.5..6.5 m/s, one lob): no target in all three. The Insecticons
+      charge (up to ~3 ws/s: 7.2 -> 1.7 ws in 2 s) and turn off the gaze in the ~2 s between the script's `face` and
+      the release: `enemies by the gaze ...: 34FEDC00 4.1ws gaze 23/-20 arc +46 throw 23 gaze;` and `34FEDC00 1.7ws
+      gaze 28/-32 arc +51 throw 28 range;`. The gates did what they say; the speed blend was not reached in MockXR (a
+      charging target needs a live face; a headset player tracks it). If headset logs show `gaze` rejections around
+      16-25 deg, widen the 16 deg gaze gate first.
 
 ### 1. Exact Workspace, Build, Save & Log Snapshot
-- **Current deployed DLL**: `BinariesVR\xinput1_3.dll` (`1,998,336 B`, `2026-11-27 00:58:08`, MD5 `B15AA9046A8EF4DBF4B7EBAD5015AD9A`).
+- **Current deployed DLL**: `BinariesVR\xinput1_3.dll` (`2,045,440 B`, `2026-11-27 13:42:28`, MD5 `18CFB280E2C6A9B1E2AD878F75F3589D`).
 - **Build command**: `cmd /c "_vrmod\build.bat"` (PowerShell 5.1 does not support `&&`; build outputs `BUILD OK` and deploys directly to `BinariesVR\xinput1_3.dll`).
 - **Pre-overhaul clean source checkpoint** (good arm-sizing baseline before the `23:22` / `00:33` regressions):
   - `_vrmod\backup\before_throw_physics_20261126_230714\src\`

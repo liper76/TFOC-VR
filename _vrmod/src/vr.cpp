@@ -10133,6 +10133,7 @@ static const SettingItem kSettings[] = {
     { 3, L"Input", L"TechSoundVolume", L"T.E.C.H.: \x0433\x0440\x043E\x043C\x043A\x043E\x0441\x0442\x044C", L"T.E.C.H.: sound volume", 0.5f, 0.1f, 0, 1 },
     { 3, L"Input", L"ThrowGesture", L"\x0411\x0440\x043E\x0441\x043E\x043A \x0441\x043D\x0430\x0440\x044F\x0436\x0435\x043D\x0438\x044F \x0436\x0435\x0441\x0442\x043E\x043C", L"Throw gesture", 1, 1, 0, 1 },
     { 3, L"Input", L"ThrowSpeed", L"\x0411\x0440\x043E\x0441\x043E\x043A: \x0441\x043A\x043E\x0440\x043E\x0441\x0442\x044C (\x043C/\x0441)", L"Throw speed (m/s)", 2.5f, 0.25f, 1, 8 },
+    { 3, L"Input", L"ThrowAssist", L"\x0414\x043E\x0432\x043E\x0434\x043A\x0430 \x0431\x0440\x043E\x0441\x043A\x043E\x0432 \x043A \x0446\x0435\x043B\x0438", L"Throw aim assist", 1, 1, 0, 1 },
     { 3, L"Input", L"ZoneHaptics", L"\x0412\x0438\x0431\x0440\x0430\x0446\x0438\x044F \x0443 \x0437\x043E\x043D \x043F\x043E\x044F\x0441\x0430", L"Belt zone haptics", 1, 1, 0, 1 },
     { 3, L"Input", L"WheelSize", L"\x0420\x0430\x0437\x043C\x0435\x0440 \x043A\x043E\x043B\x0435\x0441\x0430 \x043E\x0440\x0443\x0436\x0438\x044F", L"Weapon wheel size", 0.3f, 0.05f, 0.15f, 0.6f },
     { 3, L"Input", L"LeftWheel", L"\x0412\x044B\x0431\x043E\x0440 \x043E\x0440\x0443\x0436\x0438\x044F \x043D\x0430 \x043B\x0435\x0432\x043E\x0439 \x0440\x0443\x043A\x0435 (Y)", L"Weapon select on left hand (Y)", 1, 1, 0, 1 },
