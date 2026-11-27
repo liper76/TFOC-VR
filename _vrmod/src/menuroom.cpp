@@ -176,6 +176,7 @@ struct MenuRoomState {
     ID3D11PixelShader* ps = nullptr;
     ID3D11SamplerState* smp = nullptr;
     ID3D11Buffer* cb = nullptr;
+    ID3D11DeviceContext* dc = nullptr;
     ID3D11ShaderResourceView* cubes[3] = {};
     DWORD retryAt[3] = {};
     bool loggedMiss[3] = {};
@@ -282,8 +283,9 @@ bool MenuRoomInit(ID3D11Device* dev)
 
     D3D11_BUFFER_DESC bd = { sizeof(RoomCB), D3D11_USAGE_DEFAULT, D3D11_BIND_CONSTANT_BUFFER, 0, 0, 0 };
     dev->CreateBuffer(&bd, nullptr, &g_mr.cb);
+    dev->CreateDeferredContext(0, &g_mr.dc);
 
-    g_mr.initialized = g_mr.vs && g_mr.ps && g_mr.smp && g_mr.cb;
+    g_mr.initialized = g_mr.vs && g_mr.ps && g_mr.smp && g_mr.cb && g_mr.dc;
     if (!g_mr.initialized) g_mr.failed = true;
     Log("menuroom: D3D11 VR menu room %s", g_mr.initialized ? "ready" : "FAILED");
     return g_mr.initialized;
@@ -292,6 +294,7 @@ bool MenuRoomInit(ID3D11Device* dev)
 void MenuRoomShutdown()
 {
     for (int i = 0; i < 3; ++i) { SafeRel(g_mr.cubes[i]); g_mr.retryAt[i] = 0; }
+    SafeRel(g_mr.dc);
     SafeRel(g_mr.cb);
     SafeRel(g_mr.smp);
     SafeRel(g_mr.ps);
@@ -300,17 +303,12 @@ void MenuRoomShutdown()
     g_mr.failed = false;
 }
 
-bool MenuRoomHasTheme(int themeIdx)
-{
-    return themeIdx >= 0 && themeIdx < 3 && g_mr.cubes[themeIdx] != nullptr;
-}
-
 bool MenuRoomRenderEye(ID3D11Device* dev, ID3D11DeviceContext* imm,
                        const MenuRoomEye& eye, const MenuRoomHands& hands,
                        int themeIdx, float floorY, float timeSec, bool linearize)
 {
     if (!dev || !imm || !eye.rtv || !eye.width || !eye.height) return false;
-    if (!MenuRoomInit(dev)) return false;
+    if (!MenuRoomInit(dev) || !g_mr.dc) return false;
 
     const int ti = std::min(std::max(themeIdx, 0), 2);
     DWORD now = GetTickCount();
@@ -329,8 +327,7 @@ bool MenuRoomRenderEye(ID3D11Device* dev, ID3D11DeviceContext* imm,
         for (int k = 0; k < 3; ++k) if (g_mr.cubes[k]) { cubeSrv = g_mr.cubes[k]; break; }
     }
 
-    ID3D11DeviceContext* dc = nullptr;
-    if (FAILED(dev->CreateDeferredContext(0, &dc)) || !dc) return false;
+    ID3D11DeviceContext* dc = g_mr.dc;
 
     RoomCB c = {};
     c.eyePos[0] = eye.pos[0]; c.eyePos[1] = eye.pos[1]; c.eyePos[2] = eye.pos[2]; c.eyePos[3] = floorY;
@@ -362,6 +359,5 @@ bool MenuRoomRenderEye(ID3D11Device* dev, ID3D11DeviceContext* imm,
         imm->ExecuteCommandList(cl, TRUE);
         cl->Release();
     }
-    dc->Release();
     return true;
 }

@@ -45,7 +45,6 @@ static struct {
 
 typedef void(__fastcall* PFN_FillCameraCache)(void* self, void* edx, TPOV* pov);
 static PFN_FillCameraCache g_origFill;
-static volatile long g_updates;
 
 // Only a camera placed in a level (Map.TheWorld.PersistentLevel.TnCamera_N) is the gameplay camera; the main menu's
 // camera (UI_FrontEnd_m..., or a transient one without a level) stays on the theater screen.
@@ -55,7 +54,6 @@ static volatile long g_updates;
 static volatile bool g_isFrontEndMap = false;
 static volatile bool g_liveHangarActive = false;
 
-bool CameraIsFrontEndMap() { return g_isFrontEndMap; }
 bool CameraLiveMenuRoomActive() { return g_liveHangarActive; }
 
 static bool IsMenuCamera(uintptr_t cam)
@@ -740,14 +738,6 @@ void  CameraKickThump(float strength)
     g_pl.landVel += 340.0f * fminf(fmaxf(strength, 0.2f), 1.8f);
 }
 bool  CameraClimbHandActive(int hand) { return (hand == 0 || hand == 1) && g_plClimbHand[hand].load(std::memory_order_relaxed); }
-bool  CameraClimbHandWorld(int hand, float posOut[3])
-{
-    if (hand < 0 || hand > 1 || !g_pl.hand[hand].grabbed) return false;
-    posOut[0] = g_pl.hand[hand].anchorW.x;
-    posOut[1] = g_pl.hand[hand].anchorW.y;
-    posOut[2] = g_pl.hand[hand].anchorW.z;
-    return true;
-}
 
 void CameraDebugPhysLoc(const char* arg)
 {
@@ -2256,8 +2246,9 @@ static bool LosTarget(const TPOV& game, const TPOV& head, const Vec3& d, float o
         memset(idChecked, 0, sizeof idChecked);
     }
     if (scanning) {
-        LARGE_INTEGER freq, start, t;
-        QueryPerformanceFrequency(&freq);
+        static LARGE_INTEGER freq;
+        if (!freq.QuadPart) QueryPerformanceFrequency(&freq);
+        LARGE_INTEGER start, t;
         QueryPerformanceCounter(&start);
         static uintptr_t objs[512];
         static uint16_t ids[512];
@@ -3500,9 +3491,10 @@ static bool FirstPerson(uintptr_t cam, TPOV* pov, const VREyeView& eye)
     }
     g_scripted3PCutscene = false;
 
-    LARGE_INTEGER now, f;
+    static LARGE_INTEGER f;
+    if (!f.QuadPart) QueryPerformanceFrequency(&f);
+    LARGE_INTEGER now;
     QueryPerformanceCounter(&now);
-    QueryPerformanceFrequency(&f);
     float dt = g_lastFrame.QuadPart ? (float)((now.QuadPart - g_lastFrame.QuadPart) / (double)f.QuadPart) : 0.0f;
     g_lastFrame = now;
     if (dt > 0.1f) dt = 0.1f;
@@ -4907,8 +4899,10 @@ static bool FirstPerson(uintptr_t cam, TPOV* pov, const VREyeView& eye)
                 static LARGE_INTEGER rateAt;
                 static int rateYaw;
                 static float rate;   // rad/s, + = turning right (yaw up)
-                LARGE_INTEGER nowQ, freqQ;
-                QueryPerformanceCounter(&nowQ); QueryPerformanceFrequency(&freqQ);
+                static LARGE_INTEGER freqQ;
+                if (!freqQ.QuadPart) QueryPerformanceFrequency(&freqQ);
+                LARGE_INTEGER nowQ;
+                QueryPerformanceCounter(&nowQ);
                 float rdt = rateAt.QuadPart ? (float)(nowQ.QuadPart - rateAt.QuadPart) / (float)freqQ.QuadPart : 1.0f;
                 if (rdt > 0.005f) {
                     if (rdt < 0.25f) {
@@ -5344,21 +5338,6 @@ static void UpdateHealth(uintptr_t pawn)
     prevShield = sh;
 }
 
-bool CameraWorldRayHit(const float from[3], const float to[3], float outHit[3], float outNormal[3])
-{
-    uintptr_t pawn = CameraFirstPersonPawn();
-    if (!pawn) return false;
-    float t = 1.0f;
-    if (!WorldWallHit(pawn, from, to, &t)) return false;
-    for (int i = 0; i < 3; i++) {
-        outHit[i] = from[i] + (to[i] - from[i]) * t;
-        outNormal[i] = from[i] - to[i];
-    }
-    float l = sqrtf(outNormal[0] * outNormal[0] + outNormal[1] * outNormal[1] + outNormal[2] * outNormal[2]);
-    if (l > 1e-4f) { outNormal[0] /= l; outNormal[1] /= l; outNormal[2] /= l; }
-    return true;
-}
-
 // Tighten the pawn's collision cylinder in robot form AND run Boneworks/Bonelab physical robot locomotion:
 //   - Tight horizontal radius (18 / 110 / 220 uu) so you can walk chest-flush against walls & ledges
 //   - Telescopic CollisionHeight (top-down ducking under beams on ground + bottom-up leg-tuck in air & climbing)
@@ -5374,7 +5353,7 @@ static void UpdateTightWallCollision(uintptr_t pawn)
     auto sameObj = [](uintptr_t obj, uintptr_t cls, uint32_t n0, uint32_t n1) -> bool {
         if (!obj || !cls || !IsLiveObject(obj) || ObjClass(obj) != cls) return false;
         bool ok0 = false, ok1 = false;
-        return ReadU32(obj + 0x2C, &ok0) == n0 && ok0 && ReadU32(obj + 0x30, &ok1) == n1 && ok1;
+        return ReadU32(obj + 0x04, &ok0) == n0 && ok0 && ReadU32(obj + 0x18, &ok1) == n1 && ok1;
     };
     static int colCompOff = -2, radOff = -2, hOff = -2, cylCompOff = -2, crouchRadOff = -2, colCtrlOff = -2, ctrlCylOff = -2;
     static int oVel = -2, oPhys = -2, oBase = -2, oAccel = -2, oGS = -2, oAcc = -2, oJumpZ = -2;
@@ -5490,9 +5469,9 @@ static void UpdateTightWallCollision(uintptr_t pawn)
                 savedComp = curComp;
                 savedPawn = pawn;
                 savedCompCls = ObjClass(curComp);
-                savedCompName0 = ReadU32(curComp + 0x2C); savedCompName1 = ReadU32(curComp + 0x30);
+                savedCompName0 = ReadU32(curComp + 0x04); savedCompName1 = ReadU32(curComp + 0x18);
                 savedPawnCls = ObjClass(pawn);
-                savedPawnName0 = ReadU32(pawn + 0x2C); savedPawnName1 = ReadU32(pawn + 0x30);
+                savedPawnName0 = ReadU32(pawn + 0x04); savedPawnName1 = ReadU32(pawn + 0x18);
                 savedRadius = r;
                 savedHeight = h;
                 g_pl.savedCylH = h;
@@ -5593,7 +5572,7 @@ static void UpdateTightWallCollision(uintptr_t pawn)
 
     auto restorePawnMove = [&]() {
         if (g_pl.pawn && g_pl.pawnCls && IsLiveObject(g_pl.pawn) && ObjClass(g_pl.pawn) == g_pl.pawnCls &&
-            ReadU32(g_pl.pawn + 0x2C) == g_pl.pawnNameIdx && ReadU32(g_pl.pawn + 0x30) == g_pl.pawnNameNum) {
+            ReadU32(g_pl.pawn + 0x04) == g_pl.pawnNameIdx && ReadU32(g_pl.pawn + 0x18) == g_pl.pawnNameNum) {
             if (oGS > 0 && g_pl.origGroundSpeed > 50.0f) writeF(g_pl.pawn + oGS, g_pl.origGroundSpeed);
             if (oAcc > 0 && g_pl.origAccelRate > 50.0f) writeF(g_pl.pawn + oAcc, g_pl.origAccelRate);
             if (fabsf(g_pl.meshTransZApplied) > 0.1f) {
@@ -5663,8 +5642,8 @@ static void UpdateTightWallCollision(uintptr_t pawn)
         restorePawnMove();
         g_pl.pawn = pawn;
         g_pl.pawnCls = ObjClass(pawn);
-        g_pl.pawnNameIdx = ReadU32(pawn + 0x2C);
-        g_pl.pawnNameNum = ReadU32(pawn + 0x30);
+        g_pl.pawnNameIdx = ReadU32(pawn + 0x04);
+        g_pl.pawnNameNum = ReadU32(pawn + 0x18);
         if (canPhysLoc && !BodyPawnNativeCrouching(pawn)) {
             g_pl.origGroundSpeed = (oGS > 0) ? readF(pawn + oGS, 0.0f) : 0.0f;
             g_pl.origAccelRate = (oAcc > 0) ? readF(pawn + oAcc, 0.0f) : 0.0f;
@@ -6677,6 +6656,8 @@ static bool IsLocalPlayerController(uintptr_t pc)
     return IsA(pl, localCls);
 }
 
+static void LogDeepStack(const char* tag, const void* spv);
+
 static void __fastcall HookFillCameraCache(void* self, void* edx, TPOV* pov)
 {
     uintptr_t cam = (uintptr_t)self - 0x10;
@@ -6690,7 +6671,6 @@ static void __fastcall HookFillCameraCache(void* self, void* edx, TPOV* pov)
     g_curCam = cam;
     LARGE_INTEGER st;
     QueryPerformanceCounter(&st);
-    g_updates++;
     g_gameTid = GetCurrentThreadId();
     UpdateNearClip();   // (follows the settings)
     g_fillsInDraw[g_drawingEye + 1]++;
@@ -6861,7 +6841,7 @@ static bool LooksLikeReturn(uint32_t v)
 }
 
 // debug: the exe return addresses on a stack (the first 24), to find who calls what
-void LogDeepStack(const char* tag, const void* spv)
+static void LogDeepStack(const char* tag, const void* spv)
 {
     const uint32_t* sp = (const uint32_t*)spv;
     char buf[640];
@@ -7576,8 +7556,6 @@ static DWORD WINAPI LogViewPointCallers(LPVOID)
     }
     return 0;
 }
-
-long CameraUpdates() { return g_updates; }
 
 // Near clipping plane. The game builds its perspective projections inline: m22 = 0.999, m32 = near * -0.999
 // (far 100000), near 100 for the scene views - half a metre at VR scale, so hands and the body near the eyes were

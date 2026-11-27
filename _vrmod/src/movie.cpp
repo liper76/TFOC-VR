@@ -8,13 +8,9 @@
 
 typedef void*(__stdcall* BinkOpenFn)(const char* name, unsigned flags);
 typedef int(__stdcall* BinkDoFrameFn)(void* bink);
-typedef void(__stdcall* BinkNextFrameFn)(void* bink);
-typedef void(__stdcall* BinkGotoFn)(void* bink, unsigned frame, int flags);
 typedef void(__stdcall* BinkCloseFn)(void* bink);
 static BinkOpenFn g_origOpen;
 static BinkDoFrameFn g_origDoFrame;
-static BinkNextFrameFn g_origNextFrame;
-static BinkGotoFn g_binkGoto;
 static BinkCloseFn g_origClose;
 
 static const int kBinkFrames = 0x08, kBinkFrameNum = 0x0C;   // BINK: Width, Height, Frames, FrameNum (Bink 1.x)
@@ -88,11 +84,6 @@ static int __stdcall HookDoFrame(void* bink)
     return r;
 }
 
-static void __stdcall HookNextFrame(void* bink)
-{
-    g_origNextFrame(bink);
-}
-
 static void __stdcall HookClose(void* bink)
 {
     EnterCriticalSection(&g_cs);
@@ -119,15 +110,12 @@ void MovieInstall()
     if (!m) { Log("movie: no binkw32.dll"); return; }
     void* open = (void*)GetProcAddress(m, "_BinkOpen@8");
     void* doFrame = (void*)GetProcAddress(m, "_BinkDoFrame@4");
-    void* next = (void*)GetProcAddress(m, "_BinkNextFrame@4");
     void* close = (void*)GetProcAddress(m, "_BinkClose@4");
-    g_binkGoto = (BinkGotoFn)GetProcAddress(m, "_BinkGoto@12");
-    bool ok = open && doFrame && next && close && g_binkGoto;
+    bool ok = open && doFrame && close;
     ok = ok && MH_CreateHook(open, (void*)HookOpen, (void**)&g_origOpen) == MH_OK;
     ok = ok && MH_CreateHook(doFrame, (void*)HookDoFrame, (void**)&g_origDoFrame) == MH_OK;
-    ok = ok && MH_CreateHook(next, (void*)HookNextFrame, (void**)&g_origNextFrame) == MH_OK;
     ok = ok && MH_CreateHook(close, (void*)HookClose, (void**)&g_origClose) == MH_OK;
-    ok = ok && MH_EnableHook(open) == MH_OK && MH_EnableHook(doFrame) == MH_OK && MH_EnableHook(next) == MH_OK &&
+    ok = ok && MH_EnableHook(open) == MH_OK && MH_EnableHook(doFrame) == MH_OK &&
          MH_EnableHook(close) == MH_OK;
     Log("movie: Bink hooks %s", ok ? "installed (skip: a face button held)" : "FAILED");
 }

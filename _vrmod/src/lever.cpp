@@ -9,12 +9,6 @@
 #include <unordered_map>
 #include <unordered_set>
 
-bool ActorsReady(uintptr_t pawn);
-bool ActorAlive(uintptr_t actor);
-bool ActorPos(uintptr_t actor, float out[3]);
-bool ActorMoveTo(uintptr_t actor, const float p[3]);
-void ForEachActor(bool (*fn)(uintptr_t, void*), void* context);
-
 namespace {
 
 // A lever's skeletal mesh (AP_InteractLever_SKEL; probed at chapter II OBJ06, TnInteractLever_4173): an upright
@@ -332,7 +326,11 @@ void LogWay(const Bar& b, const float pawn[3], const float pivot[3], float arm)
         float t = q * 0.25f, dir[3], w[3], v[3];
         DirAt(b, PathAngle(t), dir);
         for (int i = 0; i < 3; i++) w[i] = pawn[i] + pivot[i] + arm * dir[i];
-        if (CameraWorldToVR(w, v)) n += snprintf(way + n, sizeof way - n, " %.2f at %.2f %.2f %.2f;", t, v[0], v[1], v[2]);
+        if (CameraWorldToVR(w, v)) {
+            int k = snprintf(way + n, sizeof way - n, " %.2f at %.2f %.2f %.2f;", t, v[0], v[1], v[2]);
+            if (k > 0 && k < (int)sizeof way - n) n += k;
+            else break;
+        }
     }
     way[n] = 0;
     Log("lever: the hand's way:%s", way);
@@ -678,15 +676,31 @@ static LeverWatch g_leverWatch[8];
 
 static int CountHiddenMeshesNear(const float pos[3], uintptr_t skipActor)
 {
-    struct Ctx { const float* p; uintptr_t skip; int n; uint32_t bhMask; int bhOff; } ctx = { pos, skipActor, 0, 0, -1 };
-    ctx.bhOff = PropOffset("Engine.Actor.bHidden", &ctx.bhMask);
+    struct Ctx {
+        const float* p; uintptr_t skip; int n; uint32_t bhMask; int bhOff;
+        uintptr_t cSkma, cIa, cSma;
+    } ctx = { pos, skipActor, 0, 0, -1, 0, 0, 0 };
+    static uint32_t s_bhMask = 0;
+    static int s_bhOff = -2;
+    static uintptr_t s_cSkma = 0, s_cIa = 0, s_cSma = 0;
+    if (s_bhOff == -2 && ObjCount() > 0) {
+        s_bhOff = PropOffset("Engine.Actor.bHidden", &s_bhMask);
+        s_cSkma = FindObject("Engine.SkeletalMeshActor");
+        s_cIa = FindObject("Engine.InterpActor");
+        s_cSma = FindObject("Engine.StaticMeshActor");
+    }
+    ctx.bhOff = s_bhOff; ctx.bhMask = s_bhMask;
+    ctx.cSkma = s_cSkma; ctx.cIa = s_cIa; ctx.cSma = s_cSma;
     if (ctx.bhOff < 0 || !ctx.bhMask) return 0;
     ForEachActor([](uintptr_t a, void* v) -> bool {
         Ctx& c = *(Ctx*)v;
         if (!a || a == c.skip) return true;
-        char cn[64] = "";
-        if (!ObjName(ObjClass(a), cn, sizeof cn)) return true;
-        if (!strstr(cn, "SkeletalMeshActor") && !strstr(cn, "InterpActor") && !strstr(cn, "StaticMeshActor")) return true;
+        uintptr_t ac = ObjClass(a);
+        if (!ac || (ac != c.cSkma && ac != c.cIa && ac != c.cSma)) {
+            char cn[64] = "";
+            if (!ObjName(ac, cn, sizeof cn)) return true;
+            if (!strstr(cn, "SkeletalMeshActor") && !strstr(cn, "InterpActor") && !strstr(cn, "StaticMeshActor")) return true;
+        }
         float ap[3] = {};
         if (!ActorPos(a, ap)) return true;
         float dx = ap[0] - c.p[0], dy = ap[1] - c.p[1], dz = ap[2] - c.p[2];
@@ -739,14 +753,14 @@ static void PreserveLeversAfterUse(DWORD now)
                 if (colOff >= 0 && colMask) *(volatile uint32_t*)(w.actor + colOff) |= colMask;
                 if (ccOff >= 0 && cBlkOff >= 0 && cBlkMask) {
                     uintptr_t cc = ReadU32(w.actor + ccOff);
-                    if (cc && ObjOuter(cc) == w.actor) *(volatile uint32_t*)(cc + cBlkOff) |= cBlkMask;
+                    if (cc && IsLiveObject(cc) && ObjOuter(cc) == w.actor) *(volatile uint32_t*)(cc + cBlkOff) |= cBlkMask;
                 }
                 if (hgOff >= 0 && hgMask && compsOff > 0) {
                     uintptr_t data = ReadU32(w.actor + compsOff);
                     uint32_t num = ReadU32(w.actor + compsOff + 4);
                     for (uint32_t i = 0; data && i < num && i < 32; ++i) {
                         uintptr_t c = ReadU32(data + i * 4);
-                        if (!c) continue;
+                        if (!c || !IsLiveObject(c)) continue;
                         uint32_t hgv = ReadU32(c + hgOff);
                         if (hgv & hgMask) {
                             *(volatile uint32_t*)(c + hgOff) = hgv & ~hgMask;

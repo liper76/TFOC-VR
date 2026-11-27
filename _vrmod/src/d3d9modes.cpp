@@ -3,6 +3,7 @@
 #include "common.h"
 #include <d3d9.h>
 #include "MinHook.h"
+#include <mutex>
 
 typedef IDirect3D9*(WINAPI* PFN_Create9)(UINT);
 typedef UINT(STDMETHODCALLTYPE* PFN_ModeCount)(IDirect3D9*, UINT, D3DFORMAT);
@@ -15,6 +16,7 @@ typedef HRESULT(STDMETHODCALLTYPE* PFN_CreateDevice)(IDirect3D9*, UINT, D3DDEVTY
 static PFN_CreateDevice g_origCreateDevice;
 static IDirect3DDevice9* g_dev;
 static IDirect3DQuery9* g_flushQuery;
+static std::mutex g_flushMu;
 
 // The game's D3D9 device is kept for D3D9Flush: an event query issued makes dgVoodoo hand the draws so far to D3D11
 // (it holds the last one back until the next draw otherwise) - hud.cpp around the HUD movie.
@@ -23,17 +25,30 @@ static HRESULT STDMETHODCALLTYPE HookCreateDevice(IDirect3D9* d, UINT adapter, D
 {
     HRESULT hr = g_origCreateDevice(d, adapter, type, wnd, flags, pp, out);
     if (SUCCEEDED(hr) && out && *out) {
+        std::lock_guard<std::mutex> lk(g_flushMu);
         g_dev = *out;
-        if (g_flushQuery) g_flushQuery->Release();
-        g_flushQuery = nullptr;
+        if (g_flushQuery) { g_flushQuery->Release(); g_flushQuery = nullptr; }
         g_dev->CreateQuery(D3DQUERYTYPE_EVENT, &g_flushQuery);
         Log("d3d9: device %p, flush query %p", g_dev, g_flushQuery);
     }
     return hr;
 }
 
+void D3D9BeforeReset()
+{
+    std::lock_guard<std::mutex> lk(g_flushMu);
+    if (g_flushQuery) { g_flushQuery->Release(); g_flushQuery = nullptr; }
+}
+
+void D3D9AfterReset()
+{
+    std::lock_guard<std::mutex> lk(g_flushMu);
+    if (g_dev && !g_flushQuery) g_dev->CreateQuery(D3DQUERYTYPE_EVENT, &g_flushQuery);
+}
+
 void D3D9Flush()
 {
+    std::lock_guard<std::mutex> lk(g_flushMu);
     if (g_flushQuery) g_flushQuery->Issue(D3DISSUE_END);
 }
 
@@ -160,7 +175,11 @@ static void DxtBlock(const uint8_t* b, int fmt, uint32_t out[16])
 
 static IDirect3DTexture9* GameD3D9Texture(uintptr_t tex2d)
 {
-    static const int ro = PropOffset("Engine.Texture.Resource");
+    static int ro = -2;
+    if (ro == -2) {
+        if (!ObjCount()) return nullptr;
+        ro = PropOffset("Engine.Texture.Resource");
+    }
     if (ro <= 0 || !g_dev || !tex2d) return nullptr;
     static uintptr_t lo, hi;
     if (!lo) {

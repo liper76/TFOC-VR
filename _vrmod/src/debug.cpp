@@ -54,7 +54,8 @@ static std::vector<PerfFrameRow> g_perfRows;
 static double g_perfAccumUs[kPerfCount];
 static LARGE_INTEGER g_perfFreq, g_perfStart, g_perfLastFrame;
 static double g_perfDurS = 0.0;
-static std::string g_perfCsvPath;
+static std::wstring g_perfCsvPath;
+static std::string g_perfCsvLogPath;
 
 static void PerfFlushLocked()
 {
@@ -66,7 +67,7 @@ static void PerfFlushLocked()
     static const char* const kNames[kPerfCount] = {
         "view", "weapons", "pull_gren", "ui", "gfx", "body", "eye0", "eye1", "xr_wait", "xr_end"
     };
-    FILE* f = fopen(g_perfCsvPath.c_str(), "w");
+    FILE* f = _wfopen(g_perfCsvPath.c_str(), L"w");
     if (f) {
         fprintf(f, "frame,time_s,total_ms,view_ms,weapons_ms,pull_gren_ms,ui_ms,gfx_ms,body_ms,eye0_ms,eye1_ms,xr_wait_ms,xr_end_ms,hitch\n");
         for (size_t i = 0; i < g_perfRows.size(); ++i) {
@@ -103,18 +104,20 @@ static void PerfFlushLocked()
     };
     double avgTot = totals.empty() ? 0.0 : sumTot / (double)totals.size();
     Log("perf: %zu frames -> %s | avg %.2f ms, p50 %.2f, p95 %.2f, p99 %.2f, max %.2f ms | >11.1ms: %d, >16.7ms: %d",
-        g_perfRows.size(), g_perfCsvPath.c_str(), avgTot, pct(0.50), pct(0.95), pct(0.99), maxTot, hitches11, hitches16);
+        g_perfRows.size(), g_perfCsvLogPath.c_str(), avgTot, pct(0.50), pct(0.95), pct(0.99), maxTot, hitches11, hitches16);
     char buf[512] = "";
     int len = 0;
     const double nf = (double)g_perfRows.size();
     for (int p = 0; p < kPerfCount; ++p) {
-        len += sprintf_s(buf + len, sizeof buf - len, "%s%s=%.2f(max %.2f)", p ? ", " : "", kNames[p], pSum[p] / nf, pMax[p]);
+        int k = _snprintf_s(buf + len, sizeof buf - len, _TRUNCATE, "%s%s=%.2f(max %.2f)", p ? ", " : "", kNames[p], pSum[p] / nf, pMax[p]);
+        if (k > 0) len += k;
+        else break;
     }
     Log("perf: phases avg(max) ms: %s", buf);
     g_perfRows.clear();
 }
 
-void PerfBegin(float seconds, const char* csvPath)
+static void PerfBegin(float seconds, const char* csvPath = nullptr)
 {
     std::lock_guard<std::mutex> lock(g_perfMutex);
     if (seconds <= 0.0f) {
@@ -129,13 +132,18 @@ void PerfBegin(float seconds, const char* csvPath)
     g_perfRows.reserve((size_t)(seconds * 150.0f) + 64);
     g_perfDurS = (double)seconds;
     if (csvPath && *csvPath) {
-        g_perfCsvPath = csvPath;
+        int wn = MultiByteToWideChar(CP_UTF8, 0, csvPath, -1, nullptr, 0);
+        g_perfCsvPath.assign(wn > 1 ? (size_t)(wn - 1) : 0, 0);
+        if (wn > 1) MultiByteToWideChar(CP_UTF8, 0, csvPath, -1, &g_perfCsvPath[0], wn);
+        g_perfCsvLogPath = csvPath;
     } else {
-        std::wstring wp = ModDir() + L"tfocvr_perf.csv";
-        g_perfCsvPath.assign(wp.begin(), wp.end());
+        g_perfCsvPath = ModDir() + L"tfocvr_perf.csv";
+        int cn = WideCharToMultiByte(CP_UTF8, 0, g_perfCsvPath.c_str(), -1, nullptr, 0, nullptr, nullptr);
+        g_perfCsvLogPath.assign(cn > 1 ? (size_t)(cn - 1) : 0, 0);
+        if (cn > 1) WideCharToMultiByte(CP_UTF8, 0, g_perfCsvPath.c_str(), -1, &g_perfCsvLogPath[0], cn, nullptr, nullptr);
     }
     g_perfActive = 1;
-    Log("perf: recording %.1f s -> %s", seconds, g_perfCsvPath.c_str());
+    Log("perf: recording %.1f s -> %s", seconds, g_perfCsvLogPath.c_str());
 }
 
 void PerfAddUs(PerfPhase phase, double us)
@@ -259,7 +267,6 @@ static int StackTrace(uintptr_t esp, int words, int maxHits, char* out, int n)
 }
 
 // ---- Hardware data breakpoints: who writes (or reads) an address ----
-static uintptr_t g_watchAddr;
 static volatile long g_watchHits;
 static uintptr_t g_watchSeen[32];
 static volatile long g_watchSeq;
@@ -272,18 +279,18 @@ static LONG CALLBACK WatchHandler(EXCEPTION_POINTERS* e)
     c->Dr6 = 0;
     uintptr_t eip = c->Eip;
     char stack[512];
-    if (g_watchSeq > 0) {
+    if (InterlockedDecrement(&g_watchSeq) >= 0) {
         // Sequence mode: every access in order, with the caller chain, until the budget runs out.
-        g_watchSeq--;
         StackTrace(c->Esp, 96, 6, stack, sizeof stack);
         Log("seq: exe+%X thread %lu stack:%s", (unsigned)(eip - g_exeLo), GetCurrentThreadId(), stack);
         return EXCEPTION_CONTINUE_EXECUTION;
     }
-    long n = g_watchHits;
-    for (long i = 0; i < n && i < 32; i++) if (g_watchSeen[i] == eip) return EXCEPTION_CONTINUE_EXECUTION;
-    if (n < 32) {
-        g_watchSeen[n] = eip;
-        g_watchHits = n + 1;
+    InterlockedExchange(&g_watchSeq, 0);
+    long cur = g_watchHits;
+    for (long i = 0; i < cur && i < 32; i++) if (g_watchSeen[i] == eip) return EXCEPTION_CONTINUE_EXECUTION;
+    long idx = InterlockedIncrement(&g_watchHits) - 1;
+    if (idx >= 0 && idx < 32) {
+        g_watchSeen[idx] = eip;
         StackTrace(c->Esp, 400, 40, stack, sizeof stack);
         Log("watch: access by exe+%X (EIP %08X) ecx=%08X esi=%08X edi=%08X ebx=%08X stack:%s", (unsigned)(eip - g_exeLo),
             (unsigned)eip, c->Ecx, c->Esi, c->Edi, c->Ebx, stack);
@@ -295,7 +302,6 @@ static void SetWatch(uintptr_t addr, bool readWrite = false)
 {
     static PVOID veh;
     if (!veh) veh = AddVectoredExceptionHandler(1, WatchHandler);
-    g_watchAddr = addr;
     g_watchHits = 0;
     HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
     THREADENTRY32 te = { sizeof(te) };
@@ -673,6 +679,7 @@ static void FStr(uintptr_t at, char* out, int n)
     if (!ReadProcessMemory(GetCurrentProcess(), (LPCVOID)data, w, take * 2, &got)) return;
     w[take] = 0;
     WideCharToMultiByte(CP_UTF8, 0, w, -1, out, n, nullptr, nullptr);
+    out[n - 1] = 0;
     for (char* c = out; *c; c++) if (*c == '\n' || *c == '\r') *c = ' ';
 }
 
@@ -756,15 +763,22 @@ static void KismetWatch()
         ObjName(k.op, on, sizeof on);
         ObjName(ObjOuter(k.op), outer, sizeof outer);
         int len = 0;
-        if (commentOff >= 0) { FStr(k.op + commentOff, s, sizeof s); if (s[0]) len += sprintf_s(text + len, sizeof text - len, " //%s", s); }
+        if (commentOff >= 0) {
+            FStr(k.op + commentOff, s, sizeof s);
+            if (s[0]) {
+                int k2 = _snprintf_s(text + len, sizeof text - len, _TRUNCATE, " //%s", s);
+                if (k2 > 0) len += k2;
+            }
+        }
         // the class's own strings (the parent classes' are not found: the class chain is not decoded)
         auto st = strs.find(k.cls);
         bool objective = ContainsI(cn, "Objective") || ContainsI(cn, "Hint") || ContainsI(cn, "Tutorial");
         if (st != strs.end())
             for (int off : st->second) {
                 FStr(k.op + off, s, sizeof s);
-                if (!s[0] || len > (int)sizeof text - 80) continue;
-                len += sprintf_s(text + len, sizeof text - len, " \"%s\"", s);
+                if (!s[0] || len >= (int)sizeof text - 80) continue;
+                int k2 = _snprintf_s(text + len, sizeof text - len, _TRUNCATE, " \"%s\"", s);
+                if (k2 > 0) len += k2;
                 if (objective) { std::lock_guard<std::mutex> lock(g_kisMutex); strcpy_s(g_lastObjective, s); }
             }
         k.logged++;
@@ -1004,7 +1018,7 @@ static void VarText(uintptr_t v, char* out, int n)
     else if (!strcmp(cn, "SeqVar_Bool") && oBool >= 0) sprintf_s(s, "%d", (int)ReadU32(v + oBool));
     else if (!strcmp(cn, "SeqVar_String") && oStr >= 0) { s[0] = '"'; FStr(v + oStr, s + 1, sizeof s - 2); strcat_s(s, "\""); }
     else if (!strcmp(cn, "SeqVar_Named") && oNamed >= 0) { s[0] = '@'; FNameStr(ReadU32(v + oNamed), s + 1, sizeof s - 1); }
-    sprintf_s(out, n, "%s=%s", cn + (strncmp(cn, "SeqVar_", 7) ? 0 : 7), s);
+    _snprintf_s(out, n, _TRUNCATE, "%s=%s", cn + (strncmp(cn, "SeqVar_", 7) ? 0 : 7), s);
 }
 
 static void OpShort(uintptr_t op, char* out, int n)
@@ -1014,8 +1028,8 @@ static void OpShort(uintptr_t op, char* out, int n)
     ObjName(op, on, sizeof on);
     ObjName(ObjClass(op), cn, sizeof cn);
     if (oCom >= 0) FStr(op + oCom, com, sizeof com);
-    sprintf_s(out, n, "%08X %s (%s) ran %d%s%s", (unsigned)op, on, cn, oAct >= 0 ? (int)ReadU32(op + oAct) : -1,
-              com[0] ? " //" : "", com);
+    _snprintf_s(out, n, _TRUNCATE, "%08X %s (%s) ran %d%s%s", (unsigned)op, on, cn, oAct >= 0 ? (int)ReadU32(op + oAct) : -1,
+                com[0] ? " //" : "", com);
 }
 
 // Each link of an op's outputs -> fn(output index, the output link element, the linked op, its input index)
@@ -1059,10 +1073,13 @@ static void OpDump(uintptr_t op)
     }
     uintptr_t d = oIn >= 0 ? ReadU32(op + oIn) : 0;
     int n = oIn >= 0 ? (int)ReadU32(op + oIn + 4) : 0;
-    int len = sprintf_s(line, "op:   in:");
+    int len = _snprintf_s(line, sizeof line, _TRUNCATE, "op:   in:");
+    if (len < 0) len = 0;
     for (int j = 0; d && sIn > 0 && j < n && j < 16; j++) {
         FStr(d + j * sIn + (oInDesc >= 0 ? oInDesc : 0), s, sizeof s);
-        len += sprintf_s(line + len, sizeof line - len, " [%d]\"%s\"", j, s);
+        int k2 = _snprintf_s(line + len, sizeof line - len, _TRUNCATE, " [%d]\"%s\"", j, s);
+        if (k2 > 0) len += k2;
+        else break;
     }
     Log("%s", line);
     int outs = 0;
@@ -1234,7 +1251,7 @@ static void Triggers(float metres, const char* filter)
 }
 
 // ---- probe: a thiscall function's calls - ecx, the arguments, the return value and the 3 dwords it points to ----
-struct Probe { void* at; void* orig; int nargs; volatile long left; };
+struct Probe { void* at; void* orig; volatile long left; };
 static Probe g_probe[4];
 
 static void ProbeLog(int s, uintptr_t ecx, const uintptr_t* a, int n, uintptr_t ret)
@@ -1242,14 +1259,23 @@ static void ProbeLog(int s, uintptr_t ecx, const uintptr_t* a, int n, uintptr_t 
     if (InterlockedDecrement(&g_probe[s].left) < 0) { g_probe[s].left = 0; return; }
     char line[400];
     int l = _snprintf_s(line, sizeof line, _TRUNCATE, "probe: exe+%X ecx=%08X", (unsigned)((uintptr_t)g_probe[s].at - g_exeLo), (unsigned)ecx);
-    for (int i = 0; i < n && l > 0; i++) l += _snprintf_s(line + l, sizeof line - l, _TRUNCATE, " a%d=%08X", i + 1, (unsigned)a[i]);
+    if (l < 0) l = 0;
+    for (int i = 0; i < n; i++) {
+        int k = _snprintf_s(line + l, sizeof line - l, _TRUNCATE, " a%d=%08X", i + 1, (unsigned)a[i]);
+        if (k > 0) l += k; else { l = -1; break; }
+    }
     uint32_t d[3];
     SIZE_T got = 0;
-    if (l > 0) l += _snprintf_s(line + l, sizeof line - l, _TRUNCATE, " ret=%08X", (unsigned)ret);
-    if (l > 0 && ReadProcessMemory(GetCurrentProcess(), (LPCVOID)ret, d, 12, &got) && got == 12)
-        l += _snprintf_s(line + l, sizeof line - l, _TRUNCATE, " [ret] %g %g %g (%d %d %d)", *(float*)&d[0], *(float*)&d[1],
-                         *(float*)&d[2], (int)d[0], (int)d[1], (int)d[2]);
-    if (l > 0 && n > 0 && a[0] != ret && ReadProcessMemory(GetCurrentProcess(), (LPCVOID)a[0], d, 12, &got) && got == 12)
+    if (l >= 0) {
+        int k = _snprintf_s(line + l, sizeof line - l, _TRUNCATE, " ret=%08X", (unsigned)ret);
+        if (k > 0) l += k; else l = -1;
+    }
+    if (l >= 0 && ReadProcessMemory(GetCurrentProcess(), (LPCVOID)ret, d, 12, &got) && got == 12) {
+        int k = _snprintf_s(line + l, sizeof line - l, _TRUNCATE, " [ret] %g %g %g (%d %d %d)", *(float*)&d[0], *(float*)&d[1],
+                            *(float*)&d[2], (int)d[0], (int)d[1], (int)d[2]);
+        if (k > 0) l += k; else l = -1;
+    }
+    if (l >= 0 && n > 0 && a[0] != ret && ReadProcessMemory(GetCurrentProcess(), (LPCVOID)a[0], d, 12, &got) && got == 12)
         _snprintf_s(line + l, sizeof line - l, _TRUNCATE, " [a1] %g %g %g (%d %d %d)", *(float*)&d[0], *(float*)&d[1],
                     *(float*)&d[2], (int)d[0], (int)d[1], (int)d[2]);
     Log("%s", line);
@@ -1285,7 +1311,6 @@ static void ProbeSet(uintptr_t at, int n, int calls)
     for (int s = 0; s < 4; s++) {
         if (g_probe[s].at) continue;
         void* hook = s == 0 ? ProbeHook<0>(n) : s == 1 ? ProbeHook<1>(n) : s == 2 ? ProbeHook<2>(n) : ProbeHook<3>(n);
-        g_probe[s].nargs = n;
         g_probe[s].left = calls;
         if (MH_CreateHook((void*)at, hook, &g_probe[s].orig) != MH_OK || MH_EnableHook((void*)at) != MH_OK) {
             Log("probe: hooking exe+%X failed", (unsigned)(at - g_exeLo));
@@ -1426,7 +1451,7 @@ static void RunLine(const char* line)
             if (l < 1.0f) { dx = 1; dy = 0; l = 1; }
             PullDebugMove(q[0] + dx / l * back, q[1] + dy / l * back, q[2], t);
         }
-    } else if ((isdigit((unsigned char)line[5]) || line[5] == '-') && sscanf_s(line, "face %f %f", &s[0], &s[1]) == 2) {
+    } else if (!strncmp(line, "face ", 5) && (isdigit((unsigned char)line[5]) || line[5] == '-') && sscanf_s(line, "face %f %f", &s[0], &s[1]) == 2) {
         float p[3];   // face <x> <y>
         if (ActorXYZ(CameraPlayerPawn(), p)) CameraFaceYaw((int)(atan2f(s[1] - p[1], s[0] - p[0]) * 32768.0f / 3.14159265f));
     } else if (sscanf_s(line, "face %255s", a, 256u) == 1) {   // face <actor> | face <degrees>d
@@ -1660,10 +1685,10 @@ static void RunLine(const char* line)
 static DWORD WINAPI GodThread(LPVOID)
 {
     for (;;) {
-        Sleep(5);
         float keep = g_godHp;
-        uintptr_t pawn = keep > 0 ? CameraPlayerPawn() : 0;
-        if (!pawn || OffHealth() < 0) continue;
+        Sleep(keep > 0.0f ? 5 : 250);
+        uintptr_t pawn = keep > 0.0f ? CameraPlayerPawn() : 0;
+        if (!pawn || !IsLiveObject(pawn) || OffHealth() < 0) continue;
         uintptr_t at = pawn + OffHealth();
         float hp = RdF(at);
         if (hp > 0 && hp < keep) WriteProcessMemory(GetCurrentProcess(), (LPVOID)at, &keep, 4, nullptr);
@@ -1706,7 +1731,7 @@ static const char* ModuleAt(const void* p, char* buf, size_t n)
     return buf;
 }
 
-void LogMemory(const char* when)
+static void LogMemory(const char* when)
 {
     MEMORYSTATUSEX ms = { sizeof(ms) };
     GlobalMemoryStatusEx(&ms);
@@ -1794,10 +1819,13 @@ static void __fastcall EndPauseEffectHook(void* self, void* edx)
 void DebugInstallExitGuards()
 {
     uint8_t* exe = (uint8_t*)GetModuleHandleW(nullptr);
+    if (!exe) return;
+    auto nt = (IMAGE_NT_HEADERS*)(exe + ((IMAGE_DOS_HEADER*)exe)->e_lfanew);
     // push edi; mov edi, ecx; mov eax, [edi+0x138]; add eax, 0x10; cmp eax, 0x10
     static const uint8_t sig[] = { 0x57, 0x8B, 0xF9, 0x8B, 0x87, 0x38, 0x01, 0x00, 0x00, 0x83, 0xC0, 0x10, 0x83, 0xF8, 0x10 };
     void* f = exe + 0x74ED90;
-    if (!memcmp(f, sig, sizeof sig) && MH_CreateHook(f, (void*)EndPauseEffectHook, (void**)&g_origEndPauseEffect) == MH_OK &&
+    if (nt->FileHeader.TimeDateStamp == 1347326875u && (uintptr_t)f >= g_exeLo && (uintptr_t)f + sizeof sig <= g_exeHi &&
+        !memcmp(f, sig, sizeof sig) && MH_CreateHook(f, (void*)EndPauseEffectHook, (void**)&g_origEndPauseEffect) == MH_OK &&
         MH_EnableHook(f) == MH_OK)
         Log("debug: exit guard on the pause effect end (no viewport client at exit) installed");
     else

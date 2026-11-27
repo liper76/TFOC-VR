@@ -25,7 +25,7 @@ std::vector<MovieEntry> g_movieEntries; // game-thread-only tracked movie player
 std::atomic<bool> g_capturesInput{ false };
 std::unordered_map<uintptr_t, bool> g_isMovieClass;
 DWORD g_scanAt;
-int g_flags = -2;                       // GFxMoviePlayer's bool dword (bMovieIsOpen 1, bCaptureInput 0x400)
+std::atomic<int> g_flags{ -2 };                       // GFxMoviePlayer's bool dword (bMovieIsOpen 1, bCaptureInput 0x400)
 uintptr_t g_shown;                      // the capturing movie last logged
 
 // Validate tracked GFxMoviePlayer instances on the game thread every tick (zero cross-thread UAF!).
@@ -33,7 +33,8 @@ uintptr_t g_shown;                      // the capturing movie last logged
 // (e.g. 0x0000049B), never high garbage/float bits (e.g. 0xC3E28EEF).
 void RefreshLiveCaptureState()
 {
-    if (g_flags <= 0) {
+    const int flagsOff = g_flags.load(std::memory_order_relaxed);
+    if (flagsOff <= 0) {
         g_capturesInput.store(false, std::memory_order_relaxed);
         return;
     }
@@ -48,7 +49,7 @@ void RefreshLiveCaptureState()
             continue;
         }
         bool ok = false;
-        uint32_t f = ReadU32(e.ptr + g_flags, &ok);
+        uint32_t f = ReadU32(e.ptr + flagsOff, &ok);
         if (ok && (f & 0xFFFF0000u) == 0 && (f & 0x401u) == 0x401u) {
             if (!capPtr) { capPtr = e.ptr; capFlags = f; }
         }
@@ -144,13 +145,14 @@ void UIScanStep()
     static bool built;
     static std::vector<uintptr_t> found;
     static DWORD flagsAt;
-    if (g_flags <= 0 && GetTickCount() - flagsAt > 5000) {   // (the GFxUI package may come later)
+    if (g_flags.load(std::memory_order_relaxed) <= 0 && GetTickCount() - flagsAt > 5000) {   // (the GFxUI package may come later)
         flagsAt = GetTickCount();
         int f = PropOffset("GFxUI.GFxMoviePlayer.bMovieIsOpen");
         if (f > 0) Log("ui: GFxMoviePlayer.bMovieIsOpen +%X", f);
-        g_flags = f;
+        g_flags.store(f, std::memory_order_relaxed);
     }
-    if (g_flags <= 0) { g_capturesInput.store(false, std::memory_order_relaxed); return; }
+    const int flagsOff = g_flags.load(std::memory_order_relaxed);
+    if (flagsOff <= 0) { g_capturesInput.store(false, std::memory_order_relaxed); return; }
     // Always validate currently tracked movie players right now on the game thread (even between 500 ms rescans!)
     RefreshLiveCaptureState();
     // class id -> is a movie player, checked once per round against the class table (ids are reused after loads)
@@ -169,8 +171,9 @@ void UIScanStep()
     uintptr_t base = MovieBase();
     char name[256];
     uint32_t n = ObjCount();
-    LARGE_INTEGER freq, start, now;
-    QueryPerformanceFrequency(&freq);
+    static LARGE_INTEGER freq;
+    if (!freq.QuadPart) QueryPerformanceFrequency(&freq);
+    LARGE_INTEGER start, now;
     QueryPerformanceCounter(&start);
     const LONGLONG budget = freq.QuadPart / 1000;   // 1 ms
     if (g_parentBuilding) {
@@ -231,7 +234,7 @@ void UIScanStep()
     for (uintptr_t m : found) {   // (the names of the menus that take the pad, for the log)
         static uintptr_t told;
         if (!IsLiveObject(m)) continue;
-        uint32_t f = ReadU32(m + g_flags);
+        uint32_t f = ReadU32(m + flagsOff);
         if ((f & 0xFFFF0000u) == 0 && (f & 0x401u) == 0x401u && m != told) {
             char path[256] = "";
             ObjPath(m, path, sizeof path);
@@ -268,6 +271,6 @@ std::vector<uintptr_t> UIMoviePlayers()
 // A Scaleform menu that captures the pad is open (any thread, lock-free & UAF-safe).
 bool UIMenuCapturesInput()
 {
-    if (g_flags <= 0) return false;
+    if (g_flags.load(std::memory_order_relaxed) <= 0) return false;
     return g_capturesInput.load(std::memory_order_relaxed);
 }

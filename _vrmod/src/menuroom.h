@@ -19,7 +19,6 @@ struct MenuRoomHands {
 
 bool MenuRoomInit(ID3D11Device* dev);
 void MenuRoomShutdown();
-bool MenuRoomHasTheme(int themeIdx);
 bool MenuRoomRenderEye(ID3D11Device* dev, ID3D11DeviceContext* imm,
                        const MenuRoomEye& eye, const MenuRoomHands& hands,
                        int themeIdx, float floorY, float timeSec, bool linearize);

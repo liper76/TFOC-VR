@@ -7,8 +7,6 @@
 #include "common.h"
 #include "MinHook.h"
 #include <algorithm>
-#define DIRECTINPUT_VERSION 0x0800
-#include <dinput.h>
 
 static HWND g_gameWnd;
 // Test runs (TFOCVR_OFFSCREEN=1): the window is kept off every screen, also when the game moves it itself.
@@ -43,6 +41,8 @@ static bool OwnThreadOwnsGame()
 static HWND WINAPI HookGetForegroundWindow() { return g_gameWnd ? g_gameWnd : g_origGetForeground(); }
 static HWND WINAPI HookGetActiveWindow() { return OwnThreadOwnsGame() ? g_gameWnd : g_origGetActive(); }
 static HWND WINAPI HookGetFocus() { return OwnThreadOwnsGame() ? g_gameWnd : g_origGetFocus(); }
+
+static bool ShouldMuteDesktopMouse() { return g_cfg.vrEnabled && (VRIsRunning() || g_offscreen); }
 
 static LRESULT CALLBACK GameWndProc(HWND h, UINT msg, WPARAM w, LPARAM l)
 {
@@ -79,13 +79,15 @@ static LRESULT CALLBACK GameWndProc(HWND h, UINT msg, WPARAM w, LPARAM l)
         break;
     }
     // The desktop mouse is not the player's (the window only pretends to be focused): its movement would move the
-    // menu cursor and steal the pad's menu selection.
-    if (msg == WM_MOUSEMOVE || msg == WM_NCMOUSEMOVE || msg == WM_MOUSEHOVER || msg == WM_MOUSELEAVE) return 0;
-    if (msg == WM_INPUT) {
-        RAWINPUTHEADER hdr;
-        UINT sz = sizeof hdr;
-        if (GetRawInputData((HRAWINPUT)l, RID_HEADER, &hdr, &sz, sizeof(RAWINPUTHEADER)) == sizeof hdr && hdr.dwType == RIM_TYPEMOUSE)
-            return 0;
+    // menu cursor and steal the pad's menu selection. Allow it in flatscreen PC mode so the F9 overlay works.
+    if (ShouldMuteDesktopMouse()) {
+        if (msg == WM_MOUSEMOVE || msg == WM_NCMOUSEMOVE || msg == WM_MOUSEHOVER || msg == WM_MOUSELEAVE) return 0;
+        if (msg == WM_INPUT) {
+            RAWINPUTHEADER hdr;
+            UINT sz = sizeof hdr;
+            if (GetRawInputData((HRAWINPUT)l, RID_HEADER, &hdr, &sz, sizeof(RAWINPUTHEADER)) == sizeof hdr && hdr.dwType == RIM_TYPEMOUSE)
+                return 0;
+        }
     }
     if (msg >= WM_LBUTTONDOWN && msg <= WM_MOUSELAST) Log("focus: mouse message %X at %d,%d", msg, (short)LOWORD(l), (short)HIWORD(l));
     return CallWindowProcW(g_origWndProc, h, msg, w, l);
@@ -208,88 +210,35 @@ static BOOL WINAPI HookMoveWindow(HWND h, int x, int y, int w, int hgt, BOOL rep
     return g_origMoveWindow(h, x, y, w, hgt, repaint);
 }
 
-// ---- The desktop mouse never reaches the game ----
-// UE3 reads the mouse with DirectInput8 (relative motion) and GetCursorPos (menu cursor). In VR the mouse is not the
-// player's: it belongs to whoever uses the desktop, and moving it would steer the menu cursor. The game's own
-// SetCursorPos / ClipCursor would also grab the real desktop cursor, so they are dropped.
-typedef HRESULT(WINAPI* PFN_DI8Create)(HINSTANCE, DWORD, REFIID, LPVOID*, LPUNKNOWN);
-typedef HRESULT(STDMETHODCALLTYPE* PFN_CreateDevice)(IDirectInput8W*, REFGUID, LPDIRECTINPUTDEVICE8W*, LPUNKNOWN);
-typedef HRESULT(STDMETHODCALLTYPE* PFN_GetState)(IDirectInputDevice8W*, DWORD, LPVOID);
-typedef HRESULT(STDMETHODCALLTYPE* PFN_GetData)(IDirectInputDevice8W*, DWORD, LPDIDEVICEOBJECTDATA, LPDWORD, DWORD);
+// ---- The desktop mouse cursor never interferes in VR / off-screen runs ----
+// Raw DirectInput8 blocking lives in inputblock.cpp; here we gate Win32 cursor queries/grabs only while VR is active or off-screen.
 typedef BOOL(WINAPI* PFN_GetCursorPos)(LPPOINT);
 typedef BOOL(WINAPI* PFN_SetCursorPos)(int, int);
 typedef BOOL(WINAPI* PFN_ClipCursor)(const RECT*);
-static PFN_DI8Create g_origDI8Create;
-static PFN_CreateDevice g_origCreateDevice;
-static PFN_GetState g_origGetState;
-static PFN_GetData g_origGetData;
 static PFN_GetCursorPos g_origGetCursorPos;
 static PFN_SetCursorPos g_origSetCursorPos;
 static PFN_ClipCursor g_origClipCursor;
-static void* g_mouseDevices[4];
-static bool IsMouse(void* d)
-{
-    for (void* m : g_mouseDevices) if (m && m == d) return true;
-    return false;
-}
-
-static HRESULT STDMETHODCALLTYPE HookGetState(IDirectInputDevice8W* d, DWORD size, LPVOID data)
-{
-    HRESULT r = g_origGetState(d, size, data);
-    if (data && IsMouse(d)) memset(data, 0, size);
-    return r;
-}
-
-static HRESULT STDMETHODCALLTYPE HookGetData(IDirectInputDevice8W* d, DWORD size, LPDIDEVICEOBJECTDATA data, LPDWORD n, DWORD flags)
-{
-    HRESULT r = g_origGetData(d, size, data, n, flags);
-    if (n && IsMouse(d)) *n = 0;   // the events are consumed (unless peeked) and thrown away
-    return r;
-}
-
-static HRESULT STDMETHODCALLTYPE HookCreateDevice(IDirectInput8W* di, REFGUID guid, LPDIRECTINPUTDEVICE8W* out, LPUNKNOWN u)
-{
-    HRESULT r = g_origCreateDevice(di, guid, out, u);
-    if (SUCCEEDED(r) && out && *out && IsEqualGUID(guid, GUID_SysMouse)) {
-        for (void*& m : g_mouseDevices) if (!m) { m = *out; break; }
-        void** vt = *(void***)*out;
-        if (!g_origGetState) {
-            MH_CreateHook(vt[9], (void*)HookGetState, (void**)&g_origGetState);     // GetDeviceState
-            MH_CreateHook(vt[10], (void*)HookGetData, (void**)&g_origGetData);      // GetDeviceData
-            MH_EnableHook(vt[9]);
-            MH_EnableHook(vt[10]);
-        }
-        Log("focus: DirectInput mouse %p muted", *out);
-    }
-    return r;
-}
-
-static HRESULT WINAPI HookDI8Create(HINSTANCE h, DWORD ver, REFIID iid, LPVOID* out, LPUNKNOWN u)
-{
-    HRESULT r = g_origDI8Create(h, ver, iid, out, u);
-    if (SUCCEEDED(r) && out && *out && !g_origCreateDevice) {
-        void** vt = *(void***)*out;
-        MH_CreateHook(vt[3], (void*)HookCreateDevice, (void**)&g_origCreateDevice);   // IDirectInput8::CreateDevice
-        MH_EnableHook(vt[3]);
-    }
-    return r;
-}
 
 // The menu cursor stays parked in the window's top-left corner, away from every menu item.
 static BOOL WINAPI HookGetCursorPos(LPPOINT p)
 {
-    if (!g_gameWnd || !p) return g_origGetCursorPos(p);
+    if (!ShouldMuteDesktopMouse() || !g_gameWnd || !p) return g_origGetCursorPos(p);
     POINT c = { 1, 1 };
     ClientToScreen(g_gameWnd, &c);
     *p = c;
     return TRUE;
 }
-static BOOL WINAPI HookSetCursorPos(int, int) { return TRUE; }
-static BOOL WINAPI HookClipCursor(const RECT*) { return TRUE; }
+static BOOL WINAPI HookSetCursorPos(int x, int y)
+{
+    return ShouldMuteDesktopMouse() ? TRUE : g_origSetCursorPos(x, y);
+}
+static BOOL WINAPI HookClipCursor(const RECT* r)
+{
+    return ShouldMuteDesktopMouse() ? TRUE : g_origClipCursor(r);
+}
 
 static void MuteMouse()
 {
-    MH_CreateHookApi(L"dinput8", "DirectInput8Create", (void*)HookDI8Create, (void**)&g_origDI8Create);
     MH_CreateHookApi(L"user32", "GetCursorPos", (void*)HookGetCursorPos, (void**)&g_origGetCursorPos);
     MH_CreateHookApi(L"user32", "SetCursorPos", (void*)HookSetCursorPos, (void**)&g_origSetCursorPos);
     MH_CreateHookApi(L"user32", "ClipCursor", (void*)HookClipCursor, (void**)&g_origClipCursor);

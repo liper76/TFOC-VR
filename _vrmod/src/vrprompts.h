@@ -40,8 +40,7 @@ enum VRBtnSlot {
     kSlotStart,
     kSlotBack,
     kSlotAssassinate,
-    kSlotStoreDPad,
-    kSlotCount
+    kSlotStoreDPad
 };
 
 struct VRIconSpec {

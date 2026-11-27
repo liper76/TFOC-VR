@@ -48,6 +48,30 @@ static bool ReadArr(uintptr_t a, TArr& t)
 static TArr g_names;
 static uint32_t g_nameOff;   // offset of the string inside FNameEntry
 static bool g_nameWide;
+static SRWLOCK g_nameLock = SRWLOCK_INIT;
+
+static TArr NamesSnapshot()
+{
+    AcquireSRWLockShared(&g_nameLock);
+    TArr t = g_names;
+    ReleaseSRWLockShared(&g_nameLock);
+    return t;
+}
+
+static TArr RefreshNamesSafe()
+{
+    TArr t = NamesSnapshot();
+    if (t.addr) {
+        TArr fresh;
+        if (ReadArr(t.addr, fresh)) {
+            AcquireSRWLockExclusive(&g_nameLock);
+            g_names = fresh;
+            t = fresh;
+            ReleaseSRWLockExclusive(&g_nameLock);
+        }
+    }
+    return t;
+}
 
 static bool ReadNameAt(uintptr_t s, bool wide, char* out, int n)
 {
@@ -79,19 +103,13 @@ static bool ReadNameAt(uintptr_t s, bool wide, char* out, int n)
 // The names read so far, by index: a name never changes once made, and reading one is a ReadProcessMemory call per
 // character - FindObject going through every object's path that way stalled the game for seconds per lookup.
 static std::unordered_map<uint32_t, std::string> g_nameCache;
-static SRWLOCK g_nameLock = SRWLOCK_INIT;
 static std::mutex g_nameIdxMutex;
 static std::unordered_map<std::string, uint32_t> g_nameToIdx;
 static uint32_t g_nameIdxSynced = 0;
 
 static void SyncNameIndex()
 {
-    if (!g_names.addr && !g_names.data) return;
-    if (g_names.addr) {
-        TArr t;
-        if (ReadArr(g_names.addr, t)) g_names = t;
-    }
-    TArr t = g_names;
+    TArr t = RefreshNamesSafe();
     if (!t.data || t.num == 0) return;
     std::lock_guard<std::mutex> lock(g_nameIdxMutex);
     if (g_nameIdxSynced >= t.num) return;
@@ -142,12 +160,9 @@ static bool NameStr(uint32_t idx, char* out, int n)
     if (cached) strncpy_s(out, n, it->second.c_str(), _TRUNCATE);
     ReleaseSRWLockShared(&g_nameLock);
     if (cached) return true;
-    if (g_names.addr) {   // the table moves to a new buffer as it grows; the old one is freed
-        TArr t;
-        if (ReadArr(g_names.addr, t)) g_names = t;
-    }
-    if (!g_names.data || idx >= g_names.num) return false;
-    uintptr_t e = U32(g_names.data + idx * 4);
+    TArr t = RefreshNamesSafe();
+    if (!t.data || idx >= t.num) return false;
+    uintptr_t e = U32(t.data + idx * 4);
     char full[256];
     if (!e || !ReadNameAt(e + g_nameOff, g_nameWide, full, sizeof full)) return false;
     AcquireSRWLockExclusive(&g_nameLock);
@@ -189,7 +204,16 @@ static const int kOffName = 0x04, kOffClass = 0x14, kOffIndex = 0x18, kOffOuter 
 static const uint32_t kIndexMask = 0x3FFFF;
 static const uint32_t kClassTabRva = 0x15465C4;   // checked at startup: entry 3 must be the class "Class"
 static TArr g_objs;
+static SRWLOCK g_objsLock = SRWLOCK_INIT;
 static uintptr_t g_classTab;
+
+static TArr ObjArraySnapshot()
+{
+    AcquireSRWLockShared(&g_objsLock);
+    TArr t = g_objs;
+    ReleaseSRWLockShared(&g_objsLock);
+    return t;
+}
 
 static bool IsObj(uintptr_t o)
 {
@@ -222,8 +246,13 @@ static bool FindObjects()
 
 static void RefreshObjs()
 {
+    TArr cur = ObjArraySnapshot();
     TArr t;
-    if (g_objs.addr && ReadArr(g_objs.addr, t)) g_objs = t;   // reallocated as it grows
+    if (cur.addr && ReadArr(cur.addr, t)) {   // reallocated as it grows
+        AcquireSRWLockExclusive(&g_objsLock);
+        g_objs = t;
+        ReleaseSRWLockExclusive(&g_objsLock);
+    }
 }
 
 static void MaybeRefreshObjs()
@@ -234,12 +263,12 @@ static void MaybeRefreshObjs()
     if (now - last > 50) { last = now; RefreshObjs(); }
 }
 
-uint32_t ObjCount() { MaybeRefreshObjs(); return g_objs.num; }
+uint32_t ObjCount() { MaybeRefreshObjs(); return ObjArraySnapshot().num; }
 
 uintptr_t ObjAt(uint32_t i)
 {
     MaybeRefreshObjs();
-    TArr t = g_objs;
+    TArr t = ObjArraySnapshot();
     return i < t.num ? U32(t.data + i * 4) : 0;
 }
 
@@ -260,15 +289,18 @@ bool IsLiveObject(uintptr_t o)
 {
     if (o < 0x10000 || (o & 3)) return false;
     bool ok = false;
-    uint32_t idx = ReadU32(o + 0x18, &ok) & 0x3FFFFu;
-    return ok && idx && idx <= ObjCount() && ObjAt(idx - 1) == o;
+    uint32_t idx = ReadU32(o + kOffIndex, &ok) & kIndexMask;
+    if (!ok || !idx) return false;
+    MaybeRefreshObjs();
+    TArr t = ObjArraySnapshot();
+    return idx <= t.num && U32(t.data + (idx - 1) * 4) == o;
 }
 
 // A run of GObjects at once (one read for the pointers): each object and its class id (0xFFFF for none). For scans
 // that must stay cheap: a class id is one read per object, its class (ClassById) is cached by the caller.
 uint32_t ObjRun(uint32_t first, uint32_t count, uintptr_t* objs, uint16_t* classIds)
 {
-    TArr t = g_objs;
+    TArr t = ObjArraySnapshot();
     if (first >= t.num) return 0;
     count = std::min(count, t.num - first);
     if (!Rd(t.data + first * 4, objs, count * 4)) return 0;
@@ -354,17 +386,17 @@ static void RemoveObjSlot(uint32_t fname, uint32_t slot)
     if (v.empty()) g_byFName.erase(it);
 }
 
-static bool SyncObjIndex()
+static bool SyncObjIndex(bool force = false)
 {
     RefreshObjs();
-    TArr t = g_objs;
+    TArr t = ObjArraySnapshot();
     if (!t.data || !t.num) return false;
     std::lock_guard<std::mutex> lock(g_objIdxMutex);
     static uintptr_t s_lastSyncData = 0;
     static uint32_t s_lastSyncNum = 0;
     static DWORD s_lastSyncAt = 0;
     DWORD now = GetTickCount();
-    if (t.data == s_lastSyncData && t.num == s_lastSyncNum && now - s_lastSyncAt < 32u) return true;
+    if (!force && t.data == s_lastSyncData && t.num == s_lastSyncNum && now - s_lastSyncAt < 32u) return true;
     static std::vector<uint32_t> curObjs;
     curObjs.resize(t.num);
     if (!Rd(t.data, curObjs.data(), t.num * 4)) return false;
@@ -451,14 +483,15 @@ static uintptr_t FindObjectScan(const char* path, uintptr_t cls)
 
     char s[512];
     for (uintptr_t o : hits) {
+        if (!IsLiveObject(o)) continue;
         uint32_t h[6];
-        if (!o || !Rd(o, h, sizeof h)) continue;
-        if (cls && ObjClass(o) != cls) continue;
+        if (!Rd(o, h, sizeof h)) continue;
+        if (cls && ClassByIdFast((uint16_t)(h[kOffClass / 4] & 0x1FFF)) != cls) continue;
         uint32_t f = h[kOffName / 4];
         if (!NameStr(f >> 14, s, sizeof s)) continue;
         if (f & 0x3FFF) {
             size_t l = strlen(s);
-            sprintf_s(s + l, sizeof s - l, "_%u", (f & 0x3FFF) - 1);
+            _snprintf_s(s + l, sizeof s - l, _TRUNCATE, "_%u", (f & 0x3FFF) - 1);
         }
         if (strcmp(s, last)) continue;
         if (!full || (ObjPath(o, s, sizeof s) && !strcmp(s, path))) return o;
@@ -479,6 +512,7 @@ static std::unordered_map<uintptr_t, std::pair<uint32_t, uintptr_t>> g_parentOf;
 
 static uintptr_t ClassParent(uintptr_t c)
 {
+    if (!c) return 0;
     bool ok = false;
     uint32_t name = U32(c + kOffName, &ok);
     if (!ok) return 0;
@@ -489,7 +523,7 @@ static uintptr_t ClassParent(uintptr_t c)
     }
     char n[256], d[300];
     if (!ObjName(c, n, sizeof n)) return 0;
-    sprintf_s(d, "Default__%s", n);
+    _snprintf_s(d, sizeof d, _TRUNCATE, "Default__%s", n);
     uintptr_t def = FindObject(d, c);
     uintptr_t arch = def ? ObjArchetype(def) : 0;
     uintptr_t parent = arch ? ObjClass(arch) : 0;
@@ -501,6 +535,7 @@ static uintptr_t ClassParent(uintptr_t c)
 
 bool IsA(uintptr_t o, uintptr_t cls)
 {
+    if (!o || !cls) return false;
     uintptr_t c = ObjClass(o);
     for (int g = 0; c && g < 64; g++) {
         if (c == cls) return true;
@@ -688,6 +723,7 @@ bool EngineHurtRadius(uintptr_t causer, uintptr_t controller, float baseDamage, 
     static uint32_t funcFlags;
     static int oDmg = -1, oRad = -1, oType = -1, oMom = -1, oOrig = -1, oIgn = -1, oCtrl = -1, oFull = -1;
     static uint32_t mFull = 1;
+    if (!ObjCount()) return false;
     if (!init) {
         init = true;
         fnHurt = FindObject("Engine.Actor.HurtRadius");
@@ -752,98 +788,6 @@ bool EngineHurtRadius(uintptr_t causer, uintptr_t controller, float baseDamage, 
     return called;
 }
 
-// Direct physical melee hit via the pawn's own TnRobotForm._MeleeManager._MeleeDamageSweeper.OnHitActor(ImpactInfo):
-// triggers the exact same native damage, destructible shattering, chunk spawning, sparks, and sound FX as a real
-// Bruticus melee strike WITHOUT triggering any canned melee animation.
-bool EngineDamageSweeperHit(uintptr_t pawn, uintptr_t targetActor, uintptr_t hitComp,
-                            const float hitPos[3], const float hitDir[3],
-                            float damage, uintptr_t damageTypeClass, float momentum)
-{
-    static bool init;
-    static uintptr_t fnOnHit;
-    static uint16_t parmsSz, iNative;
-    static uint32_t funcFlags;
-    static int oRobotForm = -1, oMeleeMgr = -1, oSweeper = -1;
-    static int oDmgOv = -1, oDmgType = -1, oHitMom = -1, oOwner = -1;
-    static int oImpact = -1, oHitActor = -1, oHitLoc = -1, oHitNorm = -1, oRayDir = -1, oHitInfo = -1;
-    static int oHitComp = -1, oHitItem = -1;
-    if (!init) {
-        init = true;
-        fnOnHit = FindObject("TransGame.TnDamageSweeper.OnHitActor");
-        oRobotForm = PropOffset("TransGame.TnPawn._RobotForm");
-        oMeleeMgr = PropOffset("TransGame.TnRobotForm._MeleeManager");
-        oSweeper = PropOffset("TransGame.TnMeleeManager._MeleeDamageSweeper");
-        oDmgOv = PropOffset("TransGame.TnDamageSweeper.DamageOverride");
-        oDmgType = PropOffset("TransGame.TnDamageSweeper._DamageType");
-        oHitMom = PropOffset("TransGame.TnDamageSweeper.HitMomentum");
-        oOwner = PropOffset("TransGame.TnDamageSweeper.Owner");
-        oImpact = PropOffset("TransGame.TnDamageSweeper.OnHitActor.Impact");
-        oHitActor = PropOffset("Engine.Actor.ImpactInfo.HitActor");
-        oHitLoc = PropOffset("Engine.Actor.ImpactInfo.HitLocation");
-        oHitNorm = PropOffset("Engine.Actor.ImpactInfo.HitNormal");
-        oRayDir = PropOffset("Engine.Actor.ImpactInfo.RayDir");
-        oHitInfo = PropOffset("Engine.Actor.ImpactInfo.HitInfo");
-        oHitComp = PropOffset("Engine.Actor.TraceHitInfo.HitComponent");
-        oHitItem = PropOffset("Engine.Actor.TraceHitInfo.Item");
-        if (fnOnHit) {
-            parmsSz = EngineFuncParmsSize(fnOnHit);
-            Rd(fnOnHit + 0x54, &funcFlags, 4);
-            Rd(fnOnHit + 0x58, &iNative, 2);
-        }
-        Log("engine: TnDamageSweeper.OnHitActor %08X (flags %08X iNat %u parms %u): form+%X mm+%X sw+%X dmg+%X dt+%X mom+%X | imp+%X act+%X loc+%X norm+%X ray+%X info+%X comp+%X item+%X",
-            (unsigned)fnOnHit, funcFlags, (unsigned)iNative, (unsigned)parmsSz,
-            oRobotForm, oMeleeMgr, oSweeper, oDmgOv, oDmgType, oHitMom,
-            oImpact, oHitActor, oHitLoc, oHitNorm, oRayDir, oHitInfo, oHitComp, oHitItem);
-    }
-    if (!fnOnHit || !pawn || !targetActor || parmsSz == 0 || parmsSz > 256 ||
-        oRobotForm < 0 || oMeleeMgr < 0 || oSweeper < 0 || oImpact < 0 || oHitActor < 0)
-        return false;
-    uintptr_t form = U32(pawn + oRobotForm);
-    uintptr_t mm = (form && IsObj(form)) ? U32(form + oMeleeMgr) : 0;
-    uintptr_t sw = (mm && IsObj(mm)) ? U32(mm + oSweeper) : 0;
-    if (!sw || !IsObj(sw)) return false;
-
-    // Save & configure sweeper's damage parameters for this physical hit
-    float savedDmg = 0.0f, savedMom[3] = {};
-    uint32_t savedDt = 0;
-    if (oDmgOv >= 0) { Rd(sw + oDmgOv, &savedDmg, 4); memcpy((void*)(sw + oDmgOv), &damage, 4); }
-    if (oDmgType >= 0 && damageTypeClass) { savedDt = U32(sw + oDmgType); *(volatile uint32_t*)(sw + oDmgType) = (uint32_t)damageTypeClass; }
-    if (oHitMom >= 0) {
-        Rd(sw + oHitMom, savedMom, 12);
-        float m[3] = { hitDir[0] * momentum, hitDir[1] * momentum, hitDir[2] * momentum };
-        memcpy((void*)(sw + oHitMom), m, 12);
-    }
-
-    alignas(16) uint8_t buf[256] = {};
-    auto putU = [&](int o, uint32_t v) { if (o >= 0 && o + 4 <= parmsSz) memcpy(buf + o, &v, 4); };
-    auto put3 = [&](int o, const float v[3]) { if (o >= 0 && o + 12 <= parmsSz) memcpy(buf + o, v, 12); };
-    putU(oImpact + oHitActor, (uint32_t)targetActor);
-    if (oHitLoc >= 0) put3(oImpact + oHitLoc, hitPos);
-    float norm[3] = { -hitDir[0], -hitDir[1], -hitDir[2] };
-    if (oHitNorm >= 0) put3(oImpact + oHitNorm, norm);
-    if (oRayDir >= 0) put3(oImpact + oRayDir, hitDir);
-    if (oHitInfo >= 0) {
-        if (oHitComp >= 0) putU(oImpact + oHitInfo + oHitComp, (uint32_t)hitComp);
-        if (oHitItem >= 0) putU(oImpact + oHitInfo + oHitItem, 0xFFFFFFFFu);
-    }
-
-    bool ok = EngineProcessEvent(sw, fnOnHit, buf);
-
-    static int s_swLogs = 0;
-    if (s_swLogs < 8) {
-        s_swLogs++;
-        char cn[64] = "?";
-        ObjName(ObjClass(targetActor), cn, sizeof cn);
-        Log("engine: DamageSweeper.OnHitActor #%d -> %s %08X (ok=%d dmg=%.0f mom=%.0f dt=%08X comp=%08X)",
-            s_swLogs, cn, (unsigned)targetActor, ok ? 1 : 0, damage, momentum, (unsigned)damageTypeClass, (unsigned)hitComp);
-    }
-
-    if (oDmgOv >= 0) memcpy((void*)(sw + oDmgOv), &savedDmg, 4);
-    if (oDmgType >= 0 && damageTypeClass) *(volatile uint32_t*)(sw + oDmgType) = savedDt;
-    if (oHitMom >= 0) memcpy((void*)(sw + oHitMom), savedMom, 12);
-    return ok;
-}
-
 // Direct native TnMeleeManager::PlayMeleeReaction (TFOC.exe VA 0x00CBD8E0 / RVA 0x8BD8E0),
 // verified from TnMeleeManager::ServerProcessMeleeHit (0x4BF484) and ProcessMeleeHit (0x502924):
 // looks up the exact matching TnMeleeSet.Reactions[] entry (directional angle, shield state, TnDamageTypeMelee),
@@ -863,6 +807,7 @@ static bool SehCallPlayMeleeReaction(uintptr_t fnAddr, void* mmVfs, void* dtVfs,
 
 bool EngineTriggerMeleeReaction(uintptr_t victimPawn, uintptr_t attackerPawn, uintptr_t damageTypeClass)
 {
+    if (!ObjCount()) return false;
     static const uintptr_t kRvaPlayMeleeReaction = 0x8BD8E0;
     static int s_init = 0; // 0=uninit, 1=ok, -1=bad
     static int oCurForm = -1, oRobotForm = -1, oMeleeMgr = -1, oMeleeSet = -1;
@@ -935,6 +880,7 @@ bool EngineTakeDamage(uintptr_t targetActor, uintptr_t instigatorCtrl, uintptr_t
     static bool init;
     static uintptr_t actorCls, destBaseCls, pawnCls;
     static int oHitComp = -1, oHitItem = -1, oPawnCtrl = -1, oDestComp = -1;
+    if (!ObjCount()) return false;
     if (!init) {
         init = true;
         actorCls = FindObject("Engine.Actor");
@@ -998,6 +944,7 @@ bool EngineSetCurrentWeapon(uintptr_t invManager, uintptr_t desiredWeapon)
     static uint16_t parmsSz;
     static uint32_t funcFlags;
     static int oWep = -1;
+    if (!ObjCount()) return false;
     if (!init) {
         init = true;
         fnSet = FindObject("Engine.InventoryManager.SetCurrentWeapon");
@@ -1020,7 +967,7 @@ bool EngineSetCurrentWeapon(uintptr_t invManager, uintptr_t desiredWeapon)
 
 bool EngineSwitchLevel(uintptr_t pc, const char* url)
 {
-    if (!pc || !url || !*url || !IsObj(pc)) return false;
+    if (!pc || !url || !*url || !IsObj(pc) || !ObjCount()) return false;
     static bool init;
     static uintptr_t fnSwitch;
     static uint16_t parmsSz;
@@ -1052,7 +999,7 @@ bool EngineSwitchLevel(uintptr_t pc, const char* url)
 
 bool EngineClientTravel(uintptr_t pc, const char* url)
 {
-    if (!pc || !url || !*url || !IsObj(pc)) return false;
+    if (!pc || !url || !*url || !IsObj(pc) || !ObjCount()) return false;
     EngineDisableNetDownloads();
     static bool init = false;
     static uintptr_t fnTravel = 0;
@@ -1092,7 +1039,7 @@ bool EngineClientTravel(uintptr_t pc, const char* url)
 
 bool EngineServerTravel(uintptr_t pc, const char* url, bool bAbsolute, bool bSkipGameNotify)
 {
-    if (!pc || !url || !*url || !IsObj(pc)) return false;
+    if (!pc || !url || !*url || !IsObj(pc) || !ObjCount()) return false;
     EngineDisableNetDownloads();
     static bool initWi = false;
     static int oWi = -1;
@@ -1189,7 +1136,7 @@ bool EngineServerTravel(uintptr_t pc, const char* url, bool bAbsolute, bool bSki
 
 bool EngineConsoleCommand(uintptr_t pc, const char* cmd)
 {
-    if (!pc || !cmd || !*cmd || !IsObj(pc)) return false;
+    if (!pc || !cmd || !*cmd || !IsObj(pc) || !ObjCount()) return false;
     static bool init;
     static uintptr_t fnCmd;
     static uint16_t parmsSz;
@@ -1228,7 +1175,7 @@ bool EngineConsoleCommand(uintptr_t pc, const char* cmd)
 
 bool EngineCauseEvent(uintptr_t pc, const char* evName)
 {
-    if (!pc || !evName || !*evName || !IsObj(pc)) return false;
+    if (!pc || !evName || !*evName || !IsObj(pc) || !ObjCount()) return false;
     static bool init;
     static uintptr_t fnEv;
     static uint16_t parmsSz;
@@ -1405,7 +1352,7 @@ bool EngineCheckpoint(const char* arg)
 
 bool EngineStartMeleeAttack(uintptr_t meleeMgr, uintptr_t target, uint8_t meleeType)
 {
-    if (!meleeMgr || !IsObj(meleeMgr)) return false;
+    if (!meleeMgr || !IsObj(meleeMgr) || !ObjCount()) return false;
     static bool init;
     static uintptr_t fnStart;
     static uint16_t parmsSz;
@@ -1472,7 +1419,7 @@ float EnginePlaySlotAnim(uintptr_t animNodeSlot, uint32_t animFName, float rate,
 
 uint32_t EngineFindAnimFName(uintptr_t skelMeshComp, const char* animName)
 {
-    if (!skelMeshComp || !animName || !*animName || !IsObj(skelMeshComp)) return 0;
+    if (!skelMeshComp || !animName || !*animName || !IsObj(skelMeshComp) || !ObjCount()) return 0;
     static int oSets = -2, oSeqs = -2, oName = -2;
     if (oSets == -2) {
         oSets = PropOffset("Engine.SkeletalMeshComponent.animsets");
@@ -1502,7 +1449,7 @@ uint32_t EngineFindAnimFName(uintptr_t skelMeshComp, const char* animName)
 
 bool EngineStopSlotAnim(uintptr_t animNodeSlot, float blendOut)
 {
-    if (!animNodeSlot || !IsObj(animNodeSlot)) return false;
+    if (!animNodeSlot || !IsObj(animNodeSlot) || !ObjCount()) return false;
     static bool init = false;
     static uintptr_t fnStop = 0;
     static uint16_t parmsSz = 0;
@@ -1528,7 +1475,7 @@ bool EngineFindPawnAnimSlot(uintptr_t pawn, uintptr_t& outComp, uintptr_t& outSl
 {
     outComp = 0;
     outSlot = 0;
-    if (!pawn || !IsObj(pawn)) return false;
+    if (!pawn || !IsObj(pawn) || !ObjCount()) return false;
     static int oCurForm = -2, oRobForm = -2, oMeshComp = -2, oPawnMesh = -2;
     static int oAnimator = -2, oPlayers = -2, oNodeName = -2, oSlot = -2;
     static uintptr_t clsSmc = 0;
@@ -1595,22 +1542,13 @@ static bool SehCallVoid0(uintptr_t fn, uintptr_t obj)
     }
 }
 
-static bool SehCallVoidU32(uintptr_t fn, uintptr_t obj, uint32_t arg)
-{
-    __try {
-        ((void(__thiscall*)(uintptr_t, uint32_t))fn)(obj, arg);
-        return true;
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        return false;
-    }
-}
-
 bool EngineSetCylinderSize(uintptr_t cylComp, float newRadius, float newHeight)
 {
+    if (!g_imgLo || !cylComp || !IsObj(cylComp) || !ObjCount()) return false;
     static uintptr_t cylCls;
     static bool init;
     if (!init) { init = true; cylCls = FindObject("Engine.CylinderComponent"); }
-    if (!g_imgLo || !cylComp || !IsObj(cylComp) || (cylCls && !IsA(cylComp, cylCls))) return false;
+    if (cylCls && !IsA(cylComp, cylCls)) return false;
     if (!isfinite(newRadius) || !isfinite(newHeight) || newRadius < 1.0f || newHeight < 1.0f) return false;
     uintptr_t vt = U32(cylComp);
     if (vt < g_imgLo || vt >= g_imgHi) return false;
@@ -1628,10 +1566,11 @@ bool EngineSetCylinderSize(uintptr_t cylComp, float newRadius, float newHeight)
 // AND the underlying CylinderComponent + octree/touching state!
 bool EngineSetPawnCollisionSize(uintptr_t pawn, float newRadius, float newHeight)
 {
+    if (!g_imgLo || !pawn || !IsObj(pawn) || !ObjCount()) return false;
     static uintptr_t pawnCls;
     static bool init;
     if (!init) { init = true; pawnCls = FindObject("Engine.Pawn"); }
-    if (!g_imgLo || !pawn || !IsObj(pawn) || (pawnCls && !IsA(pawn, pawnCls))) return false;
+    if (pawnCls && !IsA(pawn, pawnCls)) return false;
     if (!isfinite(newRadius) || !isfinite(newHeight) || newRadius < 4.0f || newHeight < 12.0f) return false;
     uintptr_t vt = U32(pawn);
     if (vt < g_imgLo || vt >= g_imgHi) return false;
@@ -1656,12 +1595,6 @@ bool EngineSetPawnCollisionSize(uintptr_t pawn, float newRadius, float newHeight
 //   2) Calling UCylinderComponent::InitComponentRBPhys(1) (RVA +0x788730) destroyed the pawn's native dynamic
 //      BodyInstance, called ConstructObject<URB_BodyInstance> with bFixed=1 mid-render (breaking checkpoint/trigger
 //      overlaps & floor physics), and corrupted FArchiveRealtimeGC (C0000005 at TFOC.exe+375CF2 / 0xC0000409)!
-bool EngineRebuildCylinderRB(uintptr_t cylComp)
-{
-    (void)cylComp;
-    return true;
-}
-
 void EngineFlushPendingCylinderRB()
 {
     // Intentionally empty: APawn::SetCollisionSize -> UTnCylinderComponent::SetCylinderSize handles Havok natively.
@@ -1669,6 +1602,7 @@ void EngineFlushPendingCylinderRB()
 
 static uintptr_t PrimCls()
 {
+    if (!ObjCount()) return 0;
     static uintptr_t cls;
     static bool init;
     if (!init) { init = true; cls = FindObject("Engine.PrimitiveComponent"); }
@@ -1714,7 +1648,7 @@ static bool SehRbVec4(uintptr_t fn, uintptr_t rb, const float* vec4)
     }
 }
 
-uintptr_t EngineRBGetBody(uintptr_t primComp, uint32_t boneName)
+static uintptr_t EngineRBGetBody(uintptr_t primComp, uint32_t boneName = 0)
 {
     uintptr_t pCls = PrimCls();
     if (!g_imgLo || !primComp || !IsObj(primComp) || (pCls && !IsA(primComp, pCls))) return 0;
@@ -1724,6 +1658,95 @@ uintptr_t EngineRBGetBody(uintptr_t primComp, uint32_t boneName)
     if (fn < g_imgLo || fn >= g_imgHi) return 0;
     uintptr_t rb = SehGetHavokRB(fn, primComp, boneName);
     return rb >= 0x10000 ? rb : 0;
+}
+
+static bool WakeRbBoneRaw(uintptr_t primComp, uint32_t boneName)
+{
+    uintptr_t vt = U32(primComp);
+    uintptr_t fn = (vt >= g_imgLo && vt < g_imgHi) ? U32(vt + 0x1A4) : 0;   // WakeRigidBody(boneName)
+    return fn >= g_imgLo && fn < g_imgHi && SehPrimCall0(fn, primComp, boneName);
+}
+
+static uintptr_t HavokRbFnChecked(uint32_t rva, bool& okOut);
+
+static bool SetHavokVelRb(uintptr_t rb, const float velUU[3], bool addToCurrent)
+{
+    if (!rb) return false;
+    uint8_t mtype = 5;
+    if (!Rd(rb + 0xE8, &mtype, 1) || mtype == 4 || mtype == 5) return false;
+    float targetUU[3] = { velUU[0], velUU[1], velUU[2] };
+    if (addToCurrent) {
+        float curM[3] = {};
+        if (!Rd(rb + 0x1B0, curM, sizeof curM) || !isfinite(curM[0]) || !isfinite(curM[1]) || !isfinite(curM[2]))
+            return false;
+        targetUU[0] = curM[0] * 100.0f + velUU[0];
+        targetUU[1] = curM[1] * 100.0f + velUU[1];
+        targetUU[2] = curM[2] * 100.0f + velUU[2];
+    }
+    static bool checked, valid;
+    static uintptr_t fnAddr;
+    if (!checked) {
+        checked = true;
+        fnAddr = HavokRbFnChecked(0xA7F080, valid);
+        Log("engine: Havok setLinearVelocity at exe+A7F080 -> %s (%08X)", valid ? "verified" : "MISMATCH", (unsigned)fnAddr);
+    }
+    if (!valid || !fnAddr) return false;
+    alignas(16) float v[4] = { targetUU[0] * 0.01f, targetUU[1] * 0.01f, targetUU[2] * 0.01f, 0.0f };
+    float sp = sqrtf(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]);
+    if (sp > 120.0f) { float s = 120.0f / sp; v[0] *= s; v[1] *= s; v[2] *= s; }
+    return SehRbVec4(fnAddr, rb, v);
+}
+
+static bool GetSkelMeshRefBones(uintptr_t skelComp, uintptr_t& outBones, uint32_t& outNum)
+{
+    outBones = 0;
+    outNum = 0;
+    if (!g_imgLo || !skelComp || !IsObj(skelComp) || !ObjCount()) return false;
+    static bool init = false;
+    static uintptr_t smcCls = 0;
+    static int oSkelMesh = -1;
+    if (!init) {
+        init = true;
+        smcCls = FindObject("Engine.SkeletalMeshComponent");
+        oSkelMesh = PropOffset("Engine.SkeletalMeshComponent.SkeletalMesh");
+    }
+    if (!smcCls || !IsA(skelComp, smcCls) || oSkelMesh <= 0) return false;
+    uintptr_t mesh = U32(skelComp + oSkelMesh);
+    if (!mesh || !IsObj(mesh)) return false;
+    int refIdx = (int)U32(mesh + 0x68);
+    uintptr_t refTable = U32(g_imgLo + 0x1601A60);
+    if (refIdx < 0 || refIdx > 100000 || refTable < 0x10000) return false;
+    uintptr_t bones = U32(refTable + refIdx * 0x20 + 8);
+    uint32_t nRef = U32(refTable + refIdx * 0x20 + 12);
+    if (bones < 0x10000 || nRef == 0) return false;
+    outBones = bones;
+    outNum = nRef > 256 ? 256 : nRef;
+    return true;
+}
+
+template <class F> static int ForEachUniqueBoneRB(uintptr_t primComp, F fn)
+{
+    uintptr_t bones = 0;
+    uint32_t nRef = 0;
+    if (!GetSkelMeshRefBones(primComp, bones, nRef)) return -1;
+    uintptr_t vt = U32(primComp);
+    if (vt < g_imgLo || vt >= g_imgHi) return 0;
+    uintptr_t fnGetRB = U32(vt + 0x214);
+    if (fnGetRB < g_imgLo || fnGetRB >= g_imgHi) return 0;
+    uintptr_t seenRB[48] = {};
+    int seenN = 0, applied = 0;
+    for (uint32_t i = 0; i < nRef; ++i) {
+        uint32_t boneFN = U32(bones + i * 0x30 + 0x20);
+        if (!boneFN) continue;
+        uintptr_t rb = SehGetHavokRB(fnGetRB, primComp, boneFN);
+        if (rb < 0x10000) continue;
+        bool dup = false;
+        for (int k = 0; k < seenN; ++k) if (seenRB[k] == rb) { dup = true; break; }
+        if (dup) continue;
+        if (seenN < 48) seenRB[seenN++] = rb;
+        if (fn(boneFN, rb)) ++applied;
+    }
+    return applied;
 }
 
 bool EngineRBIsDynamic(uintptr_t primComp, uint32_t boneName)
@@ -1826,104 +1849,24 @@ bool EngineRBSetAngularVelocity(uintptr_t primComp, const float angVelRad[3], ui
     return SehRbVec4(fnAddr, rb, w);
 }
 
-bool EngineRBApplyLinearImpulse(uintptr_t primComp, const float impMeters[3], uint32_t boneName)
-{
-    if (!impMeters || !isfinite(impMeters[0]) || !isfinite(impMeters[1]) || !isfinite(impMeters[2])) return false;
-    uintptr_t rb = EngineRBGetBody(primComp, boneName);
-    if (!rb) return false;
-    uint8_t mtype = 5;
-    if (!Rd(rb + 0xE8, &mtype, 1) || mtype == 4 || mtype == 5) return false;
-    static bool checked, valid;
-    static uintptr_t fnAddr;
-    if (!checked) {
-        checked = true;
-        fnAddr = HavokRbFnChecked(0xA7F160, valid);
-        Log("engine: Havok applyLinearImpulse at exe+A7F160 -> %s (%08X)", valid ? "verified" : "MISMATCH", (unsigned)fnAddr);
-    }
-    if (!valid || !fnAddr) return false;
-    alignas(16) float imp[4] = { impMeters[0], impMeters[1], impMeters[2], 0.0f };
-    float sp = sqrtf(imp[0] * imp[0] + imp[1] * imp[1] + imp[2] * imp[2]);
-    if (sp > 80.0f) { float s = 80.0f / sp; imp[0] *= s; imp[1] *= s; imp[2] *= s; }
-    return SehRbVec4(fnAddr, rb, imp);
-}
-
 // Direct Havok hkpRigidBody::m_motion.m_linearVelocity helper:
 // Verified by disassembly of TFOC.exe:
 //   - exe+A7F080 (hkpRigidBody::setLinearVelocity) calls [rb+0xE0]->vtable[+0x40](&rb+0xE0, newVel)
 //   - hkpBoxMotion::setLinearVelocity writes movaps [motion+0xD0], xmm0 -> m_linearVelocity is at rb + 0x1B0 (meters/s)!
 // Supports BOTH single rigid bodies AND multi-body SkeletalMeshComponent ragdolls with ZERO UFunction dependency!
-static bool ApplyHavokVelSingle(uintptr_t primComp, uint32_t boneName, const float velUU[3], bool addToCurrent)
-{
-    uintptr_t rb = EngineRBGetBody(primComp, boneName);
-    if (!rb) return false;
-    uint8_t mtype = 5;
-    if (!Rd(rb + 0xE8, &mtype, 1) || mtype == 4 || mtype == 5) return false;
-    float targetUU[3] = { velUU[0], velUU[1], velUU[2] };
-    if (addToCurrent) {
-        float curM[3] = {};
-        if (!Rd(rb + 0x1B0, curM, sizeof curM) || !isfinite(curM[0]) || !isfinite(curM[1]) || !isfinite(curM[2]))
-            return false;
-        targetUU[0] = curM[0] * 100.0f + velUU[0];
-        targetUU[1] = curM[1] * 100.0f + velUU[1];
-        targetUU[2] = curM[2] * 100.0f + velUU[2];
-    }
-    return EngineRBSetLinearVelocity(primComp, targetUU, boneName);
-}
-
 bool EngineRBSetAllBodiesVel(uintptr_t primComp, const float velUU[3], bool addToCurrent)
 {
     uintptr_t pCls = PrimCls();
     if (!primComp || !velUU || !IsObj(primComp) || (pCls && !IsA(primComp, pCls))) return false;
     if (!isfinite(velUU[0]) || !isfinite(velUU[1]) || !isfinite(velUU[2])) return false;
 
-    static bool init;
-    static uintptr_t smcCls;
-    static int oSkelMesh = -1;
-    if (!init) {
-        init = true;
-        smcCls = FindObject("Engine.SkeletalMeshComponent");
-        oSkelMesh = PropOffset("Engine.SkeletalMeshComponent.SkeletalMesh");
-    }
-    // Multi-body SkeletalMeshComponent ragdoll: update EVERY dynamic PhysicsAsset bone body uniformly!
-    if (smcCls && IsA(primComp, smcCls) && oSkelMesh > 0 && g_imgLo) {
-        uintptr_t mesh = U32(primComp + oSkelMesh);
-        if (mesh && IsObj(mesh)) {
-            int refIdx = (int)U32(mesh + 0x68);
-            uintptr_t refTable = U32(g_imgLo + 0x1601A60);
-            if (refIdx >= 0 && refTable >= 0x10000) {
-                uintptr_t bones = U32(refTable + refIdx * 0x20 + 8);
-                uint32_t nRef = U32(refTable + refIdx * 0x20 + 12);
-                if (bones >= 0x10000 && nRef > 0) {
-                    if (nRef > 256) nRef = 256;
-                    uintptr_t seenRB[48] = {};
-                    int seenN = 0;
-                    int updated = 0;
-                    for (uint32_t i = 0; i < nRef; ++i) {
-                        uint32_t fn = U32(bones + i * 0x30 + 0x20);
-                        if (!fn) continue;
-                        uintptr_t rb = EngineRBGetBody(primComp, fn);
-                        if (!rb) continue;
-                        bool dup = false;
-                        for (int k = 0; k < seenN; ++k) if (seenRB[k] == rb) { dup = true; break; }
-                        if (dup) continue;
-                        if (seenN < 48) seenRB[seenN++] = rb;
-                        EngineRBWake(primComp, fn);
-                        if (ApplyHavokVelSingle(primComp, fn, velUU, addToCurrent)) updated++;
-                    }
-                    if (updated > 0) return true;
-                }
-            }
-        }
-    }
+    int updated = ForEachUniqueBoneRB(primComp, [&](uint32_t boneFN, uintptr_t rb) {
+        WakeRbBoneRaw(primComp, boneFN);
+        return SetHavokVelRb(rb, velUU, addToCurrent);
+    });
+    if (updated > 0) return true;
     // Single-body StaticMeshComponent / HmDestructibleComponent / root fallback
-    return ApplyHavokVelSingle(primComp, 0, velUU, addToCurrent);
-}
-
-bool EngineRBAddVelDelta(uintptr_t primComp, const float dvUU[3], uint32_t boneName)
-{
-    if (!primComp || !dvUU || !isfinite(dvUU[0]) || !isfinite(dvUU[1]) || !isfinite(dvUU[2])) return false;
-    if (boneName == 0) return EngineRBSetAllBodiesVel(primComp, dvUU, true);
-    return ApplyHavokVelSingle(primComp, boneName, dvUU, true);
+    return SetHavokVelRb(EngineRBGetBody(primComp, 0), velUU, addToCurrent);
 }
 
 // Native Havok hkpMotion::m_gravityFactor setter (verified by disassembly of TFOC.exe+0xA80F51..0xA80F9A):
@@ -1953,43 +1896,11 @@ bool EngineRBSetGravityFactor(uintptr_t primComp, float factor, bool allBodies)
     memcpy(&fu, &clamped, 4);
     uint16_t halfVal = (uint16_t)(fu >> 16);
 
-    if (allBodies && g_imgLo) {
-        static bool init;
-        static uintptr_t smcCls;
-        static int oSkelMesh = -1;
-        if (!init) {
-            init = true;
-            smcCls = FindObject("Engine.SkeletalMeshComponent");
-            oSkelMesh = PropOffset("Engine.SkeletalMeshComponent.SkeletalMesh");
-        }
-        if (smcCls && IsA(primComp, smcCls) && oSkelMesh > 0) {
-            uintptr_t mesh = U32(primComp + oSkelMesh);
-            if (mesh && IsObj(mesh)) {
-                int refIdx = (int)U32(mesh + 0x68);
-                uintptr_t refTable = U32(g_imgLo + 0x1601A60);
-                if (refIdx >= 0 && refTable >= 0x10000) {
-                    uintptr_t bones = U32(refTable + refIdx * 0x20 + 8);
-                    uint32_t nRef = U32(refTable + refIdx * 0x20 + 12);
-                    if (bones >= 0x10000 && nRef > 0) {
-                        if (nRef > 256) nRef = 256;
-                        uintptr_t seenRB[48] = {};
-                        int seenN = 0, updated = 0;
-                        for (uint32_t i = 0; i < nRef; ++i) {
-                            uint32_t fn = U32(bones + i * 0x30 + 0x20);
-                            if (!fn) continue;
-                            uintptr_t rb = EngineRBGetBody(primComp, fn);
-                            if (!rb) continue;
-                            bool dup = false;
-                            for (int k = 0; k < seenN; ++k) if (seenRB[k] == rb) { dup = true; break; }
-                            if (dup) continue;
-                            if (seenN < 48) seenRB[seenN++] = rb;
-                            if (SetHavokGravFactorSingle(rb, halfVal)) updated++;
-                        }
-                        if (updated > 0) return true;
-                    }
-                }
-            }
-        }
+    if (allBodies) {
+        int updated = ForEachUniqueBoneRB(primComp, [&](uint32_t, uintptr_t rb) {
+            return SetHavokGravFactorSingle(rb, halfVal);
+        });
+        if (updated > 0) return true;
     }
     return SetHavokGravFactorSingle(EngineRBGetBody(primComp, 0), halfVal);
 }
@@ -1998,72 +1909,26 @@ bool EngineRBWakeAll(uintptr_t primComp)
 {
     uintptr_t pCls = PrimCls();
     if (!primComp || !IsObj(primComp) || (pCls && !IsA(primComp, pCls))) return false;
-    if (g_imgLo) {
-        static bool init;
-        static uintptr_t smcCls;
-        static int oSkelMesh = -1;
-        if (!init) {
-            init = true;
-            smcCls = FindObject("Engine.SkeletalMeshComponent");
-            oSkelMesh = PropOffset("Engine.SkeletalMeshComponent.SkeletalMesh");
-        }
-        if (smcCls && IsA(primComp, smcCls) && oSkelMesh > 0) {
-            uintptr_t mesh = U32(primComp + oSkelMesh);
-            if (mesh && IsObj(mesh)) {
-                int refIdx = (int)U32(mesh + 0x68);
-                uintptr_t refTable = U32(g_imgLo + 0x1601A60);
-                if (refIdx >= 0 && refTable >= 0x10000) {
-                    uintptr_t bones = U32(refTable + refIdx * 0x20 + 8);
-                    uint32_t nRef = U32(refTable + refIdx * 0x20 + 12);
-                    if (bones >= 0x10000 && nRef > 0) {
-                        if (nRef > 256) nRef = 256;
-                        uintptr_t seenRB[48] = {};
-                        int seenN = 0, woken = 0;
-                        for (uint32_t i = 0; i < nRef; ++i) {
-                            uint32_t fn = U32(bones + i * 0x30 + 0x20);
-                            if (!fn) continue;
-                            uintptr_t rb = EngineRBGetBody(primComp, fn);
-                            if (!rb) continue;
-                            bool dup = false;
-                            for (int k = 0; k < seenN; ++k) if (seenRB[k] == rb) { dup = true; break; }
-                            if (dup) continue;
-                            if (seenN < 48) seenRB[seenN++] = rb;
-                            if (EngineRBWake(primComp, fn)) woken++;
-                        }
-                        if (woken > 0) return true;
-                    }
-                }
-            }
-        }
-    }
+    int woken = ForEachUniqueBoneRB(primComp, [&](uint32_t boneFN, uintptr_t) {
+        return WakeRbBoneRaw(primComp, boneFN);
+    });
+    if (woken > 0) return true;
     return EngineRBWake(primComp, 0);
 }
 
 bool EngineRBGetBoneWorldPos(uintptr_t skelComp, uint32_t boneFName, float outPos[3])
 {
-    if (!g_imgLo || !skelComp || !boneFName || !outPos || !IsObj(skelComp)) return false;
-    static bool init;
-    static uintptr_t smcCls;
-    static int oSkelMesh = -1, oL2W = -1;
-    if (!init) {
-        init = true;
-        smcCls = FindObject("Engine.SkeletalMeshComponent");
-        oSkelMesh = PropOffset("Engine.SkeletalMeshComponent.SkeletalMesh");
-        oL2W = PropOffset("Engine.PrimitiveComponent.LocalToWorld");
-    }
-    if (!smcCls || !IsA(skelComp, smcCls) || oSkelMesh <= 0 || oL2W <= 0) return false;
-    uintptr_t mesh = U32(skelComp + oSkelMesh);
-    if (!mesh || !IsObj(mesh)) return false;
-    int refIdx = (int)U32(mesh + 0x68);
-    uintptr_t refTable = U32(g_imgLo + 0x1601A60);
-    if (refIdx < 0 || refTable < 0x10000) return false;
-    uintptr_t bones = U32(refTable + refIdx * 0x20 + 8);
-    uint32_t nRef = U32(refTable + refIdx * 0x20 + 12);
+    if (!boneFName || !outPos || !ObjCount()) return false;
+    uintptr_t bones = 0;
+    uint32_t nRef = 0;
+    if (!GetSkelMeshRefBones(skelComp, bones, nRef)) return false;
+    static int oL2W = -2;
+    if (oL2W == -2) oL2W = PropOffset("Engine.PrimitiveComponent.LocalToWorld");
+    if (oL2W <= 0) return false;
     uintptr_t sbData = U32(skelComp + 0x268);
     uint32_t sbNum = U32(skelComp + 0x268 + 4);
-    if (bones < 0x10000 || sbData < 0x10000 || nRef == 0 || sbNum == 0) return false;
+    if (sbData < 0x10000 || sbNum == 0) return false;
     uint32_t n = nRef < sbNum ? nRef : sbNum;
-    if (n > 256) n = 256;
     float l2w[16] = {};
     if (!Rd(skelComp + oL2W, l2w, sizeof l2w)) return false;
     for (uint32_t i = 0; i < n; ++i) {
@@ -2087,29 +1952,17 @@ bool EngineFindClosestRBBone(uintptr_t skelComp, const float handWorld[3], uint3
 {
     outBoneFName = 0;
     if (outName && outNameCap > 0) outName[0] = 0;
-    if (!g_imgLo || !skelComp || !handWorld || !IsObj(skelComp)) return false;
-    static bool init;
-    static uintptr_t smcCls;
-    static int oSkelMesh = -1, oL2W = -1;
-    if (!init) {
-        init = true;
-        smcCls = FindObject("Engine.SkeletalMeshComponent");
-        oSkelMesh = PropOffset("Engine.SkeletalMeshComponent.SkeletalMesh");
-        oL2W = PropOffset("Engine.PrimitiveComponent.LocalToWorld");
-    }
-    if (!smcCls || !IsA(skelComp, smcCls) || oSkelMesh <= 0 || oL2W <= 0) return false;
-    uintptr_t mesh = U32(skelComp + oSkelMesh);
-    if (!mesh || !IsObj(mesh)) return false;
-    int refIdx = (int)U32(mesh + 0x68);
-    uintptr_t refTable = U32(g_imgLo + 0x1601A60);
-    if (refIdx < 0 || refTable < 0x10000) return false;
-    uintptr_t bones = U32(refTable + refIdx * 0x20 + 8);
-    uint32_t nRef = U32(refTable + refIdx * 0x20 + 12);
+    if (!handWorld || !ObjCount()) return false;
+    uintptr_t bones = 0;
+    uint32_t nRef = 0;
+    if (!GetSkelMeshRefBones(skelComp, bones, nRef)) return false;
+    static int oL2W = -2;
+    if (oL2W == -2) oL2W = PropOffset("Engine.PrimitiveComponent.LocalToWorld");
+    if (oL2W <= 0) return false;
     uintptr_t sbData = U32(skelComp + 0x268);
     uint32_t sbNum = U32(skelComp + 0x268 + 4);
-    if (bones < 0x10000 || sbData < 0x10000 || nRef == 0 || sbNum == 0) return false;
+    if (sbData < 0x10000 || sbNum == 0) return false;
     uint32_t n = nRef < sbNum ? nRef : sbNum;
-    if (n > 256) n = 256;
     float l2w[16] = {};
     if (!Rd(skelComp + oL2W, l2w, sizeof l2w)) return false;
     // Extract orthonormalized L2W rotation quaternion for bone world orientation
@@ -2193,28 +2046,13 @@ static bool SkelRefBones(uintptr_t skelComp, uintptr_t& bones, uint32_t& n)
 {
     bones = 0;
     n = 0;
-    if (!g_imgLo || !skelComp || !IsObj(skelComp)) return false;
-    static bool init;
-    static uintptr_t smcCls;
-    static int oSkelMesh = -1;
-    if (!init) {
-        init = true;
-        smcCls = FindObject("Engine.SkeletalMeshComponent");
-        oSkelMesh = PropOffset("Engine.SkeletalMeshComponent.SkeletalMesh");
-    }
-    if (!smcCls || !IsA(skelComp, smcCls) || oSkelMesh <= 0) return false;
-    uintptr_t mesh = U32(skelComp + oSkelMesh);
-    if (!mesh || !IsObj(mesh)) return false;
-    int refIdx = (int)U32(mesh + 0x68);
-    uintptr_t refTable = U32(g_imgLo + 0x1601A60);
-    if (refIdx < 0 || refIdx > 100000 || refTable < 0x10000) return false;
-    uintptr_t b = U32(refTable + refIdx * 0x20 + 8);
-    uint32_t nRef = U32(refTable + refIdx * 0x20 + 12);
+    uintptr_t b = 0;
+    uint32_t nRef = 0;
+    if (!GetSkelMeshRefBones(skelComp, b, nRef)) return false;
     uint32_t sbNum = U32(skelComp + 0x268 + 4);
-    if (b < 0x10000 || nRef == 0 || sbNum == 0) return false;
+    if (sbNum == 0) return false;
     bones = b;
     n = nRef < sbNum ? nRef : sbNum;
-    if (n > 256) n = 256;
     return true;
 }
 
@@ -2266,7 +2104,7 @@ bool EngineSkelBoneComp(uintptr_t skelComp, int idx, float outComp[3])
 
 bool EngineCompLocalToWorld(uintptr_t primComp, float outL2W[16])
 {
-    if (!primComp || !outL2W || !IsObj(primComp)) return false;
+    if (!primComp || !outL2W || !IsObj(primComp) || !ObjCount()) return false;
     static int oL2W = -2;
     if (oL2W == -2) oL2W = PropOffset("Engine.PrimitiveComponent.LocalToWorld");
     if (oL2W <= 0 || !Rd(primComp + oL2W, outL2W, 16 * sizeof(float))) return false;
@@ -2392,7 +2230,7 @@ void EngineScanStart()
 
 int EngineWorldNetMode(uintptr_t actor)
 {
-    if (!actor || !IsObj(actor)) return 0;
+    if (!actor || !IsObj(actor) || !ObjCount()) return 0;
     static int oWorldInfo = -2, oNetMode = -2;
     if (oWorldInfo == -2) oWorldInfo = PropOffset("Engine.Actor.WorldInfo");
     if (oNetMode == -2) oNetMode = PropOffset("Engine.WorldInfo.NetMode");
@@ -2404,9 +2242,9 @@ int EngineWorldNetMode(uintptr_t actor)
     return nm <= 3 ? (int)nm : 0;
 }
 
-int EngineActorRole(uintptr_t actor)
+static int EngineActorRole(uintptr_t actor)
 {
-    if (!actor || !IsObj(actor)) return 3;
+    if (!actor || !IsObj(actor) || !ObjCount()) return 3;
     static int oRole = -2;
     if (oRole == -2) oRole = PropOffset("Engine.Actor.Role");
     if (oRole < 0) return 3;
@@ -2425,26 +2263,9 @@ bool EngineIsNetworkClient(uintptr_t actor)
     return EngineWorldNetMode(actor) == 3 || EngineActorRole(actor) < 3;
 }
 
-int EnginePawnTeamId(uintptr_t pawn)
-{
-    if (!pawn || !IsObj(pawn)) return -1;
-    static int oPri = -2, oTeam = -2, oIdx = -2;
-    if (oPri == -2) oPri = PropOffset("Engine.Pawn.PlayerReplicationInfo");
-    if (oTeam == -2) oTeam = PropOffset("Engine.PlayerReplicationInfo.Team");
-    if (oIdx == -2) oIdx = PropOffset("Engine.TeamInfo.TeamIndex");
-    if (oPri < 0 || oTeam < 0 || oIdx < 0) return -1;
-    uintptr_t pri = U32(pawn + oPri);
-    if (!pri || !IsObj(pri)) return -1;
-    uintptr_t team = U32(pri + oTeam);
-    if (!team || !IsObj(team)) return -1;
-    int32_t idx = -1;
-    if (!Rd(team + oIdx, &idx, 4)) return -1;
-    return (int)idx;
-}
-
 bool EnginePawnIsRemoteHuman(uintptr_t pawn, uintptr_t localPawn)
 {
-    if (!pawn || pawn == localPawn || !IsObj(pawn)) return false;
+    if (!pawn || pawn == localPawn || !IsObj(pawn) || !ObjCount()) return false;
     static int oCtrl = -2, oPlayer = -2;
     static uintptr_t localPlCls = 0;
     if (oCtrl == -2) {
@@ -2477,7 +2298,7 @@ bool EnginePawnIsRemoteHuman(uintptr_t pawn, uintptr_t localPawn)
 
 uint32_t EnginePawnPlayerNameHash(uintptr_t pawn)
 {
-    if (!pawn || !IsObj(pawn)) return 0;
+    if (!pawn || !IsObj(pawn) || !ObjCount()) return 0;
     static int oPri = -2, oName = -2;
     if (oPri == -2) {
         oPri = PropOffset("Engine.Pawn.PlayerReplicationInfo");
@@ -2586,10 +2407,15 @@ static bool IsBruticusKeepPath(const char* path)
 bool EngineBruticusLoaded()
 {
     static uintptr_t s_def = 0, s_skel = 0;
-    if (IsObj(s_def) && IsObj(s_skel)) return true;
+    static uint32_t s_defFN = 0, s_skelFN = 0;
+    if (s_def && s_skel && IsLiveObject(s_def) && U32(s_def + kOffName) == s_defFN &&
+        IsLiveObject(s_skel) && U32(s_skel + kOffName) == s_skelFN)
+        return true;
     s_def = FindObject("TR_Bruticus_ROBODEF_p.Bruticus_ROBODEF");
     s_skel = FindObject("TR_Bruticus_ROBO_p.SkelMesh.RB_Bruticus_SKEL");
-    return IsObj(s_def) && IsObj(s_skel);
+    s_defFN = s_def ? U32(s_def + kOffName) : 0;
+    s_skelFN = s_skel ? U32(s_skel + kOffName) : 0;
+    return IsLiveObject(s_def) && IsLiveObject(s_skel);
 }
 
 bool EnginePreloadBruticus(bool applyBossBalance)
@@ -2622,16 +2448,20 @@ bool EnginePreloadBruticus(bool applyBossBalance)
         uintptr_t pTex = loadPkg(0, L"TR_Bruticus_ROBO_p", 0);
         uint32_t afterCnt = ObjCount();
         int rooted = 0;
-        uintptr_t pkgCls = FindObject("Package", FindObject("Class"));
+        static constexpr uint32_t kRun = 4096;
+        std::vector<uintptr_t> objs(kRun);
+        std::vector<uint16_t> cids(kRun);
         // Scan ENTIRE GUObjectArray (not just beforeCnt..afterCnt) so recycled object slots < beforeCnt are rooted!
-        for (uint32_t i = 0; i < afterCnt; ++i) {
-            uintptr_t o = ObjAt(i);
-            if (!IsObj(o)) continue;
-            char path[256] = "";
-            if (!ObjPath(o, path, sizeof path)) continue;
-            if (IsBruticusKeepPath(path) || (pkgCls && ObjClass(o) == pkgCls && IsBruticusKeepPath(path))) {
-                addRoot(o);
-                ++rooted;
+        for (uint32_t first = 0, n = 0; first < afterCnt && (n = ObjRun(first, kRun, objs.data(), cids.data())) > 0; first += n) {
+            for (uint32_t i = 0; i < n; ++i) {
+                uintptr_t o = objs[i];
+                if (!o || !IsObj(o)) continue;
+                char path[256] = "";
+                if (!ObjPath(o, path, sizeof path)) continue;
+                if (IsBruticusKeepPath(path)) {
+                    addRoot(o);
+                    ++rooted;
+                }
             }
         }
         robodef = FindObject("TR_Bruticus_ROBODEF_p.Bruticus_ROBODEF");
@@ -2802,11 +2632,12 @@ bool EngineSuppressActorPawnCollision(uintptr_t actor, uintptr_t pawn, SavedActo
     outSaved = {};
     if (!g_imgLo || !actor || !IsObj(actor)) return false;
 
+    if (!ObjCount()) return false;
     static bool init = false;
     static uintptr_t actorCls = 0, primCls = 0, smcCls = 0, skmcCls = 0;
     static int oActBlock = -1, oActBlockRB = -1, oComps = -1, oColComp = -1, oBase = -1, oPawnMesh = -1;
-    static int oCompBlock = -1, oCompNonZero = -1, oCompBlockRB = -1, oRBChan = -1, oRBChans = -1;
-    static uint32_t mActBlock = 0, mActBlockRB = 0, mCompBlock = 0, mCompNonZero = 0, mCompBlockRB = 0;
+    static int oCompBlock = -1, oCompNonZero = -1, oRBChan = -1, oRBChans = -1;
+    static uint32_t mActBlock = 0, mActBlockRB = 0, mCompBlock = 0, mCompNonZero = 0;
     static uint32_t mChPawn = 0, mChVeh = 0;
     if (!init) {
         init = true;
@@ -2822,7 +2653,6 @@ bool EngineSuppressActorPawnCollision(uintptr_t actor, uintptr_t pawn, SavedActo
         oPawnMesh = PropOffset("Engine.Pawn.Mesh");
         oCompBlock = PropOffset("Engine.PrimitiveComponent.BlockActors", &mCompBlock);
         oCompNonZero = PropOffset("Engine.PrimitiveComponent.BlockNonZeroExtent", &mCompNonZero);
-        oCompBlockRB = PropOffset("Engine.PrimitiveComponent.BlockRigidBody", &mCompBlockRB);
         oRBChan = PropOffset("Engine.PrimitiveComponent.RBChannel");
         oRBChans = PropOffset("Engine.PrimitiveComponent.RBCollideWithChannels");
         PropOffset("Engine.PrimitiveComponent.RBCollisionChannelContainer.Pawn", &mChPawn);
@@ -2873,24 +2703,21 @@ bool EngineSuppressActorPawnCollision(uintptr_t actor, uintptr_t pawn, SavedActo
 
         auto& cs = outSaved.comps[outSaved.compCount++];
         cs.comp = c;
-        cs.origCompFlags = 0;
+        cs.origCompBlock = 0;
+        cs.origCompNonZero = 0;
         if (oCompBlock >= 0 && mCompBlock) {
             uint32_t v = 0;
             if (Rd(c + oCompBlock, &v, 4)) {
-                cs.origCompFlags |= (v & mCompBlock);
+                cs.origCompBlock = v & mCompBlock;
                 *(volatile uint32_t*)(c + oCompBlock) = v & ~mCompBlock;
             }
         }
         if (oCompNonZero >= 0 && mCompNonZero) {
             uint32_t v = 0;
             if (Rd(c + oCompNonZero, &v, 4)) {
-                cs.origCompFlags |= (v & mCompNonZero);
+                cs.origCompNonZero = v & mCompNonZero;
                 *(volatile uint32_t*)(c + oCompNonZero) = v & ~mCompNonZero;
             }
-        }
-        if (oCompBlockRB >= 0 && mCompBlockRB) {
-            uint32_t v = 0;
-            if (Rd(c + oCompBlockRB, &v, 4)) cs.origCompFlags |= (v & mCompBlockRB);
         }
         if (oRBChans >= 0) {
             uint32_t ch = 0;
@@ -2966,12 +2793,12 @@ void EngineRestoreActorPawnCollision(SavedActorCollision& saved)
             if (oCompBlock >= 0 && mCompBlock) {
                 uint32_t v = 0;
                 if (Rd(cs.comp + oCompBlock, &v, 4))
-                    *(volatile uint32_t*)(cs.comp + oCompBlock) = (v & ~mCompBlock) | (cs.origCompFlags & mCompBlock);
+                    *(volatile uint32_t*)(cs.comp + oCompBlock) = (v & ~mCompBlock) | (cs.origCompBlock & mCompBlock);
             }
             if (oCompNonZero >= 0 && mCompNonZero) {
                 uint32_t v = 0;
                 if (Rd(cs.comp + oCompNonZero, &v, 4))
-                    *(volatile uint32_t*)(cs.comp + oCompNonZero) = (v & ~mCompNonZero) | (cs.origCompFlags & mCompNonZero);
+                    *(volatile uint32_t*)(cs.comp + oCompNonZero) = (v & ~mCompNonZero) | (cs.origCompNonZero & mCompNonZero);
             }
             if (oRBChans >= 0) {
                 *(volatile uint32_t*)(cs.comp + oRBChans) = cs.origRBChans;
@@ -2994,7 +2821,7 @@ bool EngineTriggerDestructibleGrab(uintptr_t pedestalActor, uintptr_t pawn, uint
                                    const float pos[3], uintptr_t& outSpawned)
 {
     outSpawned = 0;
-    if (!g_imgLo || !pedestalActor || !IsObj(pedestalActor)) return false;
+    if (!g_imgLo || !pedestalActor || !IsObj(pedestalActor) || !ObjCount()) return false;
 
     static bool init = false;
     static uintptr_t dtCls = 0, dtCdo = 0, hmDtCls = 0, grabTrigCls = 0, actorCls = 0;

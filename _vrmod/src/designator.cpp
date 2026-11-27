@@ -39,14 +39,6 @@ int Prop(const char* name, uint32_t* mask = nullptr)
     return PropOffset(path, mask);
 }
 
-bool IsObject(uintptr_t p)
-{
-    if (p < 0x10000 || (p & 3)) return false;
-    bool ok = false;
-    uint32_t idx = ReadU32(p + 0x18, &ok) & 0x3FFFF;   // index + 1 (low 18 bits, see engine.cpp)
-    return ok && idx && idx <= ObjCount() && ObjAt(idx - 1) == p;
-}
-
 struct {
     bool baseOk, ok;
     int tries;
@@ -123,11 +115,11 @@ uintptr_t FindAbility(uintptr_t pawn, float& current, float& required)
     if (!data || count > capacity || capacity > 64) return 0;
     for (unsigned i = 0; i < count; i++) {
         uintptr_t a = ReadU32(data + i * 4);
-        if (!a || !IsObject(a) || ReadU32(a + g.owner) != pawn) continue;
+        if (!a || !IsLiveObject(a) || ReadU32(a + g.owner) != pawn) continue;
         char name[96];
         bool match = ObjName(ObjClass(a), name, sizeof name) &&
                      (strstr(name, "ControlMetroplex") || strstr(name, "ControlArtillery"));
-        if (!match && !(g.cls && IsA(a, g.cls))) continue;
+        if (!match && !(g.cls && IsLiveObject(g.cls) && IsA(a, g.cls))) continue;
         if (!Resolve()) return 0;
         bool ok1 = false, ok2 = false;
         current = ReadF(a + g.resource, &ok1);
@@ -149,7 +141,7 @@ void Restore(const char* why)
 {
     if (!g_moved.comp) return;
     const uintptr_t c = g_moved.comp;
-    if (IsObject(c) && ObjClass(c) == g_moved.cls) {
+    if (IsLiveObject(c) && ObjClass(c) == g_moved.cls) {
         const int off[3] = { g.absT, g.absR, g.absS };
         const uint32_t mask[3] = { g.absTMask, g.absRMask, g.absSMask };
         for (int i = 0; i < 3; i++) {   // (only these bits: the rest of the word is the engine's)
@@ -198,9 +190,9 @@ void DesignatorUpdate(uintptr_t pawn)
             ready = current >= required && (current > 0.0f || required > 0.0f);
             active = (ReadU32(ability + g.active) & g.activeMask) != 0;
             uintptr_t marker = active ? ReadU32(ability + g.marker) : 0;
-            if (marker && IsObject(marker)) {
+            if (marker && IsLiveObject(marker)) {
                 uintptr_t c = ReadU32(marker + g.laser);
-                if (c && IsObject(c)) comp = c;
+                if (c && IsLiveObject(c)) comp = c;
             }
         }
     }

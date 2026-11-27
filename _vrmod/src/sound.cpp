@@ -6,6 +6,7 @@
 #include <mmsystem.h>
 #include <math.h>
 #include <string.h>
+#include <mutex>
 #pragma comment(lib, "winmm.lib")
 
 namespace {
@@ -110,7 +111,10 @@ DWORD WINAPI Player(void*)
         LONG k = InterlockedExchange(&g_want, -1);
         if (k < 0 || k >= kSndCount) continue;
         float vol = std::max(0.0f, std::min(g_cfg.techSoundVolume, 1.0f));
-        if (vol != g_builtVolume) Build(vol);   // (only this thread touches the WAVs)
+        if (vol != g_builtVolume) {
+            PlaySoundW(nullptr, nullptr, 0);
+            Build(vol);   // (only this thread touches the WAVs)
+        }
         PlaySoundW((LPCWSTR)g_wav[k].bytes.data(), nullptr, SND_MEMORY | SND_ASYNC | SND_NODEFAULT);
     }
 }
@@ -120,11 +124,12 @@ DWORD WINAPI Player(void*)
 void VRSound(int kind)
 {
     if (!g_cfg.techSound || kind < 0 || kind >= kSndCount) return;
-    if (!g_thread) {
+    static std::once_flag g_initOnce;
+    std::call_once(g_initOnce, []() {
         g_event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
-        g_thread = CreateThread(nullptr, 0, Player, nullptr, 0, nullptr);
-        if (!g_thread) return;
-    }
+        if (g_event) g_thread = CreateThread(nullptr, 0, Player, nullptr, 0, nullptr);
+    });
+    if (!g_thread || !g_event) return;
     InterlockedExchange(&g_want, kind);
     SetEvent(g_event);
 }

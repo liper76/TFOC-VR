@@ -16,6 +16,7 @@
 #include <stdio.h>
 #include <vector>
 #include <algorithm>
+#include <mutex>
 #include <math.h>
 
 typedef HRESULT(STDMETHODCALLTYPE* PFN_CreateTex2D)(ID3D11Device*, const D3D11_TEXTURE2D_DESC*, const D3D11_SUBRESOURCE_DATA*,
@@ -26,6 +27,7 @@ static ID3D11Device* g_dev;
 static ID3D11DeviceContext* g_imm;
 static volatile bool g_catch;          // our D3D9 texture is being created: catch dgVoodoo's D3D11 texture
 static std::vector<ID3D11Texture2D*> g_caught;
+static std::mutex g_catchMu;
 
 struct Layer {
     IDirect3DTexture9* tex9;           // our layer on the D3D9 side
@@ -49,6 +51,7 @@ static HRESULT STDMETHODCALLTYPE HCreateTex2D(ID3D11Device* d, const D3D11_TEXTU
 {
     HRESULT hr = g_oCreateTex2D(d, desc, init, out);
     if (g_catch && SUCCEEDED(hr) && out && *out) {
+        std::lock_guard<std::mutex> lk(g_catchMu);
         (*out)->AddRef();
         g_caught.push_back(*out);
     }
@@ -72,8 +75,11 @@ static bool EnsureLayer(Layer& L, IDirect3DDevice9* dev, UINT w, UINT h)
     if (L.surf9 && L.w == w && L.h == h) return L.srv != nullptr;
     if (L.fails > 3) return false;
     FreeLayer(L);
-    for (auto t : g_caught) t->Release();
-    g_caught.clear();
+    {
+        std::lock_guard<std::mutex> lk(g_catchMu);
+        for (auto t : g_caught) t->Release();
+        g_caught.clear();
+    }
     g_catch = true;
     HRESULT hr = dev->CreateTexture(w, h, 1, D3DUSAGE_RENDERTARGET, D3DFMT_A8R8G8B8, D3DPOOL_DEFAULT, &L.tex9, nullptr);
     if (SUCCEEDED(hr)) hr = L.tex9->GetSurfaceLevel(0, &L.surf9);
@@ -93,7 +99,12 @@ static bool EnsureLayer(Layer& L, IDirect3DDevice9* dev, UINT w, UINT h)
     g_catch = false;
     L.w = w;
     L.h = h;
-    for (auto t : g_caught) {
+    std::vector<ID3D11Texture2D*> caught;
+    {
+        std::lock_guard<std::mutex> lk(g_catchMu);
+        caught.swap(g_caught);
+    }
+    for (auto t : caught) {
         D3D11_TEXTURE2D_DESC d;
         t->GetDesc(&d);
         Log("hud: dgVoodoo texture %ux%u fmt %u bind %X", d.Width, d.Height, (unsigned)d.Format, d.BindFlags);
@@ -104,9 +115,8 @@ static bool EnsureLayer(Layer& L, IDirect3DDevice9* dev, UINT w, UINT h)
             L.tex11 = t;
             L.tex11->AddRef();
         }
+        t->Release();
     }
-    for (auto t : g_caught) t->Release();
-    g_caught.clear();
     if (L.tex11) {
         D3D11_TEXTURE2D_DESC d;
         L.tex11->GetDesc(&d);
@@ -170,11 +180,16 @@ static HRESULT STDMETHODCALLTYPE HPresent9(IDirect3DDevice9* d, const RECT* a, c
 static HRESULT STDMETHODCALLTYPE HReset9(IDirect3DDevice9* d, D3DPRESENT_PARAMETERS* pp)
 {
     UnbindLayer(d);
+    D3D9BeforeReset();
+    g_reticleOut = nullptr;
+    g_subtitleOut = nullptr;
     FreeLayer(g_layer[0]);
     FreeLayer(g_layer[1]);
     FreeLayer(g_layer[2]);
     Log("hud: D3D9 reset, layers freed");
-    return g_oReset9(d, pp);
+    HRESULT hr = g_oReset9(d, pp);
+    if (SUCCEEDED(hr)) D3D9AfterReset();
+    return hr;
 }
 
 static void HookDevice9(IDirect3DDevice9* dev)
@@ -258,7 +273,7 @@ static void __fastcall HookSetRT(void* self, void* edx, void* rt, void* depth)
     dev->SetViewport(&vp);
     static int dbg;
     if (dbg < 3) { dbg++; Log("hud: eye %d: layer bound for the %s (vp %lu %lu %lux%lu)", eye, subs ? "subtitles" : "HUD", vp.X, vp.Y, vp.Width, vp.Height); }
-    if (eye == 1) L.draws++;
+    if (eye == 1 || !g_cfg.stereoPerFrame) L.draws++;
 }
 
 // gfx.cpp, in the HUD movie's drawing: the HUD's drawing goes to our layers just now
@@ -285,7 +300,7 @@ void HudSetLayer(int layer)
         L->cleared = true;
     }
     dev->SetViewport(&vp);
-    if (L && L != &g_panel && VRDrawEye() == 1) L->draws++;
+    if (L && L != &g_panel && (VRDrawEye() == 1 || !g_cfg.stereoPerFrame)) L->draws++;
 }
 
 void HudInstall(ID3D11Device* dev)
@@ -366,9 +381,9 @@ ID3D11ShaderResourceView* HudEndFrame(UINT, UINT)
         Log("hud: pair %ld: HUD drawn into the layer (%ld binds, reticle %ld)", frames, g_panel.draws, g_layer[1].draws);
     if (g_hudSave && (out || g_subtitleOut)) {
         g_hudSave = 0;
-        SaveLayer(g_panel.tex11, L"hud_panel.bmp");
-        if (g_reticleOut) SaveLayer(g_layer[1].tex11, L"hud_reticle.bmp");
-        if (g_subtitleOut) SaveLayer(g_layer[2].tex11, L"hud_subs.bmp");
+        if (out && g_panel.tex11) SaveLayer(g_panel.tex11, L"hud_panel.bmp");
+        if (g_reticleOut && g_layer[1].tex11) SaveLayer(g_layer[1].tex11, L"hud_reticle.bmp");
+        if (g_subtitleOut && g_layer[2].tex11) SaveLayer(g_layer[2].tex11, L"hud_subs.bmp");
         Log("hud: saved hud_panel.bmp%s%s", g_reticleOut ? ", hud_reticle.bmp" : "", g_subtitleOut ? ", hud_subs.bmp" : "");
     }
     static long watchPairs, watchK;
@@ -376,12 +391,12 @@ ID3D11ShaderResourceView* HudEndFrame(UINT, UINT)
         g_hudWatch--;
         wchar_t nm[32];
         swprintf_s(nm, L"hud_w%03ld.bmp", watchK++);
-        SaveLayer(g_panel.tex11, nm);
-        if (g_reticleOut) {
+        if (out && g_panel.tex11) SaveLayer(g_panel.tex11, nm);
+        if (g_reticleOut && g_layer[1].tex11) {
             swprintf_s(nm, L"hud_r%03ld.bmp", watchK - 1);
             SaveLayer(g_layer[1].tex11, nm);
         }
-        if (g_subtitleOut) {
+        if (g_subtitleOut && g_layer[2].tex11) {
             swprintf_s(nm, L"hud_s%03ld.bmp", watchK - 1);
             SaveLayer(g_layer[2].tex11, nm);
         }

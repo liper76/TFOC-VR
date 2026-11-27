@@ -319,15 +319,39 @@ struct BridgeState {
 
     uint64_t txPkts = 0;
     uint64_t rxPkts = 0;
+
+    std::vector<uint64_t> cachedMembers;
+    uint64_t cachedLobbyId = 0;
+    DWORD cachedMembersAt = 0;
 } g_st;
+
+static void RefreshLobbyMembersCache(DWORD now)
+{
+    if (!g_st.steamOk || !g_st.lobbyId) {
+        g_st.cachedMembers.clear();
+        g_st.cachedLobbyId = 0;
+        return;
+    }
+    if (g_st.cachedLobbyId == g_st.lobbyId && now - g_st.cachedMembersAt < 500u) return;
+    g_st.cachedLobbyId = g_st.lobbyId;
+    g_st.cachedMembersAt = now;
+    ISteamMatchmaking009* mm = g_api.Matchmaking();
+    int nm = mm ? mm->GetNumLobbyMembers(CSteamID(g_st.lobbyId)) : 0;
+    g_st.cachedMembers.clear();
+    if (nm > 0 && nm <= 64) {
+        g_st.cachedMembers.reserve((size_t)nm);
+        for (int i = 0; i < nm; ++i) {
+            uint64_t mid = mm->GetLobbyMemberByIndex(CSteamID(g_st.lobbyId), i).ConvertToUint64();
+            if (mid) g_st.cachedMembers.push_back(mid);
+        }
+    }
+}
 
 static bool IsLobbyMember(uint64_t sid)
 {
     if (!g_st.steamOk || !g_st.lobbyId || !sid || sid == g_st.myId) return false;
-    ISteamMatchmaking009* mm = g_api.Matchmaking();
-    int nm = mm->GetNumLobbyMembers(CSteamID(g_st.lobbyId));
-    for (int i = 0; i < nm; ++i)
-        if (mm->GetLobbyMemberByIndex(CSteamID(g_st.lobbyId), i).ConvertToUint64() == sid) return true;
+    RefreshLobbyMembersCache(GetTickCount());
+    for (uint64_t m : g_st.cachedMembers) if (m == sid) return true;
     return false;
 }
 
@@ -396,6 +420,8 @@ static SOCKET MakeNonBlockUdp(uint16_t bindPort)
     return s;
 }
 
+static void PumpTunnel();
+
 template <typename T>
 static bool WaitApiCall(SteamAPICall_t call, T& outResult, int timeoutMs = 6000)
 {
@@ -404,6 +430,7 @@ static bool WaitApiCall(SteamAPICall_t call, T& outResult, int timeoutMs = 6000)
     DWORD t0 = GetTickCount();
     while (GetTickCount() - t0 < (DWORD)timeoutMs) {
         g_api.RunCallbacks();
+        if (g_st.role != kIdle) PumpTunnel();
         bool failed = false;
         if (u->IsAPICallCompleted(call, &failed)) {
             if (failed) return false;
@@ -412,7 +439,7 @@ static bool WaitApiCall(SteamAPICall_t call, T& outResult, int timeoutMs = 6000)
                 return true;
             return false;
         }
-        Sleep(10);
+        Sleep(g_st.role != kIdle ? 1 : 10);
     }
     return false;
 }
@@ -538,13 +565,10 @@ static void PumpTunnel()
                        (const sockaddr*)&g_st.poseClientAddr, sizeof(g_st.poseClientAddr));
             }
             if (g_st.role == kHost && isPose && g_st.lobbyId) {
-                ISteamMatchmaking009* mm = g_api.Matchmaking();
-                int nm = mm->GetNumLobbyMembers(CSteamID(g_st.lobbyId));
-                for (int i = 0; i < nm; ++i) {
-                    CSteamID m = mm->GetLobbyMemberByIndex(CSteamID(g_st.lobbyId), i);
-                    uint64_t mid = m.ConvertToUint64();
+                RefreshLobbyMembersCache(now);
+                for (uint64_t mid : g_st.cachedMembers) {
                     if (mid && mid != g_st.myId && mid != sid) {
-                        net->SendP2PPacket(m, buf, msgSz, k_EP2PSendUnreliableNoDelay, 2);
+                        net->SendP2PPacket(CSteamID(mid), buf, msgSz, k_EP2PSendUnreliableNoDelay, 2);
                         g_st.poseTx++;
                     }
                 }
@@ -564,13 +588,10 @@ static void PumpTunnel()
             const bool isBoss = (r == 64  && magic == 0x42525654u && g_st.role == kHost);
             if (isPose || isBoss) {
                 if (g_st.role == kHost && g_st.lobbyId) {
-                    ISteamMatchmaking009* mm = g_api.Matchmaking();
-                    int nm = mm->GetNumLobbyMembers(CSteamID(g_st.lobbyId));
-                    for (int i = 0; i < nm; ++i) {
-                        CSteamID m = mm->GetLobbyMemberByIndex(CSteamID(g_st.lobbyId), i);
-                        uint64_t mid = m.ConvertToUint64();
+                    RefreshLobbyMembersCache(now);
+                    for (uint64_t mid : g_st.cachedMembers) {
                         if (mid && mid != g_st.myId) {
-                            net->SendP2PPacket(m, buf, (uint32_t)r, k_EP2PSendUnreliableNoDelay, 2);
+                            net->SendP2PPacket(CSteamID(mid), buf, (uint32_t)r, k_EP2PSendUnreliableNoDelay, 2);
                             g_st.poseTx++;
                         }
                     }
@@ -719,9 +740,7 @@ static std::string CmdJoin(uint64_t lobbyId)
     g_api.Networking()->SendP2PPacket(CSteamID(g_st.hostId), &hello, 0, k_EP2PSendReliable, 1);
     BridgeLog("Lobby: joined %llu (owner=%llu), UDP tunnel 127.0.0.1:%d",
               (unsigned long long)g_st.lobbyId, (unsigned long long)g_st.hostId, g_tunnelPort);
-    char extra[96];
-    _snprintf_s(extra, _TRUNCATE, "%s addr=127.0.0.1:%d", BuildStatusLine("OK").c_str(), g_tunnelPort);
-    return extra;
+    return BuildStatusLine("OK") + " addr=127.0.0.1:" + std::to_string(g_tunnelPort);
 }
 
 static int RunSelfTest()

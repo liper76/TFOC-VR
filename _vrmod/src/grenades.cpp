@@ -13,15 +13,6 @@
 #include <vector>
 #include <algorithm>
 
-void VRBuzz(int hand, float amplitude, float seconds);   // vr.cpp
-bool ActorsReady(uintptr_t pawn);                        // pull.cpp
-bool ActorAlive(uintptr_t a);
-bool ActorPos(uintptr_t a, float out[3]);
-bool ActorMoveTo(uintptr_t a, const float p[3]);
-bool WorldLineClear(uintptr_t source, const float a[3], const float b[3], bool pawns);
-bool HandWorldPose(uintptr_t pawn, int h, float pos[3], float fwd[3]);
-void ForEachActor(bool (*fn)(uintptr_t actor, void* ctx), void* ctx);
-
 namespace {
 
 struct {
@@ -57,8 +48,12 @@ int8_t g_projCid[0x2000];
 int ProjectileKind(uintptr_t actor)
 {
     if (actor < 0x10000 || (actor & 3)) return 0;
-    uint16_t cid = (uint16_t)(*(const uint32_t*)(actor + 0x14) & 0x1FFFu);
-    uintptr_t c = ObjClass(actor);
+    bool ok = false;
+    uint32_t h = ReadU32(actor + 0x14, &ok);
+    if (!ok) return 0;
+    uint16_t cid = (uint16_t)(h & 0x1FFFu);
+    uintptr_t c = ClassByIdFast(cid);
+    if (!c) c = ObjClass(actor);
     if (!c) return 0;
     if (g_projCls[cid] != c) {
         char n[128] = {};
@@ -125,7 +120,8 @@ void Shrink(uintptr_t a)
     int k = 0;
     for (int i = 0; ok && arr && i < n && i < 32; i++) {
         uintptr_t comp = ReadU32(arr + i * 4);
-        uintptr_t cls = comp ? ObjClass(comp) : 0;
+        if (!comp || !IsLiveObject(comp)) continue;
+        uintptr_t cls = ObjClass(comp);
         char cn[96] = {};
         if (!cls || !ObjName(cls, cn, sizeof cn)) continue;
         if (strstr(cn, "MeshComponent") || strstr(cn, "ParticleSystemComponent")) {
@@ -203,10 +199,11 @@ bool GrenadeWantPress() { return InterlockedExchange(&g_wantPress, 0) != 0; }
 // game thread, once per frame; pawn = the first-person pawn (0 = none)
 void GrenadesUpdate(uintptr_t pawn)
 {
-    LARGE_INTEGER t, f;
+    static LARGE_INTEGER s_freq = {};
+    if (!s_freq.QuadPart) QueryPerformanceFrequency(&s_freq);
+    LARGE_INTEGER t;
     QueryPerformanceCounter(&t);
-    QueryPerformanceFrequency(&f);
-    float dt = g_prevT.QuadPart ? fminf((float)(t.QuadPart - g_prevT.QuadPart) / f.QuadPart, 0.1f) : 0.0f;
+    float dt = (g_prevT.QuadPart && s_freq.QuadPart) ? fminf((float)(t.QuadPart - g_prevT.QuadPart) / s_freq.QuadPart, 0.1f) : 0.0f;
     g_prevT = t;
     bool grab = InterlockedExchange(&g_reqGrab, 0) != 0, arm = InterlockedExchange(&g_reqArm, 0) != 0,
          release = InterlockedExchange(&g_reqRelease, 0) != 0;

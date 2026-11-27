@@ -46,6 +46,9 @@ struct BossState {
     bool     dbgForceKill = false;
     bool     dbgForceTimeout = false;
     uintptr_t lastBossPawn = 0;
+    uintptr_t cachedSpawnWi = 0;
+    float    cachedSpawnPos[3] = {};
+    bool     cachedSpawnOk = false;
 };
 
 static BossState g_boss;
@@ -101,10 +104,13 @@ static int ForceTeam(uintptr_t pc, int wantTeam)
     static uintptr_t fnSrvChgTeam = 0;
     static uint16_t parmsSz = 0;
     static int oN = -1;
+    if (!ObjCount()) return -1;
     if (oPri == -2) {
         oPri = PropOffset("Engine.Controller.PlayerReplicationInfo");
         oTeam = PropOffset("Engine.PlayerReplicationInfo.Team");
         oTeamIdx = PropOffset("Engine.TeamInfo.TeamIndex");
+    }
+    if (!fnSrvChgTeam || !IsLiveObject(fnSrvChgTeam)) {
         uintptr_t fnCls = FindObject("Function", FindObject("Class"));
         fnSrvChgTeam = FindObject("Engine.PlayerController.ServerChangeTeam", fnCls);
         if (fnSrvChgTeam) {
@@ -414,11 +420,8 @@ static bool FindOpenBossSpawnSpot(uintptr_t newPawn, uintptr_t worldInfo, float 
     refreshCls(clsStart, "TransGame.TnTeamPlayerStart");
     refreshCls(clsPick, "TransGame.TnPickupFactory");
 
-    static uintptr_t s_cachedWi = 0;
-    static float s_cachedPos[3] = {};
-    static bool s_cachedOk = false;
-    if (worldInfo && worldInfo == s_cachedWi && s_cachedOk) {
-        outPos[0] = s_cachedPos[0]; outPos[1] = s_cachedPos[1]; outPos[2] = s_cachedPos[2];
+    if (worldInfo && worldInfo == g_boss.cachedSpawnWi && g_boss.cachedSpawnOk) {
+        outPos[0] = g_boss.cachedSpawnPos[0]; outPos[1] = g_boss.cachedSpawnPos[1]; outPos[2] = g_boss.cachedSpawnPos[2];
         return true;
     }
 
@@ -573,9 +576,9 @@ static bool FindOpenBossSpawnSpot(uintptr_t newPawn, uintptr_t worldInfo, float 
     }
 
     if (haveBest) {
-        s_cachedWi = worldInfo;
-        s_cachedPos[0] = outPos[0]; s_cachedPos[1] = outPos[1]; s_cachedPos[2] = outPos[2];
-        s_cachedOk = true;
+        g_boss.cachedSpawnWi = worldInfo;
+        g_boss.cachedSpawnPos[0] = outPos[0]; g_boss.cachedSpawnPos[1] = outPos[1]; g_boss.cachedSpawnPos[2] = outPos[2];
+        g_boss.cachedSpawnOk = true;
         Log("boss: open spawn spot %s -> (%.1f, %.1f, %.1f) ceil=%.0f minH=%.0f score=%.0f (from %zu cands)",
             bestCand.tag, outPos[0], outPos[1], outPos[2], bestCeil, bestMinH, bestScore, cands.size());
     } else {
@@ -1255,10 +1258,9 @@ void BossModeTick()
         if (hpc == g_boss.bossPC) continue;
         ++huntersTotal;
         uintptr_t hpawn = (oPcPawn >= 0) ? ReadU32Local(hpc + oPcPawn) : 0;
-        if (hpawn && IsLiveObject(hpawn)) {
-            float hh = 0, hm = 0, hs = 0, hsm = 0;
-            ReadBossHealth(hpawn, hh, hm, hs, hsm);
-            if (hh > 0.0f) ++huntersAlive;
+        float hHp = 0.0f, hHpMax = 0.0f, hSh = 0.0f, hShMax = 0.0f;
+        if (hpawn && ReadBossHealth(hpawn, hHp, hHpMax, hSh, hShMax) && hHp > 0.0f) {
+            ++huntersAlive;
         }
     }
 
@@ -1281,7 +1283,9 @@ void BossModeTick()
                 g_boss.endGameSent = true;
                 g_boss.endGameTick = now;
                 uintptr_t winPri = 0;
-                for (uintptr_t hpc : humanPCs) if (hpc != g_boss.bossPC) { winPri = ReadU32Local(hpc + oPri); break; }
+                if (oPri >= 0) {
+                    for (uintptr_t hpc : humanPCs) if (hpc != g_boss.bossPC) { winPri = ReadU32Local(hpc + oPri); break; }
+                }
                 CallNativeEndGame(game, winPri, "BossKilled");
             }
             Log("boss: HUNTERS WIN — Bruticus defeated!");
@@ -1293,7 +1297,7 @@ void BossModeTick()
             if (!g_boss.endGameSent) {
                 g_boss.endGameSent = true;
                 g_boss.endGameTick = now;
-                uintptr_t bossPri = ReadU32Local(g_boss.bossPC + oPri);
+                uintptr_t bossPri = (g_boss.bossPC && oPri >= 0) ? ReadU32Local(g_boss.bossPC + oPri) : 0;
                 CallNativeEndGame(game, bossPri, "TimeLimit");
             }
             Log("boss: BRUTICUS WINS — survived the timer!");
@@ -1330,8 +1334,7 @@ void BossModeTick()
         uintptr_t bossPri = (g_boss.bossPC && oPri >= 0) ? ReadU32Local(g_boss.bossPC + oPri) : 0;
         ReadPriNameAscii(bossPri, pkt.bossName, sizeof(pkt.bossName));
         if (!pkt.bossName[0]) strcpy_s(pkt.bossName, "Bruticus");
-        uintptr_t bossPawnForHash = (g_boss.bossPC && oPcPawn >= 0) ? ReadU32Local(g_boss.bossPC + oPcPawn) : 0;
-        pkt.bossNameHash = bossPawnForHash ? EnginePawnPlayerNameHash(bossPawnForHash) : 0;
+        pkt.bossNameHash = bossPawn ? EnginePawnPlayerNameHash(bossPawn) : 0;
         NetPublishBossState(pkt);
     }
 }

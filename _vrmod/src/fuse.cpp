@@ -9,10 +9,6 @@
 #include <cstring>
 #include <mutex>
 
-bool ActorAlive(uintptr_t actor);
-bool ActorPos(uintptr_t actor, float out[3]);
-void ForEachActor(bool (*fn)(uintptr_t, void*), void* context);
-
 namespace {
 std::mutex fuseMutex;
 uintptr_t fuseSite;
@@ -106,8 +102,12 @@ static int8_t g_fuseCid[0x2000];
 bool IsFuseBoxClassFast(uintptr_t actor)
 {
     if (actor < 0x10000 || (actor & 3)) return false;
-    uint16_t cid = (uint16_t)(*(const uint32_t*)(actor + 0x14) & 0x1FFFu);
-    uintptr_t c = ObjClass(actor);
+    bool ok = false;
+    uint32_t h = ReadU32(actor + 0x14, &ok);
+    if (!ok) return false;
+    uint16_t cid = (uint16_t)(h & 0x1FFFu);
+    uintptr_t c = ClassByIdFast(cid);
+    if (!c) c = ObjClass(actor);
     if (!c) return false;
     if (g_fuseCls[cid] != c) {
         char cls[64] = "";
@@ -151,7 +151,7 @@ uintptr_t FindFuseMeshComponent(uintptr_t actor)
 void RestoreFuseMesh()
 {
     if (!g_mesh.active) return;
-    if (IsObjValid(g_mesh.comp) && ActorAlive(g_mesh.actor)) {
+    if (IsLiveObject(g_mesh.comp) && ActorAlive(g_mesh.actor)) {
         if (g_off.absT >= 0) *(volatile uint32_t*)(g_mesh.comp + g_off.absT) = g_mesh.absT;
         if (g_off.absR >= 0) *(volatile uint32_t*)(g_mesh.comp + g_off.absR) = g_mesh.absR;
         if (g_off.absS >= 0) *(volatile uint32_t*)(g_mesh.comp + g_off.absS) = g_mesh.absS;
@@ -233,7 +233,7 @@ void FuseHoldEnd()
         if (g_off.desired >= 0) memcpy((void*)(g_hold.actor + g_off.desired), g_hold.origLoc, sizeof g_hold.origLoc);
         if (g_off.desiredRot >= 0) *(volatile int*)(g_hold.actor + g_off.desiredRot + 4) = g_hold.origYaw;
         for (int i = 0; i < g_hold.nCond; ++i)
-            if (IsObjValid(g_hold.cond[i]))
+            if (IsLiveObject(g_hold.cond[i]))
                 *(volatile uint32_t*)(g_hold.cond[i] + g_off.condDis) = g_hold.condWord[i];
     }
     g_hold = {};

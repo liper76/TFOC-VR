@@ -14,13 +14,6 @@
 #include <string.h>
 #include <unordered_map>
 
-bool ActorsReady(uintptr_t pawn);                        // pull.cpp
-bool ActorAlive(uintptr_t a);
-bool ActorPos(uintptr_t a, float out[3]);
-void ForEachActor(bool (*fn)(uintptr_t actor, void* ctx), void* ctx);
-bool ActorMoveTo(uintptr_t a, const float p[3]);
-bool WorldLineClear(uintptr_t source, const float a[3], const float b[3], bool pawns = false);
-
 namespace {
 
 int g_offDisabled = -1;
@@ -79,7 +72,7 @@ bool Offsets()
         "Bounds +0x%X, SceneInfo +0x%X, Scale +0x%X, LocalToWorld +0x%X, bNeedsReattach +0x%X/%X", g_off.hiddenGame, g_off.hiddenMask,
         g_off.bHidden, g_off.bHiddenMask, g_off.absT, g_off.absTMask, g_off.absR, g_off.absRMask, g_off.translation, g_off.rotation,
         g_off.bounds, g_off.sceneInfo, g_off.scale, g_off.l2w, g_off.reattach, g_off.reattachMask);
-    return true;
+    return g_off.ready;
 }
 
 static std::unordered_map<uintptr_t, bool> g_detClsCache;
@@ -391,8 +384,9 @@ void PutBack(bool hide, const char* why)
 {
     if (!g_show.mesh) return;
     uintptr_t m = g_show.mesh;
-    if (Kept()) {
-        if (uintptr_t g = g_show.ghost) {
+    if (Kept() && IsLiveObject(m)) {
+        uintptr_t g = g_show.ghost;
+        if (g && IsLiveObject(g)) {
             *(volatile uint32_t*)(g + g_off.absT) = g_show.gAbsT;
             *(volatile uint32_t*)(g + g_off.absR) = g_show.gAbsR;
             *(volatile uint32_t*)(g + g_off.absS) = g_show.gAbsS;

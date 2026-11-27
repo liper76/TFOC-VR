@@ -114,11 +114,19 @@ struct Blitter {
     ID3D11SamplerState* smp = nullptr;
     ID3D11Buffer* cb = nullptr;   // 64 bytes: {linearize, hud, circular, scope, uvRect, bezelRect, bezelOn, pad}
     ID3D11BlendState* over = nullptr;   // premultiplied "over" (ONE, INV_SRC_ALPHA)
+    ID3D11DeviceContext* dc = nullptr;
+
+    void Reset()
+    {
+        SafeRelease(dc); SafeRelease(over); SafeRelease(cb);
+        SafeRelease(smp); SafeRelease(psExtent); SafeRelease(ps); SafeRelease(vs);
+    }
 
     bool Init(ID3D11Device* dev)
     {
-        HMODULE dc = LoadLibraryW(L"d3dcompiler_47.dll");
-        auto compile = dc ? (pD3DCompile)GetProcAddress(dc, "D3DCompile") : nullptr;
+        Reset();
+        HMODULE dcMod = LoadLibraryW(L"d3dcompiler_47.dll");
+        auto compile = dcMod ? (pD3DCompile)GetProcAddress(dcMod, "D3DCompile") : nullptr;
         if (!compile) { Log("vr: d3dcompiler_47.dll not available"); return false; }
         ID3DBlob *vsb = nullptr, *psb = nullptr, *peb = nullptr, *err = nullptr;
         if (FAILED(compile(kBlitHLSL, strlen(kBlitHLSL), "blit", nullptr, nullptr, "VS", "vs_4_0", 0, 0, &vsb, &err)) ||
@@ -152,17 +160,17 @@ struct Blitter {
         rb.BlendOp = rb.BlendOpAlpha = D3D11_BLEND_OP_ADD;
         rb.RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_ALL;
         dev->CreateBlendState(&bl, &over);
-        return vs && ps && smp && cb && over;
+        dev->CreateDeferredContext(0, &dc);
+        return vs && ps && smp && cb && over && dc;
     }
 
-    // Draws on a deferred context so the game's immediate-context state is untouched.
-    void Draw(ID3D11Device* dev, ID3D11DeviceContext* imm, ID3D11ShaderResourceView* srv, ID3D11RenderTargetView* rtv,
+    // Draws on a reusable deferred context so the game's immediate-context state is untouched.
+    void Draw(ID3D11Device* /*dev*/, ID3D11DeviceContext* imm, ID3D11ShaderResourceView* srv, ID3D11RenderTargetView* rtv,
               UINT w, UINT h, bool linearize, bool hud = false, const D3D11_VIEWPORT* at = nullptr, bool blendOver = false,
               bool clearFirst = false, ID3D11PixelShader* psOther = nullptr, bool circular = false, const float* scopeRect = nullptr,
               const float* bezelRect = nullptr)
     {
-        ID3D11DeviceContext* dc = nullptr;
-        if (FAILED(dev->CreateDeferredContext(0, &dc))) return;
+        if (!dc || !imm) return;
         float consts[16] = {
             linearize ? 1.0f : 0.0f, hud ? 1.0f : 0.0f, circular ? 1.0f : 0.0f, scopeRect ? 1.0f : 0.0f,
             0, 0, 1, 1,
@@ -189,7 +197,6 @@ struct Blitter {
             imm->ExecuteCommandList(cl, TRUE);
             cl->Release();
         }
-        dc->Release();
     }
 };
 
@@ -856,7 +863,11 @@ static bool CopyToChain(Chain& c, ID3D11Texture2D* bb, const float* scopeRect = 
     XrSwapchainImageWaitInfo wi = { XR_TYPE_SWAPCHAIN_IMAGE_WAIT_INFO };
     wi.timeout = XR_INFINITE_DURATION;
     if (XR_FAILED(xrAcquireSwapchainImage(c.sc, &ai, &idx))) return false;
-    if (XR_FAILED(xrWaitSwapchainImage(c.sc, &wi))) return false;
+    if (XR_FAILED(xrWaitSwapchainImage(c.sc, &wi))) {
+        XrSwapchainImageReleaseInfo ri = { XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO };
+        xrReleaseSwapchainImage(c.sc, &ri);
+        return false;
+    }
 
     ID3D11DeviceContext* imm = nullptr;
     xr.device->GetImmediateContext(&imm);
@@ -924,10 +935,12 @@ static void PollEvents()
             } else if (s->state == XR_SESSION_STATE_EXITING || s->state == XR_SESSION_STATE_LOSS_PENDING) {
                 xr.running = false;
                 xr.failed = true;   // keep the game running flat
+                MenuRoomShutdown();
             }
         } else if (ev.type == XR_TYPE_EVENT_DATA_INSTANCE_LOSS_PENDING) {
             xr.running = false;
             xr.failed = true;
+            MenuRoomShutdown();
         } else if (ev.type == XR_TYPE_EVENT_DATA_REFERENCE_SPACE_CHANGE_PENDING) {
             g_mainPanel.placed = false;
             g_pausePanel.placed = false;
@@ -1003,6 +1016,9 @@ bool VRGetPad(XINPUT_GAMEPAD& out)
     out = g_pad;
     return true;
 }
+
+static void VRHapticGameRumble(float leftAmp, float rightAmp);
+static bool LeverWantInteract();
 
 void VRSetRumble(float left, float right)
 {
@@ -1257,7 +1273,7 @@ void VRHapticHit()
     }
 }
 
-void VRHapticGameRumble(float leftAmp, float rightAmp)
+static void VRHapticGameRumble(float leftAmp, float rightAmp)
 {
     std::lock_guard<std::mutex> lock(g_hapticMutex);
     g_rumbleLeft = leftAmp > 0.01f ? std::min(leftAmp, 1.0f) : 0.0f;
@@ -1350,9 +1366,7 @@ static std::atomic<bool> g_brutGrip[2] = { false, false };
 static std::atomic<bool> g_physGrip[2] = { false, false };
 static std::atomic<bool> g_climbGrip[2] = { false, false };
 static std::atomic<bool> g_rawGripHeld[2] = { false, false };
-static std::atomic<DWORD> g_weaponSwapAt{ 0 };
 static std::atomic<float> g_bonelabSprint01{ 0.0f };
-static std::atomic<bool> g_jumpPressed{ false };
 static std::atomic<float> g_leftStickX{ 0.0f };
 static std::atomic<float> g_leftStickY{ 0.0f };
 static std::atomic<bool> g_adsHeld{ false };
@@ -1375,8 +1389,6 @@ bool VRCombatSlow() { return g_combatSlow.load(std::memory_order_relaxed); }
 bool VRGrimlockBlocking() { return g_grimlockBlocking.load(std::memory_order_relaxed); }
 bool VRClimbGripHeld(int hand) { return (hand == 0 || hand == 1) && g_climbGrip[hand].load(std::memory_order_relaxed); }
 bool VRAnyGripHeld(int hand) { return (hand == 0 || hand == 1) && g_rawGripHeld[hand].load(std::memory_order_relaxed); }
-DWORD VRWeaponSwapAt() { return g_weaponSwapAt.load(std::memory_order_relaxed); }
-bool VRJumpPressed() { return g_jumpPressed.load(std::memory_order_relaxed); }
 void VRGetLeftStick(float& x, float& y)
 {
     x = g_leftStickX.load(std::memory_order_relaxed);
@@ -3085,7 +3097,6 @@ static void UpdateInput()
         g_crouchStickAxis = 0.0f;
         g_climbGrip[0] = g_climbGrip[1] = false;
         g_bonelabSprint01 = 0.0f;
-        g_jumpPressed = false;
         g_leftStickX = 0.0f; g_leftStickY = 0.0f;
         g_adsHeld = false;
         if (WheelIsOpen()) WheelCloseRight(false);
@@ -3180,7 +3191,6 @@ static void UpdateInput()
         g_crouchStickAxis = 0.0f;
         g_climbGrip[0] = g_climbGrip[1] = false;
         g_bonelabSprint01 = 0.0f;
-        g_jumpPressed = false;
         g_leftStickX = 0.0f; g_leftStickY = 0.0f;
         g_adsHeld = false;
         if (WheelIsOpen()) WheelCloseRight(false);
@@ -3508,7 +3518,6 @@ static void UpdateInput()
         if (g_in.weaponPulse > 0) {
             p.wButtons |= XINPUT_GAMEPAD_Y;
             g_in.weaponPulse--;
-            g_weaponSwapAt.store(now ? now : 1, std::memory_order_relaxed);
         }
         // the game's equipment (T.E.C.H.: offensive = d-pad left, defensive = d-pad right). This game has no grenades:
         // its items (the attack drone, the mine layer, the shield, ...) are one-use abilities that start at once, nothing
@@ -3942,7 +3951,6 @@ static void UpdateInput()
         // Export live stick/jump/ADS state & compute Boneworks/Bonelab progressive sprint (0..1)
         g_leftStickX.store(menuBtn ? 0.0f : ls.x, std::memory_order_relaxed);
         g_leftStickY.store(menuBtn ? 0.0f : ls.y, std::memory_order_relaxed);
-        g_jumpPressed.store((p.wButtons & XINPUT_GAMEPAD_A) != 0 && !cine && !WheelIsOpen(), std::memory_order_relaxed);
         const bool adsHeld = (p.bLeftTrigger > 90) && !isBrut && !isDuel && !isGrim && !isTRex && !WeaponsVehicleForm() && !mountedTurret;
         const bool fireHeld = (p.bRightTrigger > 45) && !isBrut && !isDuel && !isGrim && !isTRex && !WeaponsVehicleForm() && !mountedTurret;
         g_adsHeld.store(adsHeld, std::memory_order_relaxed);
@@ -4555,9 +4563,10 @@ static bool BuildHud(const XrPosef& headPose, XrCompositionLayerQuad& q)
     const XrQuaternionf& o = headPose.orientation;
     float fx = -2 * (o.x * o.z + o.y * o.w), fy = -2 * (o.y * o.z - o.x * o.w), fz = -(1 - 2 * (o.x * o.x + o.y * o.y));
     float yaw = atan2f(-fx, -fz), pitch = asinf(std::max(-1.0f, std::min(1.0f, fy)));
-    LARGE_INTEGER now, freq;
+    static LARGE_INTEGER freq;
+    if (!freq.QuadPart) QueryPerformanceFrequency(&freq);
+    LARGE_INTEGER now;
     QueryPerformanceCounter(&now);
-    QueryPerformanceFrequency(&freq);
     float dt = g_hudPoseInit ? (float)(now.QuadPart - g_hudLastT.QuadPart) / freq.QuadPart : 0.0f;
     g_hudLastT = now;
     if (!g_hudPoseInit || dt > 1.0f) { g_hudYaw = yaw; g_hudPitch = pitch; g_hudPoseInit = true; dt = 0.0f; }
@@ -5185,8 +5194,8 @@ static void WheelChoose()
     if (w.hot < 0 || w.hot >= w.count) return;
     int item = w.item[w.hot];
     g_rightEmpty = (item == kItemEmpty) && !WeaponsVehicleForm();
-    if (item == kItemNext) { g_in.weaponPulse = 6; g_weaponSwapAt.store(GetTickCount() | 1, std::memory_order_relaxed); }
-    else if (item >= 0) { WeaponsSelect(item); g_weaponSwapAt.store(GetTickCount() | 1, std::memory_order_relaxed); }
+    if (item == kItemNext) g_in.weaponPulse = 6;
+    else if (item >= 0) WeaponsSelect(item);
     Log("vr: %s -> slot %d (item %d)", g_cfg.holoWeaponSelect ? "holo weapon glove" : "weapon wheel", w.hot, item);
     VRHaptic(w.hand, g_cfg.holoWeaponSelect ? 0.85f : 0.6f, g_cfg.holoWeaponSelect ? 0.06f : 0.05f);
 }
@@ -6039,7 +6048,7 @@ static bool LeverStart(bool fresh0, bool fresh1, bool down0, bool down1, int& gr
     return true;
 }
 
-bool LeverWantInteract()
+static bool LeverWantInteract()
 {
     uintptr_t actor = VRLeverGrabRequest();
     return actor && LeverUseReady(actor);
@@ -8263,28 +8272,28 @@ static const UINT kArcW = 512, kArcH = 320;
 static bool RenderWeaponHoloArc(const Wheel& w)
 {
     static int lastCount = -1, lastHot = -99;
-    static wchar_t lastFirst[40] = {};
-    static uint8_t lastT0 = 255, lastT1 = 255;
-    const wchar_t* f0 = w.count > 0 ? w.label[0] : L"";
-    const bool needDraw = !g_weapArcChain.sc || w.count != lastCount || w.hot != lastHot ||
-                          wcscmp(f0, lastFirst) != 0 || w.weaponType[0] != lastT0 || w.weaponType[1] != lastT1;
-    if (!needDraw) return true;
-    lastCount = w.count; lastHot = w.hot; lastT0 = w.weaponType[0]; lastT1 = w.weaponType[1];
-    wcscpy_s(lastFirst, f0);
-
-    const int W = (int)kArcW, H = (int)kArcH;
-    const float cx = W * 0.5f, cy = 266.0f;
-    const float rIn = 114.0f, rOut = 232.0f;
-    const float spanDeg = 148.0f, startDeg = -74.0f, gapDeg = 2.6f;
+    static uint64_t lastHash = 0;
+    static uint8_t lastT0 = 255, lastT1 = 255, lastT2 = 255, lastT3 = 255;
     const int n = std::max(1, std::min(w.count, 4));
-    const float sectorDeg = spanDeg / (float)n;
-    auto clamp01 = [](float v) { return v < 0.0f ? 0.0f : v > 1.0f ? 1.0f : v; };
-
     uint64_t lblHash = 14695981039346656037ULL;
     for (int i = 0; i < n; ++i) {
         for (const wchar_t* p = w.label[i]; *p; ++p) { lblHash ^= (uint64_t)*p; lblHash *= 1099511628211ULL; }
         lblHash ^= (uint64_t)w.item[i] * 1315423911ULL;
     }
+    const bool needDraw = !g_weapArcChain.sc || w.count != lastCount || w.hot != lastHot ||
+                          lblHash != lastHash || w.weaponType[0] != lastT0 || w.weaponType[1] != lastT1 ||
+                          w.weaponType[2] != lastT2 || w.weaponType[3] != lastT3;
+    if (!needDraw) return true;
+    lastCount = w.count; lastHot = w.hot; lastHash = lblHash;
+    lastT0 = w.weaponType[0]; lastT1 = w.weaponType[1]; lastT2 = w.weaponType[2]; lastT3 = w.weaponType[3];
+
+    const int W = (int)kArcW, H = (int)kArcH;
+    const float cx = W * 0.5f, cy = 266.0f;
+    const float rIn = 114.0f, rOut = 232.0f;
+    const float spanDeg = 148.0f, startDeg = -74.0f, gapDeg = 2.6f;
+    const float sectorDeg = spanDeg / (float)n;
+    auto clamp01 = [](float v) { return v < 0.0f ? 0.0f : v > 1.0f ? 1.0f : v; };
+
     struct ArcCache {
         int count, hot; uint8_t t0, t1; uint64_t hash; DWORD usedAt;
         std::vector<uint32_t> px;
@@ -12780,8 +12789,8 @@ static void SavePanoFaceIfPending(ID3D11Texture2D* bb)
 }
 
 // debug: a watchdog that logs the game thread's stack when a frame takes far too long (finds what freezes it)
-static volatile LONGLONG g_wdLast;
-static volatile DWORD g_wdThread;
+static std::atomic<LONGLONG> g_wdLast{ 0 };
+static std::atomic<DWORD> g_wdThread{ 0 };
 static void WdModule(uintptr_t a, char* out, int n)
 {
     HMODULE m = nullptr;
@@ -12800,8 +12809,8 @@ static DWORD WINAPI WatchdogThread(LPVOID)
     int samples = 0, logs = 0;
     for (;;) {
         Sleep(15);
-        LONGLONG last = g_wdLast;
-        DWORD tid = g_wdThread;
+        LONGLONG last = g_wdLast.load(std::memory_order_relaxed);
+        DWORD tid = g_wdThread.load(std::memory_order_relaxed);
         if (!last || !tid || logs > 60) continue;
         LARGE_INTEGER now;
         QueryPerformanceCounter(&now);
@@ -12934,10 +12943,11 @@ static void PresentFrame(ID3D11Texture2D* bb)
     {
         LARGE_INTEGER t;
         QueryPerformanceCounter(&t);
-        g_wdLast = t.QuadPart;
-        if (!g_wdThread) {
-            g_wdThread = GetCurrentThreadId();
-            CreateThread(nullptr, 0, WatchdogThread, nullptr, 0, nullptr);
+        g_wdLast.store(t.QuadPart, std::memory_order_relaxed);
+        DWORD expTid = 0;
+        if (g_wdThread.compare_exchange_strong(expTid, GetCurrentThreadId(), std::memory_order_relaxed)) {
+            HANDLE h = CreateThread(nullptr, 0, WatchdogThread, nullptr, 0, nullptr);
+            if (h) CloseHandle(h);
         }
     }
     SavePanoFaceIfPending(bb);
@@ -12991,6 +13001,9 @@ static void PresentFrame(ID3D11Texture2D* bb)
         proj.views = g_eyeViews;
         const XrCompositionLayerBaseHeader* layers[48] = { (const XrCompositionLayerBaseHeader*)&proj };
         uint32_t count = 1;
+        auto pushLayer = [&](const XrCompositionLayerBaseHeader* hdr) {
+            if (hdr && count < 48) layers[count++] = hdr;
+        };
         XrPosef head = g_eyeViews[0].pose;   // (between the eyes, the left eye's turn)
         head.position.x = (head.position.x + g_eyeViews[1].pose.position.x) * 0.5f;
         head.position.y = (head.position.y + g_eyeViews[1].pose.position.y) * 0.5f;
@@ -13018,19 +13031,19 @@ static void PresentFrame(ID3D11Texture2D* bb)
         XrCompositionLayerQuad hud;
         if (isMenuScreen) {
             if (const XrCompositionLayerBaseHeader* hdr = BuildMenuSurfaceLayer(menuSurf, menuCyl, menuQuad)) {
-                layers[count++] = hdr;
+                pushLayer(hdr);
                 haveHud = true;
             }
         } else {
             haveHud = BuildHud(head, hud);
-            if (haveHud) layers[count++] = (const XrCompositionLayerBaseHeader*)&hud;
+            if (haveHud) pushLayer((const XrCompositionLayerBaseHeader*)&hud);
         }
 
         const bool showMenuControls = isMenuScreen && !MovieAnyPlaying();
         XrCompositionLayerQuad menuVrBtn[2];
         if ((held && !isStore && !MovieAnyPlaying() && isMenuScreen) || (liveFrontEnd && isMenuScreen)) {
             for (int i = 0, k = BuildMenuVRButton(head, menuSurf, fs.predictedDisplayTime, menuVrBtn); i < k; ++i)
-                layers[count++] = (const XrCompositionLayerBaseHeader*)&menuVrBtn[i];
+                pushLayer((const XrCompositionLayerBaseHeader*)&menuVrBtn[i]);
         } else {
             g_menuVrBtnHover = false;
         }
@@ -13038,7 +13051,7 @@ static void PresentFrame(ID3D11Texture2D* bb)
         if (showMenuControls) {
             bool suppressPtr = SettingsIsOpen() || g_menuVrBtnHover.load();
             for (int i = 0, k = BuildMenuPointerLayers(head, menuSurf, fs.predictedDisplayTime, suppressPtr, menuPtr); i < k; ++i)
-                layers[count++] = (const XrCompositionLayerBaseHeader*)&menuPtr[i];
+                pushLayer((const XrCompositionLayerBaseHeader*)&menuPtr[i]);
         } else {
             g_menuRayOnPanel = false;
             MenuPointer(-1.0f, -1.0f, false, 0.0f, false);
@@ -13047,56 +13060,56 @@ static void PresentFrame(ID3D11Texture2D* bb)
         const bool playMarks = !held && !liveFrontEnd;
         const uint32_t marksFrom = count;   // (the marks: the first left out over the runtime's layer limit)
         XrCompositionLayerQuad pullMark;
-        if (playMarks && BuildPullMark(head, pullMark)) layers[count++] = (const XrCompositionLayerBaseHeader*)&pullMark;
+        if (playMarks && BuildPullMark(head, pullMark)) pushLayer((const XrCompositionLayerBaseHeader*)&pullMark);
         XrCompositionLayerQuad grabHints[2];
         for (int i = 0, k = playMarks ? BuildGrabHints(head, grabHints) : 0; i < k; ++i)
-            layers[count++] = (const XrCompositionLayerBaseHeader*)&grabHints[i];
+            pushLayer((const XrCompositionLayerBaseHeader*)&grabHints[i]);
         XrCompositionLayerQuad gripMarks[10];
-        for (int i = 0, k = playMarks ? BuildGripMarks(head, gripMarks, 10) : 0; i < k; i++) layers[count++] = (const XrCompositionLayerBaseHeader*)&gripMarks[i];
+        for (int i = 0, k = playMarks ? BuildGripMarks(head, gripMarks, 10) : 0; i < k; i++) pushLayer((const XrCompositionLayerBaseHeader*)&gripMarks[i]);
         XrCompositionLayerQuad plantMarks[3];
-        for (int i = 0, k = playMarks ? BuildPlantMarks(head, plantMarks, 3) : 0; i < k; i++) layers[count++] = (const XrCompositionLayerBaseHeader*)&plantMarks[i];
+        for (int i = 0, k = playMarks ? BuildPlantMarks(head, plantMarks, 3) : 0; i < k; i++) pushLayer((const XrCompositionLayerBaseHeader*)&plantMarks[i]);
         XrCompositionLayerQuad fuseMarks[2];
         for (int i = 0, k = playMarks ? BuildFuseMarks(head, fs.predictedDisplayTime, fuseMarks) : 0; i < k; ++i)
-            layers[count++] = (const XrCompositionLayerBaseHeader*)&fuseMarks[i];
+            pushLayer((const XrCompositionLayerBaseHeader*)&fuseMarks[i]);
         XrCompositionLayerQuad equipmentMarks[kTechMarks];
-        for (int i = 0, k = playMarks ? BuildEquipmentMarks(head, fs.predictedDisplayTime, equipmentMarks) : 0; i < k; i++) layers[count++] = (const XrCompositionLayerBaseHeader*)&equipmentMarks[i];
+        for (int i = 0, k = playMarks ? BuildEquipmentMarks(head, fs.predictedDisplayTime, equipmentMarks) : 0; i < k; i++) pushLayer((const XrCompositionLayerBaseHeader*)&equipmentMarks[i]);
         XrCompositionLayerQuad turretGrips[3];
-        for (int i = 0, k = playMarks ? BuildTurretGrips(head, turretGrips, 3) : 0; i < k; i++) layers[count++] = (const XrCompositionLayerBaseHeader*)&turretGrips[i];
+        for (int i = 0, k = playMarks ? BuildTurretGrips(head, turretGrips, 3) : 0; i < k; i++) pushLayer((const XrCompositionLayerBaseHeader*)&turretGrips[i]);
         XrCompositionLayerQuad boostArrow[6];
-        for (int i = 0, k = playMarks ? BuildBoostArrow(head, fs.predictedDisplayTime, boostArrow) : 0; i < k; ++i) layers[count++] = (const XrCompositionLayerBaseHeader*)&boostArrow[i];
+        for (int i = 0, k = playMarks ? BuildBoostArrow(head, fs.predictedDisplayTime, boostArrow) : 0; i < k; ++i) pushLayer((const XrCompositionLayerBaseHeader*)&boostArrow[i]);
         const uint32_t marksTo = count;
         XrCompositionLayerQuad wristDock[2];
-        for (int i = 0, k = playMarks ? BuildWristDock(head, fs.predictedDisplayTime, wristDock) : 0; i < k; i++) layers[count++] = (const XrCompositionLayerBaseHeader*)&wristDock[i];
+        for (int i = 0, k = playMarks ? BuildWristDock(head, fs.predictedDisplayTime, wristDock) : 0; i < k; i++) pushLayer((const XrCompositionLayerBaseHeader*)&wristDock[i]);
         // Melee cooldown indicator arcs removed per user request (clean hands).
         XrCompositionLayerQuad wheel;
         XrCompositionLayerQuad reticle;
-        if (playMarks && BuildReticle(reticle)) layers[count++] = (const XrCompositionLayerBaseHeader*)&reticle;
+        if (playMarks && BuildReticle(reticle)) pushLayer((const XrCompositionLayerBaseHeader*)&reticle);
         XrCompositionLayerQuad dmgVig;
-        if (playMarks && BuildDamageVignette(dmgVig)) layers[count++] = (const XrCompositionLayerBaseHeader*)&dmgVig;
+        if (playMarks && BuildDamageVignette(dmgVig)) pushLayer((const XrCompositionLayerBaseHeader*)&dmgVig);
         XrCompositionLayerQuad slamHolo[2];
         for (int i = 0, k = playMarks ? BuildBruticusSlamHolo(head, slamHolo, 2) : 0; i < k; i++)
-            layers[count++] = (const XrCompositionLayerBaseHeader*)&slamHolo[i];
+            pushLayer((const XrCompositionLayerBaseHeader*)&slamHolo[i]);
         XrCompositionLayerQuad scope;
-        if (playMarks && BuildScope(head, scope)) layers[count++] = (const XrCompositionLayerBaseHeader*)&scope;
+        if (playMarks && BuildScope(head, scope)) pushLayer((const XrCompositionLayerBaseHeader*)&scope);
         XrCompositionLayerQuad holoWeapons[10];
         if (playMarks && g_cfg.holoWeaponSelect) {
             for (int i = 0, k = BuildHoloWeaponSelector(head, holoWeapons, 10); i < k; i++)
-                layers[count++] = (const XrCompositionLayerBaseHeader*)&holoWeapons[i];
+                pushLayer((const XrCompositionLayerBaseHeader*)&holoWeapons[i]);
         } else if (playMarks && BuildWheel(wheel)) {
-            layers[count++] = (const XrCompositionLayerBaseHeader*)&wheel;
+            pushLayer((const XrCompositionLayerBaseHeader*)&wheel);
         }
         XrCompositionLayerQuad settings;
         XrCompositionLayerQuad setRay;
         if (BuildSettings(settings)) {
-            layers[count++] = (const XrCompositionLayerBaseHeader*)&settings;
+            pushLayer((const XrCompositionLayerBaseHeader*)&settings);
             if (SettingsIsOpen() && BuildPanelLaserRay(head, settings, fs.predictedDisplayTime, setRay, false))
-                layers[count++] = (const XrCompositionLayerBaseHeader*)&setRay;
+                pushLayer((const XrCompositionLayerBaseHeader*)&setRay);
         }
         XrCompositionLayerQuad bossHud;
-        if (playMarks && BuildBossHud(head, bossHud)) layers[count++] = (const XrCompositionLayerBaseHeader*)&bossHud;
+        if (playMarks && BuildBossHud(head, bossHud)) pushLayer((const XrCompositionLayerBaseHeader*)&bossHud);
         XrCompositionLayerQuad kickHud;
         if (playMarks && count < 48 && (!g_maxLayers || (count - (marksTo - marksFrom)) < g_maxLayers) && BuildKickCooldownHud(head, kickHud))
-            layers[count++] = (const XrCompositionLayerBaseHeader*)&kickHud;
+            pushLayer((const XrCompositionLayerBaseHeader*)&kickHud);
         if (g_maxLayers && count > g_maxLayers) {   // over the runtime's limit: the last marks left out (the panels kept)
             const uint32_t drop = std::min(count - g_maxLayers, marksTo - marksFrom);
             memmove(&layers[marksTo - drop], &layers[marksTo], (count - marksTo) * sizeof(layers[0]));
@@ -13135,13 +13148,16 @@ static void PresentFrame(ID3D11Texture2D* bb)
 
     const XrCompositionLayerBaseHeader* layers[10] = {};
     uint32_t tCount = 0;
+    auto pushT = [&](const XrCompositionLayerBaseHeader* hdr) {
+        if (hdr && tCount < 10) layers[tCount++] = hdr;
+    };
     XrPosef headPose = { { 0, 0, 0, 1 }, { 0, 0, 0 } };
     XrCompositionLayerProjection roomProj = { XR_TYPE_COMPOSITION_LAYER_PROJECTION };
     if (ok && RenderMenuRoomProjection(bb, fs.predictedDisplayTime, nullptr, headPose)) {
         roomProj.space = xr.localSpace;
         roomProj.viewCount = 2;
         roomProj.views = g_eyeViews;
-        layers[tCount++] = (const XrCompositionLayerBaseHeader*)&roomProj;
+        pushT((const XrCompositionLayerBaseHeader*)&roomProj);
     } else {
         LocateSpace(xr.viewSpace, fs.predictedDisplayTime, headPose);
     }
@@ -13152,17 +13168,17 @@ static void PresentFrame(ID3D11Texture2D* bb)
     XrCompositionLayerQuad menuVrBtn[2], menuPtr[2], theaterSet, theaterRay;
     if (ok && BuildMainMenuScreen(headPose, g_theater.sc, g_theater.width, g_theater.height, false, mainSurf)) {
         if (const XrCompositionLayerBaseHeader* hdr = BuildMenuSurfaceLayer(mainSurf, mainCyl, mainQuad))
-            layers[tCount++] = hdr;
+            pushT(hdr);
         if (interactiveMainMenu || allowLoadingVrMenu) {
             for (int i = 0, k = BuildMenuVRButton(headPose, mainSurf, fs.predictedDisplayTime, menuVrBtn); i < k; ++i)
-                layers[tCount++] = (const XrCompositionLayerBaseHeader*)&menuVrBtn[i];
+                pushT((const XrCompositionLayerBaseHeader*)&menuVrBtn[i]);
         } else {
             g_menuVrBtnHover = false;
         }
         if (interactiveMainMenu) {
             bool suppressPtr = SettingsIsOpen() || g_menuVrBtnHover.load();
             for (int i = 0, k = BuildMenuPointerLayers(headPose, mainSurf, fs.predictedDisplayTime, suppressPtr, menuPtr); i < k; ++i)
-                layers[tCount++] = (const XrCompositionLayerBaseHeader*)&menuPtr[i];
+                pushT((const XrCompositionLayerBaseHeader*)&menuPtr[i]);
         } else {
             g_menuRayOnPanel = false;
             MenuPointer(-1.0f, -1.0f, false, 0.0f, false);
@@ -13173,9 +13189,9 @@ static void PresentFrame(ID3D11Texture2D* bb)
         MenuPointer(-1.0f, -1.0f, false, 0.0f, false);
     }
     if ((interactiveMainMenu || allowLoadingVrMenu || SettingsIsOpen()) && BuildSettings(theaterSet)) {
-        layers[tCount++] = (const XrCompositionLayerBaseHeader*)&theaterSet;
+        pushT((const XrCompositionLayerBaseHeader*)&theaterSet);
         if (SettingsIsOpen() && BuildPanelLaserRay(headPose, theaterSet, fs.predictedDisplayTime, theaterRay, false))
-            layers[tCount++] = (const XrCompositionLayerBaseHeader*)&theaterRay;
+            pushT((const XrCompositionLayerBaseHeader*)&theaterRay);
     }
     XrFrameEndInfo ei = { XR_TYPE_FRAME_END_INFO };
     ei.displayTime = fs.predictedDisplayTime;
@@ -13279,7 +13295,7 @@ static void FlatOverlayPresent(IDXGISwapChain* sc)
         SafeRelease(fBossSrv); SafeRelease(fBossTex);
         SafeRelease(fHintSrv); SafeRelease(fHintTex);
         s_hintReady = false;
-        fBlit = Blitter{};
+        fBlit.Reset();
         fBlit.Init(dev);
         fDev = dev;
     }
@@ -13297,15 +13313,13 @@ static void FlatOverlayPresent(IDXGISwapChain* sc)
     long dbgTab = InterlockedExchange(&g_dbgSetTab, -1);
     long dbgSub = InterlockedExchange(&g_dbgSetSubView, -1);
 
-    if ((f9 && !s_f9Was) || (dbgSet == 1 && !g_set.open)) {
-        if (!g_set.open) {
-            SettingsLoad();
-            g_set.open = true;
-            g_set.openedAt = now;
-            g_set.trigWas = true;
-            g_set.dirty = true;
-            if (f9 && !s_f9Was) SettingsSetTab(kVRMenuNetTab, NetIsHostingServer() ? 2 : 0);
-        }
+    if (((f9 && !s_f9Was) || dbgSet == 1) && !g_set.open) {
+        SettingsLoad();
+        g_set.open = true;
+        g_set.openedAt = now;
+        g_set.trigWas = true;
+        g_set.dirty = true;
+        if (f9 && !s_f9Was) SettingsSetTab(kVRMenuNetTab, NetIsHostingServer() ? 2 : 0);
     } else if (((f9 && !s_f9Was) || (esc && !s_escWas) || dbgSet == 0) && g_set.open) {
         g_set.open = false;
         g_set.ptr = false;

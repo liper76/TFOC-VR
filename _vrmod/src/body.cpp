@@ -76,10 +76,7 @@ void BodyDebugSkel()
 // Debug: the objects an object points to (dword-aligned fields), recursing into forms / components / mesh objects.
 static bool IsObject(uintptr_t p)
 {
-    if (p < 0x10000 || (p & 3)) return false;
-    bool ok = false;
-    uint32_t idx = ReadU32(p + 0x18, &ok) & 0x3FFFF;   // index + 1 (low 18 bits, see engine.cpp)
-    return ok && idx && idx <= ObjCount() && ObjAt(idx - 1) == p;
+    return IsLiveObject(p);
 }
 
 static void Refs(uintptr_t o, int bytes, int depth, int indent, uintptr_t* seen, int& nSeen)
@@ -147,7 +144,8 @@ void BodyDebugBones(uintptr_t skel, int off, int stride)
 // half-transparent). Its own debug switch TnDebugManager.DisablePawnTransparency (bool) turns that off: set while
 // first person is on, cleared again after. HmCameraStrategy.PlayerFadeStartDistance / TnCamera.PawnFadeStartDistance
 // set to 0 did not help (the fade had already been applied).
-void BodyInstallHooks();
+static void BodyInstallHooks();
+static float BodyScaleRatio();
 // The robot form's own SkeletalMeshComponent (the shared robot skeleton, e.g. TR_Skeletons_p.RB_Iconic_SKEL): the
 // body parts (TnMeshPart: Head, Chest, arms, legs) are child components that take its pose.
 static volatile uintptr_t g_robotComp;
@@ -1047,7 +1045,7 @@ void RestoreGun()
 {
     static int scaleOff = PropOffset("Engine.PrimitiveComponent.Scale");
     for (int i = 0; i < g_shrunkN; i++)
-        if (scaleOff > 0 && ReadU32(g_shrunk[i].comp)) *(uint32_t*)(g_shrunk[i].comp + scaleOff) = g_shrunk[i].scale;
+        if (scaleOff > 0 && IsLiveObject(g_shrunk[i].comp)) *(uint32_t*)(g_shrunk[i].comp + scaleOff) = g_shrunk[i].scale;
     if (g_shrunkN) Log("body: the gun back at its own size (%d meshes)", g_shrunkN);
     g_shrunkN = 0;
 }
@@ -1079,6 +1077,7 @@ void SizeGun(uintptr_t weapon, float k)
         if (g_shrunkN) Log("body: the gun's %d meshes resized (%d mesh actors)", g_shrunkN, g_gunActorN);
     }
     for (int i = 0; i < g_shrunkN; i++) {
+        if (!IsLiveObject(g_shrunk[i].comp)) continue;
         float f;
         memcpy(&f, &g_shrunk[i].scale, 4);
         f *= k;
@@ -2698,7 +2697,7 @@ void ArmsIK(uintptr_t comp, float* a, int n, bool liveDrawRefresh = false)
                 float protRad = fwdFrac * 0.20f;  // up to ~7.5 deg shoulder protraction on full forward reach
                 if (elevRad > 0.01f || protRad > 0.01f) {
                     float sideSign = s ? 1.0f : -1.0f;
-                    Mat3 cRot = Mul(AxisAngle(bodyFwd, -sideSign * elevRad), AxisAngle(up, -sideSign * protRad));
+                    Mat3 cRot = Mul(AxisAngle(bodyFwd, sideSign * elevRad), AxisAngle(up, -sideSign * protRad));
                     MoveSubtree(a, n, A.clav, Mul(cRot, BoneRot(a + A.clav * 8)), clavP);
                 }
             }
@@ -3804,7 +3803,7 @@ void Crouch(uintptr_t comp, float* a, int n, bool liveDrawRefresh = false)
                     Vec3 pitchAxis = Nrm(Cross(upC, pelvisFwd));
                     Mat3 dR = Mul(AxisAngle(upC, g_spineYawSm * frac * kDeg2Rad),
                               Mul(AxisAngle(pitchAxis, g_spinePitchSm * frac * kDeg2Rad),
-                                  AxisAngle(pelvisFwd, g_spineRollSm * frac * kDeg2Rad)));
+                                  AxisAngle(pelvisFwd, -g_spineRollSm * frac * kDeg2Rad)));
                     Vec3 spPos = V3(a + sb * 8 + 4);
                     MoveSubtree(a, n, sb, Mul(dR, BoneRot(a + sb * 8)), spPos);
                 }
@@ -6535,7 +6534,7 @@ static void ApplyRemoteVRIK(uintptr_t comp, float* a, int n, const RemoteSkel& r
             float yawDiff = atan2f(Dot(hFwdC, bodyRightC), Dot(hFwdC, bodyFwdC));
             yawDiff = fminf(fmaxf(yawDiff, -0.55f), 0.55f) * 0.28f;
             float pitchDiff = asinf(fminf(fmaxf(Dot(hFwdC, upC), -0.75f), 0.75f)) * 0.25f;
-            Mat3 spTurn = Mul(AxisAngle(upC, -yawDiff), AxisAngle(bodyRightC, -pitchDiff));
+            Mat3 spTurn = Mul(AxisAngle(upC, yawDiff), AxisAngle(bodyRightC, -pitchDiff));
             MoveSubtreeR(a, n, rsk.parent, spBone, Mul(spTurn, BoneRot(a + spBone * 8)), V3(a + spBone * 8 + 4));
         }
         Mat3 headLocal = FromCols(rsk.headFwd, rsk.headRight, rsk.headUp);
@@ -7078,7 +7077,6 @@ void BodyDebugGunSkel(uintptr_t weapon) { GunSkelLog(weapon); }
 
 bool BodyExecutionAnimActive(uintptr_t pawn) { return ExecutionAnimActiveImpl(pawn); }
 void BodyTriggerSwordHitStop(float durationSec, float drag01) { TriggerSwordHitStopImpl(durationSec, drag01); }
-bool BodyTRexEyeOffset(float out[3]) { return TRexEyeOffsetImpl(out); }
 
 // [VR] VehicleSeatOnMesh: the seat's move with the vehicle (world axes, uu) - camera.cpp adds it to the seat
 bool BodyVehicleSeatShift(float out[3])
@@ -7129,7 +7127,7 @@ bool BodyVehicleSeatDefault(float v[3])
         s_vc = vc;
     }
     if (kind == 1) {
-        if (BodyTRexEyeOffset(v)) return true;
+        if (TRexEyeOffsetImpl(v)) return true;
         v[0] = 320.0f; v[1] = 390.0f; v[2] = 0.0f;
         return true;
     }
@@ -7671,7 +7669,7 @@ void BodyDebugComposeLog()
     }
 }
 
-void BodyInstallHooks()
+static void BodyInstallHooks()
 {
     if (!g_puppetLockInit) { InitializeCriticalSection(&g_puppetLock); g_puppetLockInit = true; }
     g_exe = (uint8_t*)GetModuleHandleW(nullptr);
@@ -7816,7 +7814,6 @@ bool BodyPuppetHeadRot(float out[9])
 }
 
 bool BodyRightHandFree() { return !g_rightGun && GetTickCount() - g_rightGunAt < 1000; }
-bool BodyGunInLeftHand() { return g_gunInLeftHand; }
 // (not posed for half a second - vehicle form, a scene, no body: the right hand)
 int BodyGunSide() { return GetTickCount() - g_gunSideAt < 500 ? g_gunSideSeen : 1; }
 bool BodyIsBruticus() { return g_isBruticus; }
@@ -7854,7 +7851,7 @@ void BodyTickNativeAnims()
 {
     DispatchBruticusNativeAnim(g_cachedFullBodyComp, g_cachedFullBodySlot, g_cachedBrutKickFName);
 }
-float BodyScaleRatio() { float s = g_compScale; return (s > 0.5f && s < 10.0f) ? s : 1.0f; }
+static float BodyScaleRatio() { float s = g_compScale; return (s > 0.5f && s < 10.0f) ? s : 1.0f; }
 
 bool BodyGrimSwordBlade(float dir[3], float* lenUU)
 {
@@ -8001,7 +7998,7 @@ bool BodyVanillaMeleeAttack(float& outDamage, uintptr_t& outDamageType, float& o
     return false;
 }
 
-float BodyVanillaMeleeDamage()
+static float BodyVanillaMeleeDamage()
 {
     float d = 0.0f, m = 0.0f;
     uintptr_t dt = 0;

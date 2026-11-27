@@ -46,10 +46,6 @@ namespace vricon {
 struct RGB { float r, g, b; };
 
 inline float Clamp01(float v) { return v < 0.0f ? 0.0f : (v > 1.0f ? 1.0f : v); }
-inline float Smoothstep(float e0, float e1, float x) {
-    float t = Clamp01((x - e0) / (e1 - e0));
-    return t * t * (3.0f - 2.0f * t);
-}
 
 // Signed distance primitives in normalized coords (u right, v down)
 inline float SdCircle(float x, float y, float cx, float cy, float r) {

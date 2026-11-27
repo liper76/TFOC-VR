@@ -17,12 +17,17 @@
 #include <mutex>
 #include <unordered_map>
 
-void VRBuzz(int hand, float amplitude, float seconds);   // vr.cpp
 bool VRHandFree(int hand);
 bool VRBruticusGrip(int hand);                         // vr.cpp: Bruticus free hand grip held for NPC/debris grab
 bool VRBruticusShieldActive();                         // vr.cpp: Bruticus Vortex rotor shield (LT)
-bool BodyIsBruticus();                                 // body.cpp
 void* CameraLineCheckOrig();                           // camera.cpp: the unhooked line check
+
+static LONGLONG PullQpf()
+{
+    static LARGE_INTEGER s_freq = {};
+    if (!s_freq.QuadPart) QueryPerformanceFrequency(&s_freq);
+    return s_freq.QuadPart;
+}
 static void PullComputeThrowVel(int h, float ox, float oy, float oz, float outLin[3], float outAng[3], float gravUU = 0.0f);
 // Unified free-flight gravity & max speed for thrown enemies, props, ragdolls, and pickups (faster, punchier arcs).
 static float ThrowFlightGravity(float ws, bool isRB = false)
@@ -495,9 +500,10 @@ void Scan(uintptr_t pawn, bool log)
     const float maxScanR2 = maxScanR * maxScanR;
     if (log) g_round = {};
     uint32_t budget = log ? 0xFFFFFFFF : kScanSlice;
-    LARGE_INTEGER qFreq = {}, qStart = {}, qNow = {};
-    if (!log) { QueryPerformanceFrequency(&qFreq); QueryPerformanceCounter(&qStart); }
-    const LONGLONG qLimit = (!log && qFreq.QuadPart) ? (qFreq.QuadPart / 3333) : 0;   // 0.30 ms max/frame
+    LARGE_INTEGER qStart = {}, qNow = {};
+    LONGLONG qFreq = 0;
+    if (!log) { qFreq = PullQpf(); QueryPerformanceCounter(&qStart); }
+    const LONGLONG qLimit = (!log && qFreq) ? (qFreq / 3333) : 0;   // 0.30 ms max/frame
     static std::vector<uint32_t> actors;
     int& n = g_round.n;
     while (g_round.level < lv[1] && budget) {
@@ -1950,9 +1956,10 @@ static void RefreshBrutNear(uintptr_t pawn, float ws, bool force, bool fullRange
         g_brutScanInProg = true;
         g_brutNearDirty = false;
     }
-    LARGE_INTEGER qFreq = {}, qStart = {}, qNow = {};
-    if (!force) { QueryPerformanceFrequency(&qFreq); QueryPerformanceCounter(&qStart); }
-    const LONGLONG qLimit = (!force && qFreq.QuadPart) ? (qFreq.QuadPart / 1400) : 0;   // ~0.71 ms max/frame
+    LARGE_INTEGER qStart = {}, qNow = {};
+    LONGLONG qFreq = 0;
+    if (!force) { qFreq = PullQpf(); QueryPerformanceCounter(&qStart); }
+    const LONGLONG qLimit = (!force && qFreq) ? (qFreq / 1400) : 0;   // ~0.71 ms max/frame
     const float maxR = fullRange ? fmaxf(14.0f * ws, 2600.0f) : fmaxf(6.5f * ws, 650.0f);
     const float maxR2 = maxR * maxR;
     static std::vector<uint32_t> actors;
@@ -2414,7 +2421,10 @@ static bool IsThrowableCanisterActor(uintptr_t actor)
     }
     static uintptr_t s_cidCls[0x2000] = {};
     static int8_t s_cidThrow[0x2000] = {};
-    uint16_t cid = (uint16_t)(*(const uint32_t*)(actor + 0x14) & 0x1FFFu);
+    bool ok = false;
+    uint32_t hdr = ReadU32(actor + 0x14, &ok);
+    if (!ok) return false;
+    uint16_t cid = (uint16_t)(hdr & 0x1FFFu);
     uintptr_t c = ClassByIdFast(cid);
     if (!c) c = ObjClass(actor);
     if (!c) return false;
@@ -3149,10 +3159,10 @@ static struct {
 
 static double PullNowSec()
 {
-    if (!g_brutHands.qpcFreq.QuadPart) QueryPerformanceFrequency(&g_brutHands.qpcFreq);
+    LONGLONG fq = PullQpf();
     LARGE_INTEGER t;
     QueryPerformanceCounter(&t);
-    return g_brutHands.qpcFreq.QuadPart ? ((double)t.QuadPart / (double)g_brutHands.qpcFreq.QuadPart) : (GetTickCount() * 0.001);
+    return fq ? ((double)t.QuadPart / (double)fq) : (GetTickCount() * 0.001);
 }
 
 static struct {
@@ -6171,10 +6181,10 @@ void PullKickImpulse() { InterlockedExchange(&g_kickPending, 1); }
 void PullUpdate(uintptr_t pawn)
 {
     DWORD now = GetTickCount();
-    LARGE_INTEGER t, f;
+    LARGE_INTEGER t;
     QueryPerformanceCounter(&t);
-    QueryPerformanceFrequency(&f);
-    float dt = g_prevT.QuadPart ? fminf((float)(t.QuadPart - g_prevT.QuadPart) / f.QuadPart, 0.1f) : 0.0f;
+    LONGLONG fq = PullQpf();
+    float dt = (g_prevT.QuadPart && fq) ? fminf((float)(t.QuadPart - g_prevT.QuadPart) / fq, 0.1f) : 0.0f;
     g_prevT = t;
     long dbg = InterlockedExchange(&g_debugPull, 0);
     if (InterlockedExchange(&g_dbgMove.pending, 0)) DebugMove(pawn);   // debug navigation (tp / step / goto)

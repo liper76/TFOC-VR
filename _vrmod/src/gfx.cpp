@@ -2,6 +2,7 @@
 // written by path in a movie's view. The movies are the GFxMoviePlayer objects ui.cpp finds; a player's pMovie
 // (+0x30) is the native FGFxMovie, which holds the GFxMovieView.
 #include "common.h"
+#include "bossmode.h"
 #include "vricons.h"
 #include "vrprompts.h"
 #include "MinHook.h"
@@ -461,6 +462,7 @@ void ScanCrosshairHitMarks(void* view)
         g_seenHitClips = std::move(cur);
         return;   // suppress on initial scan when entering a level / view
     }
+    if (cur.empty() && g_seenHitClips.empty()) return;
     bool hit = false;
     for (const auto& p : cur) {
         bool known = false;
@@ -677,11 +679,11 @@ void __fastcall HookDisplay(void* view, void* edx)
         CallSet(view, g_visPath[i].c_str(), &v);
         cur[i] = on;
     };
+    static_assert(kClips <= 32, "kClips must fit in uint32_t bitmask");
+    auto bit = [](int c) -> uint32_t { return 1u << c; };
     // draws the movie into a layer with these parts hidden (the others as the game has them)
-    auto pass = [&](int layer, const std::vector<int>& hidden) {
-        bool hide[kClips] = {};
-        for (int i : hidden) hide[i] = true;
-        for (int i = 0; i < kClips; i++) setVisible(i, orig[i] && !hide[i]);
+    auto pass = [&](int layer, uint32_t hideMask) {
+        for (int i = 0; i < kClips; i++) setVisible(i, orig[i] && !(hideMask & bit(i)));
         HudSetLayer(layer);
         g_origDisplay(view, edx);
     };
@@ -707,24 +709,26 @@ void __fastcall HookDisplay(void* view, void* edx)
                 Release(value);
             }
         }
-        pass(kHudEyes, { cHud });
+        pass(kHudEyes, bit(cHud));
         for (const auto& transform : saved) CallSet(view, transform.path.c_str(), &transform.value);
     }
     // The scope needs its own weapon-aligned layer; the HUD panel is head-aligned.
-    std::vector<int> panelHidden = { cCentre1, cCentre2, cCross, cReloading, cScope };
-    if (eyes || minimal) panelHidden.push_back(cMarkers);
-    if (minimal)
-        for (int i : { cDamageDir, cRightBelow, cLeftAbove, cRightAbove }) panelHidden.push_back(i);
-    if (minimal && !g_cfg.hudPrompts)
-        for (int i : { cHint1, cHint2 }) panelHidden.push_back(i);
-    pass(kHudPanel, panelHidden);
-    if (VRNativeScope())
-        pass(kHudReticle, { cMarkers, cModal, cTopLeft, cBottomLeft, cTopRight, cBottomRight, cMidCenter,
-                            cHudFirst, cTopCenter, cMidLeft, cMidRight, cBottomCenter, cGlowRight, cGlowLeft, cHudLast });
-    else if (g_cfg.reticleStyle == 1 && player)
-        pass(kHudReticle, { cMarkers, cModal, cScope, cTopLeft, cBottomLeft, cTopRight, cBottomRight, cDamageDir,
-                            cHint1, cRightBelow, cHint2, cLeftAbove, cRightAbove, cHudFirst, cTopCenter, cMidLeft,
-                            cMidRight, cBottomCenter, cGlowRight, cGlowLeft, cHudLast });
+    uint32_t panelHide = bit(cCentre1) | bit(cCentre2) | bit(cCross) | bit(cReloading) | bit(cScope);
+    if (eyes || minimal) panelHide |= bit(cMarkers);
+    if (minimal) panelHide |= bit(cDamageDir) | bit(cRightBelow) | bit(cLeftAbove) | bit(cRightAbove);
+    if (minimal && !g_cfg.hudPrompts) panelHide |= bit(cHint1) | bit(cHint2);
+    pass(kHudPanel, panelHide);
+    static const uint32_t kScopeHide =
+        bit(cMarkers) | bit(cModal) | bit(cTopLeft) | bit(cBottomLeft) | bit(cTopRight) | bit(cBottomRight) |
+        bit(cMidCenter) | bit(cHudFirst) | bit(cTopCenter) | bit(cMidLeft) | bit(cMidRight) | bit(cBottomCenter) |
+        bit(cGlowRight) | bit(cGlowLeft) | bit(cHudLast);
+    static const uint32_t kReticleHide =
+        bit(cMarkers) | bit(cModal) | bit(cScope) | bit(cTopLeft) | bit(cBottomLeft) | bit(cTopRight) |
+        bit(cBottomRight) | bit(cDamageDir) | bit(cHint1) | bit(cRightBelow) | bit(cHint2) | bit(cLeftAbove) |
+        bit(cRightAbove) | bit(cHudFirst) | bit(cTopCenter) | bit(cMidLeft) | bit(cMidRight) | bit(cBottomCenter) |
+        bit(cGlowRight) | bit(cGlowLeft) | bit(cHudLast);
+    if (VRNativeScope()) pass(kHudReticle, kScopeHide);
+    else if (g_cfg.reticleStyle == 1 && player) pass(kHudReticle, kReticleHide);
     for (int i = 0; i < kClips; i++) setVisible(i, orig[i]);
     HudSetLayer(kHudPanel);
 }
@@ -1127,11 +1131,6 @@ void MenuPointer(float uFull, float vFull, bool pressed, float wheelDelta, bool 
     wasActive = active;
 }
 
-void StorePointer(float u, float v, bool pressed)
-{
-    MenuPointer(u, v, pressed, 0.0f, true);
-}
-
 void GfxQueue(const char* line)
 {
     std::lock_guard<std::mutex> g(g_lock);
@@ -1415,7 +1414,7 @@ static void PatchButtonIconTextures()
     }
 
     // Check if previously cached textures were invalidated by a map reload
-    if (g_iconCacheN > 0 && ObjClass(g_iconCache[0].tex) != s_texClass) {
+    if (g_iconCacheN > 0 && (!IsLiveObject(g_iconCache[0].tex) || ObjClass(g_iconCache[0].tex) != s_texClass)) {
         g_iconCacheN = 0;
         s_initialDone = false;
         s_scanning = false;
@@ -1429,7 +1428,7 @@ static void PatchButtonIconTextures()
     if (g_iconCacheN > 0 && (g_forceIconRefresh || (int)curProf != g_lastIconProfile || (curEn ? 1 : 0) != g_lastIconEnglish)) {
         int swapped = 0;
         for (int i = 0; i < g_iconCacheN; i++) {
-            if (ObjClass(g_iconCache[i].tex) != s_texClass) continue;
+            if (!IsLiveObject(g_iconCache[i].tex) || ObjClass(g_iconCache[i].tex) != s_texClass) continue;
             if (WriteCachedIcon(g_iconCache[i], curProf, curEn, false)) swapped++;
         }
         g_lastIconProfile = (int)curProf;
@@ -1440,7 +1439,7 @@ static void PatchButtonIconTextures()
     }
 
     if (!s_scanning) {
-        if (s_initialDone && g_iconCacheN >= 36 && ObjClass(g_iconCache[0].tex) == s_texClass) return;
+        if (s_initialDone && g_iconCacheN >= 36 && IsLiveObject(g_iconCache[0].tex) && ObjClass(g_iconCache[0].tex) == s_texClass) return;
         const uint32_t diff = n > lastObjCount ? (n - lastObjCount) : (lastObjCount - n);
         if (s_initialDone) {
             if (diff <= 5000 || (now - lastScanAt < 15000)) return;
@@ -1454,8 +1453,9 @@ static void PatchButtonIconTextures()
     }
 
     // Time-sliced <= 0.8 ms per game tick so discovering UI textures NEVER hitches!
-    LARGE_INTEGER freq, t0, t1;
-    QueryPerformanceFrequency(&freq);
+    static LARGE_INTEGER freq;
+    if (!freq.QuadPart) QueryPerformanceFrequency(&freq);
+    LARGE_INTEGER t0, t1;
     QueryPerformanceCounter(&t0);
     const LONGLONG budget = (freq.QuadPart * 8) / 10000;   // 0.8 ms
 

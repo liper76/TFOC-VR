@@ -119,6 +119,7 @@ NetUiState g_ui;
 std::queue<std::string> g_reqQ;
 HANDLE g_wakeEv = nullptr;
 HANDLE g_thread = nullptr;
+std::mutex g_bridgeMu;
 HANDLE g_bridgeProc = nullptr;
 volatile bool g_stop = false;
 volatile bool g_tcpPatched = false;
@@ -133,6 +134,12 @@ uint32_t g_hostInstanceId = 0;
 SOCKET g_beaconSock = INVALID_SOCKET;
 
 std::mutex g_poseMu;
+
+static bool IsBridgeRunning()
+{
+    std::lock_guard<std::mutex> lk(g_bridgeMu);
+    return g_bridgeProc != nullptr;
+}
 std::string g_connectedServerIp;
 uint64_t g_myPoseSenderId = 0;
 VrNetPosePkt g_localPose = {};
@@ -207,9 +214,10 @@ void __fastcall HookHandleOnlineDisconnect(void* pcVfs, void*, uint32_t reason)
     if (r == 0) {
         int nm = LiveGameNetMode();
         bool hadBridgeSession = false;
+        const bool bridgeRunning = IsBridgeRunning();
         {
             std::lock_guard<std::mutex> lk(g_mu);
-            hadBridgeSession = (g_bridgeProc != nullptr || g_ui.role != "IDLE" || g_ui.lobbyId != 0 || g_hostBeaconActive);
+            hadBridgeSession = (bridgeRunning || g_ui.role != "IDLE" || g_ui.lobbyId != 0 || g_hostBeaconActive);
             g_hostBeaconActive = false;
             g_hostTravelUrl.clear();
             g_ui.role = "IDLE";
@@ -439,11 +447,14 @@ std::wstring Utf8ToW(const char* s)
 
 bool EnsureBridgeStarted()
 {
-    if (g_bridgeProc) {
-        DWORD code = 0;
-        if (GetExitCodeProcess(g_bridgeProc, &code) && code == STILL_ACTIVE) return true;
-        CloseHandle(g_bridgeProc);
-        g_bridgeProc = nullptr;
+    {
+        std::lock_guard<std::mutex> lk(g_bridgeMu);
+        if (g_bridgeProc) {
+            DWORD code = 0;
+            if (GetExitCodeProcess(g_bridgeProc, &code) && code == STILL_ACTIVE) return true;
+            CloseHandle(g_bridgeProc);
+            g_bridgeProc = nullptr;
+        }
     }
     std::wstring dir = ModDir() + L"steam_bridge\\";
     std::wstring exe = dir + L"tfocvr_steam_bridge.exe";
@@ -461,7 +472,10 @@ bool EnsureBridgeStarted()
         return false;
     }
     CloseHandle(pi.hThread);
-    g_bridgeProc = pi.hProcess;
+    {
+        std::lock_guard<std::mutex> lk(g_bridgeMu);
+        g_bridgeProc = pi.hProcess;
+    }
     Log("net: started tfocvr_steam_bridge.exe (pid %lu, appId %d, ctrl %d, game %d, tunnel %d)",
         pi.dwProcessId, g_cfg.netSteamAppId, g_cfg.netControlPort, g_cfg.netGamePort, g_cfg.netTunnelPort);
     return true;
@@ -1035,6 +1049,7 @@ DWORD WINAPI NetThread(LPVOID)
     WSAStartup(MAKEWORD(2, 2), &wsa);
     DWORD lastPing = 0;
     bool ensureTried = false;
+    bool bridgeBlocked = false;
     while (!g_stop) {
         PumpHostBeacon();
         std::string req;
@@ -1053,15 +1068,18 @@ DWORD WINAPI NetThread(LPVOID)
             continue;
         }
         if (req == "REFRESH_ALL") {
-            if (!ensureTried) { ensureTried = true; EnsureBridgeStarted(); Sleep(250); }
+            if (!bridgeBlocked) {
+                if (!ensureTried) { ensureTried = true; EnsureBridgeStarted(); Sleep(250); }
+                else EnsureBridgeStarted();
+            }
             RunUnifiedRefresh();
             lastPing = GetTickCount();
             continue;
         }
-        if (!req.empty()) {
+        if (!req.empty() && !bridgeBlocked) {
             if (!ensureTried) { ensureTried = true; EnsureBridgeStarted(); Sleep(250); }
             else EnsureBridgeStarted();
-        } else if (ensureTried && g_bridgeProc != nullptr) {
+        } else if (ensureTried && !bridgeBlocked && IsBridgeRunning()) {
             EnsureBridgeStarted();
         }
         const std::string sendStr = req.empty() ? "PING" : req;
@@ -1078,8 +1096,12 @@ DWORD WINAPI NetThread(LPVOID)
         }
         if (resp.find("ERR reason=unauthorized") == 0) {
             // An older orphaned bridge process holds the UDP control port; stop respawning duplicates
-            if (g_bridgeProc) { CloseHandle(g_bridgeProc); g_bridgeProc = nullptr; }
-            ensureTried = false;
+            {
+                std::lock_guard<std::mutex> lk(g_bridgeMu);
+                if (g_bridgeProc) { CloseHandle(g_bridgeProc); g_bridgeProc = nullptr; }
+            }
+            ensureTried = true;
+            bridgeBlocked = true;
         }
         if (!ok) {
             std::lock_guard<std::mutex> lk(g_mu);
@@ -1390,6 +1412,7 @@ DWORD WINAPI NetPoseThread(LPVOID)
             }
 
             if (now - lastSendTick >= 40) {
+                static DWORD lastBossSendTick = 0;
                 lastSendTick = now;
                 VrNetPosePkt sendPkt;
                 bool doSend = false;
@@ -1402,13 +1425,14 @@ DWORD WINAPI NetPoseThread(LPVOID)
                         sendPkt = g_localPose;
                         doSend = true;
                     }
-                    if (hostActive && g_localBossValid && (now - g_localBossTick) < 1200 && (txSeq % 4 == 0)) {
+                    if (hostActive && g_localBossValid && (now - g_localBossTick) < 1200 && (now - lastBossSendTick) >= 150) {
                         sendBoss = g_localBossPkt;
                         doSendBoss = true;
                     }
                     srvIp = g_connectedServerIp;
                 }
                 if (doSendBoss) {
+                    lastBossSendTick = now;
                     if (bridgeOnline && role == "HOST") {
                         sockaddr_in bdst = {};
                         bdst.sin_family = AF_INET;
@@ -1480,8 +1504,6 @@ DWORD WINAPI NetPoseThread(LPVOID)
 }
 
 }  // namespace
-
-bool NetTcpDriverEnabled() { return g_tcpPatched; }
 
 bool NetSetTcpDriver(bool enable)
 {
@@ -1590,24 +1612,29 @@ void NetShutdown()
     SetConnectedServerAddr("");
     g_stop = true;
     if (g_wakeEv) SetEvent(g_wakeEv);
-    if (g_bridgeProc) {
-        std::string resp;
-        SendBridgeCmd("QUIT", resp, 150);
-        if (WaitForSingleObject(g_bridgeProc, 600) == WAIT_TIMEOUT) TerminateProcess(g_bridgeProc, 0);
-        CloseHandle(g_bridgeProc);
-        g_bridgeProc = nullptr;
-    }
+    bool threadStopped = true;
     if (g_thread) {
-        WaitForSingleObject(g_thread, 800);
-        CloseHandle(g_thread);
+        threadStopped = (WaitForSingleObject(g_thread, 1500) == WAIT_OBJECT_0);
+        if (threadStopped) CloseHandle(g_thread);
         g_thread = nullptr;
     }
     if (g_poseThread) {
-        WaitForSingleObject(g_poseThread, 800);
-        CloseHandle(g_poseThread);
+        if (WaitForSingleObject(g_poseThread, 1500) == WAIT_OBJECT_0) CloseHandle(g_poseThread);
         g_poseThread = nullptr;
     }
-    if (g_wakeEv) { CloseHandle(g_wakeEv); g_wakeEv = nullptr; }
+    HANDLE bp = nullptr;
+    {
+        std::lock_guard<std::mutex> lk(g_bridgeMu);
+        bp = g_bridgeProc;
+        g_bridgeProc = nullptr;
+    }
+    if (bp) {
+        std::string resp;
+        SendBridgeCmd("QUIT", resp, 150);
+        if (WaitForSingleObject(bp, 600) == WAIT_TIMEOUT) TerminateProcess(bp, 0);
+        CloseHandle(bp);
+    }
+    if (g_wakeEv && threadStopped) { CloseHandle(g_wakeEv); g_wakeEv = nullptr; }
 }
 
 NetUiState NetGetUiState()
@@ -1640,15 +1667,6 @@ void NetUiStepMap(int dir)
     int cnt = 0;
     MapListForMode(g_ui.selMode, cnt);
     g_ui.selMap = (g_ui.selMap + cnt + (dir >= 0 ? 1 : -1)) % cnt;
-    g_ui.version++;
-}
-
-void NetUiStepLobby(int dir)
-{
-    std::lock_guard<std::mutex> lk(g_mu);
-    if (g_ui.lobbies.empty()) { g_ui.selLobby = 0; return; }
-    int n = (int)g_ui.lobbies.size();
-    g_ui.selLobby = (g_ui.selLobby + n + (dir >= 0 ? 1 : -1)) % n;
     g_ui.version++;
 }
 
@@ -1802,7 +1820,7 @@ void NetUiRefreshServers()
     QueueBridgeReq("REFRESH_ALL");
 }
 
-void NetUiRefreshLobbies()
+static void NetUiRefreshLobbies()
 {
     NetUiRefreshServers();
 }
@@ -1814,20 +1832,28 @@ void NetUiSetServerFilter(int filter)
     g_ui.version++;
 }
 
-static bool ConnectServerEntryLocked(const NetServerEntry& srv)
+static bool ConnectServerEntry(const NetServerEntry& srv)
 {
     if (srv.source == kSrvSteam) {
         if (srv.isLocalSelf) {
+            std::lock_guard<std::mutex> lk(g_mu);
             g_ui.noteRu = L"\x0412\x044B \x0443\x0436\x0435 \x0445\x043E\x0441\x0442 \x044D\x0442\x043E\x0433\x043E Steam-\x043B\x043E\x0431\x0431\x0438";
             g_ui.noteEn = L"You are already hosting this Steam lobby";
             g_ui.version++;
             return false;
         }
-        g_ui.busy = true;
-        g_ui.noteRu = L"\x0412\x0445\x043E\x0434 \x0432 Steam-\x043B\x043E\x0431\x0431\x0438: " + Utf8ToW(srv.name.c_str());
-        g_ui.noteEn = L"Joining Steam lobby: " + Utf8ToW(srv.name.c_str());
-        g_ui.version++;
+        {
+            std::lock_guard<std::mutex> lk(g_mu);
+            g_hostBeaconActive = false;
+            g_hostTravelUrl.clear();
+            g_ui.busy = true;
+            g_ui.noteRu = L"\x0412\x0445\x043E\x0434 \x0432 Steam-\x043B\x043E\x0431\x0431\x0438: " + Utf8ToW(srv.name.c_str());
+            g_ui.noteEn = L"Joining Steam lobby: " + Utf8ToW(srv.name.c_str());
+            g_ui.version++;
+        }
         uint64_t lid = srv.lobbyId;
+        BossModeSetHostActive(false, 0);
+        NetClearBossState();
         NetSetTcpDriver(true);
         SetConnectedServerAddr("");
         if (!_stricmp(srv.mode.c_str(), "BRUT")) GfxQueueBruticusPreload(true);
@@ -1840,15 +1866,23 @@ static bool ConnectServerEntryLocked(const NetServerEntry& srv)
     std::string host, addr;
     int port = 7777;
     if (!NormalizeServerAddr(srv.address, g_cfg.netGamePort, host, port, addr)) {
+        std::lock_guard<std::mutex> lk(g_mu);
         g_ui.noteRu = L"\x041D\x0435\x043A\x043E\x0440\x0440\x0435\x043A\x0442\x043D\x044B\x0439 \x0430\x0434\x0440\x0435\x0441 \x0441\x0435\x0440\x0432\x0435\x0440\x0430";
         g_ui.noteEn = L"Rejected unsafe or invalid server address";
         g_ui.version++;
         Log("net: security: blocked connect to invalid addr \"%s\"", srv.address.c_str());
         return false;
     }
-    g_ui.noteRu = L"\x041F\x043E\x0434\x043A\x043B\x044E\x0447\x0435\x043D\x0438\x0435: " + Utf8ToW(srv.name.c_str()) + L" (" + Utf8ToW(addr.c_str()) + L")";
-    g_ui.noteEn = L"Connecting: " + Utf8ToW(srv.name.c_str()) + L" (" + Utf8ToW(addr.c_str()) + L")";
-    g_ui.version++;
+    {
+        std::lock_guard<std::mutex> lk(g_mu);
+        g_hostBeaconActive = false;
+        g_hostTravelUrl.clear();
+        g_ui.noteRu = L"\x041F\x043E\x0434\x043A\x043B\x044E\x0447\x0435\x043D\x0438\x0435: " + Utf8ToW(srv.name.c_str()) + L" (" + Utf8ToW(addr.c_str()) + L")";
+        g_ui.noteEn = L"Connecting: " + Utf8ToW(srv.name.c_str()) + L" (" + Utf8ToW(addr.c_str()) + L")";
+        g_ui.version++;
+    }
+    BossModeSetHostActive(false, 0);
+    NetClearBossState();
     NetSetTcpDriver(true);
     SetConnectedServerAddr(addr.c_str());
     if (!_stricmp(srv.mode.c_str(), "BRUT")) GfxQueueBruticusPreload(true);
@@ -1859,28 +1893,36 @@ static bool ConnectServerEntryLocked(const NetServerEntry& srv)
 
 bool NetUiConnectServer(const std::string& serverId)
 {
-    std::lock_guard<std::mutex> lk(g_mu);
-    for (const auto& s : g_ui.servers) {
-        if (s.id == serverId) return ConnectServerEntryLocked(s);
+    NetServerEntry match;
+    bool found = false;
+    {
+        std::lock_guard<std::mutex> lk(g_mu);
+        for (const auto& s : g_ui.servers) {
+            if (s.id == serverId) { match = s; found = true; break; }
+        }
     }
-    return false;
+    return found && ConnectServerEntry(match);
 }
 
-bool NetUiConnectServerFiltered(int filteredIdx)
+static bool NetUiConnectServerFiltered(int filteredIdx)
 {
-    std::lock_guard<std::mutex> lk(g_mu);
-    int k = 0;
-    for (const auto& s : g_ui.servers) {
-        if (g_ui.serverFilter == 1 && s.source != kSrvSteam) continue;
-        if (g_ui.serverFilter == 2 && s.source != kSrvLan) continue;
-        if (g_ui.serverFilter == 3 && s.source != kSrvSaved) continue;
-        if (k == filteredIdx) return ConnectServerEntryLocked(s);
-        ++k;
+    NetServerEntry match;
+    bool found = false;
+    {
+        std::lock_guard<std::mutex> lk(g_mu);
+        int k = 0;
+        for (const auto& s : g_ui.servers) {
+            if (g_ui.serverFilter == 1 && s.source != kSrvSteam) continue;
+            if (g_ui.serverFilter == 2 && s.source != kSrvLan) continue;
+            if (g_ui.serverFilter == 3 && s.source != kSrvSaved) continue;
+            if (k == filteredIdx) { match = s; found = true; break; }
+            ++k;
+        }
     }
-    return false;
+    return found && ConnectServerEntry(match);
 }
 
-bool NetUiAddSavedServer(const std::string& rawAddr, const std::string& rawName)
+static bool NetUiAddSavedServer(const std::string& rawAddr, const std::string& rawName)
 {
     std::string host, addr;
     int port = 7777;
@@ -1903,29 +1945,6 @@ bool NetUiAddSavedServer(const std::string& rawAddr, const std::string& rawName)
     Log("net: added saved server \"%s | %s\"", nm.c_str(), addr.c_str());
     NetUiRefreshServers();
     return true;
-}
-
-void NetUiJoinLobby()
-{
-    uint64_t lid = 0;
-    {
-        std::lock_guard<std::mutex> lk(g_mu);
-        if (g_ui.lobbies.empty() || g_ui.selLobby < 0 || g_ui.selLobby >= (int)g_ui.lobbies.size()) {
-            g_ui.noteRu = L"\x0421\x043F\x0438\x0441\x043E\x043A \x043B\x043E\x0431\x0431\x0438 \x043F\x0443\x0441\x0442 \x2014 \x043D\x0430\x0436\x043C\x0438\x0442\x0435 \x00AB\x041E\x0431\x043D\x043E\x0432\x0438\x0442\x044C\x00BB";
-            g_ui.noteEn = L"Lobby list empty - refresh first";
-            g_ui.version++;
-            return;
-        }
-        lid = g_ui.lobbies[g_ui.selLobby].lobbyId;
-        g_ui.busy = true;
-        g_ui.noteRu = L"\x0412\x0445\x043E\x0434 \x0432 Steam-\x043B\x043E\x0431\x0431\x0438...";
-        g_ui.noteEn = L"Joining Steam lobby...";
-        g_ui.version++;
-    }
-    NetSetTcpDriver(true);
-    char cmd[64];
-    _snprintf_s(cmd, _TRUNCATE, "JOIN %llu", (unsigned long long)lid);
-    QueueBridgeReq(cmd);
 }
 
 void NetUiInvite()
@@ -1954,13 +1973,19 @@ void NetUiDirectJoin()
         Log("net: security: blocked invalid NetDirectAddr \"%s\"", raw);
         return;
     }
+    {
+        std::lock_guard<std::mutex> lk(g_mu);
+        g_hostBeaconActive = false;
+        g_hostTravelUrl.clear();
+        g_ui.noteRu = L"\x041F\x0440\x044F\x043C\x043E\x0435 \x043F\x043E\x0434\x043A\x043B\x044E\x0447\x0435\x043D\x0438\x0435: " + Utf8ToW(addr.c_str());
+        g_ui.noteEn = L"Direct connect: " + Utf8ToW(addr.c_str());
+        g_ui.version++;
+    }
+    BossModeSetHostActive(false, 0);
+    NetClearBossState();
     NetSetTcpDriver(true);
     SetConnectedServerAddr(addr.c_str());
     GfxQueueClientTravel(addr.c_str());
-    std::lock_guard<std::mutex> lk(g_mu);
-    g_ui.noteRu = L"\x041F\x0440\x044F\x043C\x043E\x0435 \x043F\x043E\x0434\x043A\x043B\x044E\x0447\x0435\x043D\x0438\x0435: " + Utf8ToW(addr.c_str());
-    g_ui.noteEn = L"Direct connect: " + Utf8ToW(addr.c_str());
-    g_ui.version++;
 }
 
 void NetUiLeave()
@@ -2333,6 +2358,13 @@ void NetHandleCommand(const char* args)
         while (*addrRaw == ' ') addrRaw++;
         std::string h, addr; int pt = 0;
         if (NormalizeServerAddr(addrRaw, g_cfg.netGamePort, h, pt, addr)) {
+            {
+                std::lock_guard<std::mutex> lk(g_mu);
+                g_hostBeaconActive = false;
+                g_hostTravelUrl.clear();
+            }
+            BossModeSetHostActive(false, 0);
+            NetClearBossState();
             NetSetTcpDriver(true);
             SetConnectedServerAddr(addr.c_str());
             GfxQueueClientTravel(addr.c_str());

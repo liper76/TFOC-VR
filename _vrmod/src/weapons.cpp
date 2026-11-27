@@ -1109,11 +1109,6 @@ static uintptr_t MountedTurretActor(uintptr_t pawn)
     return turret;
 }
 
-uintptr_t WeaponsMountedTurretActor(uintptr_t pawn)
-{
-    return MountedTurretActor(pawn);
-}
-
 bool WeaponsTurretReady(uintptr_t pawn)
 {
     uintptr_t t = MountedTurretActor(pawn);
