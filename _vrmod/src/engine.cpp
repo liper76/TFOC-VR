@@ -1123,6 +1123,26 @@ bool EngineServerTravel(uintptr_t pc, const char* url, bool bAbsolute, bool bSki
         return false;
     }
 
+    // AWorldInfo::ServerTravel returns at once when Game.bHasNetworkError is set (TFOC.exe+0x78436B tests
+    // GameInfo+0x1D0 & 0x2000000). Offline, Demonware's disconnect sets it a few seconds into every listen
+    // match, so a host's in-place map/mode switch (and boss mode's next-round travel) silently did nothing.
+    // The host travelling on purpose is no network error: clear it first.
+    {
+        static int oGame = -2, oNetErr = -1;
+        static uint32_t mNetErr = 0;
+        if (oGame == -2) {
+            oGame = PropOffset("Engine.WorldInfo.Game");
+            oNetErr = PropOffset("Engine.GameInfo.bHasNetworkError", &mNetErr);
+        }
+        uintptr_t game = (oGame >= 0) ? U32(wi + oGame) : 0;
+        uint32_t v = 0;
+        if (game && IsObj(game) && oNetErr >= 0 && mNetErr && Rd(game + oNetErr, &v, 4) && (v & mNetErr)) {
+            *(volatile uint32_t*)(game + oNetErr) = v & ~mNetErr;
+            Log("engine: ServerTravel: cleared GameInfo.bHasNetworkError on %08X (offline Demonware sets it; "
+                "it makes ServerTravel do nothing)", (unsigned)game);
+        }
+    }
+
     wchar_t wbuf[512] = {};
     int n = 0;
     for (; url[n] && n < 510; n++) wbuf[n] = (wchar_t)(unsigned char)url[n];

@@ -178,6 +178,16 @@ static int LiveGameNetMode()
     return EngineWorldNetMode(netActor);
 }
 
+// The listen server of a live MP map. The post-match lobby (UI_Lobby_m) is a listen world too, but a ServerTravel
+// from it tears the lobby down without loading the map (MockXR 2026-11-27): there "Host" restarts as before.
+static bool InListenMpMap()
+{
+    if (LiveGameNetMode() != 2) return false;
+    uintptr_t pc = CameraPlayerController();
+    char path[256] = "";
+    return pc && ObjPath(pc, path, sizeof path) && !_strnicmp(path, "MP_", 3);
+}
+
 void __fastcall HookHandleOnlineDisconnect(void* pcVfs, void*, uint32_t reason)
 {
     const uint32_t r = reason & 0xFFu;
@@ -1647,6 +1657,20 @@ void NetUiHost()
     int mode = 0, map = 0;
     std::string url;
     {
+        // Already the listen server of a live match: "Host" with a new map/mode switches in place (ServerTravel,
+        // the clients follow) instead of a ClientTravel restart that drops everyone (headset 2026-11-27).
+        int sm = 0;
+        {
+            std::lock_guard<std::mutex> lk(g_mu);
+            sm = std::max(0, std::min(g_ui.selMode, kModeCount - 1));
+        }
+        if (kModes[sm].listen && InListenMpMap()) {
+            Log("net: Host while already hosting a listen match - applying the new mode/map in place");
+            NetUiUpdateServer();
+            return;
+        }
+    }
+    {
         std::lock_guard<std::mutex> lk(g_mu);
         mode = std::max(0, std::min(g_ui.selMode, kModeCount - 1));
         map = g_ui.selMap;
@@ -1715,7 +1739,7 @@ std::string NetGetCurrentHostUrl()
 void NetUiUpdateServer()
 {
     int mode = 0, map = 0;
-    bool inListenWorld = (LiveGameNetMode() == 2);
+    bool inListenWorld = InListenMpMap();
     bool hasLobby = false;
     {
         std::lock_guard<std::mutex> lk(g_mu);
