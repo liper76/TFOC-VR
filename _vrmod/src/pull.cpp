@@ -25,20 +25,22 @@ bool BodyIsBruticus();                                 // body.cpp
 void* CameraLineCheckOrig();                           // camera.cpp: the unhooked line check
 static void PullComputeThrowVel(int h, float ox, float oy, float oz, float outLin[3], float outAng[3], float gravUU = 0.0f);
 // Unified free-flight gravity & max speed for thrown enemies, props, ragdolls, and pickups (faster, punchier arcs).
-static float ThrowFlightGravity(float ws)
+static float ThrowFlightGravity(float ws, bool isRB = false)
 {
-    return BodyIsBruticus() ? (2.25f * 980.0f) : BodyIsGrimlock() ? (2.10f * 980.0f) : fminf(9.2f * fmaxf(ws, 80.0f), 1.60f * 980.0f);
+    if (isRB) return BodyIsBruticus() ? 2100.0f : BodyIsGrimlock() ? 1550.0f : 1250.0f;
+    return BodyIsBruticus() ? 3800.0f : BodyIsGrimlock() ? 2150.0f : fminf(9.2f * fmaxf(ws, 80.0f), 1500.0f);
 }
 static float MaxThrowSpeed()
 {
-    return BodyIsBruticus() ? 7200.0f : BodyIsGrimlock() ? 4600.0f : 3400.0f;
+    return BodyIsBruticus() ? 7200.0f : BodyIsGrimlock() ? 4800.0f : 3600.0f;
 }
 static float PickupFlightGravity(float ws)
 {
-    return ThrowFlightGravity(ws);
+    return ThrowFlightGravity(ws, false);
 }
 static bool WorldProjectileSweep(uintptr_t source, const float a[3], const float b[3], float halfExtent,
-                                 float hitPos[3], float hitNormal[3], float* hitTime, uintptr_t* actor = nullptr);
+                                 float hitPos[3], float hitNormal[3], float* hitTime, uintptr_t* actor = nullptr,
+                                 bool includePawns = false);
 static bool IsInvisibleWallHit(uintptr_t actor, uintptr_t comp);
 static uintptr_t FindActorRBComp(uintptr_t actor);
 static void PickupCheckBrutNear(uintptr_t skipActor, uintptr_t pawn, const float pbC[3], float propR,
@@ -52,7 +54,8 @@ static bool IsExplosiveGrabCanister(uintptr_t actor);
 
 static bool BruticusApplySmash(uintptr_t pawn, uintptr_t primaryTarget, const float pos[3], float radius, float damage,
                                float momentum, const Vec3f* pushDir, float pushSpeed, bool isTitan = true,
-                               uintptr_t overrideDamageType = 0, bool allowKnockback = false, bool allowSplash = false);
+                               uintptr_t overrideDamageType = 0, bool allowKnockback = false, bool allowSplash = false,
+                               int maxDestructComps = 16);
 
 namespace {
 
@@ -1930,7 +1933,7 @@ static bool g_brutNearDirty = true;
 static void RefreshBrutNear(uintptr_t pawn, float ws, bool force, bool fullRange)
 {
     DWORD now = GetTickCount();
-    DWORD period = fullRange ? 320u : 450u;
+    DWORD period = fullRange ? 240u : 300u;
     if (!force && !g_brutScanInProg && !g_brutNearDirty && now - g_brutNearAt < period) return;
     Vec3f p = {};
     uintptr_t world = World();
@@ -1949,11 +1952,11 @@ static void RefreshBrutNear(uintptr_t pawn, float ws, bool force, bool fullRange
     }
     LARGE_INTEGER qFreq = {}, qStart = {}, qNow = {};
     if (!force) { QueryPerformanceFrequency(&qFreq); QueryPerformanceCounter(&qStart); }
-    const LONGLONG qLimit = (!force && qFreq.QuadPart) ? (qFreq.QuadPart / 3333) : 0;   // 0.30 ms max/frame
+    const LONGLONG qLimit = (!force && qFreq.QuadPart) ? (qFreq.QuadPart / 1400) : 0;   // ~0.71 ms max/frame
     const float maxR = fullRange ? fmaxf(14.0f * ws, 2600.0f) : fmaxf(6.5f * ws, 650.0f);
     const float maxR2 = maxR * maxR;
     static std::vector<uint32_t> actors;
-    const uint32_t chunkMax = force ? 200000u : 240u;
+    const uint32_t chunkMax = force ? 200000u : 512u;
     int chunkCount = 0;
     for (int ci = 0; ci < g_brutNearBuildN; ++ci) if (g_brutNearBuild[ci].kind == kBrutChunk) chunkCount++;
     int checked = 0;
@@ -1964,12 +1967,15 @@ static void RefreshBrutNear(uintptr_t pawn, float ws, bool force, bool fullRange
             uint32_t take = std::min(ar[1] - g_brutScanAct, chunkMax);
             actors.resize(take);
             if (!Read(ar[0] + g_brutScanAct * 4, actors.data(), take * 4)) { g_brutScanAct = ar[1]; break; }
-            g_brutScanAct += take;
-            for (uint32_t a : actors) {
+            for (uint32_t ai = 0; ai < take; ++ai) {
                 if (qLimit && ((++checked & 31) == 0)) {
                     QueryPerformanceCounter(&qNow);
-                    if (qNow.QuadPart - qStart.QuadPart >= qLimit) return;
+                    if (qNow.QuadPart - qStart.QuadPart >= qLimit) {
+                        g_brutScanAct += ai;
+                        return;
+                    }
                 }
+                uint32_t a = actors[ai];
                 if (!a || a == pawn || g_brutNearBuildN >= 160) continue;
                 int k = BrutKindOf(a);
                 if (!k) continue;
@@ -1997,6 +2003,7 @@ static void RefreshBrutNear(uintptr_t pawn, float ws, bool force, bool fullRange
                 BrutTarget& t = g_brutNearBuild[g_brutNearBuildN++];
                 t = { a, k, isRag, loc, bo, be, br };
             }
+            g_brutScanAct += take;
             if (qLimit) {
                 QueryPerformanceCounter(&qNow);
                 if (qNow.QuadPart - qStart.QuadPart >= qLimit) return;
@@ -2122,7 +2129,8 @@ static uintptr_t g_smashSkip = 0;   // an actor the next smash leaves alone (a t
 
 static bool BruticusApplySmash(uintptr_t pawn, uintptr_t primaryTarget, const float pos[3], float radius, float damage,
                                float momentum, const Vec3f* pushDir, float pushSpeed, bool isTitan,
-                               uintptr_t overrideDamageType, bool allowKnockback, bool allowSplash)
+                               uintptr_t overrideDamageType, bool allowKnockback, bool allowSplash,
+                               int maxDestructComps)
 {
     if (BodyNoVrMelee()) return false;
     uintptr_t ctrl = PawnController(pawn);
@@ -2160,8 +2168,9 @@ static bool BruticusApplySmash(uintptr_t pawn, uintptr_t primaryTarget, const fl
             uintptr_t mComps[16] = {};
             float mPos[16][3] = {};
             int nm = CollectDestructibleMeshComps(target, hpos, radius, mComps, mPos);
-            if (nm > 0) {
-                for (int m = 0; m < nm; m++) {
+            int lim = maxDestructComps > 0 ? std::min(nm, maxDestructComps) : nm;
+            if (lim > 0) {
+                for (int m = 0; m < lim; m++) {
                     EngineTakeDamage(target, ctrl, pawn, mComps[m], mPos[m], momVec, damage, dtCls);
                 }
             } else {
@@ -2733,6 +2742,7 @@ struct HandPropGrab {
     float palmFwd = 0.0f;      // fist centre along the hand's forward axis (UU)
     Vec3f snapFrom = {};       // actor location when grabbed (blends into the fist over kGripSnapMs)
     float snapFromQ[4] = { 0, 0, 0, 1 };
+    bool isPullIn = false;     // true when rigid prop/canister uses HIGGS 140 ms pull-to-palm blend
 };
 static const DWORD kGripSnapMs = 140;
 static HandPropGrab g_handGrab[2];
@@ -3178,7 +3188,7 @@ bool PullMeleeCooldown(int hand, float& progress01, bool& earlySwing)
 // slows the hand), adds capped wrist whip + 35% pawn locomotion momentum, subtle overhand lift & <30% throw-cone
 // ballistic precision assist (100% pure physics parabola — zero mid-air homing!), and maps smoothly per character.
 // gravOverride > 0: the gravity the thrown thing really flies with (pickups), for the ballistic target assist.
-static void ComputeThrowVel(int h, const Vec3f& offW, Vec3f& outLin, Vec3f& outAng, float gravOverride = 0.0f)
+static void ComputeThrowVel(int h, const Vec3f& offW, Vec3f& outLin, Vec3f& outAng, float gravOverride = 0.0f, bool isRB = false)
 {
     const float ws = fmaxf(CameraWorldScale(), 50.0f);
     const double nowSec = PullNowSec();
@@ -3272,7 +3282,7 @@ static void ComputeThrowVel(int h, const Vec3f& offW, Vec3f& outLin, Vec3f& outA
     const bool haveHead = CameraHeadPose(hr, hax);
     Vec3f headFwd = haveHead ? Vec3f{ hax[0][0], hax[0][1], hax[0][2] } : dir;
     if (vRealM >= 1.3f && headFwd.z > -0.55f && dir.z > -0.70f && dir.z < 0.55f) {
-        const float liftRad = (vRealM >= 2.8f ? 9.0f : 6.0f) * 0.0174533f;
+        const float liftRad = (vRealM >= 2.8f ? 4.5f : 3.5f) * 0.0174533f;
         float hXY = sqrtf(dir.x * dir.x + dir.y * dir.y);
         if (hXY > 0.25f) {
             float pitch = atan2f(dir.z, hXY) + liftRad;
@@ -3285,9 +3295,11 @@ static void ComputeThrowVel(int h, const Vec3f& offW, Vec3f& outLin, Vec3f& outA
     const bool isBrut = BodyIsBruticus();
     const bool isGrim = BodyIsGrimlock();
     const float maxSpd = MaxThrowSpeed();
-    float outSpd = isBrut ? (1250.0f * vRealM) : isGrim ? (780.0f * vRealM) : (1.55f * ws * vRealM);
+    float outSpd = isBrut ? ((isRB ? 1380.0f : 1200.0f) * vRealM)
+                 : isGrim ? ((isRB ? 960.0f : 860.0f) * vRealM)
+                 : (1.85f * ws * vRealM);
     if (outSpd > maxSpd) outSpd = maxSpd;
-    const float gravUU = gravOverride > 0.0f ? gravOverride : ThrowFlightGravity(ws);   // RegisterThrown's flight gravity
+    const float gravUU = gravOverride > 0.0f ? gravOverride : ThrowFlightGravity(ws, isRB);   // RegisterThrown's flight gravity
 
     // Throw assist (menu "Throw aim assist" = [Input] ThrowAssist): a throw at an enemy you look at leans towards the
     // arc that lands on it. 18% of the heading goes to the gaze's, then, with a target, 28% of the heading and of the
@@ -3305,8 +3317,8 @@ static void ComputeThrowVel(int h, const Vec3f& offW, Vec3f& outLin, Vec3f& outA
                 float nl = sqrtf(nx * nx + ny * ny);
                 if (nl > 1e-4f) { dir.x = (nx / nl) * dXY; dir.y = (ny / nl) * dXY; }
             }
-            // The target: an enemy / destructible 2.5..45 ws out (the near list holds 14 ws round a giant), within
-            // 16 deg of the gaze's heading and not far above or below the gaze, within 20 deg of the throw's heading,
+            // The target: an enemy / destructible 1.4..45 ws out (the near list holds 14 ws round a giant), within
+            // 18 deg of the gaze's heading and not far above or below the gaze, within 24 deg of the throw's heading,
             // thrown -20..+60 deg off the straight line to it, nothing in between. The nearest heading wins, an enemy
             // before a destructible (MockXR: a crate 16.8 ws out and 3.5 ws up took a throw meant for the floor).
             uintptr_t pawn = CameraFirstPersonPawn();
@@ -3315,8 +3327,8 @@ static void ComputeThrowVel(int h, const Vec3f& offW, Vec3f& outLin, Vec3f& outA
                 const Vec3f handW = { hp[0] + offW.x, hp[1] + offW.y, hp[2] + offW.z };
                 const float gazePitch = atan2f(headFwd.z, hXY);
                 const float throwPitch = atan2f(dir.z, dXY);
-                const float cos20 = cosf(20.0f * D2R);
-                float bestCosOf[2] = { cos20, cos20 };          // [0] enemies, [1] destructibles
+                const float cos24 = cosf(24.0f * D2R);
+                float bestCosOf[2] = { cos24, cos24 };          // [0] enemies, [1] destructibles
                 const BrutTarget* bestOf[2] = { nullptr, nullptr };
                 int seen = 0, badArc = 0, offLine = 0, blocked = 0, pastHand = 0;
                 // Enemies near the gaze (within 30 deg) and why each was or was not taken, for the log: distance (ws),
@@ -3347,15 +3359,15 @@ static void ComputeThrowVel(int h, const Vec3f& offW, Vec3f& outLin, Vec3f& outA
                             acosf(fmaxf(fminf(cH, 1.0f), -1.0f)) / D2R, why);
                         if (w > 0) { eDbgLen += (size_t)w; eDbgN++; }
                     };
-                    if (tH < 2.5f * ws || tH * tH + toT.z * toT.z > 45.0f * 45.0f * ws * ws) { note("range"); continue; }
-                    if (cGaze < cosf(16.0f * D2R)) { note("gaze"); continue; }
+                    if (tH < 1.4f * ws || tH * tH + toT.z * toT.z > 45.0f * 45.0f * ws * ws) { note("range"); continue; }
+                    if (cGaze < cosf(18.0f * D2R)) { note("gaze"); continue; }
                     if (fabsf(gazePitch - tPitch) > 35.0f * D2R) { note("gaze pitch"); continue; }
                     seen++;
                     if (rel < -20.0f * D2R || rel > 60.0f * D2R) { badArc++; note("arc"); continue; }
                     if (vReach2 * vReach2 - gravUU * (gravUU * tH * tH + 2.0f * toT.z * vReach2) < 0.0f) {
                         badArc++; note("out of reach"); continue;
                     }
-                    if (cH <= cos20) { offLine++; note("heading"); continue; }
+                    if (cH <= cos24) { offLine++; note("heading"); continue; }
                     const int k = bt.kind == kBrutEnemy ? 0 : 1;
                     if (cH <= bestCosOf[k]) { note("another is nearer the heading"); continue; }
                     bool clear = LineClear(pawn, handW, bt.bOrig);
@@ -3439,9 +3451,9 @@ static void RegisterThrown(uintptr_t actor, uintptr_t rbComp, int kind, bool isB
     }
     if (g_thrown[slot].actor) EndThrown(g_thrown[slot]);   // evicting the oldest in-flight entry: land it properly
     const bool isNpcOrRag = (kind == kBrutEnemy || isRagdoll);
-    float grav = ThrowFlightGravity(ws);
+    float grav = ThrowFlightGravity(ws, isRB && !isNpcOrRag);
     if (isRB && rbComp) {
-        EngineRBSetGravityFactor(rbComp, grav / 980.0f, isRagdoll);
+        EngineRBSetGravityFactor(rbComp, grav / 2940.0f, isRagdoll);
     }
     Vec3f clampedAng = angVel;
     float aLen = sqrtf(clampedAng.x * clampedAng.x + clampedAng.y * clampedAng.y + clampedAng.z * clampedAng.z);
@@ -3517,45 +3529,53 @@ static void UpdateThrownObjects(uintptr_t pawn, float ws, float dt)
             };
 
             // Software-CCD floor/wall tunnel guard: only trigger on fast airborne throws (never during settled rest!)
-            if (!th.isRagdoll && rbc && (estSpd > 900.0f || th.isExplosive) && moveD > 8.0f) {
+            if (!th.isRagdoll && rbc && (estSpd > 650.0f || th.isExplosive) && moveD > 6.0f) {
                 float pa[3] = { prev.x + th.boundsOff.x, prev.y + th.boundsOff.y, prev.z + th.boundsOff.z };
                 float pb[3] = { cur.x + th.boundsOff.x, cur.y + th.boundsOff.y, cur.z + th.boundsOff.z };
                 float wHitP[3] = {}, wHitN[3] = {}, wHitT = 1.0f;
                 uintptr_t wHitA = 0;
-                if (WorldProjectileSweep(th.actor, pa, pb, objSweepR, wHitP, wHitN, &wHitT, &wHitA) &&
-                    wHitT > 0.02f && wHitT < 0.92f && wHitA && wHitA != pawn && wHitA != th.actor && (th.isExplosive || BrutKindOf(wHitA) == 0)) {
-                    if (th.isExplosive && fmaxf(estSpd, th.lastSpd) > 320.0f) {
+                if (WorldProjectileSweep(th.actor, pa, pb, objSweepR, wHitP, wHitN, &wHitT, &wHitA, true) &&
+                    wHitT > 0.01f && wHitT < 0.96f && wHitA && wHitA != pawn && wHitA != th.actor) {
+                    const int wKind = BrutKindOf(wHitA);
+                    if (wKind == kBrutDestruct || (wKind == kBrutEnemy && !PawnIsDead(wHitA) && !IsFriendlyPawn(pawn, wHitA))) {
+                        if (now - th.at > 20 && fmaxf(estSpd, th.lastSpd) > (th.bruticus ? 450.0f : 280.0f)) {
+                            memcpy(hitPos, wHitP, 12);
+                            hitActor = wHitA;
+                            impacted = true;
+                        }
+                    } else if (th.isExplosive && fmaxf(estSpd, th.lastSpd) > 320.0f) {
                         float mom[3] = { dx * 200.0f, dy * 200.0f, dz * 200.0f };
                         EngineTakeDamage(th.actor, PawnController(pawn), pawn, TargetHitComponent(th.actor, kBrutChunk), wHitP, mom, 1500.0f, BruticusMeleeDamageType(false, false));
                         th.actor = 0;
                         continue;
-                    }
-                    float nl = sqrtf(wHitN[0] * wHitN[0] + wHitN[1] * wHitN[1] + wHitN[2] * wHitN[2]);
-                    if (nl > 0.1f) { wHitN[0] /= nl; wHitN[1] /= nl; wHitN[2] /= nl; }
-                    else { wHitN[0] = 0; wHitN[1] = 0; wHitN[2] = 1; }
-                    Vec3f vRef = th.lastVel;
-                    float vn = vRef.x * wHitN[0] + vRef.y * wHitN[1] + vRef.z * wHitN[2];
-                    if (vn < -350.0f) {
-                        rbLandSplash(wHitP, vRef);
-                        Vec3f safeP = {
-                            wHitP[0] + wHitN[0] * (objSweepR + 2.0f) - th.boundsOff.x,
-                            wHitP[1] + wHitN[1] * (objSweepR + 2.0f) - th.boundsOff.y,
-                            wHitP[2] + wHitN[2] * (objSweepR + 2.0f) - th.boundsOff.z
-                        };
-                        EngineRBWake(rbc);
-                        EngineRBSetPosition(rbc, &safeP.x);
-                        Vec3f vt = { vRef.x - vn * wHitN[0], vRef.y - vn * wHitN[1], vRef.z - vn * wHitN[2] };
-                        Vec3f bounceV = {
-                            vt.x * 0.62f - vn * 0.25f * wHitN[0],
-                            vt.y * 0.62f - vn * 0.25f * wHitN[1],
-                            vt.z * 0.62f - vn * 0.25f * wHitN[2]
-                        };
-                        EngineRBSetLinearVelocity(rbc, &bounceV.x);
-                        th.lastVel = bounceV;
-                        th.lastSpd = sqrtf(bounceV.x * bounceV.x + bounceV.y * bounceV.y + bounceV.z * bounceV.z);
-                        cur = safeP;
-                        dx = cur.x - prev.x; dy = cur.y - prev.y; dz = cur.z - prev.z;
-                        moveD = sqrtf(dx * dx + dy * dy + dz * dz);
+                    } else if (wKind == 0) {
+                        float nl = sqrtf(wHitN[0] * wHitN[0] + wHitN[1] * wHitN[1] + wHitN[2] * wHitN[2]);
+                        if (nl > 0.1f) { wHitN[0] /= nl; wHitN[1] /= nl; wHitN[2] /= nl; }
+                        else { wHitN[0] = 0; wHitN[1] = 0; wHitN[2] = 1; }
+                        Vec3f vRef = th.lastVel;
+                        float vn = vRef.x * wHitN[0] + vRef.y * wHitN[1] + vRef.z * wHitN[2];
+                        if (vn < -350.0f) {
+                            rbLandSplash(wHitP, vRef);
+                            Vec3f safeP = {
+                                wHitP[0] + wHitN[0] * (objSweepR + 2.0f) - th.boundsOff.x,
+                                wHitP[1] + wHitN[1] * (objSweepR + 2.0f) - th.boundsOff.y,
+                                wHitP[2] + wHitN[2] * (objSweepR + 2.0f) - th.boundsOff.z
+                            };
+                            EngineRBWake(rbc);
+                            EngineRBSetPosition(rbc, &safeP.x);
+                            Vec3f vt = { vRef.x - vn * wHitN[0], vRef.y - vn * wHitN[1], vRef.z - vn * wHitN[2] };
+                            Vec3f bounceV = {
+                                vt.x * 0.62f - vn * 0.25f * wHitN[0],
+                                vt.y * 0.62f - vn * 0.25f * wHitN[1],
+                                vt.z * 0.62f - vn * 0.25f * wHitN[2]
+                            };
+                            EngineRBSetLinearVelocity(rbc, &bounceV.x);
+                            th.lastVel = bounceV;
+                            th.lastSpd = sqrtf(bounceV.x * bounceV.x + bounceV.y * bounceV.y + bounceV.z * bounceV.z);
+                            cur = safeP;
+                            dx = cur.x - prev.x; dy = cur.y - prev.y; dz = cur.z - prev.z;
+                            moveD = sqrtf(dx * dx + dy * dy + dz * dz);
+                        }
                     }
                 }
             }
@@ -3577,14 +3597,14 @@ static void UpdateThrownObjects(uintptr_t pawn, float ws, float dt)
             }
             // Impact damage check against live enemies/destructibles (bridges!):
             // Combines swept trace (for ANY distance/thin bridge slab) + chunk-radius AABB check + post-bounce probe!
-            if (!th.isRagdoll && now - th.at > 35 && checkSpd > (th.bruticus ? 500.0f : 340.0f)) {
+            if (!impacted && !th.isRagdoll && now - th.at > 20 && checkSpd > (th.bruticus ? 450.0f : 300.0f)) {
                 Vec3f dirVec = (moveD > 1.0f) ? Vec3f{ dx / moveD, dy / moveD, dz / moveD }
                     : (th.lastSpd > 1.0f ? Vec3f{ th.lastVel.x / th.lastSpd, th.lastVel.y / th.lastSpd, th.lastVel.z / th.lastSpd } : Vec3f{ 1, 0, 0 });
                 Vec3f look = { cur.x + dirVec.x * (objR + 32.0f), cur.y + dirVec.y * (objR + 32.0f), cur.z + dirVec.z * (objR + 32.0f) };
                 float sweepHit[3] = {};
                 uintptr_t sweepAct = 0;
                 const float sweepR = fminf(fmaxf(objR * 0.65f, 14.0f), 0.25f * ws);
-                if (WorldSweepHit(th.actor, prev, look, sweepR, sweepHit, &sweepAct, 0x2287u) &&
+                if (WorldSweepHit(th.actor, prev, look, sweepR, sweepHit, &sweepAct, 0x228B7u) &&
                     sweepAct && sweepAct != pawn && sweepAct != th.actor) {
                     int sk = BrutKindOf(sweepAct);
                     if (sk == kBrutDestruct || (sk == kBrutEnemy && !PawnIsDead(sweepAct))) {
@@ -3616,7 +3636,7 @@ static void UpdateThrownObjects(uintptr_t pawn, float ws, float dt)
                         float ldInv = 1.0f / fmaxf(th.lastSpd, 1.0f);
                         Vec3f ld = { th.lastVel.x * ldInv, th.lastVel.y * ldInv, th.lastVel.z * ldInv };
                         Vec3f probeEnd = { prev.x + ld.x * (objR + 0.25f * ws), prev.y + ld.y * (objR + 0.25f * ws), prev.z + ld.z * (objR + 0.25f * ws) };
-                        if (WorldSweepHit(th.actor, prev, probeEnd, sweepR, sweepHit, &sweepAct, 0x2287u) &&
+                        if (WorldSweepHit(th.actor, prev, probeEnd, sweepR, sweepHit, &sweepAct, 0x228B7u) &&
                             sweepAct && sweepAct != pawn && sweepAct != th.actor) {
                             int sk = BrutKindOf(sweepAct);
                             if (sk == kBrutDestruct || (sk == kBrutEnemy && !PawnIsDead(sweepAct))) {
@@ -3683,7 +3703,7 @@ static void UpdateThrownObjects(uintptr_t pawn, float ws, float dt)
         float pb[3] = { next.x + th.boundsOff.x, next.y + th.boundsOff.y, next.z + th.boundsOff.z };
         float hitT = 1.0f;
 
-        if (WorldProjectileSweep(th.actor, pa, pb, sweepR, hitPos, hitN, &hitT, &hitActor) &&
+        if (WorldProjectileSweep(th.actor, pa, pb, sweepR, hitPos, hitN, &hitT, &hitActor, true) &&
             hitActor != pawn && hitActor != th.actor) {
             impacted = true;
         } else if (now - th.at > 45) {
@@ -3799,6 +3819,32 @@ static Vec3 GrimBladeAxis(const Mat3& hrot)
     return hrot.col(0);
 }
 
+// Builds an orthonormal blade basis {bAxis, bEdge, bFlat} matching HandWorldMat's hand axes so skewered actors lock rigidly.
+static Mat3 BuildBladeFrame(const Vec3& bAxis, const Mat3& hrot)
+{
+    Vec3 hf = hrot.col(0);
+    float df = hf.x * bAxis.x + hf.y * bAxis.y + hf.z * bAxis.z;
+    Vec3 er = { hf.x - bAxis.x * df, hf.y - bAxis.y * df, hf.z - bAxis.z * df };
+    float el = sqrtf(er.x * er.x + er.y * er.y + er.z * er.z);
+    if (el < 0.25f) {
+        Vec3 hu = hrot.col(2);
+        float du = hu.x * bAxis.x + hu.y * bAxis.y + hu.z * bAxis.z;
+        er = { hu.x - bAxis.x * du, hu.y - bAxis.y * du, hu.z - bAxis.z * du };
+        el = sqrtf(er.x * er.x + er.y * er.y + er.z * er.z);
+    }
+    Vec3 edge = el > 1e-3f ? Vec3{ er.x / el, er.y / el, er.z / el } : Vec3{ 0.0f, 0.0f, 1.0f };
+    Vec3 flat = { bAxis.y * edge.z - bAxis.z * edge.y,
+                  bAxis.z * edge.x - bAxis.x * edge.z,
+                  bAxis.x * edge.y - bAxis.y * edge.x };
+    float fl = sqrtf(flat.x * flat.x + flat.y * flat.y + flat.z * flat.z);
+    if (fl > 1e-3f) flat = { flat.x / fl, flat.y / fl, flat.z / fl };
+    Mat3 m = {};
+    m.m[0][0] = bAxis.x; m.m[1][0] = bAxis.y; m.m[2][0] = bAxis.z;
+    m.m[0][1] = edge.x;  m.m[1][1] = edge.y;  m.m[2][1] = edge.z;
+    m.m[0][2] = flat.x;  m.m[1][2] = flat.y;  m.m[2][2] = flat.z;
+    return m;
+}
+
 // Grimlock sword impale: Blade & Sorcery dynamic penetration depth along the blade (sliding deeper/pulling out),
 // works on small live enemies AND dead ragdolls/debris chunks!
 struct SwordImpale {
@@ -3813,6 +3859,8 @@ struct SwordImpale {
     float depth = 0.0f;            // bounds / bone centre distance from the hand along the blade (uu)
     Vec3f halfExt = {}, boundsOff = {};
     Vec3f prevCenter = {};
+    Mat3 localRot = {};
+    bool hasRot = false;
     uintptr_t animSlot = 0;
     uint32_t heldFN = 0, throwFN = 0;
     DWORD animNextAt = 0;
@@ -3827,7 +3875,8 @@ static void SwordImpaleRelease(float ws, const Vec3f& vel, const char* why)
     SwordImpale im = g_impale;
     g_impale = {};
     DWORD now = GetTickCount();
-    if (im.savedCol.saved) DeferRestoreCollision(im.savedCol, now, 160u, fmaxf(140.0f, 0.7f * ws));
+    if (im.savedCol.saved) DeferRestoreCollision(im.savedCol, now, 120u, fmaxf(140.0f, 0.7f * ws));
+    if (im.rbComp && IsLiveObject(im.rbComp)) EngineRBSetGravityFactor(im.rbComp, 1.0f, im.isRagdoll);
     if (!im.actor || !Alive(im.actor)) return;
     if (im.kind == kBrutEnemy && !im.isRagdoll && PawnIsDead(im.actor)) {
         Log("pull: Grimlock sword impale ended (%s): %08X is dead", why, (unsigned)im.actor);
@@ -4376,7 +4425,7 @@ static void BruticusAndKickUpdate(uintptr_t pawn, float dt)
                     }
                     if (hit) {
                         int hkCheck = BrutKindOf(hitActor);
-                        if (hitActor == g_handGrab[1 - h].actor || IsActorAttachedToPawn(hitActor, pawn) ||
+                        if ((!swordBlade && hitActor == g_handGrab[1 - h].actor) || IsActorAttachedToPawn(hitActor, pawn) ||
                             (isGrim && IsExplosiveGrabCanister(hitActor))) {
                             hit = false;
                         }
@@ -4469,6 +4518,7 @@ static void BruticusAndKickUpdate(uintptr_t pawn, float dt)
                             const bool small = haveB && bR <= (targetIsChunk ? 0.85f * ws : 1.75f * ws) && (targetIsRag || targetIsChunk || hpMax <= 1500);
                             const bool mp = EngineIsMultiplayer(pawn);
                             const bool canSkewer = small && (!mp || targetIsChunk) && hitAlong > 0.14f * ws &&
+                                                   hitActor != g_handGrab[1 - h].actor &&
                                                    (targetIsRag || targetIsChunk || hpNow <= 0 || (float)hpNow > stabDmg + 1.0f);
                             if (canSkewer) {
                                 if (!targetIsRag && !targetIsChunk) {
@@ -4490,6 +4540,19 @@ static void BruticusAndKickUpdate(uintptr_t pawn, float dt)
                                     const float cAlong = (bO.x - hp.x) * bAxis.x + (bO.y - hp.y) * bAxis.y + (bO.z - hp.z) * bAxis.z;
                                     im.depth = fminf(fmaxf(cAlong, 0.36f * ws), 0.88f * ws);
                                     im.prevCenter = bO;
+                                    const Mat3 bFrame = BuildBladeFrame(bAxis, hrot);
+                                    if (im.rbComp && IsLiveObject(im.rbComp)) {
+                                        EngineRBSetGravityFactor(im.rbComp, 0.0f, im.isRagdoll);
+                                        if (im.isRagdoll) {
+                                            float bw[3] = {}, bq[4] = { 0, 0, 0, 1 };
+                                            EngineFindClosestRBBone(im.rbComp, &bO.x, im.boneFN, bw, bq);
+                                        }
+                                    }
+                                    int aRot[3] = {};
+                                    if (ReadActorRot(hitActor, aRot)) {
+                                        im.localRot = Mul(Transpose3(bFrame), RotatorToMat(aRot[0], aRot[1], aRot[2]));
+                                        im.hasRot = true;
+                                    }
                                     im.dmgType = overrideDt;
                                     im.at = now;
                                     im.tickAt = now + 500;
@@ -4599,6 +4662,7 @@ static void BruticusAndKickUpdate(uintptr_t pawn, float dt)
             SwordImpaleRelease(ws, {}, "slid off (6.5 s)");
         } else {
             const Vec3 hf = isGrim ? GrimBladeAxis(hrot) : hrot.col(0);   // active blade axis
+            const Mat3 bFrame = BuildBladeFrame(hf, hrot);
             const bool grace = (now - im.at < 280) || turnTeleGuarded;
             float rl[3] = {}, ra[3] = {};
             Vec3f vH = {}, wA = {};
@@ -4610,8 +4674,9 @@ static void BruticusAndKickUpdate(uintptr_t pawn, float dt)
                 vH = { rv.x / fmaxf(ws, 1.0f), rv.y / fmaxf(ws, 1.0f), rv.z / fmaxf(ws, 1.0f) };
             }
             const float handAlong = vH.x * hf.x + vH.y * hf.y + vH.z * hf.z;
-            if (!grace && dt > 0.0005f) {
-                im.depth -= handAlong * ws * dt * 0.42f;
+            if (!grace && dt > 0.0005f && fabsf(handAlong) > 0.85f) {
+                const float slideM = handAlong > 0.0f ? (handAlong - 0.85f) : (handAlong + 0.85f);
+                im.depth -= slideM * ws * dt * 0.42f;
                 if (im.depth < 0.24f * ws) im.depth = 0.24f * ws;
                 if (im.depth > 1.15f * ws) im.depth = 1.15f * ws;
             }
@@ -4672,32 +4737,48 @@ static void BruticusAndKickUpdate(uintptr_t pawn, float dt)
 
             const Vec3f actorP = { want.x - im.boundsOff.x, want.y - im.boundsOff.y, want.z - im.boundsOff.z };
             if ((im.isRagdoll || im.kind == kBrutChunk) && im.rbComp && IsLiveObject(im.rbComp)) {
+                EngineRBSetGravityFactor(im.rbComp, 0.0f, im.isRagdoll);
                 if (im.isRagdoll) {
                     EngineRBWakeAll(im.rbComp);
-                    float curP[3] = { actorP.x, actorP.y, actorP.z };
                     Vec3f aNow = actorP;
                     ActorLocation(im.actor, aNow);
                     float vAll[3] = {
-                        (actorP.x - aNow.x) * 12.0f + vT.x * ws * 0.5f,
-                        (actorP.y - aNow.y) * 12.0f + vT.y * ws * 0.5f,
-                        (actorP.z - aNow.z) * 12.0f + vT.z * ws * 0.5f
+                        (actorP.x - aNow.x) * 14.0f + vT.x * ws * 0.5f,
+                        (actorP.y - aNow.y) * 14.0f + vT.y * ws * 0.5f,
+                        (actorP.z - aNow.z) * 14.0f + vT.z * ws * 0.5f
                     };
                     EngineRBSetAllBodiesVel(im.rbComp, vAll, false);
+                    if (im.boneFN) {
+                        EngineRBSetPosition(im.rbComp, &actorP.x, im.boneFN);
+                        float zv[3] = { 0.0f, 0.0f, 0.0f };
+                        EngineRBSetLinearVelocity(im.rbComp, zv, im.boneFN);
+                        EngineRBSetAngularVelocity(im.rbComp, zv, im.boneFN);
+                    }
                 } else {
                     EngineRBWake(im.rbComp);
                     EngineRBSetPosition(im.rbComp, &actorP.x);
+                    if (im.hasRot) {
+                        float qWant[4] = {};
+                        Mat3ToQuat(Mul(bFrame, im.localRot), qWant);
+                        EngineRBSetRotation(im.rbComp, qWant);
+                    }
                     float zv[3] = { 0.0f, 0.0f, 0.0f };
                     EngineRBSetLinearVelocity(im.rbComp, zv);
                     EngineRBSetAngularVelocity(im.rbComp, zv);
                 }
             } else {
                 MoveActor(im.actor, actorP, true);
-                LaunchActor(im.actor, { 0, 0, 0 });
-                int r[3] = {};
-                if (ReadActorRot(im.actor, r)) {
-                    float fx = pawnPos.x - want.x, fy = pawnPos.y - want.y;
-                    r[0] = 0; r[2] = 0;
-                    r[1] = (int)(atan2f(fy, fx) * (32768.0f / 3.14159265f));
+                static int s_impPhysOff = -2, s_impVelOff = -2;
+                if (s_impPhysOff == -2) s_impPhysOff = PropOffset("Engine.Actor.physics");
+                if (s_impVelOff == -2) s_impVelOff = PropOffset("Engine.Actor.Velocity");
+                if (s_impPhysOff >= 0) *(volatile uint8_t*)(im.actor + s_impPhysOff) = 0;   // PHYS_None while skewered -> zero gravity jitter
+                if (s_impVelOff >= 0) {
+                    volatile float* iv = (float*)(im.actor + s_impVelOff);
+                    iv[0] = 0.0f; iv[1] = 0.0f; iv[2] = 0.0f;
+                }
+                if (im.hasRot) {
+                    int r[3] = {};
+                    MatToRotator(Mul(bFrame, im.localRot), r[0], r[1], r[2]);
                     WriteActorRot(im.actor, r);
                 }
             }
@@ -5006,25 +5087,40 @@ static void BruticusAndKickUpdate(uintptr_t pawn, float dt)
             Log("pull: no grip bone for %08X (mesh %08X, bone %d) - held by its offset", (unsigned)act, (unsigned)mesh, gb);
         }
 
-        // Rigid chunk / canister / loose prop: preserve contact point + compute HIGGS/VRIK surface conformation
-        Vec3f relW = { curLoc.x - handPos.x, curLoc.y - handPos.y, curLoc.z - handPos.z };
-        float rLen = sqrtf(relW.x * relW.x + relW.y * relW.y + relW.z * relW.z);
-        float maxOff = fminf(fmaxf(bRad + 0.12f * ws, 0.20f * ws), isGiant ? (0.62f * ws) : (0.34f * ws));
-        if (rLen > maxOff && rLen > 1e-3f) {
-            float s = maxOff / rLen;
-            relW = { relW.x * s, relW.y * s, relW.z * s };
-        }
-        Vec3 locInH = Mul(hInv, Vec3{ relW.x, relW.y, relW.z });
-        dst.localPos = { locInH.x, locInH.y, locInH.z };
-        int aRot[3] = {};
-        if (ReadActorRot(act, aRot)) {
-            dst.localRot = Mul(hInv, RotatorToMat(aRot[0], aRot[1], aRot[2]));
-            dst.hasRot = true;
-        }
+        // Rigid chunk / canister / loose prop: deterministic palm seating + HIGGS 140 ms pull-in (zero transfer drift!)
         Vec3f surfPt = curLoc;
         PointToAABB(handPos, bOrig, bExt, &surfPt);
         ComputeGripPoseHints(act, kind, false, dst.isExplosive, bOrig, bExt, surfPt, handPos, handRot,
                              dst.hasSurfPose, dst.localSurfN, dst.fingerCurl, dst.palmPadUU);
+        Vec3 hfwP = handRot.col(0);
+        Vec3f desiredOrig = {};
+        if (transferred || dst.isExplosive || bRad <= 0.45f * ws) {
+            const float palmPush = fminf(fmaxf(bRad * 0.55f, 0.10f * ws), isGiant ? (0.30f * ws) : (0.17f * ws));
+            desiredOrig = { handPos.x + hfwP.x * palmPush, handPos.y + hfwP.y * palmPush, handPos.z + hfwP.z * palmPush };
+        } else {
+            const float palmPad = fmaxf(dst.palmPadUU, 0.06f * ws);
+            desiredOrig = {
+                handPos.x + hfwP.x * palmPad + (bOrig.x - surfPt.x),
+                handPos.y + hfwP.y * palmPad + (bOrig.y - surfPt.y),
+                handPos.z + hfwP.z * palmPad + (bOrig.z - surfPt.z)
+            };
+        }
+        const Vec3f relW = {
+            (desiredOrig.x - dst.boundsOff.x) - handPos.x,
+            (desiredOrig.y - dst.boundsOff.y) - handPos.y,
+            (desiredOrig.z - dst.boundsOff.z) - handPos.z
+        };
+        Vec3 locInH = Mul(hInv, Vec3{ relW.x, relW.y, relW.z });
+        dst.localPos = { locInH.x, locInH.y, locInH.z };
+        dst.snapFrom = curLoc;
+        dst.isPullIn = true;
+        int aRot[3] = {};
+        if (ReadActorRot(act, aRot)) {
+            Mat3 arM = RotatorToMat(aRot[0], aRot[1], aRot[2]);
+            dst.localRot = Mul(hInv, arM);
+            Mat3ToQuat(arM, dst.snapFromQ);
+            dst.hasRot = true;
+        }
         Vec3 surfW = Mul(handRot, Vec3{ dst.localSurfN.x, dst.localSurfN.y, dst.localSurfN.z });
         float sW[3] = { surfW.x, surfW.y, surfW.z };
         SetSharedHeldPose(handIdx, dst.hasSurfPose, sW, dst.fingerCurl, dst.palmPadUU);
@@ -5170,21 +5266,54 @@ static void BruticusAndKickUpdate(uintptr_t pawn, float dt)
                     for (int i = 0; i < g_brutNearN && existN < 64; i++) {
                         if (g_brutNear[i].kind == kBrutChunk) existing[existN++] = g_brutNear[i].actor;
                     }
+                    static int s_oRec = -2, s_oLastC = -2;
+                    if (s_oRec == -2) s_oRec = PropOffset("HM_Engine.HmDestructibleActorBase._RecentlySpawnedActors");
+                    if (s_oLastC == -2) s_oLastC = PropOffset("TransGame.TnDestructibleActor._LastSpawnedChunk");
+                    uint32_t prevRecN = 0, recArr[3] = {};
+                    if (s_oRec >= 0 && Read(gr.actor + s_oRec, recArr, 12) && recArr[1] <= 128) prevRecN = recArr[1];
+                    uintptr_t prevLast = (s_oLastC >= 0) ? ReadU32(gr.actor + s_oLastC) : 0;
+
                     Vec3f pDir = pullDist > 1.0f ? Vec3f{ dPull.x / pullDist, dPull.y / pullDist, dPull.z / pullDist } : Vec3f{ hf.x, hf.y, hf.z };
                     float rhp[3] = { gr.ripHitPos.x, gr.ripHitPos.y, gr.ripHitPos.z };
                     BruticusApplySmash(pawn, gr.actor, rhp, isGiant ? 0.42f * ws : 0.32f * ws,
                                        isGiant ? 2500.0f : 650.0f, 18000.0f, &pDir, 0.0f, false,
-                                       isGiant ? BruticusMeleeDamageType(true, false) : 0);
+                                       isGiant ? BruticusMeleeDamageType(true, false) : 0, false, false, 1);
+                    uintptr_t spawnedChunk = 0;
+                    if (s_oRec >= 0 && Read(gr.actor + s_oRec, recArr, 12) && recArr[0] >= 0x10000 && recArr[1] <= 256) {
+                        for (int i = (int)recArr[1] - 1; i >= (int)prevRecN && i >= 0; --i) {
+                            uintptr_t a = ReadU32(recArr[0] + (size_t)i * 4);
+                            if (a && a != gr.actor && a != pawn && a != g_handGrab[1 - h].actor && Alive(a)) {
+                                spawnedChunk = a;
+                                break;
+                            }
+                        }
+                    }
+                    if (!spawnedChunk && s_oLastC >= 0) {
+                        uintptr_t lc = ReadU32(gr.actor + s_oLastC);
+                        if (lc && lc != prevLast && lc != gr.actor && lc != pawn && lc != g_handGrab[1 - h].actor && Alive(lc))
+                            spawnedChunk = lc;
+                    }
                     uintptr_t srcAct = gr.actor;
                     DeferRestoreCollision(gr.savedCol, now, 120u, isBrut ? 270.0f : isGrim ? 140.0f : 75.0f);
-                    gr = {};
-                    gr.isRipCatch = true;
-                    gr.ripCatchUntil = now + 500;
-                    gr.ripPreN = existN;
-                    for (int j = 0; j < existN; j++) gr.ripPreExisting[j] = existing[j];
-                    g_brutNearDirty = true;
-                    VRBuzz(h, 0.75f, 0.08f);
-                    Log("pull: snapped destructible %08X -> awaiting spawned chunk (500 ms catch window)", (unsigned)srcAct);
+                    if (spawnedChunk) {
+                        Vec3f cLoc = gr.ripHitPos, cOrig = gr.ripHitPos, cExt = { 24.0f, 24.0f, 24.0f };
+                        float cRad = 32.0f; bool cVis = false;
+                        ActorLocation(spawnedChunk, cLoc);
+                        ActorWorldBounds(spawnedChunk, cOrig, cExt, cRad, cVis);
+                        g_brutNearDirty = true;
+                        VRBuzz(h, 0.78f, 0.08f);
+                        attachGrab(gr, spawnedChunk, kBrutChunk, false, cLoc, cOrig, cExt, cRad, h, hp, hrot, false);
+                        Log("pull: snapped piece off %08X -> immediately caught chunk %08X!", (unsigned)srcAct, (unsigned)spawnedChunk);
+                    } else {
+                        gr = {};
+                        gr.isRipCatch = true;
+                        gr.ripCatchUntil = now + 500;
+                        gr.ripPreN = existN;
+                        for (int j = 0; j < existN; j++) gr.ripPreExisting[j] = existing[j];
+                        g_brutNearDirty = true;
+                        VRBuzz(h, 0.75f, 0.08f);
+                        Log("pull: snapped destructible %08X -> awaiting spawned chunk (500 ms catch window)", (unsigned)srcAct);
+                    }
                 }
                 continue;
             }
@@ -5249,6 +5378,18 @@ static void BruticusAndKickUpdate(uintptr_t pawn, float dt)
                     gripPose = true;
                 } else {
                     gr.gripBone = -1;
+                }
+            }
+            if (!gripPose && gr.isPullIn) {
+                DWORD age = now - gr.grabAt;
+                if (age < kGripSnapMs) {
+                    float u = (float)age / (float)kGripSnapMs;
+                    float e = u * u * (3.0f - 2.0f * u);
+                    targetP = { gr.snapFrom.x + (targetP.x - gr.snapFrom.x) * e,
+                                gr.snapFrom.y + (targetP.y - gr.snapFrom.y) * e,
+                                gr.snapFrom.z + (targetP.z - gr.snapFrom.z) * e };
+                } else {
+                    gr.isPullIn = false;
                 }
             }
             // ANTI-PROP-SURFING (combined with UE3/Havok pawn collision suppression):
@@ -5356,7 +5497,16 @@ static void BruticusAndKickUpdate(uintptr_t pawn, float dt)
                 } else {
                     MoveActor(gr.actor, targetP, true);
                     if (gr.hasRot) WriteActorRot(gr.actor, rOut);
-                    if (gr.kind != kBrutDestruct) LaunchActor(gr.actor, { 0, 0, 0 });
+                    if (gr.kind != kBrutDestruct) {
+                        static int s_physHoldOff = -2, s_velHoldOff = -2;
+                        if (s_physHoldOff == -2) s_physHoldOff = PropOffset("Engine.Actor.physics");
+                        if (s_velHoldOff == -2) s_velHoldOff = PropOffset("Engine.Actor.Velocity");
+                        if (s_physHoldOff >= 0) *(volatile uint8_t*)(gr.actor + s_physHoldOff) = 0;   // PHYS_None while held
+                        if (s_velHoldOff >= 0) {
+                            volatile float* hv = (float*)(gr.actor + s_velHoldOff);
+                            hv[0] = 0.0f; hv[1] = 0.0f; hv[2] = 0.0f;
+                        }
+                    }
                 }
                 if (gr.kind == kBrutEnemy && !gr.isRagdoll && !PawnIsDead(gr.actor) &&
                     gr.grabAnimSlot && gr.grabAnimFN && now >= gr.grabAnimNextAt) {
@@ -5379,12 +5529,13 @@ static void BruticusAndKickUpdate(uintptr_t pawn, float dt)
                         float dist = sqrtf(dx * dx + dy * dy + dz * dz);
                         Vec3f dv = { gr.vel.x - g_handGrab[1].vel.x, gr.vel.y - g_handGrab[1].vel.y, gr.vel.z - g_handGrab[1].vel.z };
                         float relSpdM = sqrtf(dv.x * dv.x + dv.y * dv.y + dv.z * dv.z) / fmaxf(ws, 50.0f);
-                        if (dist < 0.58f * ws && relSpdM > 2.15f) {
+                        float closingM = (dist > 1.0f) ? ((dv.x * dx + dv.y * dy + dv.z * dz) / (dist * fmaxf(ws, 50.0f))) : relSpdM;
+                        if (dist < 0.68f * ws && (relSpdM > 1.85f || closingM > 1.35f)) {
                             s_heldBashAt[0] = s_heldBashAt[1] = now;
                             float mid[3] = { 0.5f * (targetP.x + p1.x), 0.5f * (targetP.y + p1.y), 0.5f * (targetP.z + p1.z) };
                             Vec3f d0 = { -dx, -dy, 0.3f }, d1 = { dx, dy, 0.3f };
-                            BruticusApplySmash(pawn, gr.actor, mid, 0.8f * ws, isBrut ? 2500.0f : isGrim ? 165.0f : 120.0f, 95000.0f, &d0, isBrut ? 1200.0f : 550.0f, isBrut);
-                            BruticusApplySmash(pawn, g_handGrab[1].actor, mid, 0.8f * ws, isBrut ? 2500.0f : isGrim ? 165.0f : 120.0f, 95000.0f, &d1, isBrut ? 1200.0f : 550.0f, isBrut);
+                            BruticusApplySmash(pawn, gr.actor, mid, 0.8f * ws, isGiant ? 2500.0f : 180.0f, 95000.0f, &d0, isBrut ? 1200.0f : 650.0f, isGiant);
+                            BruticusApplySmash(pawn, g_handGrab[1].actor, mid, 0.8f * ws, isGiant ? 2500.0f : 180.0f, 95000.0f, &d1, isBrut ? 1200.0f : 650.0f, isGiant);
                             VRBuzz(0, 1.0f, 0.12f); VRBuzz(1, 1.0f, 0.12f);
                             Log("pull: CLAP-EXPLODED two held enemies %08X + %08X (relSpd=%.1f m/s)!",
                                 (unsigned)gr.actor, (unsigned)g_handGrab[1].actor, relSpdM);
@@ -5400,8 +5551,8 @@ static void BruticusAndKickUpdate(uintptr_t pawn, float dt)
                             }
                         }
                     }
-                    // B) Held enemy struck by the OTHER hand
-                    if (g_brutHands.valid[oh] && !otherGripping && !(isBrut && oh == 1 && !rightEmpty)) {
+                    // B) Held enemy struck by the OTHER hand (skip fist check when other hand holds Grimlock's sword or Bruticus's gun!)
+                    if (g_brutHands.valid[oh] && !otherGripping && !((isBrut || isGrim) && oh == 1 && !rightEmpty)) {
                         Vec3f otherP = g_handGrab[oh].actor ? g_handGrab[oh].prevHand : g_brutHands.prevWorld[oh];
                         Vec3f otherV = g_handGrab[oh].actor ? g_handGrab[oh].vel : g_brutHands.relVel[oh];
                         float dx = targetP.x - otherP.x, dy = targetP.y - otherP.y, dz = targetP.z - otherP.z;
@@ -5446,29 +5597,49 @@ static void BruticusAndKickUpdate(uintptr_t pawn, float dt)
                             }
                         }
                     }
-                } else if (gr.kind != kBrutEnemy && !gr.isRagdoll && !gr.isExplosive && heldSpdM > 2.15f && now - s_heldBashAt[h] >= 220) {
-                    const float bashRad = isBrut ? (0.85f * ws) : isGrim ? (0.58f * ws) : (0.34f * ws);
-                    for (int i = 0; i < g_brutNearN; i++) {
-                        const BrutTarget& t = g_brutNear[i];
-                        if (t.actor == gr.actor || t.actor == pawn || t.actor == g_handGrab[1 - h].actor || t.isRagdoll || !Alive(t.actor)) continue;
-                        if (IsRecentlyThrown(t.actor, 600) || IsActorAttachedToPawn(t.actor, pawn) || (isGrim && IsExplosiveGrabCanister(t.actor))) continue;
-                        if (t.kind == kBrutEnemy && (PawnIsDead(t.actor) || IsFriendlyPawn(pawn, t.actor))) continue;
-                        Vec3f cp;
-                        float d = PointToAABB(targetP, t.bOrig, t.bExt, &cp);
-                        if (d < bashRad) {
-                            s_heldBashAt[h] = now;
-                            float hitP[3] = { cp.x, cp.y, cp.z };
-                            Vec3f swingDir = { gr.vel.x, gr.vel.y, fmaxf(gr.vel.z, 220.0f) };
-                            float dmg = isBrut ? 2500.0f : isGrim ? 165.0f : 110.0f;
-                            float pushS = isBrut ? fminf(fmaxf(heldSpdUU * 0.85f, 1500.0f), 2600.0f) : 520.0f;
-                            BruticusApplySmash(pawn, t.actor, hitP, isBrut ? 1.15f * ws : 0.45f * ws, dmg, 92000.0f, &swingDir, pushS, isBrut);
-                            VRBuzz(h, isGiant ? 0.95f : 0.65f, isGiant ? 0.10f : 0.06f);
-                            char cn[96] = "?";
-                            ClassName(t.actor, cn, sizeof cn);
-                            Log("pull: held prop %08X bashed %s %08X (%.1f m/s, dmg=%.0f)",
-                                (unsigned)gr.actor, cn, (unsigned)t.actor, heldSpdM, dmg);
-                            break;
+                } else if (gr.kind != kBrutEnemy && !gr.isRagdoll && heldSpdM > 1.65f && now - s_heldBashAt[h] >= 220) {
+                    uintptr_t bashTarget = 0;
+                    float hitP[3] = {};
+                    float ba[3] = { prevHeldP.x + gr.boundsOff.x, prevHeldP.y + gr.boundsOff.y, prevHeldP.z + gr.boundsOff.z };
+                    float bb[3] = { targetP.x + gr.boundsOff.x, targetP.y + gr.boundsOff.y, targetP.z + gr.boundsOff.z };
+                    float bashSweepR = fminf(fmaxf(gr.halfExt.z * 0.85f, 0.16f * ws), 0.35f * ws);
+                    float wHN[3] = {}, wHT = 1.0f; uintptr_t wHA = 0;
+                    if (WorldProjectileSweep(gr.actor, ba, bb, bashSweepR, hitP, wHN, &wHT, &wHA, true) &&
+                        wHA && wHA != gr.actor && wHA != pawn && wHA != g_handGrab[1 - h].actor) {
+                        int wk = BrutKindOf(wHA);
+                        if ((wk == kBrutDestruct && !(isGrim && IsExplosiveGrabCanister(wHA))) ||
+                            (wk == kBrutEnemy && !PawnIsDead(wHA) && !IsFriendlyPawn(pawn, wHA))) {
+                            bashTarget = wHA;
                         }
+                    }
+                    if (!bashTarget) {
+                        const float padB = fmaxf(fmaxf(gr.halfExt.x, gr.halfExt.y), gr.halfExt.z);
+                        const float bashRad = padB + (isBrut ? (0.48f * ws) : isGrim ? (0.36f * ws) : (0.24f * ws));
+                        for (int i = 0; i < g_brutNearN; i++) {
+                            const BrutTarget& t = g_brutNear[i];
+                            if (t.actor == gr.actor || t.actor == pawn || t.actor == g_handGrab[1 - h].actor || t.isRagdoll || !Alive(t.actor)) continue;
+                            if (IsRecentlyThrown(t.actor, 600) || IsActorAttachedToPawn(t.actor, pawn) || (isGrim && IsExplosiveGrabCanister(t.actor))) continue;
+                            if (t.kind == kBrutEnemy && (PawnIsDead(t.actor) || IsFriendlyPawn(pawn, t.actor))) continue;
+                            Vec3f cp;
+                            float d = PointToAABB(targetP, t.bOrig, t.bExt, &cp);
+                            if (d < bashRad) {
+                                bashTarget = t.actor;
+                                hitP[0] = cp.x; hitP[1] = cp.y; hitP[2] = cp.z;
+                                break;
+                            }
+                        }
+                    }
+                    if (bashTarget) {
+                        s_heldBashAt[h] = now;
+                        Vec3f swingDir = { gr.vel.x, gr.vel.y, fmaxf(gr.vel.z, 220.0f) };
+                        float dmg = isBrut ? 2500.0f : isGrim ? 185.0f : 110.0f;
+                        float pushS = isBrut ? fminf(fmaxf(heldSpdUU * 0.85f, 1500.0f), 2600.0f) : 520.0f;
+                        BruticusApplySmash(pawn, bashTarget, hitP, isBrut ? 1.15f * ws : 0.45f * ws, dmg, 92000.0f, &swingDir, pushS, isBrut);
+                        VRBuzz(h, isGiant ? 0.95f : 0.65f, isGiant ? 0.10f : 0.06f);
+                        char cn[96] = "?";
+                        ClassName(bashTarget, cn, sizeof cn);
+                        Log("pull: held prop %08X bashed %s %08X (%.1f m/s, dmg=%.0f)",
+                            (unsigned)gr.actor, cn, (unsigned)bashTarget, heldSpdM, dmg);
                     }
                 }
             } else {
@@ -5504,7 +5675,7 @@ static void BruticusAndKickUpdate(uintptr_t pawn, float dt)
                 }
                 Vec3f linV = {}, angV = {};
                 Vec3f offW3 = { offW.x, offW.y, offW.z };
-                ComputeThrowVel(h, offW3, linV, angV);
+                ComputeThrowVel(h, offW3, linV, angV, 0.0f, gr.isRigidBody && !gr.isRagdoll && gr.kind != kBrutEnemy);
                 Vec3f throwV = linV;
                 float spd = sqrtf(throwV.x * throwV.x + throwV.y * throwV.y + throwV.z * throwV.z);
                 float maxSpd = MaxThrowSpeed();
@@ -5558,7 +5729,7 @@ static void BruticusAndKickUpdate(uintptr_t pawn, float dt)
                 if (gr.isRagdoll) ActorLocation(gr.actor, relPos);
                 RegisterThrown(gr.actor, gr.rbComp, gr.kind, isBrut, gr.isRigidBody, gr.isRagdoll,
                                gr.halfExt, gr.boundsOff, relPos, throwV, angV, ws, gr.isExplosive);
-                DeferRestoreCollision(gr.savedCol, now, 220u, isBrut ? 270.0f : isGrim ? 140.0f : 75.0f);
+                DeferRestoreCollision(gr.savedCol, now, 75u, isBrut ? 270.0f : isGrim ? 140.0f : 75.0f);
                 SetSharedHeldPose(h, false, nullptr, nullptr, 0.0f);
                 g_brutHands.smashAt[h] = now + 260;
                 VRBuzz(h, isGiant ? 0.78f : 0.35f, isGiant ? 0.08f : 0.045f);
@@ -5604,8 +5775,22 @@ static void BruticusAndKickUpdate(uintptr_t pawn, float dt)
                 }
             }
             const bool otherStillHeld = isGiant ? VRBruticusGrip(oh) : VRPhysPropGrip(oh);
-            const bool canDualRip = isGiant && other.kind == kBrutEnemy && !other.isRagdoll && !PawnIsDead(other.actor) && otherStillHeld;
-            if (dOther <= (canDualRip ? transferReach * 1.45f : transferReach)) {
+            bool freeEnemyCloser = false;
+            if (isGiant) {
+                const float checkR = isBrut ? (0.95f * ws) : (0.90f * ws);
+                for (int i = 0; i < g_brutNearN; ++i) {
+                    const BrutTarget& t = g_brutNear[i];
+                    if (t.kind != kBrutEnemy || t.isRagdoll || t.actor == other.actor || !Alive(t.actor) || PawnIsDead(t.actor)) continue;
+                    Vec3f loc2 = t.loc, orig2 = t.bOrig;
+                    if (ActorLocationLive(t.actor, loc2)) {
+                        orig2 = { t.bOrig.x + (loc2.x - t.loc.x), t.bOrig.y + (loc2.y - t.loc.y), t.bOrig.z + (loc2.z - t.loc.z) };
+                    }
+                    float df = fminf(PointToAABB(handPt, orig2, t.bExt), PointToAABB(hp, orig2, t.bExt));
+                    if (df <= checkR && df < dOther + 0.15f * ws) { freeEnemyCloser = true; break; }
+                }
+            }
+            const bool canDualRip = isGiant && !freeEnemyCloser && other.kind == kBrutEnemy && !other.isRagdoll && !PawnIsDead(other.actor) && otherStillHeld;
+            if (dOther <= (canDualRip ? (isBrut ? 0.44f * ws : 0.36f * ws) : transferReach)) {
                 g_canGrabProp[h] = true;
                 Vec3f hNorm = { hp.x - oOrig.x, hp.y - oOrig.y, hp.z - oOrig.z };
                 SetSharedHoverHint(h, canDualRip ? kHintGrabEnemy : kHintGrabProp, oOrig, hNorm,
@@ -5728,11 +5913,11 @@ static void BruticusAndKickUpdate(uintptr_t pawn, float dt)
                 };
             }
             const bool isExpCan = isGrim && (t.kind == kBrutDestruct) && IsExplosiveGrabCanister(t.actor);
-            float directReach = isBrut ? ((t.kind == kBrutDestruct) ? (0.60f * ws) : (0.86f * ws))
-                              : isGrim ? (isExpCan ? (0.95f * ws) : (t.kind == kBrutDestruct) ? (0.60f * ws) : (0.80f * ws))
-                              : (0.34f * ws);
+            float directReach = isBrut ? ((t.kind == kBrutDestruct) ? (0.60f * ws) : (0.95f * ws))
+                              : isGrim ? (isExpCan ? (0.95f * ws) : (t.kind == kBrutDestruct) ? (0.60f * ws) : (0.90f * ws))
+                              : (0.44f * ws);
             float maxReach = (isGiant && t.kind == kBrutEnemy && !t.isRagdoll)
-                           ? (isBrut ? (1.35f * ws) : (1.30f * ws))
+                           ? (isBrut ? (1.50f * ws) : (1.45f * ws))
                            : directReach;
             Vec3f cp, cp2;
             float d = PointToAABB(handPt, liveOrig, t.bExt, &cp);
@@ -5753,7 +5938,7 @@ static void BruticusAndKickUpdate(uintptr_t pawn, float dt)
                 float ex = liveOrig.x - hp.x, ey = liveOrig.y - hp.y, ez = liveOrig.z - hp.z;
                 float eLen = sqrtf(ex * ex + ey * ey + ez * ez);
                 float fwdCone = eLen > 1.0f ? ((ex * hf.x + ey * hf.y + ez * hf.z) / eLen) : 1.0f;
-                const bool inReachCone = (d > directReach) && (fwdCone >= 0.72f) && LineClear(pawn, hp, liveOrig);
+                const bool inReachCone = (fwdCone >= 0.65f) && LineClear(pawn, hp, liveOrig);
                 static uintptr_t s_hovAct[2] = {};
                 static DWORD s_hovTick[2] = {};
                 static bool s_hovTouch[2] = {};
@@ -6278,7 +6463,8 @@ static bool IsInvisibleWallHit(uintptr_t actor, uintptr_t comp)
 }
 
 static bool WorldSweepEx(uintptr_t source, const float a[3], const float b[3], float halfExtent,
-                         float hitPos[3], float hitNormal[3], float* hitTime, uintptr_t* actor, bool skipVolumes)
+                         float hitPos[3], float hitNormal[3], float* hitTime, uintptr_t* actor, bool skipVolumes,
+                         bool includePawns = false)
 {
     uintptr_t world = World();
     if (!world) return false;
@@ -6290,7 +6476,7 @@ static bool WorldSweepEx(uintptr_t source, const float a[3], const float b[3], f
     Vec3f dir = len > 1e-4f ? Vec3f{ d[0] / len, d[1] / len, d[2] / len } : Vec3f{ 1, 0, 0 };
     // 0x228BEu includes TRACE_Volumes (0x0008); strip TRACE_Volumes -> 0x228B6u for hands/projectiles/pickups
     // and ALSO step past UE3 BlockingVolumes (which set bWorldGeometry=1!) and bHidden collision barriers!
-    const unsigned traceFlags = skipVolumes ? 0x228B6u : 0x228BEu;
+    const unsigned traceFlags = skipVolumes ? (includePawns ? 0x228B7u : 0x228B6u) : 0x228BEu;
 
     auto isSkipActor = [&](uintptr_t act, uintptr_t comp) -> bool {
         if (!skipVolumes) return false;
@@ -6431,9 +6617,10 @@ bool WorldHandSweep(uintptr_t source, const float a[3], const float b[3], float 
 }
 
 static bool WorldProjectileSweep(uintptr_t source, const float a[3], const float b[3], float halfExtent,
-                                 float hitPos[3], float hitNormal[3], float* hitTime, uintptr_t* actor)
+                                 float hitPos[3], float hitNormal[3], float* hitTime, uintptr_t* actor,
+                                 bool includePawns)
 {
-    return WorldSweepEx(source, a, b, halfExtent, hitPos, hitNormal, hitTime, actor, true);
+    return WorldSweepEx(source, a, b, halfExtent, hitPos, hitNormal, hitTime, actor, true, includePawns);
 }
 bool HandWorldPose(uintptr_t pawn, int h, float pos[3], float fwd[3])
 {

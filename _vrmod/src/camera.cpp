@@ -2057,7 +2057,7 @@ static void UpdatePlayerProjectileRoll(uintptr_t pawn)
         s_lastScanAt = now;
         char wname[96] = {};
         WeaponsInHandName(wname, sizeof wname);
-        if (!strstr(wname, "BruticusFlameThrower") && !strstr(wname, "Shotgun")) {
+        if (!strstr(wname, "FlameThrower") && !strstr(wname, "Shotgun")) {
             struct ScanCtx {
                 uintptr_t pawn, projCls;
                 int oInst, oHidden;
@@ -2773,9 +2773,11 @@ static bool UpdateCutsceneAutoThirdPerson(uintptr_t viewTarget, uintptr_t pawn, 
                 g_cutClass.hasPrevPuppetHead = true;
             }
             if (!g_cutClass.latchedThirdPerson) {
-                if (distToSubject > 1550.0f) {
+                const float giantScale = fminf(fmaxf(kWorldScale / 200.0f, 1.0f), 2.5f);
+                const float wideLim = 1550.0f * giantScale;
+                if (distToSubject > wideLim) {
                     if (!g_cutClass.wideSince) g_cutClass.wideSince = tick;
-                    if (tick - g_cutClass.wideSince > 500) latch("wide camera framing >1550 uu");
+                    if (tick - g_cutClass.wideSince > 500) latch("wide camera framing (scaled)");
                 } else {
                     g_cutClass.wideSince = 0;
                 }
@@ -2958,39 +2960,54 @@ static void UpdateImmersiveTilt(bool scene, bool vehicle, bool chase, uintptr_t 
     if (g_cfg.transformMode >= 1 && WeaponsTransforming()) {
         // Keep horizon steady during TransformMode 1/2/3 (cockpit arc / 3P orbit) for VR comfort.
     } else if (immVeh && pawnYawOk) {
+        isFlyer = WeaponsFlyingForm();
         Mat3 t = {};
         bool gotVehRot = false;
-        float vrot[9];
-        if (BodyVehicleSeatRot(vrot)) {
-            for (int r = 0; r < 3; r++) for (int c = 0; c < 3; c++) t.m[r][c] = vrot[r * 3 + c];
-            gotVehRot = true;
-        } else {
-            static int s_rotOff = -2;
-            if (s_rotOff == -2) s_rotOff = PropOffset("Engine.Actor.Rotation");
+        if (isFlyer) {
+            // Flyers (jets, helicopter, Swoolock): use authoritative pawn Actor.Rotation directly so animated wing/torso flap never spikes tilt.
+            static int s_rotOffF = -2;
+            if (s_rotOffF == -2) s_rotOffF = PropOffset("Engine.Actor.Rotation");
             int arot[3] = {};
-            if (s_rotOff >= 0 && pawn && ReadMem(pawn + s_rotOff, arot, sizeof arot)) {
+            if (s_rotOffF >= 0 && pawn && ReadMem(pawn + s_rotOffF, arot, sizeof arot)) {
                 t = RotatorToMat(arot[0], 0, arot[2]);
                 gotVehRot = true;
             }
+        } else {
+            float vrot[9];
+            if (BodyVehicleSeatRot(vrot)) {
+                for (int r = 0; r < 3; r++) for (int c = 0; c < 3; c++) t.m[r][c] = vrot[r * 3 + c];
+                gotVehRot = true;
+            } else {
+                static int s_rotOff = -2;
+                if (s_rotOff == -2) s_rotOff = PropOffset("Engine.Actor.Rotation");
+                int arot[3] = {};
+                if (s_rotOff >= 0 && pawn && ReadMem(pawn + s_rotOff, arot, sizeof arot)) {
+                    t = RotatorToMat(arot[0], 0, arot[2]);
+                    gotVehRot = true;
+                }
+            }
         }
         if (gotVehRot) {
-            isFlyer = WeaponsFlyingForm();
-            // Strip residual local Z-axis yaw/steering twist so head heading stays pure while tracking full pitch & roll
-            ImmQuat qRaw = ImmMatToQuat(t);
-            float tl = sqrtf(qRaw.z * qRaw.z + qRaw.w * qRaw.w);
-            ImmQuat qZ = tl > 1e-4f ? ImmQuat{ 0, 0, qRaw.z / tl, qRaw.w / tl } : kIdent;
-            ImmQuat qPure = ImmQMul(qRaw, ImmQConj(qZ));
-            Mat3 mPure = QuatToMat(qPure.x, qPure.y, qPure.z, qPure.w);
+            // Extract signed pitch & roll independently and reconstruct zero-yaw tilt (eliminates bank+dive yaw leakage).
+            int vp = 0, vy = 0, vr = 0;
+            MatToRotator(t, vp, vy, vr);
+            const float dpu = 360.0f / 65536.0f;
+            float pDeg = (short)(uint16_t)vp * dpu;
+            float rDeg = (short)(uint16_t)vr * dpu;
+            float pGain = isFlyer ? (chase ? 0.42f : 0.65f) : (chase ? 0.35f : 0.72f);
+            float rGain = isFlyer ? (chase ? 0.42f : 0.65f) : (chase ? 0.35f : 0.72f);
+            float maxA  = isFlyer ? (chase ? 34.0f : 48.0f) : (chase ? 24.0f : 38.0f);
+            float effPDeg = fminf(fmaxf(pDeg * pGain, -maxA), maxA);
+            float effRDeg = fminf(fmaxf(rDeg * rGain, -maxA), maxA);
+            int effPuu = (int)lroundf(effPDeg / dpu) & 0xFFFF;
+            int effRuu = (int)lroundf(effRDeg / dpu) & 0xFFFF;
+            Mat3 mPure = RotatorToMat(effPuu, 0, effRuu);
             headUz = mPure.m[2][2];
             Mat3 ry = RotatorToMat(0, pawnYaw, 0);
             Mat3 tWorld = Mul(ry, Mul(mPure, CTr(ry)));
-            ImmQuat qt = ImmMatToQuat(tWorld);
-            rawTiltDeg = 2.0f * acosf(fminf(fabsf(qt.w), 1.0f)) * 57.29578f;
-            float gain = isFlyer ? (chase ? 0.50f : 0.88f) : (chase ? 0.35f : 0.75f);
-            float maxDeg = isFlyer ? 78.0f : 55.0f;
-            float wantDeg = fminf(rawTiltDeg * gain, maxDeg);
-            wUsed = rawTiltDeg > 0.01f ? fminf(wantDeg / rawTiltDeg, 1.0f) : 0.0f;
-            target = ImmQSlerp(kIdent, qt, wUsed);
+            target = ImmMatToQuat(tWorld);
+            rawTiltDeg = sqrtf(pDeg * pDeg + rDeg * rDeg);
+            wUsed = pGain;
             have = true;
             src = 3;
             srcName = isFlyer ? "flyer" : "vehicle";
@@ -3399,9 +3416,10 @@ static bool FirstPerson(uintptr_t cam, TPOV* pov, const VREyeView& eye)
         float dx = pov->x - loc[0], dy = pov->y - loc[1], dz = pov->z - loc[2];
         const float pawnCamDist = sqrtf(dx * dx + dy * dy + dz * dz);
         float head[3];
-        // Tight proximity for regular CameraActor cutscenes (1300 enter / 1800 stay) so wide establishing shots
-        // stay cleanly in 3D 3rd-person, while true TnLookAroundCameraActor vignettes use generous hysteresis!
-        const float camLim = isLookAroundVt ? (g_scene ? 6500.0f : 4500.0f) : (g_scene ? 1800.0f : 1300.0f);
+        // Tight proximity for regular CameraActor cutscenes (1300 enter / 1800 stay, scaled for giant characters like
+        // Grimlock/Bruticus so close-ups remain 1st-person!), while true TnLookAroundCameraActor vignettes use generous hysteresis.
+        const float giantScale = fminf(fmaxf(kWorldScale / 200.0f, 1.0f), 2.5f);
+        const float camLim = isLookAroundVt ? (g_scene ? 6500.0f : 4500.0f) : ((g_scene ? 1800.0f : 1300.0f) * giantScale);
         bool nearCam = fake || pawnCamDist < camLim;
         bool shown = pawnShown;
         g_scenePuppet = false;
@@ -4726,7 +4744,7 @@ static bool FirstPerson(uintptr_t cam, TPOV* pov, const VREyeView& eye)
         for (int h = 0; h < 2; h++) {
             const VRHandPose& g = eye.grip[h];
             g_hand[h].valid = g.valid && !scene && !glideOutside && !xformOutside &&
-                              ((!g_special && !assassinating) || LeverInteractionActive() || (grapple && h == 1));
+                              ((!g_special && !assassinating) || LeverInteractionActive() || grapple);
             if (!g.valid) continue;
             if (g.velValid) {
                 Vec3 lvUE = XrToUE({ g.linVel[0], g.linVel[1], g.linVel[2] });
@@ -4806,22 +4824,23 @@ static bool FirstPerson(uintptr_t cam, TPOV* pov, const VREyeView& eye)
         const int leftHand = VRHandsSwapped() ? 1 : 0; // physical left controller
         char vform[64] = {};
         WeaponsVehicleFormName(vform, sizeof vform);
-        const bool isTank = WeaponsTankForm() || WeaponsTRexForm() || (strstr(vform, "Tank") != nullptr);
+        const bool isTank = WeaponsTankForm() || (strstr(vform, "Tank") != nullptr);
         const bool boostSteer = !isTank && VRVehicleBoostSteering() && eye.aim[leftHand].valid;
         const auto& steering = isTank ? a : (boostSteer ? eye.aim[leftHand] : a);
-        bool gaze = !boostSteer && (!isTank || !a.valid); // tanks & T-Rex follow right-hand weapon aim (no left-hand boost orb)
+        bool gaze = !boostSteer && (!isTank || !a.valid); // tanks follow right-hand weapon aim; T-Rex turns with head gaze
 
         const int shotHand = 1;
         bool independentShot = (boostSteer || gaze) && eye.aim[shotHand].valid;
         Vec3 rayO, dir;
         if (gaze) {
+            // Compute steering ray in un-tilted bodyLevel frame so ImmersiveVehicle camera pitch/bank never feeds back into flight steering!
             rayO = { pov->x, pov->y, pov->z };
-            dir = RotatorToMat(pov->pitch, pov->yaw, 0).col(0);
+            dir = Mul(bodyLevel, XrRotToUE(QuatToMat(eye.qx, eye.qy, eye.qz, eye.qw))).col(0);
         } else {
             Vec3 h = CSub(XrToUE({ steering.px, steering.py, steering.pz }), headMid);
-            Vec3 hw = CAdd(headWorldOff, Mul(body, Vec3{ h.x * kWorldScale, h.y * kWorldScale, h.z * kWorldScale }));
+            Vec3 hw = CAdd(headWorldOff, Mul(bodyLevel, Vec3{ h.x * kWorldScale, h.y * kWorldScale, h.z * kWorldScale }));
             rayO = CAdd(base, hw);
-            dir = Mul(body, XrRotToUE(QuatToMat(steering.qx, steering.qy, steering.qz, steering.qw))).col(0);
+            dir = Mul(bodyLevel, XrRotToUE(QuatToMat(steering.qx, steering.qy, steering.qz, steering.qw))).col(0);
         }
         Vec3 o = chase ? Vec3{ loc[0], loc[1], loc[2] + vehEye } : rayO;
         // the shots go to what the ray hits, near or far (TWFC-VR's), and the reticle sits there (50 m: nothing hit yet)
@@ -4880,7 +4899,7 @@ static bool FirstPerson(uintptr_t cam, TPOV* pov, const VREyeView& eye)
                 // rate from the controller's angle in the room (that kept turning while the arrow pointed ahead of
                 // the player but not along the room's forward axis). Turns until its heading is the arrow's, then
                 // goes straight; full stick at 25 degrees off, as the gaze steering.
-                Vec3 forward = Mul(body, XrRotToUE(QuatToMat(steering.qx, steering.qy, steering.qz, steering.qw))).col(0);
+                Vec3 forward = Mul(bodyLevel, XrRotToUE(QuatToMat(steering.qx, steering.qy, steering.qz, steering.qw))).col(0);
                 // [VR] boost lag (user, 2026-11-15: "sometimes a very big delay"): the car answers a steer change
                 // ~0.5 s late (its yaw inertia, the tyres) - steering until the heading met the arrow, it turned on
                 // past it and swung back and forth. The steer aims at where the heading will be BoostSteerLead s on at

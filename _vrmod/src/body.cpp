@@ -2307,7 +2307,8 @@ void ArmsIK(uintptr_t comp, float* a, int n, bool liveDrawRefresh = false)
     } else if (!liveDrawRefresh) {
         g_brutFlameMorph = 1.0f;
     }
-    const bool execNow = CameraSpecialMove() || BodyExecutionAnimActive(pawn);
+    const bool execNow = BodyExecutionAnimActive(pawn) ||
+                         (CameraSpecialMove() && !CameraGrappleActive() && !LeverInteractionActive());
     if (g_isGrimlock && !WeaponsTRexForm()) {
         const bool holdOut = execNow || CameraSceneOn() || !VRRightEmpty();
         const float targetG = holdOut ? 1.0f : 0.0f;
@@ -3046,7 +3047,8 @@ static bool DuelBlockAnimActive(uintptr_t robotComp, bool vrik3p = false)
 
 void SizeLimbs(float* a, int n)
 {
-    if (CameraSpecialMove() || BodyExecutionAnimActive(CameraFirstPersonPawn())) return;
+    if (BodyExecutionAnimActive(CameraFirstPersonPawn()) ||
+        (CameraSpecialMove() && !CameraGrappleActive() && !LeverInteractionActive())) return;
     FindArms(g_sk.mesh);
     FindMainChildren();
     const bool grimBlk = g_isGrimlock && !WeaponsTRexForm() && DuelBlockAnimActive(g_robotComp, g_dbgVrik3P > 0);
@@ -4049,6 +4051,11 @@ static void VehicleSeatCompose(uintptr_t comp, const float* a, int n)
     int yaw;
     bool wantShift = mode > 0 && (mode >= 2 || (planeCls && form && IsA(form, planeCls)));
     bool wantRot = wantShift || g_cfg.immersiveVehicle || g_cfg.immersiveHeadRot;
+    if (ContainsCI(g_vsk.meshName, "Swoolock") || ContainsCI(g_vsk.meshName, "Swoop") || ContainsCI(g_vsk.meshName, "Ptero")) {
+        // Swoolock / Swoop pterodactyl: C_Body_XB pitches/rolls violently during wing-flap & climb anims -> never fling camera!
+        wantShift = false;
+        wantRot = false;
+    }
     bool haveSeat = CameraVehicleSeatNow(seat);
     bool on = wantRot && l2wOff > 0 && n == g_vsk.n &&
               g_seatRest.bone < n && !CameraSceneOn() && ReadPawnPlace(pawn, loc, &yaw);
@@ -4094,7 +4101,7 @@ static void VehicleSeatCompose(uintptr_t comp, const float* a, int n)
         float bPDeg = fabsf((short)(uint16_t)bP * degPerUU);
         float bRDeg = fabsf((short)(uint16_t)bR * degPerUU);
         bool boneAxis = bPDeg > 45.0f || bRDeg > 45.0f;
-        g_seatRest.rot = (boneAxis || (still && bPDeg < 12.0f && bRDeg < 12.0f)) ? boneOnly : RotatorToMat(0, bY, 0);
+        g_seatRest.rot = (boneAxis || still) ? boneOnly : RotatorToMat(0, bY, 0);
         g_seatRest.pos = pr;
         g_seatRest.rest = true;
         g_seatRest.at = now;
@@ -5269,6 +5276,148 @@ static void AlignBruticusFlamethrowerFX(uintptr_t comp, const float* a = nullptr
     }
 }
 
+// Visible T-Rex flamethrower flame stream (RB_GrimlockALT_SKEL): shrinking s_trexHead to 0.001x also shrank
+// any ParticleSystemComponent attached to jaw/head sockets. Detach/realign PSCs into world space anchored slightly
+// below & forward of the live VR eye along the aim vector so flames visibly pour out under the jaw without blinding eyes.
+static void AlignTRexFlamethrowerFX(uintptr_t comp)
+{
+    if (!g_isGrimlock || !WeaponsTRexForm() || !comp) return;
+    static int s_attOff = -2, s_tmplOff = -2, s_actOff = -2, s_absTOff = -2, s_absROff = -2, s_absSOff = -2;
+    static int s_transOff = -2, s_rotOff = -2, s_scOff = -2, s_l2wOff = -2, s_reattOff = -2;
+    static int s_sockLocOff = -2, s_sockDirOff = -2, s_pawnWepOff = -2, s_wepCompsOff = -2;
+    static uint32_t s_actMask = 0, s_absTMask = 0, s_absRMask = 0, s_absSMask = 0, s_reattMask = 0;
+    static uintptr_t s_pscCls = 0, s_hmPscCls = 0, s_flameWepCls = 0;
+    static uintptr_t s_trexMesh = 0, s_trexWep = 0;
+    static uintptr_t s_pscs[8] = {};
+    static int s_pscN = 0;
+    static DWORD s_scanAt = 0, s_logAt = 0;
+    static uintptr_t s_reatt[8] = {};
+    static int s_reattN = 0;
+    if (s_attOff == -2) {
+        s_attOff = PropOffset("Engine.SkeletalMeshComponent.Attachments");
+        s_tmplOff = PropOffset("Engine.ParticleSystemComponent.Template");
+        s_actOff = PropOffset("Engine.ParticleSystemComponent.bIsActive", &s_actMask);
+        s_absTOff = PropOffset("Engine.PrimitiveComponent.AbsoluteTranslation", &s_absTMask);
+        s_absROff = PropOffset("Engine.PrimitiveComponent.AbsoluteRotation", &s_absRMask);
+        s_absSOff = PropOffset("Engine.PrimitiveComponent.AbsoluteScale", &s_absSMask);
+        s_transOff = PropOffset("Engine.PrimitiveComponent.Translation");
+        s_rotOff = PropOffset("Engine.PrimitiveComponent.Rotation");
+        s_scOff = PropOffset("Engine.PrimitiveComponent.Scale");
+        s_l2wOff = PropOffset("Engine.PrimitiveComponent.LocalToWorld");
+        s_reattOff = PropOffset("Engine.ActorComponent.bNeedsReattach", &s_reattMask);
+        s_sockLocOff = PropOffset("TransGame.TnWeaponFlamethrower.FlameSocketLocation");
+        s_sockDirOff = PropOffset("TransGame.TnWeaponFlamethrower.FlameSocketDirection");
+        s_pawnWepOff = PropOffset("Engine.Pawn.weapon");
+        s_wepCompsOff = PropOffset("Engine.Actor.Components");
+        s_pscCls = FindObject("Engine.ParticleSystemComponent");
+        s_hmPscCls = FindObject("HM_Engine.HmParticleSystemComponent");
+        s_flameWepCls = FindObject("TransGame.TnWeaponFlamethrower");
+    }
+    if (!s_pscCls || s_transOff <= 0 || s_rotOff <= 0 || s_l2wOff <= 0) return;
+
+    auto isPsc = [&](uintptr_t obj) {
+        if (!obj || !IsObject(obj)) return false;
+        uintptr_t oc = ObjClass(obj);
+        return oc == s_pscCls || (s_hmPscCls && oc == s_hmPscCls) || IsA(obj, s_pscCls);
+    };
+    const DWORD now = GetTickCount();
+    uintptr_t fp = CameraFirstPersonPawn();
+    uintptr_t wep = (fp && s_pawnWepOff > 0) ? ReadU32(fp + s_pawnWepOff) : 0;
+    if (s_trexMesh != g_vsk.mesh || s_trexWep != wep) {
+        s_reattN = 0;
+        s_pscN = 0;
+        s_scanAt = 0;
+        s_trexMesh = g_vsk.mesh;
+        s_trexWep = wep;
+    }
+
+    int aimP = 0, aimY = 0;
+    if (!CameraAimRotation(aimP, aimY)) return;
+    float eyeW[3] = {}, eyeFwd[3] = {};
+    if (!CameraLiveEyeWorld(eyeW, eyeFwd)) return;
+
+    Mat3 aimM = RotatorToMat(aimP, aimY, 0);
+    Vec3 af = aimM.col(0), ar = aimM.col(1), au = aimM.col(2);
+    const float ws = fmaxf(CameraWorldScale(), 120.0f);
+    // Emit from just below & ahead of the jaw (~0.52 m fwd, ~0.36 m down from eyes): clearly visible without blinding!
+    float nozzle[3] = {
+        eyeW[0] + af.x * (0.52f * ws) - au.x * (0.14f * ws),
+        eyeW[1] + af.y * (0.52f * ws) - au.y * (0.14f * ws),
+        eyeW[2] + af.z * (0.52f * ws) - 0.36f * ws
+    };
+    int rot[3] = { aimP, aimY, 0 };
+    float l2w[16] = {
+        af.x, af.y, af.z, 0.0f,
+        ar.x, ar.y, ar.z, 0.0f,
+        au.x, au.y, au.z, 0.0f,
+        nozzle[0], nozzle[1], nozzle[2], 1.0f
+    };
+
+    if (s_pscN == 0 || now - s_scanAt >= 250) {
+        s_scanAt = now;
+        s_pscN = 0;
+        auto tryAdd = [&](uintptr_t v) {
+            if (!isPsc(v)) return;
+            uintptr_t t = (s_tmplOff > 0) ? ReadU32(v + s_tmplOff) : 0;
+            char tn[96] = "";
+            if (!t || !ObjName(t, tn, sizeof tn)) return;
+            if (ContainsCI(tn, "Foot") || ContainsCI(tn, "Step") || ContainsCI(tn, "Dust") || ContainsCI(tn, "Transform")) return;
+            if (!ContainsCI(tn, "Flame") && !ContainsCI(tn, "Fire") && !ContainsCI(tn, "Torch") &&
+                !ContainsCI(tn, "Breath") && !ContainsCI(tn, "Jaw") && !ContainsCI(tn, "Mouth")) return;
+            for (int k = 0; k < s_pscN; ++k) if (s_pscs[k] == v) return;
+            if (s_pscN < 8) {
+                s_pscs[s_pscN++] = v;
+                Log("body: T-Rex flamethrower FX discovered %08X template='%s'", (unsigned)v, tn);
+            }
+        };
+        if (s_attOff > 0) {
+            uintptr_t attData = ReadU32(comp + s_attOff);
+            uint32_t attNum = ReadU32(comp + s_attOff + 4);
+            if (attData >= 0x10000 && attNum > 0 && attNum <= 64) {
+                for (uint32_t j = 0; j < attNum * 16; j++) tryAdd(ReadU32(attData + j * 4));
+            }
+        }
+        if (wep && IsObject(wep) && s_wepCompsOff > 0) {
+            uintptr_t cData = ReadU32(wep + s_wepCompsOff);
+            uint32_t cNum = ReadU32(wep + s_wepCompsOff + 4);
+            if (cData >= 0x10000 && cNum > 0 && cNum <= 32) {
+                for (uint32_t j = 0; j < cNum; j++) tryAdd(ReadU32(cData + j * 4));
+            }
+        }
+    }
+
+    for (int k = 0; k < s_pscN; ++k) {
+        uintptr_t v = s_pscs[k];
+        if (!isPsc(v)) continue;
+        bool seen = false;
+        for (int ri = 0; ri < s_reattN; ++ri) if (s_reatt[ri] == v) { seen = true; break; }
+        if (s_absTOff > 0 && s_absTMask) *(volatile uint32_t*)(v + s_absTOff) = ReadU32(v + s_absTOff) | s_absTMask;
+        if (s_absROff > 0 && s_absRMask) *(volatile uint32_t*)(v + s_absROff) = ReadU32(v + s_absROff) | s_absRMask;
+        if (s_absSOff > 0 && s_absSMask) *(volatile uint32_t*)(v + s_absSOff) = ReadU32(v + s_absSOff) | s_absSMask;
+        memcpy((void*)(v + s_transOff), nozzle, sizeof nozzle);
+        memcpy((void*)(v + s_rotOff), rot, sizeof rot);
+        if (s_scOff > 0) *(volatile float*)(v + s_scOff) = 1.0f;
+        memcpy((void*)(v + s_l2wOff), l2w, sizeof l2w);
+        if (!seen && s_reattOff > 0 && s_reattMask) {
+            *(volatile uint32_t*)(v + s_reattOff) = ReadU32(v + s_reattOff) | s_reattMask;
+            if (s_reattN < 8) s_reatt[s_reattN++] = v;
+        }
+        bool act = s_actOff > 0 && s_actMask && (ReadU32(v + s_actOff) & s_actMask) != 0;
+        if (act && now - s_logAt > 2000) {
+            s_logAt = now;
+            Log("body: T-Rex flame FX %08X aligned below jaw: nozzle=(%.0f %.0f %.0f) fwd=(%.2f %.2f %.2f)",
+                (unsigned)v, nozzle[0], nozzle[1], nozzle[2], af.x, af.y, af.z);
+        }
+    }
+    if (wep && s_flameWepCls && IsObject(wep) && IsA(wep, s_flameWepCls)) {
+        if (s_sockLocOff > 0) memcpy((void*)(wep + s_sockLocOff), nozzle, sizeof nozzle);
+        if (s_sockDirOff > 0) {
+            float d[3] = { af.x, af.y, af.z };
+            memcpy((void*)(wep + s_sockDirOff), d, sizeof d);
+        }
+    }
+}
+
 // [VR] 1P Limb-Morph Transformation (TransformMode == 1, DEFAULT):
 // - On Robot mesh: hides ONLY head/neck/chest/upper-torso bones (group == 1 or hideRoot >= 0) so your view stays
 //   crystal-clear with ZERO polygon mess in your face, WHILE YOUR ARMS AND LEGS REMAIN 100% VISIBLE as they fold
@@ -5483,16 +5632,20 @@ static void ApplyBruticusFlamethrowerBarrel(float* a, int n, bool liveDrawRefres
 {
     static uintptr_t s_mesh = 0;
     static int s_bone[2] = { -1, -1 };
+    static bool s_barrelMask[320] = {};
+    static bool s_maskReady = false;
     if (!g_isBruticus) return;
+    const Arm& A = g_arm[1];
+    if (!g_armSolved[1] || A.elbow < 0 || A.hand < 0 || A.elbow >= n || A.hand >= n) return;
     if (s_mesh != g_sk.mesh) {
         s_mesh = g_sk.mesh;
         s_bone[0] = FindBone("R_CloudA_ElbowRobo12_XT");
         s_bone[1] = FindBone("R_CloudA_ElbowRobo10_XT");
+        memset(s_barrelMask, 0, sizeof s_barrelMask);
+        s_maskReady = false;
         Log("body: Bruticus flamethrower barrel bones %d (collar) %d (nozzle)", s_bone[0], s_bone[1]);
     }
-    const Arm& A = g_arm[1];
     if (s_bone[0] < 0 && s_bone[1] < 0) return;
-    if (!g_armSolved[1] || A.elbow < 0 || A.hand < 0 || A.elbow >= n || A.hand >= n) return;
     if (GetTickCount() - g_brutRightCtrlAt > 250 || CameraSceneOn()) return;
     const float m = fminf(fmaxf(g_brutFlameMorph, 0.0f), 1.0f);
     const float w = m * m * (3.0f - 2.0f * m);
@@ -5503,31 +5656,45 @@ static void ApplyBruticusFlamethrowerBarrel(float* a, int n, bool liveDrawRefres
     if (fl < 1.0f) return;
     fore = Scl(fore, 1.0f / fl);
     const float fLenS = (A.bindOk && A.l2Ref > 1.0f) ? fl / A.l2Ref : 1.0f;
+    if (!s_maskReady) {
+        s_maskReady = true;
+        int cnt = 0;
+        for (int i = 0; i < n && i < 320; i++) {
+            if (!IsUnder(i, A.elbow) || IsUnder(i, A.hand)) continue;
+            if (!strstr(g_sk.name[i], "ElbowRobo")) continue;
+            float proj = Dot(Sub(V3(a + i * 8 + 4), W), fore) / fmaxf(fLenS, 0.05f);
+            if (proj > -78.0f || i == s_bone[0] || i == s_bone[1]) {
+                s_barrelMask[i] = true;
+                cnt++;
+            }
+        }
+        Log("body: Bruticus whole flamethrower assembly bound (%d bones under elbow)", cnt);
+    }
     Vec3 aim = g_brutRightCtrlRot.col(0);
     if (Len(aim) < 0.5f) return;
     aim = Nrm(aim);
-    // the wrist bend, held at 100 deg (past that the barrel would fold back into the forearm)
+    // Wrist bend capped at 95 deg so entire flamethrower housing stays anchored cleanly to the forearm
     const float cosAng = fminf(fmaxf(Dot(fore, aim), -1.0f), 1.0f);
     float ang = acosf(cosAng);
     Vec3 axis = Cross(fore, aim);
     Mat3 D = { { { 1, 0, 0 }, { 0, 1, 0 }, { 0, 0, 1 } } };
     if (Len(axis) > 1e-4f) {
         axis = Nrm(axis);
-        ang = fminf(ang, 1.745f);
+        ang = fminf(ang, 1.658f);
         D = AxisAngle(axis, ang);
     } else {
         ang = 0.0f;
     }
     const Vec3 dir = Mul(D, fore);
-    // forward into the fist's place: the barrel (bind ~44 uu, wrist-ended) mostly ahead of the wrist, its rear end left
-    // in the forearm cuff; more of it forward as the wrist bends, so the rear end does not stick out of the forearm's side
+    // Rigid shared pivot slightly behind the wrist + modest forward advance keeps nozzle & housing attached as one cannon.
     const float sinAng = sinf(fminf(ang, 1.5708f));
-    const float adv = (kBrutBarrelAdvance + kBrutBarrelAdvanceBent * sinAng) * fLenS;
-    for (int i = 0; i < n; i++) {
-        if (!((s_bone[0] >= 0 && IsUnder(i, s_bone[0])) || (s_bone[1] >= 0 && IsUnder(i, s_bone[1])))) continue;
+    const Vec3 pivot = Sub(W, Scl(fore, 18.0f * fLenS));
+    const float adv = (10.0f + 8.0f * sinAng) * fLenS;
+    for (int i = 0; i < n && i < 320; i++) {
+        if (!s_barrelMask[i]) continue;
         float* b = a + i * 8;
         const Vec3 p0 = V3(b + 4);
-        const Vec3 p1 = Add(W, Add(Mul(D, Sub(p0, W)), Scl(dir, adv)));
+        const Vec3 p1 = Add(pivot, Add(Mul(D, Sub(p0, pivot)), Scl(dir, adv)));
         float q1[4];
         SetBoneRot(q1, Mul(D, BoneRot(b)));
         float dq = b[0] * q1[0] + b[1] * q1[1] + b[2] * q1[2] + b[3] * q1[3];
@@ -6737,10 +6904,10 @@ void __fastcall HookCompose(void* comp, void* edx, float arg)
                         const float yr = (float)pYaw * (6.2831853f / 65536.0f);
                         const float cy = cosf(yr), sy = sinf(yr);
                         const float dx = hW.x - pLoc[0], dy = hW.y - pLoc[1], dz = hW.z - pLoc[2];
-                        // Place 1P eyes slightly forward & above head bone (at dino brow/eyes, clear of neck/torso!)
-                        float wantFwd = fminf(fmaxf((dx * cy + dy * sy) + 95.0f, 180.0f), 580.0f);
-                        float wantUp  = fminf(fmaxf(dz + 55.0f, 240.0f), 580.0f);
-                        float wantRgt = fminf(fmaxf((-dx * sy + dy * cy) * 0.25f, -60.0f), 60.0f);
+                        // Recess 1P eyes inward/back into dino brow/skull junction so short T-Rex arms & legs stay visible below!
+                        float wantFwd = fminf(fmaxf((dx * cy + dy * sy) - 45.0f, 140.0f), 490.0f);
+                        float wantUp  = fminf(fmaxf(dz + 12.0f, 220.0f), 520.0f);
+                        float wantRgt = fminf(fmaxf((-dx * sy + dy * cy) * 0.85f, -180.0f), 180.0f);
                         DWORD nowT = GetTickCount();
                         float dtT = s_trexLastMs ? fminf(fmaxf((float)(nowT - s_trexLastMs) * 0.001f, 0.004f), 0.1f) : 0.016f;
                         s_trexLastMs = nowT;
@@ -6750,7 +6917,7 @@ void __fastcall HookCompose(void* comp, void* edx, float arg)
                             Log("body: Grimlock T-Rex live head C_Spine04_Head_XB -> seat fwd=%.0f up=%.0f right=%.0f (compScale=%.2f, raw d=%.0f,%.0f,%.0f)",
                                 wantFwd, wantUp, wantRgt, vcf.scale, dx * cy + dy * sy, -dx * sy + dy * cy, dz);
                         } else {
-                            float aT = 1.0f - expf(-dtT / 0.22f);
+                            float aT = 1.0f - expf(-dtT / 0.045f);
                             s_trexSmooth[0] += (wantFwd - s_trexSmooth[0]) * aT;
                             s_trexSmooth[1] += (wantUp  - s_trexSmooth[1]) * aT;
                             s_trexSmooth[2] += (wantRgt - s_trexSmooth[2]) * aT;
@@ -6774,14 +6941,13 @@ void __fastcall HookCompose(void* comp, void* edx, float arg)
                     float eyeW[3] = {}, eyeFwdW[3] = {};
                     const bool haveEyeC = haveVcf && CameraLiveEyeWorld(eyeW, eyeFwdW);
                     const Vec3 eyeComp = haveEyeC ? ToComp(vcf, V3(eyeW)) : headPos;
-                    const float eyeClearComp = haveVcf ? (215.0f / fmaxf(vcf.scale, 0.5f)) : 145.0f;
+                    const float eyeClearComp = haveVcf ? (240.0f / fmaxf(vcf.scale, 0.5f)) : 165.0f;
                     for (int i = 0; i < vn; i++) {
-                        bool hideB = isUnderV(i, s_trexHead);
+                        bool hideB = isUnderV(i, s_trexHead) || (s_trexNeck >= 0 && isUnderV(i, s_trexNeck));
                         Vec3 bp = V3(va + i * 8 + 4);
-                        if (!hideB && s_trexNeck >= 0 && isUnderV(i, s_trexNeck)) {
-                            if (Len(Sub(bp, headPos)) < 230.0f) hideB = true;
-                        }
-                        if (!hideB && haveEyeC && Len(Sub(bp, eyeComp)) < eyeClearComp) {
+                        if (!hideB && haveEyeC && !strstr(g_vsk.name[i], "Arm") && !strstr(g_vsk.name[i], "Leg") &&
+                            !strstr(g_vsk.name[i], "Hand") && !strstr(g_vsk.name[i], "Foot") &&
+                            !strstr(g_vsk.name[i], "Claw") && Len(Sub(bp, eyeComp)) < eyeClearComp) {
                             hideB = true;
                         }
                         if (!hideB) continue;
@@ -6790,6 +6956,7 @@ void __fastcall HookCompose(void* comp, void* edx, float arg)
                         b[7] *= g_hideScale;
                     }
                 }
+                AlignTRexFlamethrowerFX((uintptr_t)comp);
             } else {
                 VehicleSeatCompose((uintptr_t)comp, va, vn);
             }
@@ -6949,13 +7116,13 @@ bool BodyVehicleSeatDefault(float v[3])
     int kind = 0;   // 0 none (the [VR] default eyes), 1 T-Rex, 2 helicopter, 3 pterodactyl (none), 4 jet
     if (WeaponsTRexForm() || strstr(mn, "GrimlockALT")) kind = 1;
     else if (meshNow ? (ContainsCI(mn, "Vortex") || ContainsCI(mn, "Heli")) : !_stricmp(who, "Vortex")) kind = 2;
-    else if (ContainsCI(mn, "Swoop") || ContainsCI(mn, "Ptero") || !_stricmp(who, "Swoop")) kind = 3;
+    else if (ContainsCI(mn, "Swoolock") || ContainsCI(mn, "Swoop") || ContainsCI(mn, "Ptero") || !_stricmp(who, "Swoop")) kind = 3;
     else if (WeaponsFlyingForm()) kind = 4;
     static int s_kind = -1;
     static uintptr_t s_vc;
     if (kind != s_kind || vc != s_vc) {
         static const char* const kName[5] = { "none (the [VR] eyes)", "the T-Rex's", "the helicopter's 460 / 75",
-                                              "none for the pterodactyl (the [VR] eyes)", "the jet canopy 170 / 100" };
+                                              "the pterodactyl / Swoolock front brow", "the jet canopy 170 / 100" };
         Log("body: the vehicle's own seat: %s (mesh %s, character %s)", kName[kind], meshNow ? mn : "not read yet",
             who[0] ? who : "-");
         s_kind = kind;
@@ -6966,8 +7133,16 @@ bool BodyVehicleSeatDefault(float v[3])
         v[0] = 320.0f; v[1] = 390.0f; v[2] = 0.0f;
         return true;
     }
+    if (kind == 3) {
+        if (ContainsCI(mn, "Swoolock")) {
+            // Swoolock: seat ahead & high clear of Swoop torso/wings and dangling Grimlock below
+            v[0] = 300.0f; v[1] = 175.0f; v[2] = 0.0f;
+            return true;
+        }
+        return false;
+    }
     static const float kSeat[5][2] = { { 0, 0 }, { 320.0f, 390.0f }, { 460.0f, 75.0f }, { 0, 0 }, { 170.0f, 100.0f } };
-    if (kind == 0 || kind == 3) return false;
+    if (kind == 0) return false;
     v[0] = kSeat[kind][0]; v[1] = kSeat[kind][1]; v[2] = 0.0f;
     return true;
 }

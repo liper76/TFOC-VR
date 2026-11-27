@@ -3494,14 +3494,14 @@ static void UpdateInput()
             if (g_in.stickDir) p.sThumbRX = 0;   // (held up or down: no turning meanwhile)
         }
         if (WeaponsWantPress()) g_in.weaponPulse = 6;   // (weapons.cpp: one press at a time towards the wheel's choice)
-        if (isGrim && !isTRex && !cine) {
+        if (isGrim && !isTRex && !cine && !WeaponsVehicleForm()) {
             p.bRightTrigger = 0;   // Grip drives pure VR grab & explosive canister detach (no flatscreen grab anim pulse)
         } else if (VRRightEmpty() && !isDuel) {
             p.bRightTrigger = 0;   // the gun put away: nothing to fire (never suppress triggers in Final Duel / The Choice!)
             if (!isBrut && !isGrim && !isTRex && !WeaponsVehicleForm())
                 p.bLeftTrigger = 0;   // Empty hands: never trigger weapon-specific ADS reticle/scope!
         }
-        g_grimlockBlocking.store(isGrim && !isTRex && !cine && !CameraSceneOn() && p.bLeftTrigger > 60, std::memory_order_relaxed);
+        g_grimlockBlocking.store(isGrim && !isTRex && !cine && !WeaponsVehicleForm() && !CameraSceneOn() && p.bLeftTrigger > 60, std::memory_order_relaxed);
         p.sThumbRY = 0;
         if (g_in.abilityAt && now - g_in.abilityAt < 150) p.wButtons |= XINPUT_GAMEPAD_RIGHT_SHOULDER;
         else g_in.abilityAt = 0;
@@ -3689,7 +3689,7 @@ static void UpdateInput()
                          grip1Down && VRRightEmpty() && !bombR && !onTurret && !driving && !fuseGrip && !blockClimbByInteract && !WheelIsOpen() &&
                          !pulled1 && !prop1 && !isDuel && !isBrut && !isGrim && !isTRex;
         if (useOk && !climbingNow && gripDown && !g_in.gripWas && !twoHand && !bombL && !g_in.equipHeld && !g_desigHeld && !pulled0 && !prop0) { g_in.use[0] = true; VRHaptic(0, 0.2f, 0.02f); }
-        if ((isDuel || isTRex || (isGrim && !VRRightEmpty())) && !cine && !WheelIsOpen()) {
+        if ((isDuel || isTRex || (isGrim && !driving && !WeaponsVehicleForm() && !VRRightEmpty())) && !cine && !WheelIsOpen()) {
             // Final Sword Duel, T-Rex, & Grimlock (when sword drawn): Right Grip drives native XboxTypeS_B (Melee / Bite / Sword)!
             if (grip1Down) {
                 p.wButtons |= XINPUT_GAMEPAD_B;
@@ -3701,7 +3701,7 @@ static void UpdateInput()
             g_in.use[1] = false;
         } else if (useOk && !climbingNow && grip1Down && !g_in.grip1Was && !bombR && !pulled1 && !prop1) { g_in.use[1] = true; VRHaptic(1, 0.2f, 0.02f); }
         if (!gripDown || !useOk || twoHand || PullHoldingProp(0) || climbingNow) g_in.use[0] = false;
-        if (!grip1Down || !useOk || isDuel || isTRex || (isGrim && !VRRightEmpty()) || PullHoldingProp(1) || climbingNow) g_in.use[1] = false;
+        if (!grip1Down || !useOk || isDuel || isTRex || (isGrim && !driving && !WeaponsVehicleForm() && !VRRightEmpty()) || PullHoldingProp(1) || climbingNow) g_in.use[1] = false;
         g_in.grip1Was = grip1Down;
         if (g_in.use[0] || g_in.use[1] || PullWantInteract() || PlantWantInteract() || LeverWantInteract()) p.wButtons |= XINPUT_GAMEPAD_X;
         // a lever the game holds (lever.cpp): the hand pulled back with a grip squeezed is the left stick held back
@@ -3820,8 +3820,8 @@ static void UpdateInput()
         // Bruticus & Grimlock free-hand grip state for physical NPC / debris grab & throw (pull.cpp).
         g_in.wasGameplay = true;
         g_in.menuGripLock[0] = g_in.menuGripLock[1] = false;
-        g_brutGrip[0] = (isBrut || isGrim) && !isTRex && !CameraSceneOn() && gripDown && !g_brutShieldActive.load() && (!WheelIsOpen() || hold0) && !pulled0 && (!isGrim || p.bLeftTrigger < 60) && !CameraClimbHandActive(0);
-        g_brutGrip[1] = (isBrut || isGrim) && !isTRex && !CameraSceneOn() && grip1Down && VRRightEmpty() && (!WheelIsOpen() || hold1) && !pulled1 && !CameraClimbHandActive(1);
+        g_brutGrip[0] = (isBrut || isGrim) && !isTRex && !driving && !WeaponsVehicleForm() && !CameraSceneOn() && gripDown && !g_brutShieldActive.load() && (!WheelIsOpen() || hold0) && !pulled0 && (!isGrim || p.bLeftTrigger < 60) && !CameraClimbHandActive(0);
+        g_brutGrip[1] = (isBrut || isGrim) && !isTRex && !driving && !WeaponsVehicleForm() && !CameraSceneOn() && grip1Down && VRRightEmpty() && (!WheelIsOpen() || hold1) && !pulled1 && !CameraClimbHandActive(1);
         if (isDuel && !cine && !CameraSceneOn() && !g_duelBlocking.load() && g_cfg.meleeGesture && !calibHeld) {
             // L09 Final Sword Duel (Optimus Energon Sword / Megatron Dark Star Saber): fast physical right-hand
             // sword slash in any direction triggers native Melee combo (XboxTypeS_B) + crisp blade haptic!
@@ -3858,10 +3858,11 @@ static void UpdateInput()
                 Log("vr: cutscene QTE R3 -> native melee");
             }
             g_in.rClickWas = rClick;
-        } else if ((isBrut || (isGrim && !isTRex)) && !CameraSceneOn() && !menuBtn && !WheelIsOpen()) {
+        } else if ((isBrut || (isGrim && !isTRex)) && !driving && !WeaponsVehicleForm() && !CameraSceneOn() && !menuBtn && !WheelIsOpen()) {
             const DWORD cdMs = isBrut ? (EngineIsMultiplayer(CameraPlayerPawn()) ? 6500u : 4000u) : 4500u;
             g_kickCdMs.store(cdMs, std::memory_order_relaxed);
-            bool kickBtn = isBrut ? (rClick || lClick) : (rClick && !stickMovingKick);
+            const bool grimRtKick = isGrim && !isBrut && (GetFloat(xr.trigger[1]) > 0.65f);
+            bool kickBtn = isBrut ? (rClick || lClick) : (grimRtKick || (rClick && !stickMovingKick));
             DWORD kAt = g_kickAt.load();
             if (kickBtn && !s_kickBtnWas) {
                 if (!kAt || now - kAt >= cdMs) {
@@ -5811,9 +5812,9 @@ static int GrapplePull(float& stickY)
     if (pull != pulling) Log("vr: grapple pull %s (%.2f m)", pull ? "started" : "released", distance);
     pulling = pull;
     if (pulling) stickY = -1.0f;
-    // A bounded spring keeps the virtual hand towards the hook under load.
+    // A bounded light spring keeps subtle visual tension toward the hook while keeping real-hand tracking 1:1.
     // Native gameplay still decides when the object yields and the move ends.
-    float desired = fminf(fmaxf(distance - 0.025f, 0.0f) * 0.65f, 0.22f);
+    float desired = fminf(fmaxf(distance - 0.025f, 0.0f) * 0.32f, 0.10f);
     float dt = fminf((now - lastTick) * 0.001f, 0.05f);
     stretch += (desired - stretch) * (1.0f - expf(-dt / 0.06f));
     lastTick = now;
@@ -5823,7 +5824,7 @@ static int GrapplePull(float& stickY)
         g_grappleFeedbackAt = now;
     }
     if (now - hapticTick >= 40 && stretch > 0.003f) {
-        float load = stretch / 0.22f;
+        float load = stretch / 0.10f;
         float native = std::max(g_rumble[0].load(), g_rumble[1].load());
         float pulse = 0.85f + 0.15f * sinf(now * 0.075f);
         VRHaptic(hand, fminf(1.0f, std::max(native, (0.12f + load * 0.65f) * pulse)), 0.055f);
@@ -9652,7 +9653,7 @@ static int BuildMeleeCooldownArcs(const XrPosef& head, XrTime time, XrCompositio
         }
 
         // 2) Left-wrist Bruticus/Grimlock kick cooldown; right-hand sword duel / native TnMeleeManager recovery
-        if (h == 0 && (isBrut || (isGrim && !WeaponsTRexForm()))) {
+        if (h == 0 && !WeaponsVehicleForm() && (isBrut || (isGrim && !WeaponsTRexForm()))) {
             DWORD kAt = g_kickAt.load(std::memory_order_relaxed);
             DWORD kCd = g_kickCdMs.load(std::memory_order_relaxed);
             if (kAt && kCd && now - kAt < kCd) {
@@ -9708,7 +9709,7 @@ static int BuildMeleeCooldownArcs(const XrPosef& head, XrTime time, XrCompositio
         if (!xr.aimSpace[h] || !LocateSpace(xr.aimSpace[h], time, hp)) continue;
 
         const float flashU = inFlash ? (1.0f - (float)(now - g_meleeInd[h].flashAt) / 280.0f) : 0.0f;
-        const bool isSword = (h == 1) && (isDuel || isGrim);
+        const bool isSword = (h == 1) && (isDuel || (isGrim && !WeaponsVehicleForm() && !WeaponsTRexForm()));
         if (!DrawMeleeCooldownArc(h, bestProg, inFlash, flashU, earlyWarn, isSword)) continue;
 
         // Float cleanly 5.5 cm above the dorsal wrist/hand, slightly outward so it never blocks sights or wristwatch
