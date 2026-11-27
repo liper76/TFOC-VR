@@ -10435,6 +10435,7 @@ static const SettingItem kSettings[] = {
     { 2, L"VR", L"TRexFirstPerson", L"\x0422\x0438-\x0420\x0435\x043A\x0441: \x043E\x0442 1-\x0433\x043E \x043B\x0438\x0446\x0430 (\x0432\x044B\x043A\x043B = 3-\x0435)", L"T-Rex: 1st-person (off = 3rd)", 1, 1, 0, 1 },
     { 2, nullptr, L"#", L"\x0422\x0440\x0430\x043D\x0441\x043F\x043E\x0440\x0442", L"Vehicle", 0, 0, 0, 0 },   // -- Транспорт
     { 2, L"VR", L"VehicleCamera", L"\x041C\x0430\x0448\x0438\x043D\x0430: \x0432\x0438\x0434 \x043E\x0442 3-\x0433\x043E \x043B\x0438\x0446\x0430 (\x0441\x0437\x0430\x0434\x0438)", L"Vehicle: third-person view (behind)", 1, 1, 0, 1 },
+    { 2, L"VR", L"ImmersiveVehicle", L"\x0418\x043C\x043C\x0435\x0440\x0441\x0438\x0432\x043D\x044B\x0439 \x0442\x0440\x0430\x043D\x0441\x043F\x043E\x0440\x0442 (\x043D\x0430\x043A\x043B\x043E\x043D/\x043A\x0440\x0435\x043D)", L"Immersive vehicle (pitch & roll)", 1, 1, 0, 1 },
     { 2, L"VR", L"VehicleWorldScale", L"\x041C\x0430\x0448\x0438\x043D\x0430: \x043C\x0430\x0441\x0448\x0442\x0430\x0431 \x043C\x0438\x0440\x0430", L"Vehicle: world scale", 140, 10, 0, 300 },
     { 2, L"VR", L"VehicleHeadLeash", L"\x041C\x0430\x0448\x0438\x043D\x0430: \x0433\x043E\x043B\x043E\x0432\x0430 \x043E\x0442 \x0441\x0438\x0434\x0435\x043D\x044C\x044F, \x043C", L"Vehicle: head leash, m", 0.15f, 0.05f, -1, 1 },
     { 2, nullptr, L"@seat", L"\x041D\x0430\x0441\x0442\x0440\x043E\x0438\x0442\x044C \x043C\x0435\x0441\x0442\x043E \x0432 \x0442\x0440\x0430\x043D\x0441\x043F\x043E\x0440\x0442\x0435", L"Adjust the vehicle seat", 0, 0, 0, 0 },
@@ -10715,6 +10716,7 @@ static void SettingChange(int i, int dir)
             };
             if (nxt == 0) {
                 wr(L"VR", L"ImmersiveHeadRot", L"0");
+                wr(L"VR", L"ImmersiveVehicle", L"0");
                 wr(L"VR", L"CutsceneFollowAngle", L"70");
                 wr(L"VR", L"CutsceneExitGlide", L"1");
                 wr(L"Input", L"SnapTurnDegrees", L"30");
@@ -10723,6 +10725,7 @@ static void SettingChange(int i, int dir)
                 Log("vr: menu: comfort preset -> Comfort");
             } else {
                 wr(L"VR", L"ImmersiveHeadRot", L"0");
+                wr(L"VR", L"ImmersiveVehicle", L"1");
                 wr(L"VR", L"CutsceneFollowAngle", L"60");
                 wr(L"VR", L"CutsceneExitGlide", L"1");
                 wr(L"Input", L"SnapTurnDegrees", L"0");

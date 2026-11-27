@@ -2139,16 +2139,29 @@ static void UpdatePlayerProjectileRoll(uintptr_t pawn)
     }
 }
 
+static Vec3 g_lastHeadWorldOff = {};
+static float g_lastHeadMidXr[3] = {};
+static Mat3 g_immTiltWorld = { { { 1, 0, 0 }, { 0, 1, 0 }, { 0, 0, 1 } } };
+static float g_immTiltDeg = 0.0f;
+
 // A world point in the headset's LOCAL space (the inverse of the eyes' world = base + body x (XrToUE(local) x scale))
 static void WorldToVR(const Vec3& w, float out[3])
 {
-    Mat3 body = RotatorToMat(0, (int)g_bodyYaw & 0xFFFF, 0);
-    Vec3 d = CSub(w, g_base), u;
+    Mat3 bodyLevel = RotatorToMat(0, (int)g_bodyYaw & 0xFFFF, 0);
+    const bool useImm = (g_cfg.immersiveHeadRot || g_cfg.immersiveVehicle) && g_immTiltDeg > 0.01f;
+    Mat3 body = useImm ? Mul(g_immTiltWorld, bodyLevel) : bodyLevel;
+    Vec3 orig = useImm ? CAdd(g_base, g_lastHeadWorldOff) : g_base;
+    Vec3 d = CSub(w, orig), u;
     u.x = body.m[0][0] * d.x + body.m[1][0] * d.y + body.m[2][0] * d.z;   // (body transposed: world -> body axes)
     u.y = body.m[0][1] * d.x + body.m[1][1] * d.y + body.m[2][1] * d.z;
     u.z = body.m[0][2] * d.x + body.m[1][2] * d.y + body.m[2][2] * d.z;
     float s = 1.0f / kWorldScale;
     out[0] = u.y * s; out[1] = u.z * s; out[2] = -u.x * s;   // (UE x fwd, y right, z up -> OpenXR)
+    if (useImm) {
+        out[0] += g_lastHeadMidXr[0];
+        out[1] += g_lastHeadMidXr[1];
+        out[2] += g_lastHeadMidXr[2];
+    }
 }
 
 // Where the shots really go in a vehicle (its aim ray, the gaze's with VehicleHeadAim) or on a turret (the barrels'
@@ -2889,12 +2902,10 @@ static float ImmSmoothstep(float e0, float e1, float x)
     return t * t * (3.0f - 2.0f * t);
 }
 
-static Mat3 g_immTiltWorld = { { { 1, 0, 0 }, { 0, 1, 0 }, { 0, 0, 1 } } };
-static float g_immTiltDeg = 0.0f;
-
 static void UpdateImmersiveTilt(bool scene, bool vehicle, bool chase, uintptr_t pawn, int pawnYaw, bool pawnYawOk, float dt)
 {
     static int s_prevCfg = -1;
+    static int s_prevVehCfg = -1;
     static ImmQuat s_cur = { 0, 0, 0, 1 };
     static ImmQuat s_twist = { 0, 0, 0, 1 };
     static bool s_twistValid = false;
@@ -2908,18 +2919,18 @@ static void UpdateImmersiveTilt(bool scene, bool vehicle, bool chase, uintptr_t 
     if (g_cfg.immersiveHeadRot != s_prevCfg) {
         s_prevCfg = g_cfg.immersiveHeadRot;
         Log("camera: immersive head rotation %s", g_cfg.immersiveHeadRot ? "ON (3D flips/somersaults/rolls)" : "OFF (level horizon)");
-        if (!g_cfg.immersiveHeadRot) {
-            s_cur = kIdent;
-            s_twist = kIdent;
-            s_twistValid = false;
-            s_twistLock = 0.0f;
-            s_peakDeg = 0.0f;
-            g_immTiltWorld = { { { 1, 0, 0 }, { 0, 1, 0 }, { 0, 0, 1 } } };
-            g_immTiltDeg = 0.0f;
-            return;
-        }
     }
-    if (!g_cfg.immersiveHeadRot) {
+    if (g_cfg.immersiveVehicle != s_prevVehCfg) {
+        s_prevVehCfg = g_cfg.immersiveVehicle;
+        Log("camera: immersive vehicle tilt %s", g_cfg.immersiveVehicle ? "ON (pitch & roll follow vehicle)" : "OFF (level horizon)");
+    }
+    const bool anyEnabled = (g_cfg.immersiveHeadRot != 0) || (g_cfg.immersiveVehicle != 0);
+    if (!anyEnabled) {
+        s_cur = kIdent;
+        s_twist = kIdent;
+        s_twistValid = false;
+        s_twistLock = 0.0f;
+        s_peakDeg = 0.0f;
         g_immTiltWorld = { { { 1, 0, 0 }, { 0, 1, 0 }, { 0, 0, 1 } } };
         g_immTiltDeg = 0.0f;
         return;
@@ -2940,29 +2951,53 @@ static void UpdateImmersiveTilt(bool scene, bool vehicle, bool chase, uintptr_t 
     bool have = false;
     int src = 0;   // 0=none, 1=robotHead, 2=puppetHead, 3=vehicleHull
     const char* srcName = "none";
+    bool isFlyer = false;
 
     const float tiltThresh = fminf(fmaxf(g_cfg.immersiveTiltAngle, 0.0f), 75.0f);
+    const bool immVeh = (g_cfg.immersiveVehicle != 0) && vehicle && !WeaponsTRexForm();
     if (g_cfg.transformMode >= 1 && WeaponsTransforming()) {
         // Keep horizon steady during TransformMode 1/2/3 (cockpit arc / 3P orbit) for VR comfort.
-    } else if (vehicle && !chase && pawnYawOk) {
+    } else if (immVeh && pawnYawOk) {
+        Mat3 t = {};
+        bool gotVehRot = false;
         float vrot[9];
         if (BodyVehicleSeatRot(vrot)) {
-            Mat3 t;
             for (int r = 0; r < 3; r++) for (int c = 0; c < 3; c++) t.m[r][c] = vrot[r * 3 + c];
-            headUz = t.m[2][2];
+            gotVehRot = true;
+        } else {
+            static int s_rotOff = -2;
+            if (s_rotOff == -2) s_rotOff = PropOffset("Engine.Actor.Rotation");
+            int arot[3] = {};
+            if (s_rotOff >= 0 && pawn && ReadMem(pawn + s_rotOff, arot, sizeof arot)) {
+                t = RotatorToMat(arot[0], 0, arot[2]);
+                gotVehRot = true;
+            }
+        }
+        if (gotVehRot) {
+            isFlyer = WeaponsFlyingForm();
+            // Strip residual local Z-axis yaw/steering twist so head heading stays pure while tracking full pitch & roll
+            ImmQuat qRaw = ImmMatToQuat(t);
+            float tl = sqrtf(qRaw.z * qRaw.z + qRaw.w * qRaw.w);
+            ImmQuat qZ = tl > 1e-4f ? ImmQuat{ 0, 0, qRaw.z / tl, qRaw.w / tl } : kIdent;
+            ImmQuat qPure = ImmQMul(qRaw, ImmQConj(qZ));
+            Mat3 mPure = QuatToMat(qPure.x, qPure.y, qPure.z, qPure.w);
+            headUz = mPure.m[2][2];
             Mat3 ry = RotatorToMat(0, pawnYaw, 0);
-            Mat3 tWorld = Mul(ry, Mul(t, CTr(ry)));
+            Mat3 tWorld = Mul(ry, Mul(mPure, CTr(ry)));
             ImmQuat qt = ImmMatToQuat(tWorld);
             rawTiltDeg = 2.0f * acosf(fminf(fabsf(qt.w), 1.0f)) * 57.29578f;
-            wUsed = ImmersiveDeadzoneScale(rawTiltDeg, tiltThresh * 0.5f);
+            float gain = isFlyer ? (chase ? 0.50f : 0.88f) : (chase ? 0.35f : 0.75f);
+            float maxDeg = isFlyer ? 78.0f : 55.0f;
+            float wantDeg = fminf(rawTiltDeg * gain, maxDeg);
+            wUsed = rawTiltDeg > 0.01f ? fminf(wantDeg / rawTiltDeg, 1.0f) : 0.0f;
             target = ImmQSlerp(kIdent, qt, wUsed);
             have = true;
             src = 3;
-            srcName = "vehicle";
+            srcName = isFlyer ? "flyer" : "vehicle";
             s_twistValid = false;
             s_twistLock = 0.0f;
         }
-    } else if (!vehicle && (scene || !WeaponsMountedTurret(pawn))) {
+    } else if (g_cfg.immersiveHeadRot && !vehicle && (scene || !WeaponsMountedTurret(pawn))) {
         float hm[9];
         bool got = false;
         if (scene && g_scenePuppet) {
@@ -3012,7 +3047,7 @@ static void UpdateImmersiveTilt(bool scene, bool vehicle, bool chase, uintptr_t 
     }
     s_prevSrc = src;
 
-    const float tau = have ? (rawTiltDeg > 16.0f || s_twistLock > 0.0f ? 0.015f : 0.035f) : 0.14f;
+    const float tau = have ? (src == 3 ? (isFlyer ? 0.065f : 0.085f) : (rawTiltDeg > 16.0f || s_twistLock > 0.0f ? 0.015f : 0.035f)) : 0.16f;
     const float k = 1.0f - expf(-pdt / tau);
     s_cur = ImmQSlerp(s_cur, target, k);
     g_immTiltDeg = 2.0f * acosf(fminf(fabsf(s_cur.w), 1.0f)) * 57.29578f;
@@ -3024,7 +3059,9 @@ static void UpdateImmersiveTilt(bool scene, bool vehicle, bool chase, uintptr_t 
 
     DWORD now = GetTickCount();
     if (g_immTiltDeg > s_peakDeg) s_peakDeg = g_immTiltDeg;
-    if ((g_immTiltDeg > 10.0f && now - s_logAt >= 350) || (s_peakDeg > 18.0f && g_immTiltDeg < 4.0f)) {
+    const float logMin = (src == 3) ? 5.0f : 10.0f;
+    const DWORD logGap = (src == 3) ? 600u : 350u;
+    if ((g_immTiltDeg > logMin && now - s_logAt >= logGap) || (s_peakDeg > 12.0f && g_immTiltDeg < 3.0f)) {
         s_logAt = now;
         int ip = 0, iy = 0, ir = 0;
         MatToRotator(g_immTiltWorld, ip, iy, ir);
@@ -3033,7 +3070,7 @@ static void UpdateImmersiveTilt(bool scene, bool vehicle, bool chase, uintptr_t 
             g_immTiltDeg, rawTiltDeg, s_peakDeg, headUz,
             (short)(uint16_t)ip * dpu, (short)(uint16_t)iy * dpu, (short)(uint16_t)ir * dpu,
             srcName, wUsed, s_twistLock);
-        if (g_immTiltDeg < 4.0f) s_peakDeg = 0.0f;
+        if (g_immTiltDeg < 3.0f) s_peakDeg = 0.0f;
     }
 }
 
@@ -4510,7 +4547,8 @@ static bool FirstPerson(uintptr_t cam, TPOV* pov, const VREyeView& eye)
     if (glideOn) base = g_cutGlide.curBase;
 
     Mat3 bodyLevel = RotatorToMat(0, (int)(glideOn ? g_cutGlide.curYaw : g_bodyYaw) & 0xFFFF, 0);
-    Mat3 body = g_cfg.immersiveHeadRot ? Mul(g_immTiltWorld, bodyLevel) : bodyLevel;
+    const bool useImmTilt = (g_cfg.immersiveHeadRot || g_cfg.immersiveVehicle) && g_immTiltDeg > 0.01f;
+    Mat3 body = useImmTilt ? Mul(g_immTiltWorld, bodyLevel) : bodyLevel;
     TPOV gamePov = *pov;   // (the game's own camera)
     if (scene) { g_sceneGamePov = gamePov; g_scenePC = pc; g_sceneGameTick = GetTickCount(); }
     // the game zooms (the sniper's LT) by narrowing its FOV - VR keeps the headset's, so the zoom is noted here and
@@ -4619,6 +4657,12 @@ static bool FirstPerson(uintptr_t cam, TPOV* pov, const VREyeView& eye)
         headWorldOff = s_clampedHeadOff;
     }
     if (scene && eye.eye == 0) NoteCutscene1PFrame(lockHead ? base : CAdd(base, headWorldOff), (int)g_bodyYaw & 0xFFFF);
+    if (eye.eye == 0) {
+        g_lastHeadWorldOff = lockHead ? Vec3{ 0, 0, 0 } : headWorldOff;
+        g_lastHeadMidXr[0] = eye.headX;
+        g_lastHeadMidXr[1] = eye.headY;
+        g_lastHeadMidXr[2] = eye.headZ;
+    }
     Vec3 eyeFromHead = CSub(off, headMid);
     Vec3 eyeWorldOff = Mul(body, Vec3{ eyeFromHead.x * kWorldScale, eyeFromHead.y * kWorldScale, eyeFromHead.z * kWorldScale });
     Vec3 w = lockHead ? eyeWorldOff : CAdd(headWorldOff, eyeWorldOff);

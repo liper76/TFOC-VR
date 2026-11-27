@@ -117,6 +117,7 @@ struct Config {
     int   cutscenes3D = 1;          // 1 = in-engine cutscenes in 3D around you (0 = on the virtual screen)
     int   cutsceneExitGlide = 1;    // 1 = smooth cinematic fly-in into the character's head/body after cutscenes (0 = instant)
     int   immersiveHeadRot = 0;     // 1 = immersive full 3D head/body tilt & flips (Jazz somersaults, cutscenes, transforms, aircraft rolls); 0 = comfort level horizon
+    int   immersiveVehicle = 1;     // 1 = camera smoothly tilts pitch & roll with vehicle slopes/dives/banks; 0 = level horizon
     float immersiveTiltAngle = 25.0f; // minimum tilt angle (deg, 0..75) before immersive camera follows head/body tilt (ignores small head bob)
     int   motionBlur = 0;           // 0 = disable UE3 screen-space motion blur in VR for sharper stereo & lower GPU cost; 1 = game default
     int   grenadeBelt = 1;          // a grenade is seen on the belt (where they are taken from) while there are any

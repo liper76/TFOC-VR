@@ -205,6 +205,8 @@ static const char kDefaultIni[] =
     "CutsceneExitGlide=1\n"
     "; 1 = immersive 3D head/body tilt & flips (Jazz somersaults, cutscenes, transforms, aircraft rolls); 0 = comfort level horizon\n"
     "ImmersiveHeadRot=0\n"
+    "; 1 = immersive vehicle camera: smoothly follows car/truck/tank slopes and jet/helicopter dives and banks; 0 = level horizon\n"
+    "ImmersiveVehicle=1\n"
     "; Minimum tilt angle (deg, 0..75) before immersive camera follows head/body tilt (ignores small head bob)\n"
     "ImmersiveTiltAngle=25\n"
     "; 0 = disable UE3 screen-space motion blur in VR for sharper stereo & lower GPU cost; 1 = game default\n"

@@ -161,6 +161,7 @@ void LoadConfig()
     g_cfg.cutscenes3D = (int)IniFloat(ini, L"VR", L"Cutscenes3D", (float)g_cfg.cutscenes3D);
     g_cfg.cutsceneExitGlide = (int)IniFloat(ini, L"VR", L"CutsceneExitGlide", (float)g_cfg.cutsceneExitGlide);
     g_cfg.immersiveHeadRot = 0; // Removed per user preference (level VR horizon always)
+    g_cfg.immersiveVehicle = (int)IniFloat(ini, L"VR", L"ImmersiveVehicle", (float)g_cfg.immersiveVehicle);
     g_cfg.immersiveTiltAngle = IniFloat(ini, L"VR", L"ImmersiveTiltAngle", g_cfg.immersiveTiltAngle);
     g_cfg.motionBlur = (int)IniFloat(ini, L"VR", L"MotionBlur", (float)g_cfg.motionBlur);
     g_cfg.cutsceneFirstPerson = (int)IniFloat(ini, L"VR", L"CutsceneFirstPerson", (float)g_cfg.cutsceneFirstPerson);

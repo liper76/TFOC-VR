@@ -4045,11 +4045,13 @@ static void VehicleSeatCompose(uintptr_t comp, const float* a, int n)
     uintptr_t pawn = CameraFirstPersonPawn();
     uintptr_t form = ObjOuter(comp);
     int mode = g_cfg.vehicleSeatOnMesh;
-    float seat[3], loc[3];
+    float seat[3] = {}, loc[3];
     int yaw;
     bool wantShift = mode > 0 && (mode >= 2 || (planeCls && form && IsA(form, planeCls)));
-    bool on = (wantShift || g_cfg.immersiveHeadRot) && l2wOff > 0 && n == g_vsk.n &&
-              g_seatRest.bone < n && !CameraSceneOn() && CameraVehicleSeatNow(seat) && ReadPawnPlace(pawn, loc, &yaw);
+    bool wantRot = wantShift || g_cfg.immersiveVehicle || g_cfg.immersiveHeadRot;
+    bool haveSeat = CameraVehicleSeatNow(seat);
+    bool on = wantRot && l2wOff > 0 && n == g_vsk.n &&
+              g_seatRest.bone < n && !CameraSceneOn() && ReadPawnPlace(pawn, loc, &yaw);
     DWORD now = GetTickCount();
     if (!on || WeaponsTransforming()) { g_seatRest.rest = false; g_seatRest.settleAt = 0; return; }
     // the vehicle's frame and the pawn's place as read together at the last draw (what the eyes saw); the compose's
@@ -4065,7 +4067,8 @@ static void VehicleSeatCompose(uintptr_t comp, const float* a, int n)
     Vec3 pw = { ba[4] * m[0] + ba[5] * m[4] + ba[6] * m[8] + m[12], ba[4] * m[1] + ba[5] * m[5] + ba[6] * m[9] + m[13],
                 ba[4] * m[2] + ba[5] * m[6] + ba[6] * m[10] + m[14] };
     Mat3 ry = RotatorToMat(0, yaw, 0), ryT = Tr(ry);
-    Mat3 rr = Mul(ryT, Mul(L2WRot(m), BoneRot(ba)));   // the bone's turn in the pawn's yaw frame
+    Mat3 l2wInYaw = Mul(ryT, L2WRot(m));
+    Mat3 rr = Mul(l2wInYaw, BoneRot(ba));   // the bone's turn in the pawn's yaw frame
     Vec3 pr = Mul(ryT, Vec3{ pw.x - loc[0], pw.y - loc[1], pw.z - loc[2] });
     Vec3 sy = Mul(ryT, Vec3{ seat[0], seat[1], seat[2] });   // the seat (forward right up from the pawn)
     bool still = !PawnMoving(pawn);
@@ -4074,23 +4077,34 @@ static void VehicleSeatCompose(uintptr_t comp, const float* a, int n)
     const float degPerUU = 360.0f / 65536.0f;
     float bonePitchDeg = fabsf((short)(uint16_t)bonePitch * degPerUU);
     float boneRollDeg = fabsf((short)(uint16_t)boneRoll * degPerUU);
+    int l2wP = 0, l2wY = 0, l2wR = 0;
+    MatToRotator(l2wInYaw, l2wP, l2wY, l2wR);
+    float l2wPDeg = fabsf((short)(uint16_t)l2wP * degPerUU);
+    float l2wRDeg = fabsf((short)(uint16_t)l2wR * degPerUU);
     bool level = bonePitchDeg < 6.0f && boneRollDeg < 6.0f;
     if (!g_seatRest.rest) {
         if (!g_seatRest.settleAt) g_seatRest.settleAt = now;
         if (now - g_seatRest.settleAt < 400) return;
-        // Strip small mid-dive pitch/roll for planes while moving, but preserve exact bind-axis orientation on stationary cars/bones.
-        bool axisTilt = bonePitchDeg > 45.0f || boneRollDeg > 45.0f;
-        g_seatRest.rot = (still || axisTilt) ? rr : RotatorToMat(0, boneYaw, 0);
+        // Strip terrain slope / mid-dive hull pitch & roll from l2w before capturing bone rest pose,
+        // while preserving genuine >65 deg mesh-axis bind orientations or >45 deg skeletal bind orientations.
+        Mat3 l2wLevel = (l2wPDeg <= 65.0f && l2wRDeg <= 65.0f) ? RotatorToMat(0, l2wY, 0) : l2wInYaw;
+        Mat3 boneOnly = Mul(l2wLevel, BoneRot(ba));
+        int bP = 0, bY = 0, bR = 0;
+        MatToRotator(boneOnly, bP, bY, bR);
+        float bPDeg = fabsf((short)(uint16_t)bP * degPerUU);
+        float bRDeg = fabsf((short)(uint16_t)bR * degPerUU);
+        bool boneAxis = bPDeg > 45.0f || bRDeg > 45.0f;
+        g_seatRest.rot = (boneAxis || (still && bPDeg < 12.0f && bRDeg < 12.0f)) ? boneOnly : RotatorToMat(0, bY, 0);
         g_seatRest.pos = pr;
         g_seatRest.rest = true;
         g_seatRest.at = now;
         float rel[3], ax[3][3];
         Vec3 ey = { 0, 0, 0 };
         if (CameraHeadPose(rel, ax)) ey = Mul(ryT, Vec3{ rel[0], rel[1], rel[2] });
-        Log("body: the seat's rest on the vehicle taken (%s): the bone %.0f %.0f %.0f from the pawn (forward right up), the seat "
-            "%.0f %.0f %.0f, the eyes %.0f %.0f %.0f", still ? "standing still" : "moving - again once still", pr.x, pr.y, pr.z,
+        Log("body: the seat's rest on the vehicle taken (%s, l2w=%.0f/%.0f deg): the bone %.0f %.0f %.0f from the pawn (forward right up), the seat "
+            "%.0f %.0f %.0f, the eyes %.0f %.0f %.0f", still ? "standing still" : "moving - again once still", l2wPDeg, l2wRDeg, pr.x, pr.y, pr.z,
             sy.x, sy.y, sy.z, ey.x, ey.y, ey.z);
-    } else if (still && level) {
+    } else if (still && level && l2wPDeg < 4.0f && l2wRDeg < 4.0f) {
         float dt = (now - g_seatRest.at) * 0.001f;
         float k = 1.0f - expf(-(dt < 0.1f ? dt : 0.1f) / 0.5f);
         g_seatRest.pos = Add(g_seatRest.pos, Scl(Sub(pr, g_seatRest.pos), k));
@@ -4102,7 +4116,7 @@ static void VehicleSeatCompose(uintptr_t comp, const float* a, int n)
     Mat3 t = Mul(rr, Tr(g_seatRest.rot));   // the bone's turn since its rest (in pawn yaw frame)
     for (int r = 0; r < 3; r++) for (int c = 0; c < 3; c++) g_seatShift.rot[r * 3 + c] = t.m[r][c];
     g_seatShift.rotTick = now;
-    if (!wantShift) return;
+    if (!wantShift || !haveSeat) return;
     Vec3 sh = Sub(Add(pr, Mul(t, Sub(sy, g_seatRest.pos))), sy);
     if (Len(sh) > 1000.0f) return;   // (allow full steep dives/climbs at nose distance 460 uu)
     Vec3 sw = Mul(ry, sh);
