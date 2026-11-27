@@ -14,7 +14,10 @@
 - **Task 3 done** (`7ef9f04`): `SolveVRArm`, the `ArmsIK` calls and `SizeLimbs` are the 2026-11-26 23:07 version again.
 - **Task 2 done** (`3e81d13`): the empty-hand gun block no longer fights the Grimlock block over the sword every frame;
   `IsThrowableCanisterActor` / `IsExplosiveGrabCanister` cached per actor and class. MockXR perflog 30 s: avg 11.96 ms,
-  pull_gren max 3.15 ms (not measured in a big fight).
+  pull_gren max 3.15 ms. Fight check 04:08 (L08b `Checkpoint_8067` "G18 - Bug Royale Round 2", god 1, insecticons
+  attacking, sword swings): perflog 60 s avg 15.85 ms, p99 19.7, pull_gren avg 1.68 / max 5.77 ms, no "slow mod step";
+  pause -> unpause (the user's 201 ms spike came right after a menu) then 20 s: none either. The ~225 ms hitch every
+  ~7 s is MockXR's BMP dump. (The user's spikes repeated every ~2 s; worth a look in the next headset log.)
 - **Task 4 done** (this commit): `ApplyBruticusFlamethrowerBarrel` (body.cpp, after `SizeLimbs` in `RunRobotVRIK`, both
   the compose and the live-draw refresh). The barrel bones (88 collar, 86 nozzle and everything under them) are turned
   rigidly about the wrist from the forearm's direction onto the right controller's aim (`g_brutRightCtrlRot`, the raw
