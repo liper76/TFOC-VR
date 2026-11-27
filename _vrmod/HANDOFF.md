@@ -119,7 +119,7 @@
     (moves 0.24-0.29 ws into the fist); misses at 0.15 (knee), 0.33, 0.47, 0.52, 0.89 ws. L04c `Checkpoint_3023`
     Bruticus: neck touch 0.00 -> grabbed by `C_Spine02_Lumbar02_XB` (0.14 ws); misses at 0.14 (head), 0.19 (hand).
     Screens (gitignored): `_vrmod/screens/impale_v1.png`, `grab_held.png`, `bruticus_grab_held.png`.
-  - Test scripts in `/c/tmp_vr`: `grabat.sh <hand> x y z [hold]` (head-relative pose, grip, lift, release),
+  - Test scripts in `_vrmod/tools` (how-to: the `tfoc-test` skill, `_vrmod/skills/tfoc-test`): `grabat.sh <hand> x y z [hold]` (head-relative pose, grip, lift, release),
     `grabloop.sh` / `grabseek.sh <hand> <enemy> [tries]` (read `near`, step closer, grip; grabseek moves the hand by the
     log's axis after a miss; `OX/OY/OZ` offset it for air tests), `stabnear.sh`, `thrust.sh`. `near` distances are 3D
     in uu / `[VR] WorldScale` (200) - for Bruticus uu / 660; the camera's ws is 436 (Grimlock) / 897 (Bruticus). Eyes:
