@@ -21,7 +21,12 @@ bool VRBruticusGrip(int hand);                         // vr.cpp: Bruticus free 
 bool VRBruticusShieldActive();                         // vr.cpp: Bruticus Vortex rotor shield (LT)
 bool BodyIsBruticus();                                 // body.cpp
 void* CameraLineCheckOrig();                           // camera.cpp: the unhooked line check
-static void PullComputeThrowVel(int h, float ox, float oy, float oz, float outLin[3], float outAng[3]);
+static void PullComputeThrowVel(int h, float ox, float oy, float oz, float outLin[3], float outAng[3], float gravUU = 0.0f);
+// Free-flight gravity of a thrown pickup (UpdatePickups): the throw's target assist solves with the same value.
+static float PickupFlightGravity(float ws)
+{
+    return BodyIsBruticus() ? (1.35f * 980.0f) : BodyIsGrimlock() ? (1.65f * 980.0f) : fminf(8.2f * fmaxf(ws, 80.0f), 1.45f * 980.0f);
+}
 static bool WorldProjectileSweep(uintptr_t source, const float a[3], const float b[3], float halfExtent,
                                  float hitPos[3], float hitNormal[3], float* hitTime, uintptr_t* actor = nullptr);
 static bool IsInvisibleWallHit(uintptr_t actor, uintptr_t comp);
@@ -1125,7 +1130,7 @@ static void UpdatePickupProps(uintptr_t pawn, float dt, DWORD now)
                 }
                 // Unified throw physics (QPC pre-release velocity + wrist whip + character calibration)
                 float linA[3] = {}, angA[3] = {};
-                PullComputeThrowVel(pp.hand, 0.0f, 0.0f, 0.0f, linA, angA);
+                PullComputeThrowVel(pp.hand, 0.0f, 0.0f, 0.0f, linA, angA, PickupFlightGravity(ws));
                 Vec3f linV = { linA[0], linA[1], linA[2] };
                 Vec3f angV = { angA[0], angA[1], angA[2] };
                 const bool isBrutP = BodyIsBruticus();
@@ -1196,7 +1201,7 @@ static void UpdatePickupProps(uintptr_t pawn, float dt, DWORD now)
         // Physical free flight: true world-space gravity + multi-iteration slide+bounce + 1.75s grounded stationary freeze
         if (dt <= 0.0005f) continue;
         const bool isBrutP = BodyIsBruticus();
-        const float pickGrav = isBrutP ? (1.35f * 980.0f) : BodyIsGrimlock() ? (1.65f * 980.0f) : fminf(8.2f * fmaxf(ws, 80.0f), 1.45f * 980.0f);
+        const float pickGrav = PickupFlightGravity(ws);
         if (!pp.grounded || pp.vel.z > 5.0f) pp.vel.z -= pickGrav * dt;
 
         float rem = 1.0f;
@@ -1249,7 +1254,10 @@ static void UpdatePickupProps(uintptr_t pawn, float dt, DWORD now)
                 int hk = BrutKindOf(hitA);
                 if (hk == kBrutDestruct || (hk == kBrutEnemy && !PawnIsDead(hitA))) {
                     Vec3f impDir = { pp.vel.x / preSpd, pp.vel.y / preSpd, pp.vel.z / preSpd };
-                    float impDmg = isBrutP ? 2500.0f : (hk == kBrutDestruct ? fminf(fmaxf(preSpd * 0.35f, 200.0f), 550.0f) : 110.0f);
+                    float impDmg = isBrutP ? 2500.0f
+                                 : (hk == kBrutDestruct) ? fminf(fmaxf(preSpd * 0.35f, 200.0f), 550.0f)
+                                 : BodyIsGrimlock() ? fminf(fmaxf(preSpd * 0.13f, 110.0f), 420.0f)   // same as his chunk throws
+                                 : 110.0f;
                     BruticusApplySmash(pawn, hitA, hitP, isBrutP ? 1.25f * ws : 0.45f * ws, impDmg, 45000.0f, &impDir,
                                        isBrutP ? 1100.0f : 380.0f, isBrutP);
                 }
@@ -2541,8 +2549,36 @@ struct ThrownObj {
     float lastSpd;
     DWORD at;
     DWORD lowMoveAt;
+    float launchSpd;   // |vel| at release: a plain drop (0) must not hit as hard as a throw
 };
 static ThrownObj g_thrown[8];
+
+// Ends a thrown entry. RB objects get their normal gravity back. A live NPC that flew the swept arc with PHYS_None
+// gets PHYS_Falling, no leftover velocity and an upright rotation (the arc spins pitch/roll), so it never stays frozen
+// in mid-air (the 6.5 s timeout and a full slot table used to drop it with PHYS_None) or lands tilted.
+static void EndThrown(ThrownObj& th)
+{
+    static int velOff = -2, physOff = -2;
+    if (velOff == -2) velOff = PropOffset("Engine.Actor.Velocity");
+    if (physOff == -2) physOff = PropOffset("Engine.Actor.physics");
+    if (th.isRigidBody) {
+        if (th.rbComp && IsLiveObject(th.rbComp)) EngineRBSetGravityFactor(th.rbComp, 1.0f, th.isRagdoll);
+    } else if (th.actor && Alive(th.actor)) {
+        if (velOff >= 0) {
+            volatile float* v = (float*)(th.actor + velOff);
+            v[0] = 0.0f; v[1] = 0.0f; v[2] = 0.0f;
+        }
+        if (th.kind == kBrutEnemy && !PawnIsDead(th.actor)) {
+            if (physOff >= 0) *(volatile uint8_t*)(th.actor + physOff) = 2;   // PHYS_Falling
+            int r[3] = {};
+            if (ReadActorRot(th.actor, r) && (r[0] || r[2])) {
+                r[0] = 0; r[2] = 0;
+                WriteActorRot(th.actor, r);
+            }
+        }
+    }
+    th.actor = 0;
+}
 
 static void ClearThrownFor(uintptr_t actor)
 {
@@ -2643,7 +2679,8 @@ bool PullMeleeCooldown(int hand, float& progress01, bool& earlySwing)
 // Samples true QPC-timed OpenXR wrist velocity in an 85 ms window ending at grip release onset (before fingers opening
 // slows the hand), adds capped wrist whip + 35% pawn locomotion momentum, subtle overhand lift & <30% throw-cone
 // ballistic precision assist (100% pure physics parabola — zero mid-air homing!), and maps smoothly per character.
-static void ComputeThrowVel(int h, const Vec3f& offW, Vec3f& outLin, Vec3f& outAng)
+// gravOverride > 0: the gravity the thrown thing really flies with (pickups), for the ballistic target assist.
+static void ComputeThrowVel(int h, const Vec3f& offW, Vec3f& outLin, Vec3f& outAng, float gravOverride = 0.0f)
 {
     const float ws = fmaxf(CameraWorldScale(), 50.0f);
     const double nowSec = PullNowSec();
@@ -2752,7 +2789,7 @@ static void ComputeThrowVel(int h, const Vec3f& offW, Vec3f& outLin, Vec3f& outA
     const float maxSpd = isBrut ? 5200.0f : isGrim ? 3400.0f : 2600.0f;
     float outSpd = isBrut ? (880.0f * vRealM) : isGrim ? (560.0f * vRealM) : (1.25f * ws * vRealM);
     if (outSpd > maxSpd) outSpd = maxSpd;
-    const float gravUU = 1.35f * 980.0f;
+    const float gravUU = gravOverride > 0.0f ? gravOverride : (1.35f * 980.0f);   // RegisterThrown's flight gravity
 
     if (haveHead && vRealM >= 1.4f) {
         float cosHead = dir.x * headFwd.x + dir.y * headFwd.y + dir.z * headFwd.z;
@@ -2837,6 +2874,7 @@ static void RegisterThrown(uintptr_t actor, uintptr_t rbComp, int kind, bool isB
         if (!g_thrown[i].actor) { slot = i; break; }
         if (g_thrown[i].at < g_thrown[slot].at) slot = i;
     }
+    if (g_thrown[slot].actor) EndThrown(g_thrown[slot]);   // evicting the oldest in-flight entry: land it properly
     const bool isNpcOrRag = (kind == kBrutEnemy || isRagdoll);
     float grav = 1.35f * 980.0f;
     if (isRB && rbComp) {
@@ -2849,13 +2887,13 @@ static void RegisterThrown(uintptr_t actor, uintptr_t rbComp, int kind, bool isB
         clampedAng = { clampedAng.x * sc, clampedAng.y * sc, clampedAng.z * sc };
     }
     float initSpd = sqrtf(vel.x * vel.x + vel.y * vel.y + vel.z * vel.z);
-    g_thrown[slot] = { actor, rbComp, kind, isBrut, isRB, isRagdoll, isExplosive, 0, grav, halfExt, boundsOff, pos, vel, clampedAng, vel, initSpd, now, 0 };
+    g_thrown[slot] = { actor, rbComp, kind, isBrut, isRB, isRagdoll, isExplosive, 0, grav, halfExt, boundsOff, pos, vel, clampedAng, vel, initSpd, now, 0, initSpd };
 }
 
-static void PullComputeThrowVel(int h, float ox, float oy, float oz, float outLin[3], float outAng[3])
+static void PullComputeThrowVel(int h, float ox, float oy, float oz, float outLin[3], float outAng[3], float gravUU)
 {
     Vec3f lv = {}, av = {};
-    ComputeThrowVel(h, { ox, oy, oz }, lv, av);
+    ComputeThrowVel(h, { ox, oy, oz }, lv, av, gravUU);
     outLin[0] = lv.x; outLin[1] = lv.y; outLin[2] = lv.z;
     outAng[0] = av.x; outAng[1] = av.y; outAng[2] = av.z;
 }
@@ -2869,8 +2907,12 @@ static void UpdateThrownObjects(uintptr_t pawn, float ws, float dt)
     for (auto& th : g_thrown) {
         if (!th.actor) continue;
         if (!Alive(th.actor) || now - th.at > 6500) {
-            if (th.isRigidBody && th.rbComp && IsLiveObject(th.rbComp))
-                EngineRBSetGravityFactor(th.rbComp, 1.0f, th.isRagdoll);
+            EndThrown(th);
+            continue;
+        }
+        // A thrown live NPC that died (impact damage) ragdolls on its own: stop steering it, or the swept arc would
+        // keep forcing PHYS_None / MoveActor on the corpse and the settle step would put PHYS_Falling on a ragdoll.
+        if (th.kind == kBrutEnemy && !th.isRigidBody && PawnIsDead(th.actor)) {
             th.actor = 0;
             continue;
         }
@@ -3029,7 +3071,11 @@ static void UpdateThrownObjects(uintptr_t pawn, float ws, float dt)
                     Log("pull: Bruticus thrown RB %08X impacted %08X at %.0f %.0f %.0f",
                         (unsigned)th.actor, (unsigned)hitActor, hitPos[0], hitPos[1], hitPos[2]);
                 } else {
-                    float dmg = (hk == kBrutDestruct) ? fminf(fmaxf(checkSpd * 0.35f, 220.0f), 650.0f) : 110.0f;
+                    // Grimlock's chunk throws hurt enemies by speed (a hard 3000 uu/s throw ~390, a lob stays 110),
+                    // in line with his thrown-NPC slam (min(spd*0.45, 450)); other characters keep the flat 110.
+                    float dmg = (hk == kBrutDestruct) ? fminf(fmaxf(checkSpd * 0.35f, 220.0f), 650.0f)
+                              : BodyIsGrimlock() ? fminf(fmaxf(checkSpd * 0.13f, 110.0f), 420.0f)
+                              : 110.0f;
                     BruticusApplySmash(pawn, hitActor, hitPos, 0.55f * ws, dmg, 26000.0f, &dir, 450.0f, false);
                     Log("pull: thrown RB %08X impacted %08X (dmg=%.0f) at %.0f %.0f %.0f",
                         (unsigned)th.actor, (unsigned)hitActor, dmg, hitPos[0], hitPos[1], hitPos[2]);
@@ -3116,17 +3162,21 @@ static void UpdateThrownObjects(uintptr_t pawn, float ws, float dt)
                 th.actor = 0;
                 continue;
             }
-            if (th.bounces == 0 && spd > (th.bruticus ? 500.0f : 360.0f)) {
-                float impDmg = th.bruticus ? fminf(spd * 1.4f, 2500.0f) : fminf(spd * 0.45f, 450.0f);
+            // Damage follows the throw, not the fall: a released-but-not-thrown NPC dropped from hand height reached
+            // ~1100 uu/s and took the full 450 (one-shot a 345 HP insecticon). Fall speed beyond the launch speed counts
+            // only up to +150 uu/s.
+            const float dmgSpd = fminf(spd, th.launchSpd * 1.15f + 150.0f);
+            if (th.bounces == 0 && dmgSpd > (th.bruticus ? 500.0f : 360.0f)) {
+                float impDmg = th.bruticus ? fminf(dmgSpd * 1.4f, 2500.0f) : fminf(dmgSpd * 0.45f, 450.0f);
                 if (hitActor && BrutKindOf(hitActor) != 0) {
                     BruticusApplySmash(pawn, hitActor, hitPos, th.bruticus ? 1.4f * ws : 0.45f * ws, impDmg, 65000.0f, &dir, th.bruticus ? 1200.0f : 420.0f, th.bruticus);
                 }
-                if (th.kind == kBrutEnemy && spd > (th.bruticus ? 700.0f : 550.0f)) {
+                if (th.kind == kBrutEnemy && dmgSpd > (th.bruticus ? 700.0f : 550.0f)) {
                     BruticusApplySmash(pawn, th.actor, hitPos, 0.35f * ws, impDmg, 55000.0f, &dir, 0.0f, th.bruticus);
                 }
-                Log("pull: thrown %s %08X slammed %08X at %.0f %.0f %.0f (%.0f uu/s, bounce %d)",
+                Log("pull: thrown %s %08X slammed %08X at %.0f %.0f %.0f (%.0f uu/s, dmg speed %.0f, bounce %d)",
                     th.kind == kBrutEnemy ? "NPC" : "obj", (unsigned)th.actor, (unsigned)hitActor,
-                    hitPos[0], hitPos[1], hitPos[2], spd, th.bounces);
+                    hitPos[0], hitPos[1], hitPos[2], spd, dmgSpd, th.bounces);
             }
 
             float vn = th.vel.x * hitN[0] + th.vel.y * hitN[1] + th.vel.z * hitN[2];
@@ -3144,14 +3194,9 @@ static void UpdateThrownObjects(uintptr_t pawn, float ws, float dt)
             th.pos = cur;
             float newSpd = sqrtf(th.vel.x * th.vel.x + th.vel.y * th.vel.y + th.vel.z * th.vel.z);
             if (th.bounces >= 3 || (hitN[2] > 0.65f && newSpd < 0.90f * ws) || !Alive(th.actor)) {
-                if (th.kind == kBrutEnemy && Alive(th.actor) && physOff >= 0) *(volatile uint8_t*)(th.actor + physOff) = 2; // restore PHYS_Falling
                 th.vel = {};
                 th.angVel = {};
-                if (velOff >= 0 && Alive(th.actor)) {
-                    volatile float* v = (float*)(th.actor + velOff);
-                    v[0] = 0.0f; v[1] = 0.0f; v[2] = 0.0f;
-                }
-                th.actor = 0;
+                EndThrown(th);   // PHYS_Falling + zero velocity + upright for a live NPC
             }
         }
     }
@@ -3178,7 +3223,9 @@ static void BruticusAndKickUpdate(uintptr_t pawn, float dt)
     // 1) Under-foot Stomp-Kick (R3 / L3 on Bruticus & Grimlock): seismic stomp audio + deck hit sparks + crushes & launches underfoot!
     static DWORD s_lastKickAt = 0;
     if (InterlockedExchange(&g_kickPending, 0)) {
-        const DWORD kickCdMin = EngineIsMultiplayer(pawn) ? 5500u : 3200u;
+        // The same per-character cooldown as the input side (vr.cpp kick: Bruticus 4000 / MP 6500, Grimlock 4500) minus
+        // 400 ms of slack, so a kick the HUD shows as ready is never dropped here (Grimlock MP had 5500 > 4500).
+        const DWORD kickCdMin = (isBrut ? (EngineIsMultiplayer(pawn) ? 6500u : 4000u) : 4500u) - 400u;
         if (!s_lastKickAt || now - s_lastKickAt >= kickCdMin) {
             s_lastKickAt = now;
             Vec3f p = {};
@@ -3565,7 +3612,10 @@ static void BruticusAndKickUpdate(uintptr_t pawn, float dt)
                         float brutDmg = (spdM >= 2.95f) ? 2500.0f
                                       : (450.0f + fminf(fmaxf((spdM - 2.25f) / 0.70f, 0.0f), 1.0f) * 700.0f);
                         float dmg = isBrut ? brutDmg
-                                  : grimSword ? ((hk == kBrutEnemy) ? fmaxf(vanillaDmg, 165.0f) : fminf(fmaxf(spdM * 180.0f, 165.0f), 420.0f))
+                                  // Grimlock's sword on enemies: the vanilla hit (165) at the 1.8 m/s minimum, up to +170 for a
+                                  // full 4.0 m/s swing, so a real slash beats a flick (the 450 ms re-hit lock stops spam).
+                                  : grimSword ? ((hk == kBrutEnemy) ? (fmaxf(vanillaDmg, 165.0f) + fminf(fmaxf((spdM - 1.80f) / 2.20f, 0.0f), 1.0f) * 170.0f)
+                                                                  : fminf(fmaxf(spdM * 180.0f, 165.0f), 420.0f))
                                   : duelSword ? fminf(fmaxf(spdM * 95.0f, 140.0f), 320.0f)
                                   : grimShield ? ((hk == kBrutEnemy) ? bashDmg : fminf(fmaxf(spdM * 120.0f, 140.0f), 320.0f))
                                   : (hk == kBrutEnemy) ? vanillaDmg
@@ -3850,6 +3900,8 @@ static void BruticusAndKickUpdate(uintptr_t pawn, float dt)
             g_canGrabProp[h] = true;
             if (gr.isRipCatch) {
                 if (!gripHeld || !haveHand || now > gr.ripCatchUntil) {
+                    if (now > gr.ripCatchUntil)
+                        Log("pull: rip-off caught nothing in hand %d (no new chunk within the 500 ms window)", h);
                     gr = {};
                     continue;
                 }
@@ -4055,7 +4107,11 @@ static void BruticusAndKickUpdate(uintptr_t pawn, float dt)
                         float relM = sqrtf((otherV.x - gr.vel.x) * (otherV.x - gr.vel.x) +
                                            (otherV.y - gr.vel.y) * (otherV.y - gr.vel.y) +
                                            (otherV.z - gr.vel.z) * (otherV.z - gr.vel.z)) / fmaxf(ws, 50.0f);
-                        if (dist < 0.50f * ws && (oSpdM > 2.25f || relM > 2.40f)) {
+                        // The striking hand itself must move into the enemy: swinging the HELD enemy past a still other
+                        // hand (a throw wind-up) gave relM > 2.4 alone and "punched" it without the player punching.
+                        const float closing = (dist > 1.0f) ? ((otherV.x - gr.vel.x) * dx + (otherV.y - gr.vel.y) * dy +
+                                                               (otherV.z - gr.vel.z) * dz) / dist : 0.0f;
+                        if (dist < 0.50f * ws && closing > 0.0f && (oSpdM > 2.25f || (relM > 2.40f && oSpdM > 1.20f))) {
                             s_heldBashAt[h] = now;
                             float hpHit[3] = { targetP.x, targetP.y, targetP.z };
                             Vec3f hitDir = { otherV.x, otherV.y, otherV.z + 180.0f };

@@ -2,6 +2,9 @@
 
 ## ACTIVE HANDOFF — Overnight Bugfix, Regression Review & Autonomous Verification, 2026-11-27 (01:42 MSK)
 
+> **2026-11-27 07:30, Claude**: Grimlock / Bruticus gameplay and throw physics pass done and pushed (MockXR only),
+> see the last bullet of section 0. Gesture abilities are dropped (user request); the B tap stays.
+>
 > **2026-11-27 04:10, Claude**: tasks 1-6, 8 and the exit crash done and pushed (MockXR only); task 7 hardened and
 > logged on the client, cause unconfirmed (needs a real 2-PC match). Waiting for the headset test.
 >
@@ -62,6 +65,31 @@
   hit the guard ("exit: the pause menu's unpause found no viewport client"), the game ended with code 0 and no
   exception; a normal pause / unpause still works. The second exception in the user's log (EIP 0) followed from the first.
   Review of every diff since 00:58 done: one fix in it (the Task 7 name-hash match, above).
+
+- **Grimlock / Bruticus gameplay + throw physics pass** (2026-11-27 07:30; MockXR only). The user dropped gesture
+  abilities (B tap stays) and asked for Grimlock / Bruticus polish and a throw physics recheck. All in pull.cpp:
+  - Kick gate: the impact side wanted 5500 ms between kicks in MP, Grimlock's input cooldown is 4500 - a kick the HUD
+    showed as ready was dropped. Now the same per-character cooldown as vr.cpp minus 400 ms.
+  - `EndThrown`: every way a thrown entry ends (6.5 s timeout, slot eviction, settle) lands a live NPC properly
+    (PHYS_Falling, zero velocity, upright) and gives an RB its gravity factor 1.0 back. Before, the timeout and the
+    eviction left the NPC in PHYS_None (frozen mid-air) and the RB at 1.35g. A thrown NPC that died is let go (ragdoll).
+  - Thrown-NPC impact damage follows the release speed (`ThrownObj::launchSpd`; fall speed counts up to +150 uu/s):
+    opening the hand on a grabbed insecticon without throwing hit the floor at ~1100 uu/s for the full 450 (one-shot a
+    345 HP insecticon). Now a drop does nothing; a real throw still slams for 450 (Grimlock) / 2500 (Bruticus).
+  - "Other hand smashed HELD enemy" needs the other hand itself moving into the enemy (closing speed > 0, own speed
+    > 1.2 m/s): a throw wind-up swinging the held enemy past the still sword hand counted as a punch (rel 4.5-5.3 m/s).
+  - Grimlock damage: thrown objects / pickups scale with impact speed (0.13 x uu/s, 110-420) instead of a flat 110; the
+    sword on enemies is 165 + up to 170 by swing speed (1.8 -> 4.0 m/s); destructibles unchanged.
+  - Pickup throws solve with the pickup's own flight gravity (`PickupFlightGravity`: Bruticus 1.35g, Grimlock 1.65g,
+    others <= 1.45g) instead of 1.35g for all, so the 28% ballistic target blend aims where the pickup really lands.
+  - Rip catch logs when its 500 ms window catches nothing. The L08b G9 ExSmPods take the 2500 but never fracture or
+    spawn chunks (`ReplicatedPieceStates` stays 0) - nothing to catch there, not a mod bug.
+  - MockXR: L08b `Checkpoint_6152` (Bug Royale): sword 4.9 m/s -> dmg 335; left grab + throw at 6.5 m/s -> |v| 3400,
+    16-17 m flight, slam 450; drop -> no damage, the NPC walks again; kick fires, a press 2.7 s later is refused by the
+    4.5 s cooldown, the next fires (2 targets each). L04c `Checkpoint_3023` Bruticus: remote pull (1419 uu) -> caught ->
+    thrown at 4079 uu/s, slam kills; drop -> 150/150 HP, walks. Scripts: `/c/tmp_vr/grabthrow.sh <hand> [m/s]` (`GY=`
+    grab height), `grabdrop.sh`, `swing.sh`. The throw uses the OpenXR controller velocity: a MockXR throw without
+    `vel_<hand>` lines gives |v| = 0 (a drop), that is the test tool, not the mod.
 
 ### 1. Exact Workspace, Build, Save & Log Snapshot
 - **Current deployed DLL**: `BinariesVR\xinput1_3.dll` (`1,998,336 B`, `2026-11-27 00:58:08`, MD5 `B15AA9046A8EF4DBF4B7EBAD5015AD9A`).
