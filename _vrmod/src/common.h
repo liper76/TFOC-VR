@@ -491,6 +491,7 @@ void VRDebugSettingsTab(int tab);
 void VRDebugSettingsTabView(int tab, int subView);
 void VRDebugSettingsTab(int tab);
 void VRDebugSettingsTabView(int tab, int subView);
+constexpr int kVRMenuNetTab = 6;   // the VR settings menu's ONLINE tab, its last (vr.cpp kMenuTabRu)
 float BodyScaleRatio();
 struct WeaponCollider {
     bool valid;

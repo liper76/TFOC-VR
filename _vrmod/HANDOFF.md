@@ -139,7 +139,7 @@
   the speed 50% towards the arc that lands on the locked target (within 0.6-1.6x) -> Grimlock 99 / 97 / 84 / 60%; plus
   a ground-landing splash (Bruticus 1.0 ws, Grimlock 0.45) -> Bruticus 98 / 95 / 81 / 61%.
 - **Throw aim assist** (2026-11-27; MockXR only). User: do the proposal, but the throw assist must be a menu toggle.
-  - Toggle: VR menu tab 3 "Доводка бросков к цели" / "Throw aim assist" = `[Input] ThrowAssist` (default 1,
+  - Toggle: VR menu tab 4 ACTIONS (was tab 3 before the 11-27 menu reorder) "Доводка бросков к цели" / "Throw aim assist" = `[Input] ThrowAssist` (default 1,
     `g_cfg.throwAssist`, default_ini.h). Off: the throw flies exactly as the hand threw it (only the overhand lift
     +6 / +9 deg stays); no gaze pull, no target blend, no speed change. The splash below is not part of the toggle.
   - `ComputeThrowVel` (on): 18% of the heading to the gaze within 24 deg (as before). Target from `g_brutNear`: an
@@ -181,9 +181,42 @@
       gaze 28/-32 arc +51 throw 28 range;`. The gates did what they say; the speed blend was not reached in MockXR (a
       charging target needs a live face; a headset player tracks it). If headset logs show `gaze` rejections around
       16-25 deg, widen the 16 deg gaze gate first.
+- **VR settings menu reorder** (2026-11-27; built, not seen in game: the other agent's WFC was running and the two
+  games do not start together, so TFOC was not launched). User: put the menu in order, logically and conveniently.
+  - Before: 5 tabs that mixed things up (MAIN held presets, menu room, vehicle, cutscenes and graphics; COMBAT and
+    CONTROLS overlapped; `@tpose` was listed twice). Now 7 tabs, each split by section titles. Keys, defaults and
+    ranges did not change, so `tfocvr.ini` is untouched. Only two labels changed: `FirstPersonEyeHeight` /
+    `FirstPersonEyeForward` are now "Глаза робота: высота / вперёд" ("Robot eyes: height / forward").
+  - 0 ОСНОВНОЕ/MAIN: Quick setup (`@preset`, `@lang`, `@tpose`); Height & scale (FloorMatchScale, PlayerHeight,
+    WorldScale, the two robot-eye rows).
+  - 1 ТЕЛО/BODY: Body visibility (ShowBody, HandIK, FingerPoses, CrouchLegs); Collisions (HandCollision, PhysPushback,
+    TightWallApproach); Proportions (ArmLength, ArmWidth, UpperArmWidth, HandScale, LegThickness).
+  - 2 ДВИЖЕНИЕ/MOVEMENT: Walking & turning (MoveByHead, SmoothTurnSpeed, SnapTurnDegrees, StickDeadzone, StickCrouch);
+    Body physics (PhysLocomotion, BonelabSprint, PhysClimb, PhysWeight); Transformation (TransformGesture,
+    TransformMode, TRexFirstPerson); Vehicle (VehicleCamera, VehicleWorldScale, VehicleHeadLeash, `@seat`, `@seatreset`).
+  - 3 ОРУЖИЕ/WEAPONS: Grip (`@weapon`, `@weaponreset`, TwoHanded, Gunstock, WeaponSmoothing, WeaponScale); Shooting
+    (RecoilScale, Reticle, ReticleSize, MuzzleFlashScale); Weapon select (HoloWeaponSelect, LeftWheel, WheelSize);
+    Haptics (WeaponHaptics, WeaponHapticsStrength, HitHaptics, GameRumble).
+  - 4 ДЕЙСТВИЯ/ACTIONS: Grab & throw (GripUse, LeverByHand, TurretGrips, ThrowAssist); Melee (MeleeGesture, MeleeSpeed);
+    T.E.C.H. & abilities (GrenadeGrab, TechArm, ThrowGesture, ThrowSpeed, ZoneHaptics, WristMenu, Tech3DHolo, TechSound,
+    TechSoundVolume).
+  - 5 ЭКРАН/DISPLAY: Image (FovScale, RenderScale, NearClip, MotionBlur, DamageVignette); HUD (FloatingHud, Minimal,
+    MarkersInEyes, VRPrompts, Distance, Width); Cutscenes (CutsceneFirstPerson, CutsceneFollowAngle, CutsceneExitGlide,
+    `@cutscenemode`); Game menu (MenuRoomTheme, MenuRoomMode, MenuCurved).
+  - 6 СЕТЬ/ONLINE: as before (`@net_*`, NetUseTcpDriver, no section titles). Its index is now `kVRMenuNetTab` (common.h).
+    vr.cpp and net.cpp use that constant, and a `static_assert` keeps it the last tab. **Debug: the net tab is now
+    `settings 1 6` (was 4).** `net tab/servers/hostview/myserver` follow it on their own. Older entries below that
+    say "Tab 0..3" mean the old layout.
+  - Section titles are `kSettings` rows with key `"#"` and `sec` nullptr (`IsHeader`). They are drawn as an amber
+    caption in the tab font with a rule after it. The pointer hover, A, left/right and `SettingChange` skip them.
+    The stick up/down jumps over them (`SelSkip`, which wraps). `SelInView` scrolls so the title above a section's
+    first row stays in view. `SettingsSetTab` selects the first real row.
+  - Checked without the game: the build is clean (no warnings in vr.cpp, net.cpp or common.h). The widest tab label
+    is 76 px ("ДВИЖЕНИЕ", Bahnschrift SemiBold Condensed 21 px, measured with PIL). A tab is 96 px with 8 px chamfers.
+    To check in game: `settings 1 <tab>` + `flatshot`, every tab, scroll through WEAPONS / DISPLAY (21-22 rows).
 
 ### 1. Exact Workspace, Build, Save & Log Snapshot
-- **Current deployed DLL**: `BinariesVR\xinput1_3.dll` (`2,045,440 B`, `2026-11-27 13:42:28`, MD5 `18CFB280E2C6A9B1E2AD878F75F3589D`).
+- **Current deployed DLL**: `BinariesVR\xinput1_3.dll` (`2,061,312 B`, `2026-11-27 15:32:26`, MD5 `601F189D0483ED6BE79FD1A5EFA9968A`; menu reorder).
 - **Build command**: `cmd /c "_vrmod\build.bat"` (PowerShell 5.1 does not support `&&`; build outputs `BUILD OK` and deploys directly to `BinariesVR\xinput1_3.dll`).
 - **Pre-overhaul clean source checkpoint** (good arm-sizing baseline before the `23:22` / `00:33` regressions):
   - `_vrmod\backup\before_throw_physics_20261126_230714\src\`

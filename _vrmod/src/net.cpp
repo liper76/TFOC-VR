@@ -2108,20 +2108,20 @@ void NetHandleCommand(const char* args)
         return;
     }
     if (!_stricmp(args, "tab")) {
-        VRDebugSettingsTab(4);
+        VRDebugSettingsTab(kVRMenuNetTab);
         return;
     }
     if (!_stricmp(args, "servers")) {
-        VRDebugSettingsTabView(4, 0);
+        VRDebugSettingsTabView(kVRMenuNetTab, 0);
         NetUiRefreshServers();
         return;
     }
     if (!_stricmp(args, "hostview")) {
-        VRDebugSettingsTabView(4, 1);
+        VRDebugSettingsTabView(kVRMenuNetTab, 1);
         return;
     }
     if (!_stricmp(args, "myserver")) {
-        VRDebugSettingsTabView(4, 2);
+        VRDebugSettingsTabView(kVRMenuNetTab, 2);
         return;
     }
     if (!_stricmp(args, "leave")) {

@@ -3052,12 +3052,12 @@ static void UpdateInput()
          ((gameplay || loadingMenu) && menuBtn && GetBool(xr.btn[kA]) && !g_in.menuCombo) ||
          ((gameplay || gameMenu || loadingMenu) && dbgSet == 1))) {
         SettingsOpen();
-        if (vrBtnWhich == 2) SettingsSetTab(4, 0);
+        if (vrBtnWhich == 2) SettingsSetTab(kVRMenuNetTab, 0);
         else if (dbgTab >= 0) SettingsSetTab((int)dbgTab, (int)dbgSub);
         g_in.menuCombo = menuBtn;
     } else if (SettingsIsOpen() && dbgSet == 1 && (dbgTab >= 0 || dbgSub >= 0)) {
         if (dbgTab >= 0) SettingsSetTab((int)dbgTab, (int)dbgSub);
-        else if (dbgSub >= 0) SettingsSetTab(4, (int)dbgSub);
+        else if (dbgSub >= 0) SettingsSetTab(kVRMenuNetTab, (int)dbgSub);
     } else if (SettingsIsOpen() &&
                ((menuBtn && !g_in.menuWas) ||
                 ((gameMenu || loadingMenu) && bBtnNow && !s_bMenuWas) ||
@@ -10244,122 +10244,150 @@ static XrVector3f QRotate(XrQuaternionf q, XrVector3f v)
 }
 
 struct SettingItem { int tab; const wchar_t* sec; const wchar_t* key; const wchar_t* label; const wchar_t* en; float def, step, lo, hi; };   // sec null: an action
-static const int kMenuTabCount = 5;
+static const int kMenuTabCount = 7;
+static_assert(kVRMenuNetTab == kMenuTabCount - 1, "common.h kVRMenuNetTab: the ONLINE tab is the last");
 static const wchar_t* const kMenuTabRu[kMenuTabCount] = {
-    L"\x041E\x0421\x041D\x041E\x0412\x041D\x041E\x0415",       // ОСНОВНОЕ
-    L"\x0422\x0415\x041B\x041E \x0418 \x0420\x0423\x041A\x0418", // ТЕЛО И РУКИ
-    L"\x0411\x041E\x0419 \x0418 HUD",                           // БОЙ И HUD
-    L"\x0423\x041F\x0420\x0410\x0412\x041B\x0415\x041D\x0418\x0415", // УПРАВЛЕНИЕ
-    L"\x0421\x0415\x0422\x042C / VR"                            // СЕТЬ / VR
+    L"\x041E\x0421\x041D\x041E\x0412\x041D\x041E\x0415",   // ОСНОВНОЕ
+    L"\x0422\x0415\x041B\x041E",   // ТЕЛО
+    L"\x0414\x0412\x0418\x0416\x0415\x041D\x0418\x0415",   // ДВИЖЕНИЕ
+    L"\x041E\x0420\x0423\x0416\x0418\x0415",   // ОРУЖИЕ
+    L"\x0414\x0415\x0419\x0421\x0422\x0412\x0418\x042F",   // ДЕЙСТВИЯ
+    L"\x042D\x041A\x0420\x0410\x041D",   // ЭКРАН
+    L"\x0421\x0415\x0422\x042C"   // СЕТЬ
 };
-static const wchar_t* const kMenuTabEn[kMenuTabCount] = { L"MAIN", L"BODY & HANDS", L"COMBAT & HUD", L"CONTROLS", L"ONLINE / VR" };
+static const wchar_t* const kMenuTabEn[kMenuTabCount] = { L"MAIN", L"BODY", L"MOVEMENT", L"WEAPONS", L"ACTIONS", L"DISPLAY", L"ONLINE" };
 
+// Each tab lists its rows in this order. A row with key "#" is a section title (IsHeader): drawn as an amber
+// caption, skipped by the pointer, the stick and A.
 static const SettingItem kSettings[] = {
-    // Tab 0: MAIN (presets, calibrations, scale, vehicle, camera)
+    // Tab 0: MAIN (first-time setup: preset, language, calibration, height & scale)
+    { 0, nullptr, L"#", L"\x0411\x044B\x0441\x0442\x0440\x0430\x044F \x043D\x0430\x0441\x0442\x0440\x043E\x0439\x043A\x0430", L"Quick setup", 0, 0, 0, 0 },   // -- Быстрая настройка
     { 0, nullptr, L"@preset", L"\x041F\x0440\x0435\x0441\x0435\x0442 \x043A\x043E\x043C\x0444\x043E\x0440\x0442\x0430 VR", L"VR comfort preset", 0, 0, 0, 0 },
     { 0, nullptr, L"@lang", L"Language / \x042F\x0437\x044B\x043A", L"Language / \x042F\x0437\x044B\x043A", 0, 0, 0, 0 },
-    { 0, L"VR", L"MenuRoomTheme", L"\x0424\x043E\x043D \x043C\x0435\x043D\x044E (VR \x043A\x043E\x043C\x043D\x0430\x0442\x0430)", L"Menu VR room theme", 0, 1, 0, 2 },
-    { 0, L"VR", L"MenuRoomMode", L"\x0420\x0435\x0436\x0438\x043C \x043A\x043E\x043C\x043D\x0430\x0442\x044B \x043C\x0435\x043D\x044E", L"Menu room engine mode", 1, 1, 0, 1 },
-    { 0, L"VR", L"MenuCurved", L"\x0418\x0437\x043E\x0433\x043D\x0443\x0442\x044B\x0439 \x044D\x043A\x0440\x0430\x043D \x043C\x0435\x043D\x044E (16:9)", L"Curved 16:9 menu screen", 1, 1, 0, 1 },
     { 0, nullptr, L"@tpose", L"\x0410\x0432\x0442\x043E-\x043A\x0430\x043B\x0438\x0431\x0440\x043E\x0432\x043A\x0430 \x0442\x0435\x043B\x0430 (T-\x043F\x043E\x0437\x0430)", L"Auto-calibrate body (T-Pose)", 0, 0, 0, 0 },
-    { 0, nullptr, L"@seat", L"\x041D\x0430\x0441\x0442\x0440\x043E\x0438\x0442\x044C \x043C\x0435\x0441\x0442\x043E \x0432 \x0442\x0440\x0430\x043D\x0441\x043F\x043E\x0440\x0442\x0435", L"Adjust the vehicle seat", 0, 0, 0, 0 },
-    { 0, nullptr, L"@seatreset", L"\x0421\x0431\x0440\x043E\x0441\x0438\x0442\x044C \x043C\x0435\x0441\x0442\x043E \x044D\x0442\x043E\x0433\x043E \x0442\x0440\x0430\x043D\x0441\x043F\x043E\x0440\x0442\x0430", L"Reset this vehicle's seat", 0, 0, 0, 0 },
-    { 0, nullptr, L"@weapon", L"\x041D\x0430\x0441\x0442\x0440\x043E\x0438\x0442\x044C \x0445\x0432\x0430\x0442 \x043E\x0440\x0443\x0436\x0438\x044F", L"Adjust the weapon's grip", 0, 0, 0, 0 },
-    { 0, nullptr, L"@weaponreset", L"\x0421\x0431\x0440\x043E\x0441\x0438\x0442\x044C \x0445\x0432\x0430\x0442 \x044D\x0442\x043E\x0433\x043E \x043E\x0440\x0443\x0436\x0438\x044F", L"Reset this weapon's grip", 0, 0, 0, 0 },
+    { 0, nullptr, L"#", L"\x0420\x043E\x0441\x0442 \x0438 \x043C\x0430\x0441\x0448\x0442\x0430\x0431", L"Height & scale", 0, 0, 0, 0 },   // -- Рост и масштаб
     { 0, L"VR", L"FloorMatchScale", L"\x041F\x043E\x043B \x043A \x043F\x043E\x043B\x0443 (\x0432\x044B\x043A\x043B = \x0441\x0438\x0434\x044F)", L"Match floor (off = seated)", 1, 1, 0, 1 },
-    { 0, L"VR", L"TransformMode", L"\x0422\x0440\x0430\x043D\x0441\x0444\x043E\x0440\x043C\x0430\x0446\x0438\x044F (VR \x0440\x0435\x0436\x0438\x043C)", L"Transformation (VR mode)", 1, 1, 0, 2 },
     { 0, L"VR", L"PlayerHeight", L"\x0412\x044B\x0441\x043E\x0442\x0430 \x0433\x043B\x0430\x0437 \x043E\x0442 \x043F\x043E\x043B\x0430, \x043C (0 \x0430\x0432\x0442\x043E)", L"Real eye height, m (0 auto)", 0.0f, 0.05f, 0.0f, 2.2f },
-    { 0, L"VR", L"TRexFirstPerson", L"\x0422\x0438-\x0420\x0435\x043A\x0441: \x043E\x0442 1-\x0433\x043E \x043B\x0438\x0446\x0430 (\x0432\x044B\x043A\x043B = 3-\x0435)", L"T-Rex: 1st-person (off = 3rd)", 1, 1, 0, 1 },
     { 0, L"VR", L"WorldScale", L"\x041C\x0430\x0441\x0448\x0442\x0430\x0431 \x043C\x0438\x0440\x0430 (\x0440\x0443\x0447\x043D\x043E\x0439)", L"World scale (manual)", 200, 10, 100, 1400 },
-    { 0, L"VR", L"FirstPersonEyeHeight", L"\x0412\x044B\x0441\x043E\x0442\x0430 \x0433\x043B\x0430\x0437", L"Eye height", 190, 5, 50, 700 },
-    { 0, L"VR", L"FirstPersonEyeForward", L"\x0413\x043B\x0430\x0437\x0430: \x0432\x043F\x0435\x0440\x0451\x0434", L"Eyes: forward", 30, 5, -100, 200 },
-    { 0, L"VR", L"VehicleCamera", L"\x041C\x0430\x0448\x0438\x043D\x0430: \x0432\x0438\x0434 \x043E\x0442 3-\x0433\x043E \x043B\x0438\x0446\x0430 (\x0441\x0437\x0430\x0434\x0438)", L"Vehicle: third-person view (behind)", 1, 1, 0, 1 },
-    { 0, L"VR", L"VehicleWorldScale", L"\x041C\x0430\x0448\x0438\x043D\x0430: \x043C\x0430\x0441\x0448\x0442\x0430\x0431 \x043C\x0438\x0440\x0430", L"Vehicle: world scale", 140, 10, 0, 300 },
-    { 0, L"VR", L"VehicleHeadLeash", L"\x041C\x0430\x0448\x0438\x043D\x0430: \x0433\x043E\x043B\x043E\x0432\x0430 \x043E\x0442 \x0441\x0438\x0434\x0435\x043D\x044C\x044F, \x043C", L"Vehicle: head leash, m", 0.15f, 0.05f, -1, 1 },
-    { 0, L"VR", L"CutsceneFirstPerson", L"\x0421\x0446\x0435\x043D\x044B \x043E\x0442 \x043F\x0435\x0440\x0432\x043E\x0433\x043E \x043B\x0438\x0446\x0430", L"Scenes in first person", 1, 1, 0, 1 },
-    { 0, L"VR", L"CutsceneFollowAngle", L"\x041A\x0430\x0442\x0441\x0446\x0435\x043D\x044B: \x043C\x0438\x043D. \x0443\x0433\x043E\x043B \x043F\x043E\x0432\x043E\x0440\x043E\x0442\x0430, \x00B0 (0 \x0432\x044B\x043A\x043B)", L"Cutscene min turn, deg (0 off)", 60, 10, 0, 120 },
-    { 0, L"VR", L"CutsceneExitGlide", L"\x041F\x043B\x0430\x0432\x043D\x044B\x0439 \x0432\x043B\x0451\x0442 \x0432 \x0442\x0435\x043B\x043E \x043F\x043E\x0441\x043B\x0435 \x043A\x0430\x0442\x0441\x0446\x0435\x043D\x044B", L"Smooth fly-in after cutscenes", 1, 1, 0, 1 },
-    { 0, L"VR", L"MotionBlur", L"\x0420\x0430\x0437\x043C\x044B\x0442\x0438\x0435 \x0432 \x0434\x0432\x0438\x0436\x0435\x043D\x0438\x0438 (Motion Blur)", L"Motion Blur (off = sharper VR)", 0, 1, 0, 1 },
-    { 0, nullptr, L"@cutscenemode", L"\x041A\x0430\x0442\x0441\x0446\x0435\x043D\x0430 (\x0442\x0435\x043A\x0443\x0449\x0430\x044F): \x0440\x0435\x0436\x0438\x043C", L"Current cutscene mode", 0, 0, 0, 0 },
-    { 0, L"VR", L"FovScale", L"\x041F\x043E\x043B\x0435 \x0437\x0440\x0435\x043D\x0438\x044F \x00D7", L"Field of view \x00D7", 1, 0.05f, 0.5f, 1.5f },
-    { 0, L"VR", L"RenderScale", L"\x0420\x0430\x0437\x0440\x0435\x0448\x0435\x043D\x0438\x0435 (\x043F\x043E\x0441\x043B\x0435 \x043F\x0435\x0440\x0435\x0437\x0430\x043F\x0443\x0441\x043A\x0430)", L"Resolution (after restart)", 1, 0.05f, 0, 2 },
-    { 0, L"VR", L"NearClip", L"\x0411\x043B\x0438\x0436\x043D\x044F\x044F \x0433\x0440\x0430\x043D\x0438\x0446\x0430 \x0432\x0438\x0434\x0438\x043C\x043E\x0441\x0442\x0438", L"Near clipping distance", 30, 5, 1, 100 },
+    { 0, L"VR", L"FirstPersonEyeHeight", L"\x0413\x043B\x0430\x0437\x0430 \x0440\x043E\x0431\x043E\x0442\x0430: \x0432\x044B\x0441\x043E\x0442\x0430", L"Robot eyes: height", 190, 5, 50, 700 },
+    { 0, L"VR", L"FirstPersonEyeForward", L"\x0413\x043B\x0430\x0437\x0430 \x0440\x043E\x0431\x043E\x0442\x0430: \x0432\x043F\x0435\x0440\x0451\x0434", L"Robot eyes: forward", 30, 5, -100, 200 },
 
-    // Tab 1: BODY & HANDS (IK, Alyx collision, wall approach, proportions)
-    { 1, nullptr, L"@tpose", L"\x0410\x0432\x0442\x043E-\x043A\x0430\x043B\x0438\x0431\x0440\x043E\x0432\x043A\x0430 \x0442\x0435\x043B\x0430 (T-\x043F\x043E\x0437\x0430)", L"Auto-calibrate body (T-Pose)", 0, 0, 0, 0 },
+    // Tab 1: BODY (what of the body is seen, collisions, proportions)
+    { 1, nullptr, L"#", L"\x0412\x0438\x0434\x0438\x043C\x043E\x0441\x0442\x044C \x0442\x0435\x043B\x0430", L"Body visibility", 0, 0, 0, 0 },   // -- Видимость тела
     { 1, L"VR", L"ShowBody", L"\x0422\x0435\x043B\x043E: 0 \x0440\x0443\x043A\x0438, 1+\x043D\x043E\x0433\x0438, 2 \x0432\x0441\x0451", L"Body: 0 arms, 1+legs, 2 all", 1, 1, 0, 2 },
     { 1, L"VR", L"HandIK", L"\x0420\x0443\x043A\x0438 \x0437\x0430 \x043A\x043E\x043D\x0442\x0440\x043E\x043B\x043B\x0435\x0440\x0430\x043C\x0438 (IK)", L"Arms follow controllers (IK)", 1, 1, 0, 1 },
-    { 1, L"VR", L"HandCollision", L"\x041A\x043E\x043B\x043B\x0438\x0437\x0438\x044F \x0440\x0443\x043A \x0441\x043E \x0441\x0442\x0435\x043D\x0430\x043C\x0438 (Alyx)", L"Physical hand collision (Alyx)", 1, 1, 0, 1 },
-    { 1, L"VR", L"TightWallApproach", L"\x041F\x043E\x0434\x0445\x043E\x0434 \x0432\x043F\x043B\x043E\x0442\x043D\x0443\x044E \x043A \x0441\x0442\x0435\x043D\x0430\x043C", L"Tight wall approach (head limit)", 1, 1, 0, 1 },
-    { 1, L"VR", L"ArmWidth", L"\x0422\x043E\x043B\x0449\x0438\x043D\x0430 \x0440\x0443\x043A", L"Arm thickness", 0.65f, 0.05f, 0.15f, 1.5f },
-    { 1, L"VR", L"UpperArmWidth", L"\x0422\x043E\x043B\x0449\x0438\x043D\x0430 \x043F\x043B\x0435\x0447", L"Upper arm thickness", 0.70f, 0.05f, 0.15f, 1.5f },
-    { 1, L"VR", L"ArmLength", L"\x0414\x043B\x0438\x043D\x0430 \x0440\x0443\x043A\x0438, \x043C (0 \x0430\x0432\x0442\x043E)", L"Arm length, m (0 auto)", 0.0f, 0.02f, 0.0f, 1.2f },
-    { 1, L"VR", L"LegThickness", L"\x0422\x043E\x043B\x0449\x0438\x043D\x0430 \x043D\x043E\x0433", L"Leg thickness", 0.65f, 0.05f, 0.3f, 1.5f },
-    { 1, L"VR", L"HandScale", L"\x0420\x0430\x0437\x043C\x0435\x0440 \x043A\x0438\x0441\x0442\x0435\x0439", L"Hand size", 0.65f, 0.05f, 0.3f, 1.5f },
-    { 1, L"VR", L"WeaponScale", L"\x0420\x0430\x0437\x043C\x0435\x0440 \x043E\x0440\x0443\x0436\x0438\x044F", L"Weapon size", 0.65f, 0.05f, 0.3f, 1.5f },
     { 1, L"VR", L"FingerPoses", L"\x041F\x0430\x043B\x044C\x0446\x044B \x043F\x043E \x043A\x043E\x043D\x0442\x0440\x043E\x043B\x043B\x0435\x0440\x0443", L"Fingers follow controller", 1, 1, 0, 1 },
     { 1, L"VR", L"CrouchLegs", L"\x041F\x0440\x0438\x0441\x0435\x0434\x0430\x043D\x0438\x0435 \x0441\x0433\x0438\x0431\x0430\x0435\x0442 \x043D\x043E\x0433\x0438", L"Crouching bends legs", 1, 1, 0, 1 },
+    { 1, nullptr, L"#", L"\x0421\x0442\x043E\x043B\x043A\x043D\x043E\x0432\x0435\x043D\x0438\x044F", L"Collisions", 0, 0, 0, 0 },   // -- Столкновения
+    { 1, L"VR", L"HandCollision", L"\x041A\x043E\x043B\x043B\x0438\x0437\x0438\x044F \x0440\x0443\x043A \x0441\x043E \x0441\x0442\x0435\x043D\x0430\x043C\x0438 (Alyx)", L"Physical hand collision (Alyx)", 1, 1, 0, 1 },
+    { 1, L"Input", L"PhysPushback", L"\x041E\x0442\x0442\x0430\x043B\x043A\x0438\x0432\x0430\x043D\x0438\x0435 \x0442\x0435\x043B\x0430 \x043E\x0442 \x0441\x0442\x0435\x043D", L"Hand/body wall pushback", 1, 1, 0, 1 },
+    { 1, L"VR", L"TightWallApproach", L"\x041F\x043E\x0434\x0445\x043E\x0434 \x0432\x043F\x043B\x043E\x0442\x043D\x0443\x044E \x043A \x0441\x0442\x0435\x043D\x0430\x043C", L"Tight wall approach (head limit)", 1, 1, 0, 1 },
+    { 1, nullptr, L"#", L"\x041F\x0440\x043E\x043F\x043E\x0440\x0446\x0438\x0438", L"Proportions", 0, 0, 0, 0 },   // -- Пропорции
+    { 1, L"VR", L"ArmLength", L"\x0414\x043B\x0438\x043D\x0430 \x0440\x0443\x043A\x0438, \x043C (0 \x0430\x0432\x0442\x043E)", L"Arm length, m (0 auto)", 0.0f, 0.02f, 0.0f, 1.2f },
+    { 1, L"VR", L"ArmWidth", L"\x0422\x043E\x043B\x0449\x0438\x043D\x0430 \x0440\x0443\x043A", L"Arm thickness", 0.65f, 0.05f, 0.15f, 1.5f },
+    { 1, L"VR", L"UpperArmWidth", L"\x0422\x043E\x043B\x0449\x0438\x043D\x0430 \x043F\x043B\x0435\x0447", L"Upper arm thickness", 0.70f, 0.05f, 0.15f, 1.5f },
+    { 1, L"VR", L"HandScale", L"\x0420\x0430\x0437\x043C\x0435\x0440 \x043A\x0438\x0441\x0442\x0435\x0439", L"Hand size", 0.65f, 0.05f, 0.3f, 1.5f },
+    { 1, L"VR", L"LegThickness", L"\x0422\x043E\x043B\x0449\x0438\x043D\x0430 \x043D\x043E\x0433", L"Leg thickness", 0.65f, 0.05f, 0.3f, 1.5f },
 
-    // Tab 2: COMBAT & HUD (Holo weapon glove, 3D tech holos, damage vignette, gunstock, HUD)
-    { 2, L"Input", L"HoloWeaponSelect", L"\x0413\x043E\x043B\x043E\x0433\x0440\x0430\x043C\x043C\x044B \x043E\x0440\x0443\x0436\x0438\x044F (\x043F\x0435\x0440\x0447\x0430\x0442\x043A\x0430)", L"3D holo weapon glove select", 1, 1, 0, 1 },
-    { 2, L"Input", L"WristMenu", L"\x041D\x0430\x0440\x0443\x0447\x043D\x043E\x0435 \x0433\x043E\x043B\x043E-\x043C\x0435\x043D\x044E \x0430\x0431\x0438\x043B\x043E\x043A", L"Wrist holographic ability dock", 1, 1, 0, 1 },
-    { 2, L"Input", L"Tech3DHolo", L"3D \x0433\x043E\x043B\x043E\x0433\x0440\x0430\x043C\x043C\x044B \x0432 \x043A\x0430\x0440\x043C\x0430\x043D\x0430\x0445", L"3D pocket holograms", 1, 1, 0, 1 },
-    { 2, L"VR", L"DamageVignette", L"\x041F\x043E\x043A\x0440\x0430\x0441\x043D\x0435\x043D\x0438\x0435 \x0432 \x0433\x043B\x0430\x0437\x0430\x0445 (\x0443\x0440\x043E\x043D / HP)", L"Damage vignette in eyes", 1, 1, 0, 1 },
-    { 2, L"Input", L"TwoHanded", L"\x0414\x0432\x0443\x0440\x0443\x0447\x043D\x044B\x0439 \x0445\x0432\x0430\x0442", L"Two-handed hold", 1, 1, 0, 1 },
-    { 2, L"Input", L"Gunstock", L"\x041F\x0440\x0438\x043A\x043B\x0430\x0434: 0 \x043D\x0435\x0442, 1 \x043F\x043B\x0435\x0447\x043E, 2 \x0446\x0435\x0432\x044C\x0451", L"Virtual stock: 0/1/2", 1, 1, 0, 2 },
-    { 2, L"Input", L"WeaponSmoothing", L"\x0421\x0433\x043B\x0430\x0436\x0438\x0432\x0430\x043D\x0438\x0435 \x043E\x0440\x0443\x0436\x0438\x044F", L"Weapon smoothing", 3.0f, 0.5f, 0.0f, 10.0f },
-    { 2, L"Input", L"RecoilScale", L"\x0424\x0438\x0437\x0438\x0447\x0435\x0441\x043A\x0430\x044F \x043E\x0442\x0434\x0430\x0447\x0430 (VR)", L"Physical weapon recoil", 1.0f, 0.25f, 0.0f, 2.0f },
-    { 2, L"Input", L"WeaponHaptics", L"\x041E\x0442\x0434\x0430\x0447\x0430 \x043E\x0440\x0443\x0436\x0438\x044F (\x0432\x0438\x0431\x0440\x043E): 0 \x043D\x0435\x0442, 1 \x0440\x0443\x043A\x0430, 2 \x043E\x0431\x0435", L"Weapon recoil haptic: 0 off, 1 gun, 2 both", 1, 1, 0, 2 },
-    { 2, L"Input", L"WeaponHapticsStrength", L"\x0421\x0438\x043B\x0430 \x0432\x0438\x0431\x0440\x043E\x043E\x0442\x0434\x0430\x0447\x0438 \x043E\x0440\x0443\x0436\x0438\x044F", L"Weapon haptic strength", 1.0f, 0.1f, 0, 1 },
-    { 2, L"Input", L"HitHaptics", L"\x0412\x0438\x0431\x0440\x043E\x043E\x0442\x043A\x043B\x0438\x043A \x043F\x043E\x043F\x0430\x0434\x0430\x043D\x0438\x044F", L"Enemy hit feedback", 1, 1, 0, 1 },
-    { 2, L"Input", L"GameRumble", L"\x0412\x0438\x0431\x0440\x0430\x0446\x0438\x044F \x0438\x0433\x0440\x044B (\x0432\x0437\x0440\x044B\x0432\x044B, \x0443\x0434\x0430\x0440\x044B)", L"Game rumble (explosions, hits)", 1, 1, 0, 1 },
-    { 2, L"VR", L"MuzzleFlashScale", L"\x0420\x0430\x0437\x043C\x0435\x0440 \x0432\x0441\x043F\x044B\x0448\x043A\x0438 \x0432\x044B\x0441\x0442\x0440\x0435\x043B\x0430", L"Muzzle flash size", 0.35f, 0.05f, 0.05f, 1.5f },
-    { 2, L"VR", L"Reticle", L"\x041A\x043E\x043B\x044C\x0446\x043E \x043F\x0440\x0438\x0446\x0435\x043B\x0430", L"Aim reticle", 1, 1, 0, 1 },
-    { 2, L"VR", L"ReticleSize", L"\x0420\x0430\x0437\x043C\x0435\x0440 \x043F\x0440\x0438\x0446\x0435\x043B\x0430 \x0438\x0433\x0440\x044B", L"Crosshair size", 0.3f, 0.05f, 0.1f, 3 },
-    { 2, L"HUD", L"FloatingHud", L"\x041F\x043B\x0430\x0432\x0430\x044E\x0449\x0430\x044F \x043F\x0430\x043D\x0435\x043B\x044C HUD", L"Floating HUD panel", 1, 1, 0, 1 },
-    { 2, L"HUD", L"Minimal", L"HUD: \x0442\x043E\x043B\x044C\x043A\x043E \x0433\x043B\x0430\x0432\x043D\x043E\x0435", L"HUD: minimal only", 1, 1, 0, 1 },
-    { 2, L"HUD", L"MarkersInEyes", L"\x041C\x0435\x0442\x043A\x0438 \x0446\x0435\x043B\x0435\x0439 \x0432 \x0433\x043B\x0430\x0437\x0430\x0445", L"Objective markers in eyes", 1, 1, 0, 1 },
-    { 2, L"HUD", L"VRPrompts", L"VR-\x043F\x043E\x0434\x0441\x043A\x0430\x0437\x043A\x0438 \x0438 \x043E\x0431\x0443\x0447\x0435\x043D\x0438\x0435", L"VR tutorials & button prompts", 1, 1, 0, 1 },
-    { 2, L"HUD", L"Distance", L"\x041F\x0430\x043D\x0435\x043B\x044C HUD: \x0440\x0430\x0441\x0441\x0442\x043E\x044F\x043D\x0438\x0435", L"HUD panel distance", 1.6f, 0.1f, 0.5f, 4 },
-    { 2, L"HUD", L"Width", L"\x041F\x0430\x043D\x0435\x043B\x044C HUD: \x0448\x0438\x0440\x0438\x043D\x0430", L"HUD panel width", 1.5f, 0.1f, 0.5f, 4 },
+    // Tab 2: MOVEMENT (walking & turning, Bonelab body physics, transformation, vehicle)
+    { 2, nullptr, L"#", L"\x0425\x043E\x0434\x044C\x0431\x0430 \x0438 \x043F\x043E\x0432\x043E\x0440\x043E\x0442", L"Walking & turning", 0, 0, 0, 0 },   // -- Ходьба и поворот
+    { 2, L"Input", L"MoveByHead", L"\x0418\x0434\x0442\x0438 \x043A\x0443\x0434\x0430 \x0441\x043C\x043E\x0442\x0440\x044E", L"Walk where I look", 1, 1, 0, 1 },
+    { 2, L"Input", L"SmoothTurnSpeed", L"\x0421\x043A\x043E\x0440\x043E\x0441\x0442\x044C \x043F\x043E\x0432\x043E\x0440\x043E\x0442\x0430", L"Smooth turn speed", 225, 15, 30, 360 },
+    { 2, L"Input", L"SnapTurnDegrees", L"\x041F\x043E\x0432\x043E\x0440\x043E\x0442 \x0440\x044B\x0432\x043A\x0430\x043C\x0438, \x00B0 (0 \x043F\x043B\x0430\x0432\x043D\x043E)", L"Snap turn deg (0 smooth)", 0, 15, 0, 90 },
+    { 2, L"Input", L"StickDeadzone", L"\x041C\x0451\x0440\x0442\x0432\x0430\x044F \x0437\x043E\x043D\x0430 \x0441\x0442\x0438\x043A\x043E\x0432", L"Stick dead zone", 0.15f, 0.05f, 0, 0.5f },
+    { 2, L"Input", L"StickCrouch", L"\x041F\x0440\x0438\x0441\x0435\x0434\x0430\x043D\x0438\x0435 \x043F\x0440\x0430\x0432\x044B\x043C \x0441\x0442\x0438\x043A\x043E\x043C (Boneworks)", L"Right-stick crouch (Boneworks)", 1, 1, 0, 1 },
+    { 2, nullptr, L"#", L"\x0424\x0438\x0437\x0438\x043A\x0430 \x0442\x0435\x043B\x0430", L"Body physics", 0, 0, 0, 0 },   // -- Физика тела
+    { 2, L"Input", L"PhysLocomotion", L"\x0424\x0438\x0437\x0438\x043A\x0430 \x0442\x0435\x043B\x0430 (Bonelab)", L"Physical body locomotion (Bonelab)", 1, 1, 0, 1 },
+    { 2, L"Input", L"BonelabSprint", L"\x0411\x0435\x0433 \x043A\x0430\x043A \x0432 Bonelab (R3 = \x0440\x044B\x0432\x043E\x043A)", L"Bonelab sprint (R3 = dash only)", 1, 1, 0, 1 },
+    { 2, L"Input", L"PhysClimb", L"\x041F\x0430\x0440\x043A\x0443\x0440 \x0438 \x043B\x0430\x0437\x0430\x043D\x0438\x0435 \x0440\x0443\x043A\x0430\x043C\x0438 (0/1/2)", L"Hand climbing & mantle (0/1/2)", 1, 1, 0, 2 },
+    { 2, L"Input", L"PhysWeight", L"\x0412\x0435\x0441 \x0438 \x043F\x0440\x0443\x0436\x0438\x043D\x0430 \x043F\x0440\x0438\x0437\x0435\x043C\x043B\x0435\x043D\x0438\x044F", L"Body weight & landing spring", 1.0f, 0.25f, 0.0f, 1.5f },
+    { 2, nullptr, L"#", L"\x0422\x0440\x0430\x043D\x0441\x0444\x043E\x0440\x043C\x0430\x0446\x0438\x044F", L"Transformation", 0, 0, 0, 0 },   // -- Трансформация
+    { 2, L"Input", L"TransformGesture", L"\x0422\x0440\x0430\x043D\x0441\x0444\x043E\x0440\x043C\x0430\x0446\x0438\x044F \x0436\x0435\x0441\x0442\x043E\x043C", L"Transform by gesture", 1, 1, 0, 1 },
+    { 2, L"VR", L"TransformMode", L"\x0422\x0440\x0430\x043D\x0441\x0444\x043E\x0440\x043C\x0430\x0446\x0438\x044F (VR \x0440\x0435\x0436\x0438\x043C)", L"Transformation (VR mode)", 1, 1, 0, 2 },
+    { 2, L"VR", L"TRexFirstPerson", L"\x0422\x0438-\x0420\x0435\x043A\x0441: \x043E\x0442 1-\x0433\x043E \x043B\x0438\x0446\x0430 (\x0432\x044B\x043A\x043B = 3-\x0435)", L"T-Rex: 1st-person (off = 3rd)", 1, 1, 0, 1 },
+    { 2, nullptr, L"#", L"\x0422\x0440\x0430\x043D\x0441\x043F\x043E\x0440\x0442", L"Vehicle", 0, 0, 0, 0 },   // -- Транспорт
+    { 2, L"VR", L"VehicleCamera", L"\x041C\x0430\x0448\x0438\x043D\x0430: \x0432\x0438\x0434 \x043E\x0442 3-\x0433\x043E \x043B\x0438\x0446\x0430 (\x0441\x0437\x0430\x0434\x0438)", L"Vehicle: third-person view (behind)", 1, 1, 0, 1 },
+    { 2, L"VR", L"VehicleWorldScale", L"\x041C\x0430\x0448\x0438\x043D\x0430: \x043C\x0430\x0441\x0448\x0442\x0430\x0431 \x043C\x0438\x0440\x0430", L"Vehicle: world scale", 140, 10, 0, 300 },
+    { 2, L"VR", L"VehicleHeadLeash", L"\x041C\x0430\x0448\x0438\x043D\x0430: \x0433\x043E\x043B\x043E\x0432\x0430 \x043E\x0442 \x0441\x0438\x0434\x0435\x043D\x044C\x044F, \x043C", L"Vehicle: head leash, m", 0.15f, 0.05f, -1, 1 },
+    { 2, nullptr, L"@seat", L"\x041D\x0430\x0441\x0442\x0440\x043E\x0438\x0442\x044C \x043C\x0435\x0441\x0442\x043E \x0432 \x0442\x0440\x0430\x043D\x0441\x043F\x043E\x0440\x0442\x0435", L"Adjust the vehicle seat", 0, 0, 0, 0 },
+    { 2, nullptr, L"@seatreset", L"\x0421\x0431\x0440\x043E\x0441\x0438\x0442\x044C \x043C\x0435\x0441\x0442\x043E \x044D\x0442\x043E\x0433\x043E \x0442\x0440\x0430\x043D\x0441\x043F\x043E\x0440\x0442\x0430", L"Reset this vehicle's seat", 0, 0, 0, 0 },
 
-    // Tab 3: CONTROLS & GESTURES
-    { 3, L"Input", L"SmoothTurnSpeed", L"\x0421\x043A\x043E\x0440\x043E\x0441\x0442\x044C \x043F\x043E\x0432\x043E\x0440\x043E\x0442\x0430", L"Smooth turn speed", 225, 15, 30, 360 },
-    { 3, L"Input", L"SnapTurnDegrees", L"\x041F\x043E\x0432\x043E\x0440\x043E\x0442 \x0440\x044B\x0432\x043A\x0430\x043C\x0438, \x00B0 (0 \x043F\x043B\x0430\x0432\x043D\x043E)", L"Snap turn deg (0 smooth)", 0, 15, 0, 90 },
-    { 3, L"Input", L"MoveByHead", L"\x0418\x0434\x0442\x0438 \x043A\x0443\x0434\x0430 \x0441\x043C\x043E\x0442\x0440\x044E", L"Walk where I look", 1, 1, 0, 1 },
-    { 3, L"Input", L"StickCrouch", L"\x041F\x0440\x0438\x0441\x0435\x0434\x0430\x043D\x0438\x0435 \x043F\x0440\x0430\x0432\x044B\x043C \x0441\x0442\x0438\x043A\x043E\x043C (Boneworks)", L"Right-stick crouch (Boneworks)", 1, 1, 0, 1 },
-    { 3, L"Input", L"PhysLocomotion", L"\x0424\x0438\x0437\x0438\x043A\x0430 \x0442\x0435\x043B\x0430 (Bonelab)", L"Physical body locomotion (Bonelab)", 1, 1, 0, 1 },
-    { 3, L"Input", L"PhysClimb", L"\x041F\x0430\x0440\x043A\x0443\x0440 \x0438 \x043B\x0430\x0437\x0430\x043D\x0438\x0435 \x0440\x0443\x043A\x0430\x043C\x0438 (0/1/2)", L"Hand climbing & mantle (0/1/2)", 1, 1, 0, 2 },
-    { 3, L"Input", L"BonelabSprint", L"\x0411\x0435\x0433 \x043A\x0430\x043A \x0432 Bonelab (R3 = \x0440\x044B\x0432\x043E\x043A)", L"Bonelab sprint (R3 = dash only)", 1, 1, 0, 1 },
-    { 3, L"Input", L"PhysPushback", L"\x041E\x0442\x0442\x0430\x043B\x043A\x0438\x0432\x0430\x043D\x0438\x0435 \x0442\x0435\x043B\x0430 \x043E\x0442 \x0441\x0442\x0435\x043D", L"Hand/body wall pushback", 1, 1, 0, 1 },
-    { 3, L"Input", L"PhysWeight", L"\x0412\x0435\x0441 \x0438 \x043F\x0440\x0443\x0436\x0438\x043D\x0430 \x043F\x0440\x0438\x0437\x0435\x043C\x043B\x0435\x043D\x0438\x044F", L"Body weight & landing spring", 1.0f, 0.25f, 0.0f, 1.5f },
-    { 3, L"Input", L"StickDeadzone", L"\x041C\x0451\x0440\x0442\x0432\x0430\x044F \x0437\x043E\x043D\x0430 \x0441\x0442\x0438\x043A\x043E\x0432", L"Stick dead zone", 0.15f, 0.05f, 0, 0.5f },
-    { 3, L"Input", L"TransformGesture", L"\x0422\x0440\x0430\x043D\x0441\x0444\x043E\x0440\x043C\x0430\x0446\x0438\x044F \x0436\x0435\x0441\x0442\x043E\x043C", L"Transform by gesture", 1, 1, 0, 1 },
-    { 3, L"Input", L"LeverByHand", L"\x0420\x044B\x0447\x0430\x0433 \x0440\x0443\x043A\x043E\x0439", L"Lever by hand", 1, 1, 0, 1 },
-    { 3, L"Input", L"TurretGrips", L"\x0422\x0443\x0440\x0435\x043B\x044C \x0440\x0443\x043A\x0430\x043C\x0438", L"Turret by hand", 1, 1, 0, 1 },
-    { 3, L"Input", L"GripUse", L"\x0413\x0440\x0438\x043F = \x0434\x0435\x0439\x0441\x0442\x0432\x0438\x0435 (\x0432\x0437\x044F\x0442\x044C, \x0440\x044B\x0447\x0430\x0433)", L"Grip = use (take, lever)", 1, 1, 0, 1 },
-    { 3, L"Input", L"MeleeGesture", L"\x0423\x0434\x0430\x0440 \x0432\x0437\x043C\x0430\x0445\x043E\x043C \x0440\x0443\x043A\x0438", L"Melee by hand swing", 1, 1, 0, 1 },
-    { 3, L"Input", L"MeleeSpeed", L"\x0423\x0434\x0430\x0440: \x0441\x043A\x043E\x0440\x043E\x0441\x0442\x044C \x0432\x0437\x043C\x0430\x0445\x0430 (\x043C/\x0441)", L"Melee swing speed (m/s)", 3, 0.25f, 1, 8 },
-    { 3, L"Input", L"GrenadeGrab", L"\x041A\x0430\x0440\x043C\x0430\x043D\x044B T.E.C.H. \x043D\x0430 \x043F\x043E\x044F\x0441\x0435", L"T.E.C.H. belt pockets", 1, 1, 0, 1 },
-    { 3, L"Input", L"TechArm", L"T.E.C.H.: \x0432\x0437\x0432\x043E\x0434 \x043B\x0435\x0432\x044B\x043C \x043A\x0443\x0440\x043A\x043E\x043C", L"T.E.C.H.: arm on trigger", 1, 1, 0, 1 },
-    { 3, L"Input", L"TechSound", L"T.E.C.H.: \x0437\x0432\x0443\x043A\x0438", L"T.E.C.H.: sounds", 1, 1, 0, 1 },
-    { 3, L"Input", L"TechSoundVolume", L"T.E.C.H.: \x0433\x0440\x043E\x043C\x043A\x043E\x0441\x0442\x044C", L"T.E.C.H.: sound volume", 0.5f, 0.1f, 0, 1 },
-    { 3, L"Input", L"ThrowGesture", L"\x0411\x0440\x043E\x0441\x043E\x043A \x0441\x043D\x0430\x0440\x044F\x0436\x0435\x043D\x0438\x044F \x0436\x0435\x0441\x0442\x043E\x043C", L"Throw gesture", 1, 1, 0, 1 },
-    { 3, L"Input", L"ThrowSpeed", L"\x0411\x0440\x043E\x0441\x043E\x043A: \x0441\x043A\x043E\x0440\x043E\x0441\x0442\x044C (\x043C/\x0441)", L"Throw speed (m/s)", 2.5f, 0.25f, 1, 8 },
-    { 3, L"Input", L"ThrowAssist", L"\x0414\x043E\x0432\x043E\x0434\x043A\x0430 \x0431\x0440\x043E\x0441\x043A\x043E\x0432 \x043A \x0446\x0435\x043B\x0438", L"Throw aim assist", 1, 1, 0, 1 },
-    { 3, L"Input", L"ZoneHaptics", L"\x0412\x0438\x0431\x0440\x0430\x0446\x0438\x044F \x0443 \x0437\x043E\x043D \x043F\x043E\x044F\x0441\x0430", L"Belt zone haptics", 1, 1, 0, 1 },
-    { 3, L"Input", L"WheelSize", L"\x0420\x0430\x0437\x043C\x0435\x0440 \x043A\x043E\x043B\x0435\x0441\x0430 \x043E\x0440\x0443\x0436\x0438\x044F", L"Weapon wheel size", 0.3f, 0.05f, 0.15f, 0.6f },
+    // Tab 3: WEAPONS (grip, shooting, weapon select, haptics)
+    { 3, nullptr, L"#", L"\x0425\x0432\x0430\x0442", L"Grip", 0, 0, 0, 0 },   // -- Хват
+    { 3, nullptr, L"@weapon", L"\x041D\x0430\x0441\x0442\x0440\x043E\x0438\x0442\x044C \x0445\x0432\x0430\x0442 \x043E\x0440\x0443\x0436\x0438\x044F", L"Adjust the weapon's grip", 0, 0, 0, 0 },
+    { 3, nullptr, L"@weaponreset", L"\x0421\x0431\x0440\x043E\x0441\x0438\x0442\x044C \x0445\x0432\x0430\x0442 \x044D\x0442\x043E\x0433\x043E \x043E\x0440\x0443\x0436\x0438\x044F", L"Reset this weapon's grip", 0, 0, 0, 0 },
+    { 3, L"Input", L"TwoHanded", L"\x0414\x0432\x0443\x0440\x0443\x0447\x043D\x044B\x0439 \x0445\x0432\x0430\x0442", L"Two-handed hold", 1, 1, 0, 1 },
+    { 3, L"Input", L"Gunstock", L"\x041F\x0440\x0438\x043A\x043B\x0430\x0434: 0 \x043D\x0435\x0442, 1 \x043F\x043B\x0435\x0447\x043E, 2 \x0446\x0435\x0432\x044C\x0451", L"Virtual stock: 0/1/2", 1, 1, 0, 2 },
+    { 3, L"Input", L"WeaponSmoothing", L"\x0421\x0433\x043B\x0430\x0436\x0438\x0432\x0430\x043D\x0438\x0435 \x043E\x0440\x0443\x0436\x0438\x044F", L"Weapon smoothing", 3.0f, 0.5f, 0.0f, 10.0f },
+    { 3, L"VR", L"WeaponScale", L"\x0420\x0430\x0437\x043C\x0435\x0440 \x043E\x0440\x0443\x0436\x0438\x044F", L"Weapon size", 0.65f, 0.05f, 0.3f, 1.5f },
+    { 3, nullptr, L"#", L"\x0421\x0442\x0440\x0435\x043B\x044C\x0431\x0430", L"Shooting", 0, 0, 0, 0 },   // -- Стрельба
+    { 3, L"Input", L"RecoilScale", L"\x0424\x0438\x0437\x0438\x0447\x0435\x0441\x043A\x0430\x044F \x043E\x0442\x0434\x0430\x0447\x0430 (VR)", L"Physical weapon recoil", 1.0f, 0.25f, 0.0f, 2.0f },
+    { 3, L"VR", L"Reticle", L"\x041A\x043E\x043B\x044C\x0446\x043E \x043F\x0440\x0438\x0446\x0435\x043B\x0430", L"Aim reticle", 1, 1, 0, 1 },
+    { 3, L"VR", L"ReticleSize", L"\x0420\x0430\x0437\x043C\x0435\x0440 \x043F\x0440\x0438\x0446\x0435\x043B\x0430 \x0438\x0433\x0440\x044B", L"Crosshair size", 0.3f, 0.05f, 0.1f, 3 },
+    { 3, L"VR", L"MuzzleFlashScale", L"\x0420\x0430\x0437\x043C\x0435\x0440 \x0432\x0441\x043F\x044B\x0448\x043A\x0438 \x0432\x044B\x0441\x0442\x0440\x0435\x043B\x0430", L"Muzzle flash size", 0.35f, 0.05f, 0.05f, 1.5f },
+    { 3, nullptr, L"#", L"\x0412\x044B\x0431\x043E\x0440 \x043E\x0440\x0443\x0436\x0438\x044F", L"Weapon select", 0, 0, 0, 0 },   // -- Выбор оружия
+    { 3, L"Input", L"HoloWeaponSelect", L"\x0413\x043E\x043B\x043E\x0433\x0440\x0430\x043C\x043C\x044B \x043E\x0440\x0443\x0436\x0438\x044F (\x043F\x0435\x0440\x0447\x0430\x0442\x043A\x0430)", L"3D holo weapon glove select", 1, 1, 0, 1 },
     { 3, L"Input", L"LeftWheel", L"\x0412\x044B\x0431\x043E\x0440 \x043E\x0440\x0443\x0436\x0438\x044F \x043D\x0430 \x043B\x0435\x0432\x043E\x0439 \x0440\x0443\x043A\x0435 (Y)", L"Weapon select on left hand (Y)", 1, 1, 0, 1 },
+    { 3, L"Input", L"WheelSize", L"\x0420\x0430\x0437\x043C\x0435\x0440 \x043A\x043E\x043B\x0435\x0441\x0430 \x043E\x0440\x0443\x0436\x0438\x044F", L"Weapon wheel size", 0.3f, 0.05f, 0.15f, 0.6f },
+    { 3, nullptr, L"#", L"\x0412\x0438\x0431\x0440\x0430\x0446\x0438\x044F", L"Haptics", 0, 0, 0, 0 },   // -- Вибрация
+    { 3, L"Input", L"WeaponHaptics", L"\x041E\x0442\x0434\x0430\x0447\x0430 \x043E\x0440\x0443\x0436\x0438\x044F (\x0432\x0438\x0431\x0440\x043E): 0 \x043D\x0435\x0442, 1 \x0440\x0443\x043A\x0430, 2 \x043E\x0431\x0435", L"Weapon recoil haptic: 0 off, 1 gun, 2 both", 1, 1, 0, 2 },
+    { 3, L"Input", L"WeaponHapticsStrength", L"\x0421\x0438\x043B\x0430 \x0432\x0438\x0431\x0440\x043E\x043E\x0442\x0434\x0430\x0447\x0438 \x043E\x0440\x0443\x0436\x0438\x044F", L"Weapon haptic strength", 1.0f, 0.1f, 0, 1 },
+    { 3, L"Input", L"HitHaptics", L"\x0412\x0438\x0431\x0440\x043E\x043E\x0442\x043A\x043B\x0438\x043A \x043F\x043E\x043F\x0430\x0434\x0430\x043D\x0438\x044F", L"Enemy hit feedback", 1, 1, 0, 1 },
+    { 3, L"Input", L"GameRumble", L"\x0412\x0438\x0431\x0440\x0430\x0446\x0438\x044F \x0438\x0433\x0440\x044B (\x0432\x0437\x0440\x044B\x0432\x044B, \x0443\x0434\x0430\x0440\x044B)", L"Game rumble (explosions, hits)", 1, 1, 0, 1 },
 
-    // Tab 4: ONLINE / VR (Steam Spacewar 480 + Escalation & MP Listen/Join)
-    { 4, nullptr, L"@net_status",  L"\x0421\x0442\x0430\x0442\x0443\x0441 Steam / \x0421\x0435\x0442\x044C", L"Steam / Network status", 0, 0, 0, 0 },
-    { 4, nullptr, L"@net_mode",    L"\x0420\x0435\x0436\x0438\x043C \x0438\x0433\x0440\x044B", L"Game mode", 0, 0, 0, 0 },
-    { 4, nullptr, L"@net_map",     L"\x041A\x0430\x0440\x0442\x0430", L"Map", 0, 0, 0, 0 },
-    { 4, nullptr, L"@net_host",    L"\x0421\x043E\x0437\x0434\x0430\x0442\x044C \x0438\x0433\x0440\x0443 (Spacewar / LAN)", L"Host match (Spacewar / LAN)", 0, 0, 0, 0 },
-    { 4, nullptr, L"@net_invite",  L"\x041F\x0440\x0438\x0433\x043B\x0430\x0441\x0438\x0442\x044C \x0434\x0440\x0443\x0433\x0430 Steam", L"Invite Steam friend", 0, 0, 0, 0 },
-    { 4, nullptr, L"@net_direct",  L"\x041F\x0440\x044F\x043C\x043E\x0435 \x043F\x043E\x0434\x043A\x043B\x044E\x0447\x0435\x043D\x0438\x0435 (LAN/IP)", L"Direct connect (LAN/IP)", 0, 0, 0, 0 },
-    { 4, nullptr, L"@net_leave",   L"\x0412\x044B\x0439\x0442\x0438 \x0438\x0437 \x043B\x043E\x0431\x0431\x0438 / \x0412 \x043C\x0435\x043D\x044E", L"Leave lobby / Main menu", 0, 0, 0, 0 },
-    { 4, L"Network", L"NetUseTcpDriver", L"TcpNetDriver (Spacewar/LAN)", L"TcpNetDriver (Spacewar/LAN)", 1, 1, 0, 1 },
+    // Tab 4: ACTIONS (grab & throw, melee, T.E.C.H. belt & abilities)
+    { 4, nullptr, L"#", L"\x0417\x0430\x0445\x0432\x0430\x0442 \x0438 \x0431\x0440\x043E\x0441\x043A\x0438", L"Grab & throw", 0, 0, 0, 0 },   // -- Захват и броски
+    { 4, L"Input", L"GripUse", L"\x0413\x0440\x0438\x043F = \x0434\x0435\x0439\x0441\x0442\x0432\x0438\x0435 (\x0432\x0437\x044F\x0442\x044C, \x0440\x044B\x0447\x0430\x0433)", L"Grip = use (take, lever)", 1, 1, 0, 1 },
+    { 4, L"Input", L"LeverByHand", L"\x0420\x044B\x0447\x0430\x0433 \x0440\x0443\x043A\x043E\x0439", L"Lever by hand", 1, 1, 0, 1 },
+    { 4, L"Input", L"TurretGrips", L"\x0422\x0443\x0440\x0435\x043B\x044C \x0440\x0443\x043A\x0430\x043C\x0438", L"Turret by hand", 1, 1, 0, 1 },
+    { 4, L"Input", L"ThrowAssist", L"\x0414\x043E\x0432\x043E\x0434\x043A\x0430 \x0431\x0440\x043E\x0441\x043A\x043E\x0432 \x043A \x0446\x0435\x043B\x0438", L"Throw aim assist", 1, 1, 0, 1 },
+    { 4, nullptr, L"#", L"\x0411\x043B\x0438\x0436\x043D\x0438\x0439 \x0431\x043E\x0439", L"Melee", 0, 0, 0, 0 },   // -- Ближний бой
+    { 4, L"Input", L"MeleeGesture", L"\x0423\x0434\x0430\x0440 \x0432\x0437\x043C\x0430\x0445\x043E\x043C \x0440\x0443\x043A\x0438", L"Melee by hand swing", 1, 1, 0, 1 },
+    { 4, L"Input", L"MeleeSpeed", L"\x0423\x0434\x0430\x0440: \x0441\x043A\x043E\x0440\x043E\x0441\x0442\x044C \x0432\x0437\x043C\x0430\x0445\x0430 (\x043C/\x0441)", L"Melee swing speed (m/s)", 3, 0.25f, 1, 8 },
+    { 4, nullptr, L"#", L"T.E.C.H. \x0438 \x0441\x043F\x043E\x0441\x043E\x0431\x043D\x043E\x0441\x0442\x0438", L"T.E.C.H. & abilities", 0, 0, 0, 0 },   // -- T.E.C.H. и способности
+    { 4, L"Input", L"GrenadeGrab", L"\x041A\x0430\x0440\x043C\x0430\x043D\x044B T.E.C.H. \x043D\x0430 \x043F\x043E\x044F\x0441\x0435", L"T.E.C.H. belt pockets", 1, 1, 0, 1 },
+    { 4, L"Input", L"TechArm", L"T.E.C.H.: \x0432\x0437\x0432\x043E\x0434 \x043B\x0435\x0432\x044B\x043C \x043A\x0443\x0440\x043A\x043E\x043C", L"T.E.C.H.: arm on trigger", 1, 1, 0, 1 },
+    { 4, L"Input", L"ThrowGesture", L"\x0411\x0440\x043E\x0441\x043E\x043A \x0441\x043D\x0430\x0440\x044F\x0436\x0435\x043D\x0438\x044F \x0436\x0435\x0441\x0442\x043E\x043C", L"Throw gesture", 1, 1, 0, 1 },
+    { 4, L"Input", L"ThrowSpeed", L"\x0411\x0440\x043E\x0441\x043E\x043A: \x0441\x043A\x043E\x0440\x043E\x0441\x0442\x044C (\x043C/\x0441)", L"Throw speed (m/s)", 2.5f, 0.25f, 1, 8 },
+    { 4, L"Input", L"ZoneHaptics", L"\x0412\x0438\x0431\x0440\x0430\x0446\x0438\x044F \x0443 \x0437\x043E\x043D \x043F\x043E\x044F\x0441\x0430", L"Belt zone haptics", 1, 1, 0, 1 },
+    { 4, L"Input", L"WristMenu", L"\x041D\x0430\x0440\x0443\x0447\x043D\x043E\x0435 \x0433\x043E\x043B\x043E-\x043C\x0435\x043D\x044E \x0430\x0431\x0438\x043B\x043E\x043A", L"Wrist holographic ability dock", 1, 1, 0, 1 },
+    { 4, L"Input", L"Tech3DHolo", L"3D \x0433\x043E\x043B\x043E\x0433\x0440\x0430\x043C\x043C\x044B \x0432 \x043A\x0430\x0440\x043C\x0430\x043D\x0430\x0445", L"3D pocket holograms", 1, 1, 0, 1 },
+    { 4, L"Input", L"TechSound", L"T.E.C.H.: \x0437\x0432\x0443\x043A\x0438", L"T.E.C.H.: sounds", 1, 1, 0, 1 },
+    { 4, L"Input", L"TechSoundVolume", L"T.E.C.H.: \x0433\x0440\x043E\x043C\x043A\x043E\x0441\x0442\x044C", L"T.E.C.H.: sound volume", 0.5f, 0.1f, 0, 1 },
+
+    // Tab 5: DISPLAY (image, HUD, cutscenes, the game menu's VR room)
+    { 5, nullptr, L"#", L"\x0418\x0437\x043E\x0431\x0440\x0430\x0436\x0435\x043D\x0438\x0435", L"Image", 0, 0, 0, 0 },   // -- Изображение
+    { 5, L"VR", L"FovScale", L"\x041F\x043E\x043B\x0435 \x0437\x0440\x0435\x043D\x0438\x044F \x00D7", L"Field of view \x00D7", 1, 0.05f, 0.5f, 1.5f },
+    { 5, L"VR", L"RenderScale", L"\x0420\x0430\x0437\x0440\x0435\x0448\x0435\x043D\x0438\x0435 (\x043F\x043E\x0441\x043B\x0435 \x043F\x0435\x0440\x0435\x0437\x0430\x043F\x0443\x0441\x043A\x0430)", L"Resolution (after restart)", 1, 0.05f, 0, 2 },
+    { 5, L"VR", L"NearClip", L"\x0411\x043B\x0438\x0436\x043D\x044F\x044F \x0433\x0440\x0430\x043D\x0438\x0446\x0430 \x0432\x0438\x0434\x0438\x043C\x043E\x0441\x0442\x0438", L"Near clipping distance", 30, 5, 1, 100 },
+    { 5, L"VR", L"MotionBlur", L"\x0420\x0430\x0437\x043C\x044B\x0442\x0438\x0435 \x0432 \x0434\x0432\x0438\x0436\x0435\x043D\x0438\x0438 (Motion Blur)", L"Motion Blur (off = sharper VR)", 0, 1, 0, 1 },
+    { 5, L"VR", L"DamageVignette", L"\x041F\x043E\x043A\x0440\x0430\x0441\x043D\x0435\x043D\x0438\x0435 \x0432 \x0433\x043B\x0430\x0437\x0430\x0445 (\x0443\x0440\x043E\x043D / HP)", L"Damage vignette in eyes", 1, 1, 0, 1 },
+    { 5, nullptr, L"#", L"HUD", L"HUD", 0, 0, 0, 0 },   // -- HUD
+    { 5, L"HUD", L"FloatingHud", L"\x041F\x043B\x0430\x0432\x0430\x044E\x0449\x0430\x044F \x043F\x0430\x043D\x0435\x043B\x044C HUD", L"Floating HUD panel", 1, 1, 0, 1 },
+    { 5, L"HUD", L"Minimal", L"HUD: \x0442\x043E\x043B\x044C\x043A\x043E \x0433\x043B\x0430\x0432\x043D\x043E\x0435", L"HUD: minimal only", 1, 1, 0, 1 },
+    { 5, L"HUD", L"MarkersInEyes", L"\x041C\x0435\x0442\x043A\x0438 \x0446\x0435\x043B\x0435\x0439 \x0432 \x0433\x043B\x0430\x0437\x0430\x0445", L"Objective markers in eyes", 1, 1, 0, 1 },
+    { 5, L"HUD", L"VRPrompts", L"VR-\x043F\x043E\x0434\x0441\x043A\x0430\x0437\x043A\x0438 \x0438 \x043E\x0431\x0443\x0447\x0435\x043D\x0438\x0435", L"VR tutorials & button prompts", 1, 1, 0, 1 },
+    { 5, L"HUD", L"Distance", L"\x041F\x0430\x043D\x0435\x043B\x044C HUD: \x0440\x0430\x0441\x0441\x0442\x043E\x044F\x043D\x0438\x0435", L"HUD panel distance", 1.6f, 0.1f, 0.5f, 4 },
+    { 5, L"HUD", L"Width", L"\x041F\x0430\x043D\x0435\x043B\x044C HUD: \x0448\x0438\x0440\x0438\x043D\x0430", L"HUD panel width", 1.5f, 0.1f, 0.5f, 4 },
+    { 5, nullptr, L"#", L"\x041A\x0430\x0442\x0441\x0446\x0435\x043D\x044B", L"Cutscenes", 0, 0, 0, 0 },   // -- Катсцены
+    { 5, L"VR", L"CutsceneFirstPerson", L"\x0421\x0446\x0435\x043D\x044B \x043E\x0442 \x043F\x0435\x0440\x0432\x043E\x0433\x043E \x043B\x0438\x0446\x0430", L"Scenes in first person", 1, 1, 0, 1 },
+    { 5, L"VR", L"CutsceneFollowAngle", L"\x041A\x0430\x0442\x0441\x0446\x0435\x043D\x044B: \x043C\x0438\x043D. \x0443\x0433\x043E\x043B \x043F\x043E\x0432\x043E\x0440\x043E\x0442\x0430, \x00B0 (0 \x0432\x044B\x043A\x043B)", L"Cutscene min turn, deg (0 off)", 60, 10, 0, 120 },
+    { 5, L"VR", L"CutsceneExitGlide", L"\x041F\x043B\x0430\x0432\x043D\x044B\x0439 \x0432\x043B\x0451\x0442 \x0432 \x0442\x0435\x043B\x043E \x043F\x043E\x0441\x043B\x0435 \x043A\x0430\x0442\x0441\x0446\x0435\x043D\x044B", L"Smooth fly-in after cutscenes", 1, 1, 0, 1 },
+    { 5, nullptr, L"@cutscenemode", L"\x041A\x0430\x0442\x0441\x0446\x0435\x043D\x0430 (\x0442\x0435\x043A\x0443\x0449\x0430\x044F): \x0440\x0435\x0436\x0438\x043C", L"Current cutscene mode", 0, 0, 0, 0 },
+    { 5, nullptr, L"#", L"\x041C\x0435\x043D\x044E \x0438\x0433\x0440\x044B", L"Game menu", 0, 0, 0, 0 },   // -- Меню игры
+    { 5, L"VR", L"MenuRoomTheme", L"\x0424\x043E\x043D \x043C\x0435\x043D\x044E (VR \x043A\x043E\x043C\x043D\x0430\x0442\x0430)", L"Menu VR room theme", 0, 1, 0, 2 },
+    { 5, L"VR", L"MenuRoomMode", L"\x0420\x0435\x0436\x0438\x043C \x043A\x043E\x043C\x043D\x0430\x0442\x044B \x043C\x0435\x043D\x044E", L"Menu room engine mode", 1, 1, 0, 1 },
+    { 5, L"VR", L"MenuCurved", L"\x0418\x0437\x043E\x0433\x043D\x0443\x0442\x044B\x0439 \x044D\x043A\x0440\x0430\x043D \x043C\x0435\x043D\x044E (16:9)", L"Curved 16:9 menu screen", 1, 1, 0, 1 },
+
+    // Tab 6: ONLINE (Steam Spacewar 480 + Escalation & MP Listen/Join); no section titles: kVRMenuNetTab, its own views
+    { 6, nullptr, L"@net_status", L"\x0421\x0442\x0430\x0442\x0443\x0441 Steam / \x0421\x0435\x0442\x044C", L"Steam / Network status", 0, 0, 0, 0 },
+    { 6, nullptr, L"@net_mode", L"\x0420\x0435\x0436\x0438\x043C \x0438\x0433\x0440\x044B", L"Game mode", 0, 0, 0, 0 },
+    { 6, nullptr, L"@net_map", L"\x041A\x0430\x0440\x0442\x0430", L"Map", 0, 0, 0, 0 },
+    { 6, nullptr, L"@net_host", L"\x0421\x043E\x0437\x0434\x0430\x0442\x044C \x0438\x0433\x0440\x0443 (Spacewar / LAN)", L"Host match (Spacewar / LAN)", 0, 0, 0, 0 },
+    { 6, nullptr, L"@net_invite", L"\x041F\x0440\x0438\x0433\x043B\x0430\x0441\x0438\x0442\x044C \x0434\x0440\x0443\x0433\x0430 Steam", L"Invite Steam friend", 0, 0, 0, 0 },
+    { 6, nullptr, L"@net_direct", L"\x041F\x0440\x044F\x043C\x043E\x0435 \x043F\x043E\x0434\x043A\x043B\x044E\x0447\x0435\x043D\x0438\x0435 (LAN/IP)", L"Direct connect (LAN/IP)", 0, 0, 0, 0 },
+    { 6, nullptr, L"@net_leave", L"\x0412\x044B\x0439\x0442\x0438 \x0438\x0437 \x043B\x043E\x0431\x0431\x0438 / \x0412 \x043C\x0435\x043D\x044E", L"Leave lobby / Main menu", 0, 0, 0, 0 },
+    { 6, L"Network", L"NetUseTcpDriver", L"TcpNetDriver (Spacewar/LAN)", L"TcpNetDriver (Spacewar/LAN)", 1, 1, 0, 1 },
 };
 static const int kSettingCount = sizeof(kSettings) / sizeof(kSettings[0]);
 static const int kMenuRows = 10, kMenuTabY = 58, kMenuTabH = 36, kMenuTop = 108, kMenuRowH = 36, kMenuValueX = 525;
@@ -10373,10 +10401,10 @@ static struct SettingsMenu {
     float value[kSettingCount] = {};
     int tab = 0;                     // active category tab (0..kMenuTabCount-1)
     int sel = 0, first = 0, hover = -1, hoverTab = -1, heldDir = 0;   // sel/first/hover are tab-local indices
-    int netView = 0;                 // Tab 4 sub-view: 0 = Server Browser, 1 = Host / Setup, 2 = My Server
+    int netView = 0;                 // the ONLINE tab's sub-view: 0 = Server Browser, 1 = Host / Setup, 2 = My Server
     int srvSel = 0, srvFirst = 0, srvHover = -1;
     bool srvHoverJoin = false;
-    int srvHoverCtrl = -1;           // 0..18 interactive buttons inside Tab 4
+    int srvHoverCtrl = -1;           // 0..18 interactive buttons inside the ONLINE tab
     DWORD lastSrvRefreshAt = 0;
     bool hoverClose = false;
     bool ptr = false;                // the right hand's ray is on the panel
@@ -10417,22 +10445,10 @@ static std::vector<NetServerEntry> FilterNetServers(const NetUiState& st)
 
 static void MaybeAutoRefreshServers(DWORD now)
 {
-    if (g_set.tab == 4 && g_set.netView == 0 &&
+    if (g_set.tab == kVRMenuNetTab && g_set.netView == 0 &&
         (g_set.lastSrvRefreshAt == 0 || (int)(now - g_set.lastSrvRefreshAt) > 3000)) {
         g_set.lastSrvRefreshAt = now;
         NetUiRefreshServers();
-    }
-}
-
-static void SettingsSetTab(int tab, int netViewOverride)
-{
-    if (tab >= 0 && tab < kMenuTabCount) {
-        g_set.tab = tab;
-        g_set.sel = 0;
-        g_set.first = 0;
-        if (tab == 4 && netViewOverride >= 0) g_set.netView = netViewOverride;
-        g_set.dirty = true;
-        MaybeAutoRefreshServers(GetTickCount());
     }
 }
 
@@ -10442,6 +10458,41 @@ static int TabItems(int tab, int outIdx[kSettingCount])
     for (int i = 0; i < kSettingCount; i++)
         if (kSettings[i].tab == tab) outIdx[n++] = i;
     return n;
+}
+
+static bool IsHeader(const SettingItem& it) { return !it.sec && it.key[0] == L'#'; }   // a section title row
+
+// the first row from sel on (step +1 down / -1 up, wrapping) that is not a section title
+static int SelSkip(const int* idxs, int n, int sel, int step)
+{
+    if (n <= 0) return 0;
+    sel = std::min(std::max(sel, 0), n - 1);
+    for (int k = 0; k < n; k++, sel = (sel + step + n) % n)
+        if (!IsHeader(kSettings[idxs[sel]])) return sel;
+    return 0;
+}
+
+// scrolls the list so the picked row is in view, with its section's title when it is the section's first row
+static void SelInView(const int* idxs, int n, int visRows)
+{
+    SettingsMenu& m = g_set;
+    int top = m.sel;
+    if (top > 0 && top < n && IsHeader(kSettings[idxs[top - 1]])) top--;
+    if (top < m.first) m.first = top;
+    if (m.sel >= m.first + visRows) m.first = m.sel - visRows + 1;
+}
+
+static void SettingsSetTab(int tab, int netViewOverride)
+{
+    if (tab >= 0 && tab < kMenuTabCount) {
+        int idxs[kSettingCount];
+        g_set.tab = tab;
+        g_set.sel = SelSkip(idxs, TabItems(tab, idxs), 0, 1);
+        g_set.first = 0;
+        if (tab == kVRMenuNetTab && netViewOverride >= 0) g_set.netView = netViewOverride;
+        g_set.dirty = true;
+        MaybeAutoRefreshServers(GetTickCount());
+    }
 }
 
 static std::wstring IniFile() { return ModDir() + L"tfocvr.ini"; }
@@ -10524,6 +10575,7 @@ static int DetectComfortPreset()
 static void SettingChange(int i, int dir)
 {
     const SettingItem& it = kSettings[i];
+    if (IsHeader(it)) return;
     g_set.dirty = true;
     if (!it.sec) {
         if (!wcscmp(it.key, L"@preset")) {
@@ -10622,7 +10674,7 @@ static void SettingChange(int i, int dir)
             NetUiStepMap(dir);
         } else if (!wcscmp(it.key, L"@net_host")) {
             NetUiHost();
-            SettingsSetTab(4, 2);
+            SettingsSetTab(kVRMenuNetTab, 2);
             g_set.note = L"\x0421\x0435\x0440\x0432\x0435\x0440 \x0437\x0430\x043F\x0443\x0449\x0435\x043D \x2014 \x0443\x043F\x0440\x0430\x0432\x043B\x044F\x0439\x0442\x0435 \x043A\x0430\x0440\x0442\x043E\x0439 \x0438 \x0440\x0435\x0436\x0438\x043C\x043E\x043C \x0437\x0434\x0435\x0441\x044C";
             g_set.noteEn = L"Server created \x2014 manage mode & map here";
             g_set.noteAt = GetTickCount();
@@ -10662,14 +10714,15 @@ static void SettingsUpdatePointerAndClick(DWORD now, bool ptrValid, float u, flo
     if (ptrValid) { m.u = u; m.v = v; }
 
     const bool isHosting = NetIsHostingServer();
-    if (m.tab == 4 && m.netView == 2 && !isHosting) m.netView = 0;
-    const bool srvMode = (m.tab == 4 && m.netView == 0);
-    const bool mySrvMode = (m.tab == 4 && m.netView == 2);
-    const int rowTop = (m.tab == 4) ? kNetHostTop : kMenuTop;
-    const int visRows = mySrvMode ? 5 : (m.tab == 4) ? kNetHostRows : kMenuRows;
+    if (m.tab == kVRMenuNetTab && m.netView == 2 && !isHosting) m.netView = 0;
+    const bool srvMode = (m.tab == kVRMenuNetTab && m.netView == 0);
+    const bool mySrvMode = (m.tab == kVRMenuNetTab && m.netView == 2);
+    const int rowTop = (m.tab == kVRMenuNetTab) ? kNetHostTop : kMenuTop;
+    const int visRows = mySrvMode ? 5 : (m.tab == kVRMenuNetTab) ? kNetHostRows : kMenuRows;
     int idxs[kSettingCount];
     int tabN = mySrvMode ? 5 : TabItems(m.tab, idxs);
     if (m.sel >= tabN) m.sel = std::max(0, tabN - 1);
+    if (!mySrvMode) m.sel = SelSkip(idxs, tabN, m.sel, 1);   // never on a section title
     if (m.first > std::max(0, tabN - visRows)) m.first = std::max(0, tabN - visRows);
 
     NetUiState netSt;
@@ -10693,7 +10746,7 @@ static void SettingsUpdatePointerAndClick(DWORD now, bool ptrValid, float u, flo
             int tw = ((int)kSetW - 40) / kMenuTabCount;
             int ti = (px - 20) / tw;
             if (ti >= 0 && ti < kMenuTabCount) hoverTab = ti;
-        } else if (m.tab == 4 && py >= kNetSubY && py <= kNetSubY + kNetSubH) {
+        } else if (m.tab == kVRMenuNetTab && py >= kNetSubY && py <= kNetSubY + kNetSubH) {
             if (isHosting) {
                 if (px >= 20 && px <= 146) srvHoverCtrl = 0;
                 else if (px >= 150 && px <= 246) srvHoverCtrl = 1;
@@ -10746,7 +10799,8 @@ static void SettingsUpdatePointerAndClick(DWORD now, bool ptrValid, float u, flo
             }
         } else {
             int row = (int)floorf((py - rowTop) / (float)kMenuRowH);
-            if (row >= 0 && row < visRows && m.first + row < tabN) hover = m.first + row;
+            if (row >= 0 && row < visRows && m.first + row < tabN && !IsHeader(kSettings[idxs[m.first + row]]))
+                hover = m.first + row;
         }
     }
     if (hover != m.hover || hoverTab != m.hoverTab || hoverClose != m.hoverClose ||
@@ -10760,7 +10814,7 @@ static void SettingsUpdatePointerAndClick(DWORD now, bool ptrValid, float u, flo
         if (hoverTab >= 0 && hoverTab != m.tab) {
             SettingsSetTab(hoverTab);
             if (allowHaptics) VRHaptic(1, 0.25f, 0.025f);
-        } else if (m.tab == 4 && srvHoverCtrl >= 0) {
+        } else if (m.tab == kVRMenuNetTab && srvHoverCtrl >= 0) {
             if (srvHoverCtrl == 0) {
                 m.netView = 0; m.dirty = true; MaybeAutoRefreshServers(now);
                 if (allowHaptics) VRHaptic(1, 0.25f, 0.025f);
@@ -10877,10 +10931,10 @@ static void SettingsUpdate(DWORD now)
     if (!m.open) return;
 
     const bool isHosting = NetIsHostingServer();
-    if (m.tab == 4 && m.netView == 2 && !isHosting) m.netView = 0;
-    const bool srvMode = (m.tab == 4 && m.netView == 0);
-    const bool mySrvMode = (m.tab == 4 && m.netView == 2);
-    const int visRows = mySrvMode ? 5 : (m.tab == 4) ? kNetHostRows : kMenuRows;
+    if (m.tab == kVRMenuNetTab && m.netView == 2 && !isHosting) m.netView = 0;
+    const bool srvMode = (m.tab == kVRMenuNetTab && m.netView == 0);
+    const bool mySrvMode = (m.tab == kVRMenuNetTab && m.netView == 2);
+    const int visRows = mySrvMode ? 5 : (m.tab == kVRMenuNetTab) ? kNetHostRows : kMenuRows;
     int idxs[kSettingCount];
     int tabN = mySrvMode ? 5 : TabItems(m.tab, idxs);
     NetUiState netSt;
@@ -10914,7 +10968,7 @@ static void SettingsUpdate(DWORD now)
                 NetUiLeave(); m.netView = 0; m.sel = 0;
             }
             m.dirty = true;
-        } else if (m.sel >= 0 && m.sel < tabN) {
+        } else if (m.sel >= 0 && m.sel < tabN && !IsHeader(kSettings[idxs[m.sel]])) {
             SettingChange(idxs[m.sel], 1);
         }
     }
@@ -10952,17 +11006,14 @@ static void SettingsUpdate(DWORD now)
             else if (m.sel == 1) NetUiStepMap(dir == 3 ? 1 : -1);
         }
     } else {
-        if (dir == 1 && tabN > 0) m.sel = (m.sel + tabN - 1) % tabN;
-        else if (dir == 2 && tabN > 0) m.sel = (m.sel + 1) % tabN;
+        if (dir == 1 && tabN > 0) m.sel = SelSkip(idxs, tabN, (m.sel + tabN - 1) % tabN, -1);   // over section titles
+        else if (dir == 2 && tabN > 0) m.sel = SelSkip(idxs, tabN, (m.sel + 1) % tabN, 1);
         else if (dir == 5) m.first = std::max(m.first - 1, 0);
         else if (dir == 6) m.first = std::min(m.first + 1, std::max(tabN - visRows, 0));
         else if (m.sel >= 0 && m.sel < tabN &&
                  (kSettings[idxs[m.sel]].sec || (kSettings[idxs[m.sel]].key && !wcsncmp(kSettings[idxs[m.sel]].key, L"@net_", 5))))
             SettingChange(idxs[m.sel], dir == 3 ? 1 : -1);
-        if (dir <= 2) {
-            if (m.sel < m.first) m.first = m.sel;
-            if (m.sel >= m.first + visRows) m.first = m.sel - visRows + 1;
-        }
+        if (dir <= 2) SelInView(idxs, tabN, visRows);
     }
     m.dirty = true;
 }
@@ -10973,7 +11024,7 @@ static bool RenderSettingsPixels(std::vector<uint32_t>& px, bool wantRgba)
     SettingsMenu& m = g_set;
     static uint32_t s_lastNetVer = 0;
     uint32_t curNetVer = NetUiVersion();
-    if (m.open && m.tab == 4 && curNetVer != s_lastNetVer) { s_lastNetVer = curNetVer; m.dirty = true; }
+    if (m.open && m.tab == kVRMenuNetTab && curNetVer != s_lastNetVer) { s_lastNetVer = curNetVer; m.dirty = true; }
     int mode = m.open ? 0 : g_tpose.active ? 3 : g_seatCal.active ? 2 : 1;
     if (mode != m.drawn) m.dirty = true;
     if (m.dirty || px.empty()) {
@@ -11046,7 +11097,7 @@ static bool RenderSettingsPixels(std::vector<uint32_t>& px, bool wantRgba)
             RECT rc = { W - 122, 15, W - 20, 44 };
             DrawTextW(dc, Tr(L"\x2715 \x0412\x042B\x0425\x041E\x0414", L"\x2715 EXIT"), -1, &rc, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
 
-            // 4 Cybertronian category tabs
+            // Cybertronian category tabs
             const int tw = (W - 40) / kMenuTabCount;
             for (int ti = 0; ti < kMenuTabCount; ti++) {
                 const int tx0 = 20 + ti * tw, tx1 = tx0 + tw - 6;
@@ -11163,7 +11214,7 @@ static bool RenderSettingsPixels(std::vector<uint32_t>& px, bool wantRgba)
                 y += 30;
             }
         } else {
-            NetUiState netSt = (m.tab == 4) ? NetGetUiState() : NetUiState{};
+            NetUiState netSt = (m.tab == kVRMenuNetTab) ? NetGetUiState() : NetUiState{};
             auto drawSubBtn = [&](int x0, int y0, int x1, int y1, const wchar_t* label, bool act, bool hov, COLORREF accBrd, COLORREF accFill, HFONT fnt) {
                 COLORREF fCol = act ? accFill : hov ? RGB(26, 62, 82) : RGB(14, 30, 44);
                 COLORREF bCol = act ? accBrd : hov ? RGB(90, 225, 255) : RGB(36, 108, 142);
@@ -11174,8 +11225,8 @@ static bool RenderSettingsPixels(std::vector<uint32_t>& px, bool wantRgba)
                 DrawTextW(dc, label, -1, &rb, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
             };
             const bool isHosting = NetIsHostingServer();
-            if (m.tab == 4 && m.netView == 2 && !isHosting) m.netView = 0;
-            if (m.tab == 4) {
+            if (m.tab == kVRMenuNetTab && m.netView == 2 && !isHosting) m.netView = 0;
+            if (m.tab == kVRMenuNetTab) {
                 if (isHosting) {
                     drawSubBtn(20, kNetSubY, 146, kNetSubY + kNetSubH,
                                Tr(L"\x0421\x0415\x0420\x0412\x0415\x0420\x042B", L"SERVERS"),
@@ -11250,7 +11301,7 @@ static bool RenderSettingsPixels(std::vector<uint32_t>& px, bool wantRgba)
                 }
             }
 
-            if (m.tab == 4 && m.netView == 0) {
+            if (m.tab == kVRMenuNetTab && m.netView == 0) {
                 std::vector<NetServerEntry> srvs = FilterNetServers(netSt);
                 const int srvN = (int)srvs.size();
                 if (m.srvSel >= srvN) m.srvSel = std::max(0, srvN - 1);
@@ -11435,7 +11486,7 @@ static bool RenderSettingsPixels(std::vector<uint32_t>& px, bool wantRgba)
                                      L"Click Join or A \x2014 connect  \x00B7  tfocvr_servers.txt \x2014 custom IPs"),
                               -1, &rh, DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS);
                 }
-            } else if (m.tab == 4 && m.netView == 2) {
+            } else if (m.tab == kVRMenuNetTab && m.netView == 2) {
                 // Dedicated "MY SERVER" management panel (live map/mode change + Apply without recreating Steam lobby)
                 drawChamfer(20, 148, W - 26, 216, 8, RGB(12, 32, 42), RGB(56, 205, 145), 2);
                 SelectObject(dc, tabFont);
@@ -11508,14 +11559,30 @@ static bool RenderSettingsPixels(std::vector<uint32_t>& px, bool wantRgba)
                     DrawTextW(dc, Tr(netSt.noteRu.c_str(), netSt.noteEn.c_str()), -1, &rh, DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS);
                 }
             } else {
-            const int rowTop = (m.tab == 4) ? kNetHostTop : kMenuTop;
-            const int visRows = (m.tab == 4) ? kNetHostRows : kMenuRows;
+            const int rowTop = (m.tab == kVRMenuNetTab) ? kNetHostTop : kMenuTop;
+            const int visRows = (m.tab == kVRMenuNetTab) ? kNetHostRows : kMenuRows;
             y = rowTop;
             int idxs[kSettingCount];
             int tabN = TabItems(m.tab, idxs);
             for (int r = m.first; r < m.first + visRows && r < tabN; r++) {
                 const int gi = idxs[r];
                 const SettingItem& it = kSettings[gi];
+                if (IsHeader(it)) {   // a section title: amber caps low in the row, a thin rule after it, no plate
+                    SelectObject(dc, tabFont);
+                    SetTextColor(dc, RGB(255, 172, 64));
+                    const wchar_t* ht = Tr(it.label, it.en);
+                    RECT rt = { 30, y + 4, W - 26, y + kMenuRowH - 3 };
+                    DrawTextW(dc, ht, -1, &rt, DT_LEFT | DT_BOTTOM | DT_SINGLELINE);
+                    SIZE ts = {};
+                    GetTextExtentPoint32W(dc, ht, (int)wcslen(ht), &ts);
+                    RECT rule = { 30 + ts.cx + 12, y + kMenuRowH - 14, W - 26, y + kMenuRowH - 12 };
+                    HBRUSH rb = CreateSolidBrush(RGB(150, 92, 30));
+                    if (rule.right > rule.left) FillRect(dc, &rule, rb);
+                    DeleteObject(rb);
+                    SelectObject(dc, body);
+                    y += kMenuRowH;
+                    continue;
+                }
                 const bool sel = (r == m.sel), hot = (r == m.hover);
                 // Alternating subtle cybertronian row plate + highlight on select/hover
                 COLORREF rFill = sel ? RGB(42, 68, 84) : hot ? RGB(22, 46, 62) : (r & 1 ? RGB(13, 25, 36) : RGB(10, 20, 30));
@@ -11660,13 +11727,13 @@ static bool RenderSettingsPixels(std::vector<uint32_t>& px, bool wantRgba)
                 FillRect(dc, &sb, hb); DeleteObject(hb);
             }
             // Footer help / status bar
-            int fy = (m.tab == 4 ? 462 : (kMenuTop + kMenuRows * kMenuRowH + 8));
+            int fy = (m.tab == kVRMenuNetTab ? 462 : (kMenuTop + kMenuRows * kMenuRowH + 8));
             SelectObject(dc, smallF);
             RECT rh = { 24, fy, W - 24, fy + 24 };
             if (m.note) {
                 SetTextColor(dc, RGB(255, 196, 90));
                 DrawTextW(dc, Tr(m.note, m.noteEn), -1, &rh, DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS);
-            } else if (m.tab == 4 && (!netSt.noteRu.empty() || !netSt.noteEn.empty())) {
+            } else if (m.tab == kVRMenuNetTab && (!netSt.noteRu.empty() || !netSt.noteEn.empty())) {
                 SetTextColor(dc, RGB(120, 235, 255));
                 DrawTextW(dc, Tr(netSt.noteRu.c_str(), netSt.noteEn.c_str()), -1, &rh, DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS);
             } else {
@@ -13058,13 +13125,13 @@ static void FlatOverlayPresent(IDXGISwapChain* sc)
             g_set.openedAt = now;
             g_set.trigWas = true;
             g_set.dirty = true;
-            if (f9 && !s_f9Was) SettingsSetTab(4, NetIsHostingServer() ? 2 : 0);
+            if (f9 && !s_f9Was) SettingsSetTab(kVRMenuNetTab, NetIsHostingServer() ? 2 : 0);
         }
     } else if (((f9 && !s_f9Was) || (esc && !s_escWas) || dbgSet == 0) && g_set.open) {
         g_set.open = false;
         g_set.ptr = false;
     }
-    if (dbgTab >= 0 || dbgSub >= 0) SettingsSetTab(dbgTab >= 0 ? (int)dbgTab : 4, (int)dbgSub);
+    if (dbgTab >= 0 || dbgSub >= 0) SettingsSetTab(dbgTab >= 0 ? (int)dbgTab : kVRMenuNetTab, (int)dbgSub);
     s_f9Was = f9;
     s_escWas = esc;
 
