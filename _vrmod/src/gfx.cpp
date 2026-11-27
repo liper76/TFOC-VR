@@ -416,6 +416,67 @@ void* g_clipsView;               // the HUD view they were found in
 DWORD g_clipsFailedAt;
 DWORD g_optionalRetryAt;
 
+// Track dynamically attached hitmarker clips in cCrossGroup / cCentre1 for VR hit-confirmation haptics
+// (works identically with FloatingHud=1 and FloatingHud=0).
+void* g_hitView;
+std::vector<std::string> g_seenHitClips;
+int g_hitClipLogN;
+
+bool ContainsAsciiCI(const char* hay, const char* needle)
+{
+    if (!hay || !needle || !*needle) return false;
+    size_t nl = strlen(needle);
+    for (const char* p = hay; *p; ++p) {
+        size_t i = 0;
+        while (i < nl && p[i] && tolower((unsigned char)p[i]) == tolower((unsigned char)needle[i])) ++i;
+        if (i == nl) return true;
+    }
+    return false;
+}
+
+bool IsHitMarkerClipPath(const std::string& p)
+{
+    return ContainsAsciiCI(p.c_str(), "causeDamage") || ContainsAsciiCI(p.c_str(), "hitMark") ||
+           ContainsAsciiCI(p.c_str(), "hitConfirm") || ContainsAsciiCI(p.c_str(), "hitInd") ||
+           ContainsAsciiCI(p.c_str(), "damageMark");
+}
+
+void ScanCrosshairHitMarks(void* view)
+{
+    if (!g_cfg.hitHaptics || !CameraInGameplay() || !view) return;
+    std::vector<std::string> cur;
+    auto scanParent = [&](const std::string& parent) {
+        if (parent.empty()) return;
+        int next = NextHighestDepth(view, parent);
+        if (next <= 0) return;
+        for (int d = std::max(0, next - 32); d < next; d++) {
+            std::string p = ClipAtDepth(view, parent, d);
+            if (!p.empty() && IsHitMarkerClipPath(p)) cur.push_back(std::move(p));
+        }
+    };
+    scanParent(g_clipPath[cCrossGroup]);
+    if (!g_clipPath[cCentre1].empty()) scanParent(g_clipPath[cCentre1]);
+    if (view != g_hitView) {
+        g_hitView = view;
+        g_seenHitClips = std::move(cur);
+        return;   // suppress on initial scan when entering a level / view
+    }
+    bool hit = false;
+    for (const auto& p : cur) {
+        bool known = false;
+        for (const auto& old : g_seenHitClips) if (old == p) { known = true; break; }
+        if (!known) {
+            if (g_cfg.logFps || g_hitClipLogN < 30) {
+                g_hitClipLogN++;
+                Log("gfx: hit mark %s", p.c_str());
+            }
+            hit = true;
+        }
+    }
+    g_seenHitClips = std::move(cur);
+    if (hit) VRHapticHit();
+}
+
 // Decorations can disappear when the movie changes timeline frames. The layer roots and
 // the crosshair must exist, but an absent decoration has nothing to hide in any pass.
 bool RequiredClip(int i)
@@ -564,7 +625,14 @@ void __fastcall HookDisplay(void* view, void* edx)
     if (g_rtTrace > 0)
         Log("gfx: display %p (the HUD's %p, kind %u, order %u) eye %d, split %d",
             view, ViewOf(HudPlayer()), (unsigned)entry.kind, entry.drawOrder, VRDrawEye(), (int)HudSplitActive());
-    if (!HudSplitActive()) { g_origDisplay(view, edx); return; }
+    if (!HudSplitActive()) {
+        if (g_cfg.hitHaptics && CameraInGameplay()) {
+            void* hud = ViewOf(HudPlayer());
+            if (view == hud && FindClips(view)) ScanCrosshairHitMarks(view);
+        }
+        g_origDisplay(view, edx);
+        return;
+    }
     void* hud = ViewOf(HudPlayer());
     if (view != hud || !FindClips(view)) {
         HudSetLayer(kHudPanel);
@@ -584,6 +652,7 @@ void __fastcall HookDisplay(void* view, void* edx)
         if (!found && retryOptional && !RequiredClip(i) && !kClipDef[i].name) {
             Release(v);
             auto path = ClipAtDepth(view, g_clipPath[kClipDef[i].parent], kClipDef[i].depth - 16384);
+            g_clipPath[i] = path;
             g_visPath[i] = path.empty() ? "" : path + "._visible";
             found = getVisible();
         }
@@ -591,12 +660,15 @@ void __fastcall HookDisplay(void* view, void* edx)
             Release(v);
             if (!RequiredClip(i)) continue;
             g_clipsView = nullptr;
+            g_hitView = nullptr;
+            g_seenHitClips.clear();
             HudSetLayer(kHudPanel);
             g_origDisplay(view, edx);
             return;
         }
         orig[i] = cur[i] = v.b;
     }
+    ScanCrosshairHitMarks(view);
     auto setVisible = [&](int i, bool on) {
         if (cur[i] == on) return;
         GFxValue v = {};
@@ -1222,6 +1294,18 @@ bool __fastcall HookSetVariable(void* view, void* edx, const char* path, const G
 
 bool __fastcall HookInvoke(void* view, void* edx, const char* method, GFxValue* result, const GFxArg* args, unsigned n)
 {
+    if (!g_inPromptHook && g_cfg.hitHaptics && CameraInGameplay() && method && view == ViewOf(HudPlayer())) {
+        if (!_stricmp(method, "_global.CausedDamage") || ContainsAsciiCI(method, "CausedDamage") ||
+            ContainsAsciiCI(method, "CauseDamage") || ContainsAsciiCI(method, "HitMark") ||
+            ContainsAsciiCI(method, "HitConfirm")) {
+            static int s_hitInvLogN = 0;
+            if (g_cfg.logFps || s_hitInvLogN < 30) {
+                s_hitInvLogN++;
+                Log("gfx: hit invoke %s (n=%u)", method, n);
+            }
+            VRHapticHit();
+        }
+    }
     if (!g_value2ASInstalled && !g_inPromptHook && g_cfg.vrPrompts && args && n > 0 && n <= 16) {
         bool any = false;
         for (unsigned i = 0; i < n; i++) {

@@ -1007,6 +1007,7 @@ void VRSetRumble(float left, float right)
 {
     g_rumble[0] = left;
     g_rumble[1] = right;
+    VRHapticGameRumble(left, right);
 }
 
 static void VRHaptic(int hand, float amplitude, float seconds);
@@ -1086,17 +1087,223 @@ static SHORT AxisToShort(float v)
     return (SHORT)((v < 0 ? -a : a) * 32767.0f);
 }
 
-static void VRHaptic(int hand, float amplitude, float seconds)
+bool VRTwoHanded();   // defined below
+
+static std::mutex g_hapticMutex;
+static std::atomic<uint8_t> g_fireTriggerDown{ 0 };
+static DWORD g_hapticBusyUntil[2];      // high-priority pulse end time per logical hand (low-priority game rumble yields)
+static DWORD g_offHandSuppressUntil;    // briefly suppress game XInput gunfire rumble on the free off-hand during 1-handed shots
+static int   g_offHandSuppressHand = -1;
+static DWORD g_lastShotAt;
+static DWORD g_lastHitAt;
+static DWORD g_pendingHitAt;            // deferred hit-confirmation tick so hitscan hits feel distinct from recoil
+static float g_rumbleLeft, g_rumbleRight;
+static DWORD g_rumbleAt;
+static DWORD g_rumbleSentAt;
+static bool  g_rumbleActive;
+static int   g_hapticShotLogN;
+static int   g_hapticHitLogN;
+static int   g_hapticRumbleLogN;
+
+static bool ContainsCI(const char* hay, const char* needle)
 {
-    if (!xr.running || !xr.haptic) return;
+    if (!hay || !needle || !*needle) return false;
+    size_t nl = strlen(needle);
+    for (const char* p = hay; *p; ++p) {
+        size_t i = 0;
+        while (i < nl && p[i] && tolower((unsigned char)p[i]) == tolower((unsigned char)needle[i])) ++i;
+        if (i == nl) return true;
+    }
+    return false;
+}
+
+static void ApplyHaptic(int hand, float amplitude, float seconds, float frequency, bool highPriority)
+{
+    if (hand < 0 || hand > 1 || !xr.running || !xr.haptic) return;
+    amplitude = std::min(std::max(amplitude, 0.0f), 1.0f);
+    seconds = std::min(std::max(seconds, 0.005f), 2.0f);
+    if (amplitude <= 0.001f) return;
+    DWORD now = GetTickCount();
+    std::lock_guard<std::mutex> lock(g_hapticMutex);
+    if (!highPriority && (int)(g_hapticBusyUntil[hand] - now) > 0) return;
     XrHapticVibration v = { XR_TYPE_HAPTIC_VIBRATION };
     v.amplitude = amplitude;
     v.duration = (XrDuration)(seconds * 1e9);
-    v.frequency = XR_FREQUENCY_UNSPECIFIED;
+    v.frequency = frequency;
     XrHapticActionInfo hi = { XR_TYPE_HAPTIC_ACTION_INFO };
     hi.action = xr.haptic;
     hi.subactionPath = xr.hand[hand];
     xrApplyHapticFeedback(xr.session, &hi, (const XrHapticBaseHeader*)&v);
+    if (highPriority) {
+        DWORD until = now + (DWORD)(seconds * 1000.0f) + 10;
+        if ((int)(until - g_hapticBusyUntil[hand]) > 0) g_hapticBusyUntil[hand] = until;
+    }
+}
+
+void VRHapticEx(int hand, float amplitude, float seconds, float frequency)
+{
+    ApplyHaptic(hand, amplitude, seconds, frequency, true);
+}
+
+static void VRHaptic(int hand, float amplitude, float seconds)
+{
+    ApplyHaptic(hand, amplitude, seconds, XR_FREQUENCY_UNSPECIFIED, true);
+}
+
+static void FireHitPulse(DWORD now)
+{
+    (void)now;
+    float s = std::min(std::max(g_cfg.hitHapticsStrength, 0.0f), 1.0f);
+    if (s <= 0.0f || !xr.running) return;
+    float amp = std::min(1.0f, 0.60f * s);
+    // Logical hand 1 is always the gun hand (ApplyHandSwap swaps xr.hand[0]/[1]).
+    const int gun = 1;
+    ApplyHaptic(gun, amp, 0.030f, 320.0f, true);
+    if (g_cfg.weaponHaptics >= 2)
+        ApplyHaptic(0, amp * 0.70f, 0.030f, 320.0f, true);
+    if (g_cfg.logFps || g_hapticHitLogN < 30) {
+        g_hapticHitLogN++;
+        Log("haptic: hit hand=%d%s amp=%.2f dur=30ms freq=320Hz", gun, g_cfg.weaponHaptics >= 2 ? "+off" : "", amp);
+    }
+}
+
+void VRHapticShot(const char* cls, bool heavyType, bool vehicle, bool turret)
+{
+    if (g_cfg.weaponHaptics <= 0 || g_cfg.weaponHapticsStrength <= 0.0f || !xr.running) return;
+    float amp = vehicle ? 0.62f : 0.55f;
+    float dur = vehicle ? 0.045f : 0.036f;
+    float freq = vehicle ? 160.0f : 190.0f;
+    if (cls && cls[0]) {
+        if (ContainsCI(cls, "Repair") || ContainsCI(cls, "Heal")) {
+            amp = 0.28f; dur = 0.075f; freq = 260.0f;
+        } else if (ContainsCI(cls, "FlameThrower") || ContainsCI(cls, "Corrosive") || ContainsCI(cls, "Slime")) {
+            amp = 0.58f; dur = 0.070f; freq = 135.0f;
+        } else if (ContainsCI(cls, "Rocket") || ContainsCI(cls, "Bazooka") || ContainsCI(cls, "Plasma") ||
+                   ContainsCI(cls, "Cannon") || ContainsCI(cls, "GrenadeLauncher") || ContainsCI(cls, "Launcher") ||
+                   ContainsCI(cls, "Thermo") || ContainsCI(cls, "Fusion") || ContainsCI(cls, "Mortar") ||
+                   ContainsCI(cls, "Missile") || ContainsCI(cls, "Riot") || ContainsCI(cls, "Combustor") ||
+                   ContainsCI(cls, "Sludge") || ContainsCI(cls, "GearShredder") || ContainsCI(cls, "Harvester") ||
+                   heavyType) {
+            amp = 0.95f; dur = 0.085f; freq = 120.0f;
+        } else if (turret || ContainsCI(cls, "Shotgun") || ContainsCI(cls, "Scatter") ||
+                   ContainsCI(cls, "Sniper") || ContainsCI(cls, "NullRay") || ContainsCI(cls, "Eliminator") ||
+                   ContainsCI(cls, "PathBlaster") || ContainsCI(cls, "Turret") || ContainsCI(cls, "Mounted") ||
+                   ContainsCI(cls, "Artillery")) {
+            amp = 0.85f; dur = 0.065f; freq = 150.0f;
+        } else if (ContainsCI(cls, "Pistol") || ContainsCI(cls, "Burst") || ContainsCI(cls, "Neutron") ||
+                   ContainsCI(cls, "Nucleon")) {
+            amp = 0.70f; dur = 0.048f; freq = 175.0f;
+        }
+    } else if (heavyType) {
+        amp = 0.95f; dur = 0.085f; freq = 120.0f;
+    } else if (turret) {
+        amp = 0.85f; dur = 0.065f; freq = 150.0f;
+    }
+    float s = std::min(std::max(g_cfg.weaponHapticsStrength, 0.0f), 1.0f);
+    amp = std::min(1.0f, amp * s);
+    // Logical hand 1 is always the gun hand (ApplyHandSwap swaps xr.hand[0]/[1]).
+    const int gun = 1;
+    const int off = 0;
+    ApplyHaptic(gun, amp, dur, freq, true);
+    const bool both = g_cfg.weaponHaptics >= 2;
+    const bool offHand = both || VRTwoHanded() || turret || vehicle;
+    if (offHand) {
+        float offAmp = both ? amp : amp * 0.65f;
+        float offDur = both ? dur : dur * 0.90f;
+        ApplyHaptic(off, offAmp, offDur, freq, true);
+    }
+    {
+        std::lock_guard<std::mutex> lock(g_hapticMutex);
+        DWORD now = GetTickCount();
+        g_lastShotAt = now;
+        // If _global.CausedDamage fired just before WeaponsUpdate on the same hitscan tick, push the pending
+        // hit-confirmation click to ~55 ms after this shot so it lands cleanly after recoil ("THUMP ... tick!").
+        if (g_pendingHitAt && (int)(g_pendingHitAt - now) < 55)
+            g_pendingHitAt = (now + 55) ? (now + 55) : 1;
+        if (!offHand) {
+            g_offHandSuppressHand = off;
+            g_offHandSuppressUntil = now + 180;
+        } else {
+            g_offHandSuppressHand = -1;
+        }
+    }
+    if (g_cfg.logFps || g_hapticShotLogN < 30) {
+        g_hapticShotLogN++;
+        Log("haptic: shot %s hand=%d%s amp=%.2f dur=%.0fms freq=%.0fHz",
+            (cls && cls[0]) ? cls : "?", gun, offHand ? (both ? "+both" : "+off") : "", amp, dur * 1000.0f, freq);
+    }
+}
+
+void VRHapticHit()
+{
+    if (!g_cfg.hitHaptics || g_cfg.hitHapticsStrength <= 0.0f || !xr.running) return;
+    DWORD now = GetTickCount();
+    {
+        std::lock_guard<std::mutex> lock(g_hapticMutex);
+        if (g_lastHitAt && now - g_lastHitAt < 45) return;
+        g_lastHitAt = now;
+        // If a weapon shot haptic just kicked off (<55 ms ago), defer the sharper hit tick slightly
+        // so hitscan hits feel like a crisp "THUMP ... tick!" instead of being masked by recoil.
+        // In FOC, _global.CausedDamage also fires inside ProcessInstantHit ~4 ms BEFORE WeaponsUpdate();
+        // always holding 18 ms (~1 frame) lets VRHapticShot push it to +55 ms cleanly for every hitscan
+        // source while adding <1 frame of latency to projectile/grenade hits.
+        DWORD target = now + 18;
+        if (g_lastShotAt && now - g_lastShotAt < 55) {
+            target = g_lastShotAt + 55;
+            if ((int)(target - now) < 25) target = now + 25;
+        }
+        g_pendingHitAt = target ? target : 1;
+    }
+}
+
+void VRHapticGameRumble(float leftAmp, float rightAmp)
+{
+    std::lock_guard<std::mutex> lock(g_hapticMutex);
+    g_rumbleLeft = leftAmp > 0.01f ? std::min(leftAmp, 1.0f) : 0.0f;
+    g_rumbleRight = rightAmp > 0.01f ? std::min(rightAmp, 1.0f) : 0.0f;
+    g_rumbleAt = GetTickCount();
+}
+
+static void VRUpdateHaptics(DWORD now, bool allowRumble)
+{
+    if (!xr.running || !xr.haptic) return;
+    bool fireHit = false;
+    float l = 0.0f, r = 0.0f;
+    DWORD rAt = 0, offSuppressUntil = 0;
+    int offSuppressHand = -1;
+    {
+        std::lock_guard<std::mutex> lock(g_hapticMutex);
+        if (g_pendingHitAt && (int)(now - g_pendingHitAt) >= 0) {
+            g_pendingHitAt = 0;
+            fireHit = true;
+        }
+        l = g_rumbleLeft;
+        r = g_rumbleRight;
+        rAt = g_rumbleAt;
+        offSuppressHand = g_offHandSuppressHand;
+        offSuppressUntil = g_offHandSuppressUntil;
+    }
+    if (fireHit) FireHitPulse(now);
+
+    bool active = allowRumble && g_cfg.gameRumble && g_cfg.gameRumbleStrength > 0.0f &&
+                  (l > 0.02f || r > 0.02f) && (now - rAt < 350);
+    if (active) {
+        if (!g_rumbleActive && (g_cfg.logFps || g_hapticRumbleLogN < 20)) {
+            g_hapticRumbleLogN++;
+            Log("haptic: game rumble L=%.2f R=%.2f", l, r);
+        }
+        g_rumbleActive = true;
+        if (now - g_rumbleSentAt >= 50) {
+            g_rumbleSentAt = now;
+            float s = std::min(std::max(g_cfg.gameRumbleStrength, 0.0f), 1.0f);
+            bool skipL = (offSuppressHand == 0 && (int)(offSuppressUntil - now) > 0);
+            bool skipR = (offSuppressHand == 1 && (int)(offSuppressUntil - now) > 0);
+            if (l > 0.02f && !skipL) ApplyHaptic(0, l * s, 0.065f, 140.0f, false);
+            if (r > 0.02f && !skipR) ApplyHaptic(1, r * s, 0.065f, 220.0f, false);
+        }
+    } else {
+        g_rumbleActive = false;
+    }
 }
 
 // The right stick held up (1) or down (-1), clearly more than sideways; once held it stays so until it comes back.
@@ -2280,7 +2487,7 @@ static struct GunPose {
     DWORD lastKickAt = 0;
     unsigned rng = 0x5EED1234u;
 } g_gp;
-static std::atomic<uint8_t> g_fireTriggerDown{ 0 };
+// g_fireTriggerDown moved above VRHapticHit
 
 // The right hand's aim and grip poses (LOCAL) as the gun is held (LocateEyes, every located frame): the two-handed
 // hold's turn and the smoothing applied about the grip.
@@ -2400,7 +2607,7 @@ static void GunPoseApply(VRHandPose& aim, VRHandPose& grip, const VRHandPose& le
             g_gp.recPitchVel += (1.15f * amp * pitchMul);       // rad/s upward muzzle kick (+X rotation)
             g_gp.recBackVel  += (0.34f * amp * backMul);        // m/s backward push (+Z local)
             g_gp.recYawVel   += (0.22f * rnd * amp * yawMul);   // subtle horizontal jitter
-            if (two) VRHaptic(0, std::min(0.18f + 0.12f * wMul, 0.45f), 0.025f);
+            if (two && g_cfg.weaponHaptics <= 0) VRHaptic(0, std::min(0.18f + 0.12f * wMul, 0.45f), 0.025f);
             static int s_recLogN = 0;
             if (s_recLogN < 8) {
                 s_recLogN++;
@@ -2466,6 +2673,11 @@ static void ApplyHandSwap(bool want)
     std::swap(xr.triggerTouch[0], xr.triggerTouch[1]);
     std::swap(xr.thumbTouch[0], xr.thumbTouch[1]);
     std::swap(xr.hand[0], xr.hand[1]);                 // (haptics go to the hand they are meant for)
+    {
+        std::lock_guard<std::mutex> lock(g_hapticMutex);
+        std::swap(g_hapticBusyUntil[0], g_hapticBusyUntil[1]);
+        if (g_offHandSuppressHand >= 0) g_offHandSuppressHand ^= 1;
+    }
     for (int k = 0; k < 4; k++) std::swap(g_fingers[0][k], g_fingers[1][k]);
     g_handsSwapped = want;
     // nothing held over from the other hand: a grip still squeezed is no new squeeze, the two-handed hold and the
@@ -3856,10 +4068,7 @@ static void UpdateInput()
     const bool suppressBrutWalkRumble = gameplay && BodyIsBruticus() && !CameraSceneOn() &&
                                         p.bRightTrigger < 40 && VRKickPhase() <= 0.01f &&
                                         (now - CameraLastDamageTick() > 350);
-    for (int h = 0; h < 2; h++) {
-        float a = g_rumble[h];
-        if (grappleHand < 0 && !suppressBrutWalkRumble && a > 0.02f) VRHaptic(h, std::min(a, 1.0f), 0.05f);
-    }
+    VRUpdateHaptics(now, grappleHand < 0 && !suppressBrutWalkRumble && !SettingsIsOpen() && !WheelIsOpen());
 
     if (p.wButtons != g_in.logged) {
         Log("vr: pad buttons %04X (%s)", p.wButtons, gameplay ? "gameplay" : "menu");
@@ -10100,6 +10309,10 @@ static const SettingItem kSettings[] = {
     { 2, L"Input", L"Gunstock", L"\x041F\x0440\x0438\x043A\x043B\x0430\x0434: 0 \x043D\x0435\x0442, 1 \x043F\x043B\x0435\x0447\x043E, 2 \x0446\x0435\x0432\x044C\x0451", L"Virtual stock: 0/1/2", 1, 1, 0, 2 },
     { 2, L"Input", L"WeaponSmoothing", L"\x0421\x0433\x043B\x0430\x0436\x0438\x0432\x0430\x043D\x0438\x0435 \x043E\x0440\x0443\x0436\x0438\x044F", L"Weapon smoothing", 3.0f, 0.5f, 0.0f, 10.0f },
     { 2, L"Input", L"RecoilScale", L"\x0424\x0438\x0437\x0438\x0447\x0435\x0441\x043A\x0430\x044F \x043E\x0442\x0434\x0430\x0447\x0430 (VR)", L"Physical weapon recoil", 1.0f, 0.25f, 0.0f, 2.0f },
+    { 2, L"Input", L"WeaponHaptics", L"\x041E\x0442\x0434\x0430\x0447\x0430 \x043E\x0440\x0443\x0436\x0438\x044F (\x0432\x0438\x0431\x0440\x043E): 0 \x043D\x0435\x0442, 1 \x0440\x0443\x043A\x0430, 2 \x043E\x0431\x0435", L"Weapon recoil haptic: 0 off, 1 gun, 2 both", 1, 1, 0, 2 },
+    { 2, L"Input", L"WeaponHapticsStrength", L"\x0421\x0438\x043B\x0430 \x0432\x0438\x0431\x0440\x043E\x043E\x0442\x0434\x0430\x0447\x0438 \x043E\x0440\x0443\x0436\x0438\x044F", L"Weapon haptic strength", 1.0f, 0.1f, 0, 1 },
+    { 2, L"Input", L"HitHaptics", L"\x0412\x0438\x0431\x0440\x043E\x043E\x0442\x043A\x043B\x0438\x043A \x043F\x043E\x043F\x0430\x0434\x0430\x043D\x0438\x044F", L"Enemy hit feedback", 1, 1, 0, 1 },
+    { 2, L"Input", L"GameRumble", L"\x0412\x0438\x0431\x0440\x0430\x0446\x0438\x044F \x0438\x0433\x0440\x044B (\x0432\x0437\x0440\x044B\x0432\x044B, \x0443\x0434\x0430\x0440\x044B)", L"Game rumble (explosions, hits)", 1, 1, 0, 1 },
     { 2, L"VR", L"MuzzleFlashScale", L"\x0420\x0430\x0437\x043C\x0435\x0440 \x0432\x0441\x043F\x044B\x0448\x043A\x0438 \x0432\x044B\x0441\x0442\x0440\x0435\x043B\x0430", L"Muzzle flash size", 0.35f, 0.05f, 0.05f, 1.5f },
     { 2, L"VR", L"Reticle", L"\x041A\x043E\x043B\x044C\x0446\x043E \x043F\x0440\x0438\x0446\x0435\x043B\x0430", L"Aim reticle", 1, 1, 0, 1 },
     { 2, L"VR", L"ReticleSize", L"\x0420\x0430\x0437\x043C\x0435\x0440 \x043F\x0440\x0438\x0446\x0435\x043B\x0430 \x0438\x0433\x0440\x044B", L"Crosshair size", 0.3f, 0.05f, 0.1f, 3 },

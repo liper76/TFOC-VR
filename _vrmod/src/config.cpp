@@ -148,6 +148,12 @@ void LoadConfig()
     g_cfg.techSound = (int)IniFloat(ini, L"Input", L"TechSound", (float)g_cfg.techSound);
     g_cfg.techSoundVolume = IniFloat(ini, L"Input", L"TechSoundVolume", g_cfg.techSoundVolume);
     g_cfg.zoneHaptics = (int)IniFloat(ini, L"Input", L"ZoneHaptics", (float)g_cfg.zoneHaptics);
+    g_cfg.weaponHaptics = (int)IniFloat(ini, L"Input", L"WeaponHaptics", (float)g_cfg.weaponHaptics);
+    g_cfg.weaponHapticsStrength = IniFloat(ini, L"Input", L"WeaponHapticsStrength", g_cfg.weaponHapticsStrength);
+    g_cfg.hitHaptics = (int)IniFloat(ini, L"Input", L"HitHaptics", (float)g_cfg.hitHaptics);
+    g_cfg.hitHapticsStrength = IniFloat(ini, L"Input", L"HitHapticsStrength", g_cfg.hitHapticsStrength);
+    g_cfg.gameRumble = (int)IniFloat(ini, L"Input", L"GameRumble", (float)g_cfg.gameRumble);
+    g_cfg.gameRumbleStrength = IniFloat(ini, L"Input", L"GameRumbleStrength", g_cfg.gameRumbleStrength);
     g_cfg.grenadeThrowScale = IniFloat(ini, L"Input", L"GrenadeThrowScale", g_cfg.grenadeThrowScale);
     g_cfg.grenadeGravity = IniFloat(ini, L"Input", L"GrenadeGravity", g_cfg.grenadeGravity);
     g_cfg.grenadeBelt = (int)IniFloat(ini, L"Input", L"GrenadeBelt", (float)g_cfg.grenadeBelt);

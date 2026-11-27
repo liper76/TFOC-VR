@@ -83,6 +83,12 @@ struct Config {
     float plantBombSize = 0.32f;   // metres across: the game's det-pack by the player (never bigger than its own; its own at the ghost)
     int   gripUse = 1;              // a free hand's grip away from the body = the game's use button (X)
     int   zoneHaptics = 1;         // a light buzz when the free hand comes to an equipment zone (chest / belt, head)
+    int   weaponHaptics = 1;       // gunfire recoil haptics: 0 = off, 1 = gun hand (auto both on 2H / turret / vehicle), 2 = always both
+    float weaponHapticsStrength = 1.0f; // gunfire recoil haptic strength (0..1)
+    int   hitHaptics = 1;          // crisp high-frequency confirmation click on hitting enemies
+    float hitHapticsStrength = 1.0f;    // enemy hit confirmation haptic strength (0..1)
+    int   gameRumble = 1;          // forward game XInput rumble (explosions, hits, boost) to OpenXR with priority yielding
+    float gameRumbleStrength = 1.0f;    // forwarded game rumble strength (0..1)
     int   grenadeGrab = 1;         // grenades taken from the body with the left hand, armed, thrown (replaces the gesture)
     int   tech3DHolo = 1;          // 3D translucent Cybertronian hologram models in T.E.C.H. pockets, palm, and flight
     int   holoWeaponSelect = 1;    // glove-style 3D holographic weapon selection over empty hand (0 = classic wheel)
@@ -527,6 +533,10 @@ DWORD CameraLastDamageTick();          // camera.cpp: GetTickCount() when player
 float CameraLastDamageFrac();          // camera.cpp: fraction of max health lost in last hit (0..1)
 void VRDamageHaptic(float intensity);  // vr.cpp: crisp haptic jolt on both controllers when taking damage
 void VRBuzz(int hand, float amplitude, float seconds);  // vr.cpp: controller haptic pulse
+void VRHapticEx(int hand, float amplitude, float seconds, float frequency); // vr.cpp: high-priority pulse with frequency (Hz)
+void VRHapticShot(const char* cls, bool heavyType, bool vehicle, bool turret); // vr.cpp: per-weapon recoil haptic
+void VRHapticHit();                    // vr.cpp: crisp 320 Hz enemy hit confirmation click (deferred ~55 ms after hitscan shot)
+void VRHapticGameRumble(float leftAmp, float rightAmp); // vr.cpp: low-priority forwarded XInput rumble
 void GrenadesUpdate(uintptr_t pawn);   // grenades.cpp: game thread, first person
 void GrenadeGrab();                    // ... the left hand took one at the body
 void GrenadeArm();                     // ... its trigger

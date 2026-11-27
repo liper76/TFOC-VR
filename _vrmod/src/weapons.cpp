@@ -793,43 +793,128 @@ void WeaponsUpdate(uintptr_t pawn)
     // the class in hand (its grip section)
     static void* handOf = (void*)1;
     static int s_ammoOff = -2, s_wtypeOff = -2;
+    static int s_flashOff = -2, s_flashLocOff = -2;
     static void* s_ammoWep = nullptr;
     static int s_prevAmmo = -1;
+    static uintptr_t s_firePawn = 0;
+    static void* s_fireWep = nullptr;
+    static bool s_fireRobot = false, s_fireVeh = false;
+    static uint8_t s_prevFlash = 0;
+    static int s_prevFireClip = -1;
+    static float s_prevFlashLoc[3] = {};
+    static DWORD s_lastFirePulse = 0;
+    static int s_fireLogN = 0;
     void* cur = CurrentWeapon(pawn);
+    char curCls[128] = {};
+    if (cur) ClassName((uintptr_t)cur, curCls, sizeof curCls);
     if (cur != handOf) {
         handOf = cur;
-        char cls[128] = {};
-        if (cur) ClassName((uintptr_t)cur, cls, sizeof cls);
         {
             std::lock_guard<std::mutex> lock(g_handMutex);
-            strcpy_s(g_handName, cls);
+            strcpy_s(g_handName, curCls);
             g_handVersion++;
         }
-        bool duel = (strstr(cls, "OptimusPrimeSword") != nullptr || strstr(cls, "MegatronSword") != nullptr);
+        bool duel = (strstr(curCls, "OptimusPrimeSword") != nullptr || strstr(curCls, "MegatronSword") != nullptr);
         if (duel != g_swordDuel) {
             g_swordDuel = duel;
-            Log("weapons: L09 final sword duel mode %s (%s)", duel ? "ON" : "OFF", cls[0] ? cls : "none");
+            Log("weapons: L09 final sword duel mode %s (%s)", duel ? "ON" : "OFF", curCls[0] ? curCls : "none");
         }
-        Log("weapons: in hand %s", cls[0] ? cls : "nothing");
+        Log("weapons: in hand %s", curCls[0] ? curCls : "nothing");
     }
-    // Track actual shots fired from ammo consumption on TnWeapon (instant 0.02 ms UClass walk, zero FindObject stall!)
-    if (cur && robot) {
-        if (s_ammoOff == -2) {
-            s_ammoOff = -1;
-            uintptr_t wCls = ObjClass((uintptr_t)cur);
-            char propNm[96] = "";
-            int off = EngineFindPropOnClass(wCls, "_AmmoClipCount", "IntProperty", propNm, sizeof propNm);
-            if (off < 0) off = EngineFindPropOnClass(wCls, "ClipCount", "IntProperty", propNm, sizeof propNm);
-            if (off < 0) off = EngineFindPropOnClass(wCls, "Ammo", "IntProperty", propNm, sizeof propNm);
-            if (off < 0) off = EngineFindPropOnClass(wCls, "Clip", "IntProperty", propNm, sizeof propNm);
-            if (off > 0) {
-                s_ammoOff = off;
-                Log("weapons: recoil shot tracker using %s +0x%X", propNm, off);
-            } else {
-                Log("weapons: recoil shot tracker: no IntProperty ammo on class (using trigger+rumble fallback)");
-            }
-            s_wtypeOff = PropOffset("TransGame.TnWeapon._WeaponType");
+    if (s_flashOff == -2) {
+        s_flashOff = PropOffset("Engine.Pawn.FlashCount");
+        s_flashLocOff = PropOffset("Engine.Pawn.FlashLocation");
+        if (s_flashLocOff <= 0) s_flashLocOff = PropOffset("Engine.Pawn.FlashImpact");
+        s_wtypeOff = PropOffset("TransGame.TnWeapon._WeaponType");
+        Log("weapons: fire haptics props FlashCount +%X, FlashLoc +%X, _WeaponType +%X",
+            s_flashOff, s_flashLocOff, s_wtypeOff);
+    }
+    if (cur && s_ammoOff == -2) {
+        s_ammoOff = -1;
+        uintptr_t wCls = ObjClass((uintptr_t)cur);
+        char propNm[96] = "";
+        int off = EngineFindPropOnClass(wCls, "_AmmoClipCount", "IntProperty", propNm, sizeof propNm);
+        if (off < 0) off = EngineFindPropOnClass(wCls, "ClipCount", "IntProperty", propNm, sizeof propNm);
+        if (off < 0) off = EngineFindPropOnClass(wCls, "Ammo", "IntProperty", propNm, sizeof propNm);
+        if (off < 0) off = EngineFindPropOnClass(wCls, "Clip", "IntProperty", propNm, sizeof propNm);
+        if (off > 0) {
+            s_ammoOff = off;
+            Log("weapons: recoil shot tracker using %s +0x%X", propNm, off);
+        } else {
+            Log("weapons: recoil shot tracker: no IntProperty ammo on class (using FlashCount/FlashImpact)");
         }
+    }
+    // Unified shot detector for VR weapon haptics (robot guns, vehicle guns, mounted turrets):
+    // watches APawn::FlashCount, TnWeapon::_AmmoClipCount, and APawn::FlashImpact/FlashLocation;
+    // resets cleanly on pawn/weapon/form changes and ignores reloads (ammo increase) and melee/grenade classes.
+    {
+        const bool vehicle = g_formsKnown && !robot && !g_trex;
+        const bool turret = cur && !strncmp(curCls, "TnWeaponMounted", 15);
+        const bool emptyHand = robot && VRRightEmpty();
+        if (!cur || emptyHand || g_transforming || g_cfg.weaponHaptics <= 0 || g_cfg.weaponHapticsStrength <= 0.0f) {
+            s_firePawn = 0;
+            s_fireWep = nullptr;
+            s_prevFireClip = -1;
+        } else {
+            uint8_t flash = s_flashOff > 0 ? (uint8_t)(ReadU32(pawn + s_flashOff) & 0xFF) : 0;
+            int clip = -1;
+            if (s_ammoOff > 0) {
+                bool okC = false;
+                int a = (int)ReadU32((uintptr_t)cur + s_ammoOff, &okC);
+                if (okC && a >= 0 && a < 9999) clip = a;
+            }
+            float fl[3] = {};
+            bool flOk = false;
+            if (s_flashLocOff > 0) {
+                uint32_t raw[3] = {};
+                bool ok0 = false, ok1 = false, ok2 = false;
+                raw[0] = ReadU32(pawn + s_flashLocOff, &ok0);
+                raw[1] = ReadU32(pawn + s_flashLocOff + 4, &ok1);
+                raw[2] = ReadU32(pawn + s_flashLocOff + 8, &ok2);
+                if (ok0 && ok1 && ok2) {
+                    memcpy(fl, raw, sizeof fl);
+                    flOk = isfinite(fl[0]) && isfinite(fl[1]) && isfinite(fl[2]);
+                }
+            }
+            if (pawn != s_firePawn || cur != s_fireWep || robot != s_fireRobot || vehicle != s_fireVeh) {
+                s_firePawn = pawn;
+                s_fireWep = cur;
+                s_fireRobot = robot;
+                s_fireVeh = vehicle;
+                s_prevFlash = flash;
+                s_prevFireClip = clip;
+                memcpy(s_prevFlashLoc, fl, sizeof s_prevFlashLoc);
+            } else {
+                const bool skip = !curCls[0] || (!turret && OffWheelClass(curCls, vehicle));
+                const bool byFlash = !skip && s_flashOff > 0 && flash != 0 && flash != s_prevFlash;
+                const bool byClip = !skip && clip >= 0 && s_prevFireClip > 0 && clip < s_prevFireClip &&
+                                    (s_prevFireClip - clip) <= 10;
+                float dfx = fl[0] - s_prevFlashLoc[0], dfy = fl[1] - s_prevFlashLoc[1], dfz = fl[2] - s_prevFlashLoc[2];
+                const bool flNonZero = flOk && (fl[0] * fl[0] + fl[1] * fl[1] + fl[2] * fl[2]) > 1.0f;
+                const bool byLoc = !skip && flNonZero && (dfx * dfx + dfy * dfy + dfz * dfz) > 1.0f;
+                s_prevFlash = flash;
+                s_prevFireClip = clip;
+                if (flOk) memcpy(s_prevFlashLoc, fl, sizeof s_prevFlashLoc);
+                if ((byFlash || byClip || byLoc) && now - s_lastFirePulse >= 35) {
+                    s_lastFirePulse = now;
+                    bool heavy = false;
+                    if (s_wtypeOff > 0) {
+                        uint8_t wt = (uint8_t)(ReadU32((uintptr_t)cur + s_wtypeOff) & 0xFF);
+                        heavy = (wt == 2);
+                    }
+                    if (g_cfg.logFps || s_fireLogN < 30) {
+                        s_fireLogN++;
+                        Log("weapons: fire %s (veh=%d tur=%d heavy=%d flash=%d[%u] clip=%d[%d] loc=%d)",
+                            curCls, vehicle ? 1 : 0, turret ? 1 : 0, heavy ? 1 : 0,
+                            byFlash ? 1 : 0, (unsigned)flash, byClip ? 1 : 0, clip, byLoc ? 1 : 0);
+                    }
+                    VRHapticShot(curCls, heavy, vehicle, turret);
+                }
+            }
+        }
+    }
+    // Track actual shots fired from ammo consumption on TnWeapon (physical weapon recoil & anim guard)
+    if (cur && robot) {
         if (s_ammoOff > 0) {
             bool okA = false;
             int ammo = (int)ReadU32((uintptr_t)cur + s_ammoOff, &okA);
