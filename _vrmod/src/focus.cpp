@@ -38,9 +38,9 @@ static bool OwnThreadOwnsGame()
     return g_gameWnd && GetWindowThreadProcessId(g_gameWnd, nullptr) == GetCurrentThreadId();
 }
 
-static HWND WINAPI HookGetForegroundWindow() { return g_gameWnd ? g_gameWnd : g_origGetForeground(); }
-static HWND WINAPI HookGetActiveWindow() { return OwnThreadOwnsGame() ? g_gameWnd : g_origGetActive(); }
-static HWND WINAPI HookGetFocus() { return OwnThreadOwnsGame() ? g_gameWnd : g_origGetFocus(); }
+static HWND WINAPI HookGetForegroundWindow() { return (g_cfg.alwaysFocused && g_gameWnd) ? g_gameWnd : g_origGetForeground(); }
+static HWND WINAPI HookGetActiveWindow() { return (g_cfg.alwaysFocused && OwnThreadOwnsGame()) ? g_gameWnd : g_origGetActive(); }
+static HWND WINAPI HookGetFocus() { return (g_cfg.alwaysFocused && OwnThreadOwnsGame()) ? g_gameWnd : g_origGetFocus(); }
 
 static bool ShouldMuteDesktopMouse() { return g_cfg.vrEnabled && (VRIsRunning() || g_offscreen); }
 
@@ -142,7 +142,7 @@ static DWORD WINAPI FocusThread(LPVOID)
         // A window that never became the real foreground window (VR, test runs) got no WM_ACTIVATE from Windows, and the
         // one posted above can come before the engine's viewport listens; without it UE3 ignores the pad. Repeat it.
         // (only in the first 20 s: each WM_ACTIVATE makes UE3 reset its input and viewport - a hitch every 2 s)
-        if (tick % 20 == 0 && tick <= 200 && g_origGetForeground() != g_gameWnd) {
+        if (g_cfg.alwaysFocused && tick % 20 == 0 && tick <= 200 && g_origGetForeground() != g_gameWnd) {
             PostMessageW(g_gameWnd, WM_ACTIVATEAPP, TRUE, 0);
             PostMessageW(g_gameWnd, WM_ACTIVATE, WA_ACTIVE, 0);
             PostMessageW(g_gameWnd, WM_SETFOCUS, 0, 0);

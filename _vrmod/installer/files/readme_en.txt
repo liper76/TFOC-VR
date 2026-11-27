@@ -1,61 +1,52 @@
-TRANSFORMERS: FALL OF CYBERTRON - VR MOD
-========================================
+TRANSFORMERS: FALL OF CYBERTRON - VR MOD 0.2.0
+==============================================
 
 (Русская версия: "VR-мод — инструкция.txt")
 
 INSTALLING
 Run TFOC-VR-Setup.exe, check the game folder (the one with Binaries\TFOC.exe) and press Install.
-It makes the BinariesVR folder, the launchers, these guides, the controls picture ("VR controls.png")
-and a desktop shortcut. Reinstalling keeps your tfocvr.ini unless "Reset settings" is ticked.
-The mod is made for the Steam version: keep Steam running (logged in) when you start the VR version
-(the installer writes BinariesVR\steam_appid.txt for that).
+It creates BinariesVR (including the Steam Spacewar 480 multiplayer bridge and 360 VR menu room
+themes), launchers, guides, "VR controls.png", and a Desktop shortcut. Reinstalling preserves your
+tfocvr.ini unless "Reset settings" is checked. Keep Steam running while playing.
 
 HOW TO START
-1. Start your OpenXR runtime (SteamVR, Virtual Desktop, Oculus/Meta Link...) and connect the headset.
-2. Run "Launch VR.bat" from the game folder (or the desktop shortcut "Transformers FOC VR").
-3. Menus, the pause screen and movies are shown on a big virtual screen.
-   Gameplay switches to full 3D with head tracking, first person, aim with the right controller
-   (a ring along the controller's ray shows where the shots go).
+1. Start your OpenXR runtime (SteamVR, Virtual Desktop, Meta Link...) and connect the headset.
+2. Run "Launch VR.bat" in the game folder (or "Transformers FOC VR" on Desktop).
+3. Menus render in a 360 VR hangar/bridge dome on a curved 16:9 screen with laser pointer.
+   Gameplay runs in full stereo 6-DoF first person with physical IK body, hands & weapon aim.
 
-The normal non-VR game still starts from Binaries\TFOC.exe. The mod lives in BinariesVR and changes
-nothing in Binaries. The game's frame cap is kept on purpose: an uncapped frame rate breaks the vehicles.
+CONTROLS (see "VR controls.png" for the full visual diagram)
+  Right controller ......... AIM: weapons shoot where the right controller points (aim ring on ray)
+  Left stick ............... Move; Click (L3): Transform (robot <-> vehicle / T-Rex) / Recenter menu
+  Right stick .............. Turn; Up/Down: Smooth Crouch (foot) or Weapon swap (vehicle);
+                             Click (R3): Dash (normal robots) / Heavy Stomp-Kick (Grimlock & Bruticus)
+  Right trigger (RT) ....... Fire; Confirm Ground-Slam (Bruticus); Heavy Stomp-Kick (Grimlock)
+  Left trigger (LT) ........ Fine Aim (ADS); Boost (vehicle); Vortex Shield (Bruticus);
+                             Arm T.E.C.H. / Call Orbital Strike (Designator)
+  A ........................ Jump
+  X ........................ Use / Reload / Pick up / Dismount turret
+  B (tap) .................. Main ability (RB); Ground-Slam Holo Aim (Bruticus); Execution (Grimlock)
+  B (hold 0.35s) ........... Holo Weapon Glove / Wheel at right hand (select weapon or Empty Hand)
+  Y ........................ Game B (interact / descend / cancel Bruticus Ground-Slam);
+                             Hold: Skip cutscene (or Sword wheel on Grimlock robot)
+  Left grip ................ Two-hand foregrip; Climb walls; T.E.C.H. pockets (belt left/right);
+                             Orbital Designator (left hip); Grab enemies & canisters/debris; Pull pickups
+  Right grip ............... Empty hand: Physical grab/throw; Pull pickups; Mount turret; Use (X);
+                             Grimlock Sword / T-Rex Bite / Final Duel Slash; Raise arm -> Vortex Shield
+  Menu (tap / hold 0.6s) ... Pause / Back
+  Menu + A ................. VR Settings & Online Multiplayer tab inside headset
+  Menu + B ................. Gun Grip Calibration / Vehicle & T-Rex Seat Calibration
+  Menu + LStick L / R ...... Quick T.E.C.H. (offensive / defensive)
+  Menu + R3 ................ QTE / Backup Melee
+  Punch / Sword Swing ...... Physical melee strike / Sword slash, thrust impale & clubbing (Grimlock)
+  Two-hand gun raise ....... Physical ADS without holding LT (PhysicalAim=1)
+  Chest spread ............. Spread both grips outward to transform
 
-CONTROLS (the buttons work like an Xbox gamepad)
-  Right controller ........ AIM: the weapon fires where the controller points
-  Left stick .............. move; click: transform
-  Right stick ............. turn; up / down: previous / next weapon; click: second ability (LB)
-  Right trigger ........... fire
-  Left trigger ............ precise aim; in vehicle form - boost
-                            (with PhysicalAim a gun raised to the face with both hands aims precisely
-                            by itself - no need to press LT)
-  A ....................... jump
-  X ....................... use / reload / pick up
-  B: short press .......... main ability (RB)
-  B: hold 0.35 s .......... WEAPON WHEEL at the right hand: point the hand at a weapon and release B
-  Y ....................... the game's B button: interact, skip, descend
-  Quick hand punch ........ MELEE: strike forward with the left hand (or the empty right one)
-  Left grip at the front .. TWO-HANDED HOLD: squeeze the grip near the front of the gun; let go to release
-  A free hand ............. PULLING: point the free hand at an item and squeeze its grip - the item flies
-                            to the hand and is taken
-  Menu: short press ....... pause;  hold 0.6 s - back
-  Menu + A ................ VR SETTINGS in the headset (gameplay): right hand ray + trigger or
-                            the left stick and A change a value; Menu closes it
-  Left grip at the body ... EQUIPMENT (the game's grenades, d-pad left): squeeze at the belly,
-                            throw forward and let go; let go without a throw to put it back
-  Left grip at the head ... DEFENSIVE EQUIPMENT (d-pad right)
-  Left grip elsewhere,
-  right grip .............. USE (X), held: take a weapon lying there, pull a lever, press a button
+MULTIPLAYER & BOSS MODE 1v4
+Open the ONLINE tab in VR Settings (Menu + A) or press F9 on a PC screen to host/join over
+Steam Spacewar (AppID 480) / LAN / Direct IP, invite friends, and play Boss Mode 1v4 (VR Bruticus
+vs Hunters). Non-VR friends can install TFOC-VR-Multiplayer-Setup.exe to join and see your
+live VR head, hand, finger, and weapon movements.
 
-TURRET
-  Walk up to a fixed turret and squeeze the right grip to mount it. The turret turns with the right
-  controller's aim (within the turret's own limits). X gets off.
-
-SETTINGS
-  Menu + A in the game, or BinariesVR\tfocvr.ini (made at the first start; comments inside explain
-  every value). Both apply at once. The in-headset menu has every working option: language, world
-  scale and eye height, body and arms, sizes of arms / hands / weapon, HUD and subtitles, turning,
-  melee and throws, the weapon wheel, the reticle and the resolution.
-
-PROBLEMS
-  Send BinariesVR\tfocvr.log. The mod writes its steps there; if VR failed to start, the game keeps
-  running on the monitor.
+SETTINGS & LOGS
+Use Menu + A in-game or edit BinariesVR\tfocvr.ini. If issues occur, send BinariesVR\tfocvr.log.
