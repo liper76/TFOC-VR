@@ -317,6 +317,11 @@ bool EngineRBAddVelDelta(uintptr_t primComp, const float dvUU[3], uint32_t boneN
 bool EngineRBSetGravityFactor(uintptr_t primComp, float factor, bool allBodies = false);
 bool EngineFindClosestRBBone(uintptr_t skelComp, const float handWorld[3], uint32_t& outBoneFName,
                              float outBoneWorld[3], float outBoneQuat[4], char* outName = nullptr, int outNameCap = 0);
+int  EngineSkelBoneCount(uintptr_t skelComp);
+uint32_t EngineSkelBoneFName(uintptr_t skelComp, int idx, char* outName = nullptr, int outNameCap = 0);
+int  EngineSkelBoneParent(uintptr_t skelComp, int idx);   // -1: none / unreadable
+bool EngineSkelBoneComp(uintptr_t skelComp, int idx, float outComp[3]);
+bool EngineCompLocalToWorld(uintptr_t primComp, float outL2W[16]);
 int  EngineWorldNetMode(uintptr_t actor);
 int  EngineActorRole(uintptr_t actor);
 bool EngineIsMultiplayer(uintptr_t actor);
@@ -487,6 +492,7 @@ struct WeaponCollider {
     float minX, maxX, minY, maxY, minZ, maxZ;    // true asymmetric 3D model bounds in aim frame relative to grip (uu)
 };
 bool BodyWeaponCollider(WeaponCollider& out);
+bool BodyGrimSwordBlade(float dir[3], float* lenUU);   // Grimlock's sword blade axis in the calibrated right controller frame
 
 // registry.cpp: the game reads Fullscreen:0 (windowed); its writes of ScreenResolution are dropped
 void RegistryInstallHooks();

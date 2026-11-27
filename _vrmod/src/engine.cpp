@@ -2095,6 +2095,94 @@ bool EngineFindClosestRBBone(uintptr_t skelComp, const float handWorld[3], uint3
     return true;
 }
 
+// Any-bone skeleton access (not only Havok bodies) for live animated pawns: the ref skeleton's bone FNames and the
+// component-space SpaceBases pose. Used for the fist-contact grab test and the grip bone of a held enemy.
+static bool SkelRefBones(uintptr_t skelComp, uintptr_t& bones, uint32_t& n)
+{
+    bones = 0;
+    n = 0;
+    if (!g_imgLo || !skelComp || !IsObj(skelComp)) return false;
+    static bool init;
+    static uintptr_t smcCls;
+    static int oSkelMesh = -1;
+    if (!init) {
+        init = true;
+        smcCls = FindObject("Engine.SkeletalMeshComponent");
+        oSkelMesh = PropOffset("Engine.SkeletalMeshComponent.SkeletalMesh");
+    }
+    if (!smcCls || !IsA(skelComp, smcCls) || oSkelMesh <= 0) return false;
+    uintptr_t mesh = U32(skelComp + oSkelMesh);
+    if (!mesh || !IsObj(mesh)) return false;
+    int refIdx = (int)U32(mesh + 0x68);
+    uintptr_t refTable = U32(g_imgLo + 0x1601A60);
+    if (refIdx < 0 || refIdx > 100000 || refTable < 0x10000) return false;
+    uintptr_t b = U32(refTable + refIdx * 0x20 + 8);
+    uint32_t nRef = U32(refTable + refIdx * 0x20 + 12);
+    uint32_t sbNum = U32(skelComp + 0x268 + 4);
+    if (b < 0x10000 || nRef == 0 || sbNum == 0) return false;
+    bones = b;
+    n = nRef < sbNum ? nRef : sbNum;
+    if (n > 256) n = 256;
+    return true;
+}
+
+int EngineSkelBoneCount(uintptr_t skelComp)
+{
+    uintptr_t bones = 0;
+    uint32_t n = 0;
+    return SkelRefBones(skelComp, bones, n) ? (int)n : 0;
+}
+
+uint32_t EngineSkelBoneFName(uintptr_t skelComp, int idx, char* outName, int outNameCap)
+{
+    if (outName && outNameCap > 0) outName[0] = 0;
+    uintptr_t bones = 0;
+    uint32_t n = 0;
+    if (idx < 0 || !SkelRefBones(skelComp, bones, n) || (uint32_t)idx >= n) return 0;
+    uint32_t fn = U32(bones + idx * 0x30 + 0x20);
+    if (fn && outName && outNameCap > 0) FNameStr(fn, outName, outNameCap);
+    return fn;
+}
+
+// Parent bone index of a reference-skeleton bone (FMeshBone.ParentIndex at +0x28, as body.cpp reads it); -1 for the
+// root or an index that does not point at an earlier bone.
+int EngineSkelBoneParent(uintptr_t skelComp, int idx)
+{
+    uintptr_t bones = 0;
+    uint32_t n = 0;
+    if (idx <= 0 || !SkelRefBones(skelComp, bones, n) || (uint32_t)idx >= n) return -1;
+    int p = (int)U32(bones + idx * 0x30 + 0x28);
+    return (p >= 0 && p < idx) ? p : -1;
+}
+
+bool EngineSkelBoneComp(uintptr_t skelComp, int idx, float outComp[3])
+{
+    uintptr_t bones = 0;
+    uint32_t n = 0;
+    if (!outComp || idx < 0 || !SkelRefBones(skelComp, bones, n) || (uint32_t)idx >= n) return false;
+    uintptr_t sbData = U32(skelComp + 0x268);
+    if (sbData < 0x10000) return false;
+    float atom[8] = {};   // FBoneAtom: quat[4], pos[3], scale
+    if (!Rd(sbData + idx * 0x20, atom, sizeof atom)) return false;
+    if (!isfinite(atom[4]) || !isfinite(atom[5]) || !isfinite(atom[6])) return false;
+    if (fabsf(atom[4]) > 1e5f || fabsf(atom[5]) > 1e5f || fabsf(atom[6]) > 1e5f) return false;
+    outComp[0] = atom[4];
+    outComp[1] = atom[5];
+    outComp[2] = atom[6];
+    return true;
+}
+
+bool EngineCompLocalToWorld(uintptr_t primComp, float outL2W[16])
+{
+    if (!primComp || !outL2W || !IsObj(primComp)) return false;
+    static int oL2W = -2;
+    if (oL2W == -2) oL2W = PropOffset("Engine.PrimitiveComponent.LocalToWorld");
+    if (oL2W <= 0 || !Rd(primComp + oL2W, outL2W, 16 * sizeof(float))) return false;
+    for (int i = 0; i < 16; ++i)
+        if (!isfinite(outL2W[i])) return false;
+    return true;
+}
+
 static bool FindClassTable()
 {
     g_classTab = g_imgLo + kClassTabRva;

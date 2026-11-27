@@ -91,6 +91,41 @@
     grab height), `grabdrop.sh`, `swing.sh`. The throw uses the OpenXR controller velocity: a MockXR throw without
     `vel_<hand>` lines gives |v| = 0 (a drop), that is the test tool, not the mod.
 
+- **Grimlock sword impale + giants' grab in the fist** (2026-11-27 10:30; MockXR only). The user asked for a sword
+  impale and for grabbed enemies to lie in the fist like the original game's grab, not be caught from the air next to them.
+  - Blade axis (body.cpp): `RB_Grimlock_SKEL` has no bones under `R_Weapon01_Wpn_XW` - the whole sword is skinned to
+    that bone, so the blade runs along one of its own axes (Z: 0.26 0.20 0.94 in the controller frame, logged as
+    "Grimlock sword bone axes ... -> the blade along Z"). pull.cpp's thrust / impale use it instead of the aim.
+  - Impale (pull.cpp `SwordImpale`): a thrust within ~39 deg of the blade into a small live enemy (bounds <= 1.70 ws,
+    max HP <= 1500, single player, more than 0.20 ws out along the blade, a stab that would not kill) skewers it; it plays
+    `Grapple_Held_Loop` and rides the blade until flung off (fast swing across), pulled out (hand drawn back), slammed
+    into floor / wall, taken by the left hand, killed, or after 6 s. Log "Grimlock sword thrust ... -> IMPALED".
+  - Grab: a giant's fist closes around the enemy's torso bone (`PickGripBone`: chest > spine / lumbar > hips > neck /
+    head; robo / cloud / weapon / gun / IK / cam / socket / root / fx / jet / wing skipped), the victim plays
+    `Grapple_Grab_Victim` (1.07 s) -> `Grapple_Held_Loop`, is turned upright facing the player, and the held update
+    re-solves the actor location from that bone's animated pose every frame (it blends in over 140 ms).
+  - No remote pull of live enemies (`allowRemoteNpc = false`); debris chunks still come to a pointing Bruticus hand.
+  - Touch test (`NearestSkelBoneDist`): every body bone is a capsule from its parent joint (`EngineSkelBoneParent`,
+    FMeshBone +0x28) to its own; thickness 0.20 x size round the core (spine / chest / hips / neck / head), 0.065 x size
+    round limbs (size = bounds radius, capped at 1 ws); decorative tips (`*Robo*`, `*_XT`) and helper bones are not
+    body. A grip counts when the fingertips or palm are within a fist (Grimlock 0.10 ws, Bruticus 0.08) of that surface;
+    a limb counts only with the torso bone within 0.55 ws (Bruticus 0.45) of the palm, so a passing foot does not yank
+    the whole enemy into the fist. Before: a point-to-joint test with a flat reach - Grimlock took an Insecticon by the
+    air 0.26 ws off its horn tip, Bruticus a soldier 0.28 ws off his gun.
+  - Log per grip: "pull: <hand> grip at enemy ...: body surface X ws off at bone 'B' (axis F fwd R right U up from the
+    palm; ...) -> touch / miss (air) / miss (a limb far from the body)"; "(walked into the fist)" for a touch in the
+    200 ms after the grip press; "grip closed on nothing" names the nearest enemy and where it is.
+  - MockXR: L08b `Checkpoint_6152` Grimlock: thorax touch at -0.04 / 0.09 ws -> grabbed by `C_Spine02_Thoracic01_XB`
+    (moves 0.24-0.29 ws into the fist); misses at 0.15 (knee), 0.33, 0.47, 0.52, 0.89 ws. L04c `Checkpoint_3023`
+    Bruticus: neck touch 0.00 -> grabbed by `C_Spine02_Lumbar02_XB` (0.14 ws); misses at 0.14 (head), 0.19 (hand).
+    Screens (gitignored): `_vrmod/screens/impale_v1.png`, `grab_held.png`, `bruticus_grab_held.png`.
+  - Test scripts in `/c/tmp_vr`: `grabat.sh <hand> x y z [hold]` (head-relative pose, grip, lift, release),
+    `grabloop.sh` / `grabseek.sh <hand> <enemy> [tries]` (read `near`, step closer, grip; grabseek moves the hand by the
+    log's axis after a miss; `OX/OY/OZ` offset it for air tests), `stabnear.sh`, `thrust.sh`. `near` distances are 3D
+    in uu / `[VR] WorldScale` (200) - for Bruticus uu / 660; the camera's ws is 436 (Grimlock) / 897 (Bruticus). Eyes:
+    Grimlock 45 fwd 335 up, Bruticus 85 fwd 520 up. Pitfalls: a wrong `switchlevel` name drops to the front end and
+    the next `switchlevel` from there crashes the engine (restart instead); `console playersonly` does nothing here.
+
 ### 1. Exact Workspace, Build, Save & Log Snapshot
 - **Current deployed DLL**: `BinariesVR\xinput1_3.dll` (`1,998,336 B`, `2026-11-27 00:58:08`, MD5 `B15AA9046A8EF4DBF4B7EBAD5015AD9A`).
 - **Build command**: `cmd /c "_vrmod\build.bat"` (PowerShell 5.1 does not support `&&`; build outputs `BUILD OK` and deploys directly to `BinariesVR\xinput1_3.dll`).

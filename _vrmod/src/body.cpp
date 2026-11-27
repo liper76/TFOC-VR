@@ -1985,6 +1985,12 @@ static Mat3 g_brutLeftCtrlRot = { { { 1, 0, 0 }, { 0, 1, 0 }, { 0, 0, 1 } } };
 static bool g_brutLeftCtrlOk = false;
 static Mat3 g_brutRightCtrlRot = { { { 1, 0, 0 }, { 0, 1, 0 }, { 0, 0, 1 } } };   // the right controller (raw aim), component space
 static DWORD g_brutRightCtrlAt = 0;
+// Grimlock's Energon Sword blade: it hangs on the right hand's weapon bone (not on the gun map), so it points where the
+// hand puts it (up out of the fist for a level aim), not along the aim. Its axis in the calibrated controller frame
+// (CameraHandPose's axes) and its length from the weapon bone (world uu), for pull.cpp's thrust / impale.
+static Mat3 g_rightCtrlCal = { { { 1, 0, 0 }, { 0, 1, 0 }, { 0, 0, 1 } } };   // calibrated right controller, component space
+static DWORD g_rightCtrlCalAt = 0;
+static struct { float dir[3]; float len; DWORD at; } g_grimBlade;
 static float g_rawComposeBases[kMaxBones * 8];
 static uintptr_t g_rawComposeComp = 0;
 static uintptr_t g_rawComposeMesh = 0;
@@ -2423,6 +2429,8 @@ void ArmsIK(uintptr_t comp, float* a, int n, bool liveDrawRefresh = false)
         if (s == 1 && !lever) {
             g_brutRightCtrlRot = rawCtrl;
             g_brutRightCtrlAt = GetTickCount();
+            g_rightCtrlCal = ctrl;
+            g_rightCtrlCalAt = GetTickCount();
         }
         if (s == 0) {
             g_brutLeftCtrlRot = rawCtrl;
@@ -2766,6 +2774,58 @@ void ArmsIK(uintptr_t comp, float* a, int n, bool liveDrawRefresh = false)
                 g_wristFrameTick[ctl] = GetTickCount();
                 ReleaseSRWLockExclusive(&g_weaponColLock);
             }
+        }
+    }
+    // Grimlock's sword blade axis: the weapon bone to its farthest bone (the tip), in the calibrated controller frame.
+    if (g_isGrimlock && !WeaponsTRexForm()) {
+        const int wb = g_arm[1].weapon;
+        const DWORD nowB = GetTickCount(), ctrlAge = nowB - g_rightCtrlCalAt;
+        int tip = -1, kids = 0;
+        float best = 0.0f;
+        Vec3 dl = {};
+        if (wb >= 0 && wb < n) {
+            Vec3 root = V3(a + wb * 8 + 4);
+            for (int i = wb + 1; i < n; i++) {
+                if (!IsUnder(i, wb)) continue;
+                kids++;
+                float d = Len(Sub(V3(a + i * 8 + 4), root));
+                if (d > best) { best = d; tip = i; }
+            }
+            if (tip >= 0 && best > 4.0f) dl = Mul(Tr(g_rightCtrlCal), Scl(Sub(V3(a + tip * 8 + 4), root), 1.0f / best));
+        }
+        // RB_Grimlock_SKEL has no bones under R_Weapon01_Wpn_XW: the whole sword is skinned to that one bone, so its
+        // blade runs along one of the bone's own axes. That axis is fixed in the controller frame (the sword is locked
+        // to the hand); a level aim holds the blade up out of the fist, so take the bone axis nearest the controller's up.
+        Vec3 boneAx[3] = {};
+        int axPick = -1;
+        if (tip < 0 && wb >= 0 && wb < n) {
+            const Mat3 wr = Mul(Tr(g_rightCtrlCal), BoneRot(a + wb * 8));
+            float bestUp = 0.0f;
+            for (int k = 0; k < 3; k++) {
+                boneAx[k] = wr.col(k);
+                if (fabsf(boneAx[k].z) > fabsf(bestUp)) { bestUp = boneAx[k].z; axPick = k; }
+            }
+            if (axPick >= 0) dl = Scl(boneAx[axPick], bestUp < 0.0f ? -1.0f : 1.0f);
+        }
+        const bool ok = g_grimSwordMorph > 0.95f && ctrlAge < 250 && ((tip >= 0 && best > 4.0f) || axPick >= 0);
+        if (ok) {
+            AcquireSRWLockExclusive(&g_weaponColLock);
+            g_grimBlade.dir[0] = dl.x; g_grimBlade.dir[1] = dl.y; g_grimBlade.dir[2] = dl.z;
+            g_grimBlade.len = tip >= 0 ? best * cf.scale : 0.0f;
+            g_grimBlade.at = nowB;
+            ReleaseSRWLockExclusive(&g_weaponColLock);
+        }
+        static DWORD toldAt = 0;
+        if (nowB - toldAt > 10000) {
+            toldAt = nowB;
+            Log("body: Grimlock sword blade %s: weapon bone %d %s, %d bones under it, tip %d %s %.0f uu, morph %.2f, ctrl %u ms, "
+                "refresh %d, axis in the controller frame %.2f %.2f %.2f", ok ? "ok" : "NOT SET", wb, wb >= 0 && wb < n ? g_sk.name[wb] : "-",
+                kids, tip, tip >= 0 ? g_sk.name[tip] : "-", best * cf.scale, g_grimSwordMorph, (unsigned)ctrlAge, liveDrawRefresh ? 1 : 0,
+                dl.x, dl.y, dl.z);
+            if (axPick >= 0)
+                Log("body: Grimlock sword bone axes in the controller frame: X %.2f %.2f %.2f, Y %.2f %.2f %.2f, Z %.2f %.2f %.2f "
+                    "-> the blade along %c", boneAx[0].x, boneAx[0].y, boneAx[0].z, boneAx[1].x, boneAx[1].y, boneAx[1].z,
+                    boneAx[2].x, boneAx[2].y, boneAx[2].z, "XYZ"[axPick]);
         }
     }
     static bool logged;
@@ -7310,6 +7370,17 @@ void BodyTickNativeAnims()
     DispatchBruticusNativeAnim(g_cachedFullBodyComp, g_cachedFullBodySlot, g_cachedBrutKickFName);
 }
 float BodyScaleRatio() { float s = g_compScale; return (s > 0.5f && s < 10.0f) ? s : 1.0f; }
+
+bool BodyGrimSwordBlade(float dir[3], float* lenUU)
+{
+    AcquireSRWLockShared(&g_weaponColLock);
+    auto b = g_grimBlade;
+    ReleaseSRWLockShared(&g_weaponColLock);
+    if (!b.at || GetTickCount() - b.at > 300) return false;
+    for (int k = 0; k < 3; k++) dir[k] = b.dir[k];
+    if (lenUU) *lenUU = b.len;
+    return true;
+}
 
 bool BodyWeaponCollider(WeaponCollider& out)
 {
