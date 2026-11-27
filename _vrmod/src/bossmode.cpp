@@ -922,10 +922,130 @@ void BossModeDebugCommand(const char* sub)
         (unsigned)cur.timeLeftSec, (unsigned)cur.timeTotalSec, has ? 1 : 0);
 }
 
+// Jump pads (2026-11-27): TnJumpPad.HandleTouch does reach Bruticus - it stores the pad's target and flight time on the
+// pawn (TnPawn._JumpPadTargetLocation / _JumpPadTime, MockXR: Desolation pad -> 1.49 s) - but the launch itself goes
+// through TnAcrobaticsManager.Jump, which returns at once because Bruticus cannot jump (CanJump false). So the host
+// launches its boss pawn itself: a ballistic arc to the target in that time under the world's gravity. The stored time
+// is consumed (set to 0), so the next touch of a pad sets it again; only from the ground (PHYS_Walking).
+static void BossJumpPadLaunch(uintptr_t pawn, uintptr_t wi)
+{
+    static int oPadTime = -2, oPadTarget = -2, oLoc = -2, oVel = -2, oPhys = -2, oBase = -2, oCyl = -2, oCylH = -2;
+    static int oGrav = -2, oGravScale = -2;
+    if (oPadTime == -2) {
+        oPadTime = PropOffset("TransGame.TnPawn._JumpPadTime");
+        oPadTarget = PropOffset("TransGame.TnPawn._JumpPadTargetLocation");
+        oLoc = PropOffset("Engine.Actor.Location");
+        oVel = PropOffset("Engine.Actor.Velocity");
+        oPhys = PropOffset("Engine.Actor.physics");
+        oBase = PropOffset("Engine.Actor.Base");
+        oCyl = PropOffset("Engine.Pawn.CylinderComponent");
+        oCylH = PropOffset("Engine.CylinderComponent.CollisionHeight");
+        oGrav = PropOffset("Engine.WorldInfo.WorldGravityZ");
+        oGravScale = PropOffset("TransGame.TnPawnNative.GravityScale");
+    }
+    if (oPadTime < 0 || oPadTarget < 0 || oLoc < 0 || oVel < 0 || oPhys < 0) return;
+    float t = ReadF32Local(pawn + oPadTime, 0.0f);
+    if (!(t > 0.0f)) return;
+    float zero = 0.0f;
+    memcpy((void*)(pawn + oPadTime), &zero, 4);
+    uint8_t phys = *(volatile uint8_t*)(pawn + oPhys);
+    if (phys != 1) return;   // PHYS_Walking only: not again in the air
+    t = std::min(t, 5.0f);
+    if (t < 0.2f) return;
+    float s[3] = {}, tg[3] = {};
+    if (!ReadMem(pawn + oLoc, s, 12) || !ReadMem(pawn + oPadTarget, tg, 12)) return;
+    for (int i = 0; i < 3; ++i) if (!isfinite(s[i]) || !isfinite(tg[i])) return;
+    if (tg[0] == 0.0f && tg[1] == 0.0f && tg[2] == 0.0f) return;
+    float halfH = 620.0f;
+    uintptr_t cyl = (oCyl >= 0) ? ReadU32Local(pawn + oCyl) : 0;
+    if (cyl && IsLiveObject(cyl) && oCylH >= 0) {
+        float h = ReadF32Local(cyl + oCylH, halfH);
+        if (isfinite(h) && h > 10.0f && h < 3000.0f) halfH = h;
+    }
+    // Pads and their target nodes sit ~100 uu above the floor (a normal pawn's centre); Bruticus's centre stands halfH up.
+    float aimZ = tg[2] + std::max(0.0f, halfH - 100.0f);
+    float g = (oGrav >= 0 && wi) ? ReadF32Local(wi + oGrav, -2940.0f) : -2940.0f;
+    if (oGravScale >= 0) {
+        float gs = ReadF32Local(pawn + oGravScale, 1.0f);
+        if (isfinite(gs) && gs > 0.05f && gs < 20.0f) g *= gs;
+    }
+    if (!isfinite(g) || g > -100.0f) g = -2940.0f;
+    float v[3] = { (tg[0] - s[0]) / t, (tg[1] - s[1]) / t, (aimZ - s[2]) / t - 0.5f * g * t };
+    float sp = sqrtf(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]);
+    if (!isfinite(sp) || sp > 20000.0f) return;
+    if (oBase >= 0) { uint32_t zb = 0; memcpy((void*)(pawn + oBase), &zb, 4); }
+    memcpy((void*)(pawn + oVel), v, 12);
+    *(volatile uint8_t*)(pawn + oPhys) = 2;   // PHYS_Falling
+    Log("boss: jump pad - Bruticus launched from %.0f %.0f %.0f to %.0f %.0f %.0f in %.2f s (v %.0f %.0f %.0f, g %.0f)",
+        s[0], s[1], s[2], tg[0], tg[1], aimZ, t, v[0], v[1], v[2], g);
+}
+
+// Client side of "Bruticus sometimes spawns invisible" (MP, 2026-11-27): the host's fix-up (EnsureBruticusVisible at
+// spawn and for 3 s after match start) only ever touched the host's own copy of the pawn - nothing on a client
+// re-applied it. While the host's boss packet says a boss match is on, once a second find the boss pawn (the host's
+// player name hash, or a Bruticus blueprint / mesh) and clear its hidden / cloak / owner-see flags. Never the local
+// pawn (body.cpp owns the player's own body). Logs once per pawn what mesh it has, so a client's log shows its view.
+static void BossModeClientTick(uintptr_t pc, DWORD now)
+{
+    static DWORD s_last = 0;
+    if (now - s_last < 1000u) return;
+    s_last = now;
+    VrNetBossPkt bp = {};
+    if (!NetGetBossState(bp) || bp.phase < kBossWaiting || bp.phase > kBossBruticusWin) return;
+    if (!EngineBruticusLoaded()) return;
+    static int oPcPawn = -2, oPawnList = -2, oNextPawn = -2, oWorldInfo = -2, oRf = -2, oFormMesh = -2, oSkel = -2;
+    static int oDel = -2;
+    static uint32_t mDel = 0;
+    if (oPcPawn == -2) {
+        oPcPawn = PropOffset("Engine.Controller.Pawn");
+        oPawnList = PropOffset("Engine.WorldInfo.PawnList");
+        oNextPawn = PropOffset("Engine.Pawn.NextPawn");
+        oWorldInfo = PropOffset("Engine.Actor.WorldInfo");
+        oRf = PropOffset("TransGame.TnPawn._RobotForm");
+        oFormMesh = PropOffset("TransGame.TnTransformerForm._MeshComponent");
+        oSkel = PropOffset("Engine.SkeletalMeshComponent.SkeletalMesh");
+        oDel = PropOffset("Engine.Actor.bDeleteMe", &mDel);
+    }
+    if (oPcPawn < 0 || oPawnList < 0 || oNextPawn < 0 || oWorldInfo < 0) return;
+    uintptr_t local = ReadU32Local(pc + oPcPawn);
+    uintptr_t wi = ReadU32Local(pc + oWorldInfo);
+    if (!wi || !IsLiveObject(wi)) return;
+    // A Bruticus pawn wins; the boss player's name hash alone (e.g. his normal pawn while waiting) is only logged:
+    // EnsureBruticusVisible clears cloak and every component's hidden flag, which on a normal transformer would also
+    // show its hidden vehicle form.
+    uintptr_t boss = 0;
+    bool isBrut = false;
+    int guard = 0;
+    for (uintptr_t p = ReadU32Local(wi + oPawnList); p && guard < 256; p = ReadU32Local(p + oNextPawn), ++guard) {
+        if (!IsLiveObject(p)) break;
+        if (p == local) continue;
+        if (oDel >= 0 && mDel && (ReadU32Local(p + oDel) & mDel)) continue;
+        if (PawnIsBruticus(p)) { boss = p; isBrut = true; break; }
+        if (!boss && bp.bossNameHash && EnginePawnPlayerNameHash(p) == bp.bossNameHash) boss = p;
+    }
+    if (!boss) return;
+    if (isBrut) EnsureBruticusVisible(boss);
+    static uintptr_t s_logged = 0;
+    if (s_logged != boss) {
+        s_logged = boss;
+        uintptr_t rf = (oRf >= 0) ? ReadU32Local(boss + oRf) : 0;
+        uintptr_t fm = (rf && IsLiveObject(rf) && oFormMesh >= 0) ? ReadU32Local(rf + oFormMesh) : 0;
+        uintptr_t sk = (fm && IsLiveObject(fm) && oSkel >= 0) ? ReadU32Local(fm + oSkel) : 0;
+        char skName[96] = "none";
+        if (sk && IsLiveObject(sk)) ObjName(sk, skName, sizeof skName);
+        Log("boss: client sees the boss pawn %08X (phase %u, Bruticus=%d, robot mesh %08X %s)", (unsigned)boss,
+            (unsigned)bp.phase, isBrut ? 1 : 0, (unsigned)fm, skName);
+    }
+}
+
 void BossModeTick()
 {
-    if (!g_boss.hostActive) return;
     DWORD now = GetTickCount();
+    if (!g_boss.hostActive) {
+        uintptr_t cpc = CameraPlayerController();
+        if (cpc && IsLiveObject(cpc) && EngineIsNetworkClient(cpc)) BossModeClientTick(cpc, now);
+        return;
+    }
     if (now - g_boss.lastTick < 100) return;
     g_boss.lastTick = now;
 
@@ -1108,6 +1228,7 @@ void BossModeTick()
     if (g_boss.bossSpawnedAsBruticus && bossPawn && now - g_boss.matchStartTick < 3000u) {
         EnsureBruticusVisible(bossPawn);
     }
+    if (g_boss.bossSpawnedAsBruticus && bossPawn && g_boss.bossPlacedSafe) BossJumpPadLaunch(bossPawn, wi);
 
     float hp = 0.0f, hpMax = 5800.0f, sh = 0.0f, shMax = 800.0f;
     bool bossHpValid = false;
