@@ -125,6 +125,19 @@
     in uu / `[VR] WorldScale` (200) - for Bruticus uu / 660; the camera's ws is 436 (Grimlock) / 897 (Bruticus). Eyes:
     Grimlock 45 fwd 335 up, Bruticus 85 fwd 520 up. Pitfalls: a wrong `switchlevel` name drops to the front end and
     the next `switchlevel` from there crashes the engine (restart instead); `console playersonly` does nothing here.
+- **Throw aim review** (2026-11-27, analysis only, no code change; user asked whether throws suit VR). Model:
+  `_vrmod/tools/throwsim.py` (`--mc` hit rates, `--speedfix` the proposal) mirrors `ComputeThrowVel` + the thrown-NPC
+  flight; the flight matches old MockXR logs to 0.1% (6A21F000: launch 3242 uu/s at 29 deg -> slam 1.417 s later at
+  2850 uu/s, model 2850). In player units (ws): Grimlock out speed 1.28x hand, cap at 6.1 m/s of hand, gravity
+  3.0 m/s^2; Bruticus 0.98x, cap 5.9 m/s, 1.5 m/s^2. Good: XR velocity, 85 ms pre-release window, no homing.
+  Weak: (1) the assist block runs only when the throw is within 26 deg of the gaze and the ballistic part within
+  20 deg of the target, so an arced throw (needed past ~5 ws) gets no help at all - Grimlock now hits like real-life
+  physics (model, VR scatter +-15% speed / 5 deg: 91 / 61 / 37 / 19% at 3 / 5 / 8 / 12 ws); (2) the assist corrects
+  direction only, depth comes from the hand speed (range ~ v^2: 10% speed = 20% range); (3) Bruticus' soldiers are
+  0.46 ws, so +-2 deg sideways at 8 ws (49 / 21 / 10 / 5%), and a ground landing beside them does nothing
+  (`BruticusApplySmash` only on a body hit). Proposed (not done): gate the assist by the horizontal angle only, blend
+  the speed 50% towards the arc that lands on the locked target (within 0.6-1.6x) -> Grimlock 99 / 97 / 84 / 60%; plus
+  a ground-landing splash (Bruticus 1.0 ws, Grimlock 0.45) -> Bruticus 98 / 95 / 81 / 61%.
 
 ### 1. Exact Workspace, Build, Save & Log Snapshot
 - **Current deployed DLL**: `BinariesVR\xinput1_3.dll` (`1,998,336 B`, `2026-11-27 00:58:08`, MD5 `B15AA9046A8EF4DBF4B7EBAD5015AD9A`).
