@@ -4,6 +4,24 @@
 
 > **HANDOFF STATUS**: Paused at user's request (`"Стой. Пропиши все задачи в handoff. Я временно передам задачу другой нейросети."`). All background subagents have been stopped cleanly; no game/bridge processes are running; no uncompiled edits are sitting in `_vrmod\src\` relative to the `00:58:08` build below.
 
+### 0. Status (Claude, 2026-11-27; MockXR only, nothing seen in the headset yet)
+- **Task 1 done** (`7ef9f04`): `RefreshSkelAttachments` syncs a part to the root only when its `ParentAnimComponent` is the
+  root and it has `bTransformFromAnimParent` - the sword and shield are back on their sockets (MockXR L08b: sword in
+  the right hand, shield on the left arm, idle and blocking).
+- **Task 3 done** (`7ef9f04`): `SolveVRArm`, the `ArmsIK` calls and `SizeLimbs` are the 2026-11-26 23:07 version again.
+- **Task 2 done** (`3e81d13`): the empty-hand gun block no longer fights the Grimlock block over the sword every frame;
+  `IsThrowableCanisterActor` / `IsExplosiveGrabCanister` cached per actor and class. MockXR perflog 30 s: avg 11.96 ms,
+  pull_gren max 3.15 ms (not measured in a big fight).
+- **Task 4 done** (this commit): `ApplyBruticusFlamethrowerBarrel` (body.cpp, after `SizeLimbs` in `RunRobotVRIK`, both
+  the compose and the live-draw refresh). The barrel bones (88 collar, 86 nozzle and everything under them) are turned
+  rigidly about the wrist from the forearm's direction onto the right controller's aim (`g_brutRightCtrlRot`, the raw
+  aim taken in `ArmsIK`; bend capped at 100 deg) and moved forward off the wrist by `kBrutBarrelAdvance` 20 +
+  `kBrutBarrelAdvanceBent` 12 x sin(bend) bind uu x the forearm's length scale, blended in by the flamethrower morph
+  (empty hand = fist, untouched). The fire FX already followed the aim (`AlignBruticusFlamethrowerFX`, after it now).
+  The bone listing under the right elbow is logged once per mesh ("forearm bone"). MockXR L04c checkpoint 3023,
+  vrik3p 2: the nozzle ring turns with aim pitch 50 and yaw 40; the advance (how far onto the controller) is for the
+  headset to judge.
+
 ### 1. Exact Workspace, Build, Save & Log Snapshot
 - **Current deployed DLL**: `BinariesVR\xinput1_3.dll` (`1,998,336 B`, `2026-11-27 00:58:08`, MD5 `B15AA9046A8EF4DBF4B7EBAD5015AD9A`).
 - **Build command**: `cmd /c "_vrmod\build.bat"` (PowerShell 5.1 does not support `&&`; build outputs `BUILD OK` and deploys directly to `BinariesVR\xinput1_3.dll`).

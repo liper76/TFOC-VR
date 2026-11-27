@@ -532,6 +532,9 @@ static Vec3 g_wristAxisW[2] = {};
 static Vec3 g_wristNormW[2] = {};
 static DWORD g_wristFrameTick[2] = {};
 static float g_brutFlameMorph = 1.0f;
+// Bruticus's flamethrower barrel moved forward off the wrist onto the controller (bind uu, x the forearm's length scale):
+// straight wrist / extra at a 90 deg bend
+static const float kBrutBarrelAdvance = 20.0f, kBrutBarrelAdvanceBent = 12.0f;
 static float g_grimSwordMorph = 1.0f;
 static Vec3 g_leftCtrlUpW = { 0.0f, 0.0f, 1.0f };
 static bool g_leftCtrlUpOk = false;
@@ -1980,6 +1983,8 @@ static void SetEmptyHandWeaponHidden(uintptr_t weapon, bool hide, uintptr_t robo
 
 static Mat3 g_brutLeftCtrlRot = { { { 1, 0, 0 }, { 0, 1, 0 }, { 0, 0, 1 } } };
 static bool g_brutLeftCtrlOk = false;
+static Mat3 g_brutRightCtrlRot = { { { 1, 0, 0 }, { 0, 1, 0 }, { 0, 0, 1 } } };   // the right controller (raw aim), component space
+static DWORD g_brutRightCtrlAt = 0;
 static float g_rawComposeBases[kMaxBones * 8];
 static uintptr_t g_rawComposeComp = 0;
 static uintptr_t g_rawComposeMesh = 0;
@@ -2415,6 +2420,10 @@ void ArmsIK(uintptr_t comp, float* a, int n, bool liveDrawRefresh = false)
         bool hasRaw = !lever && CameraRawHandPose(ctl, rawRel, rawAx);
         Mat3 rawCtrl = hasRaw ? Mul(Tr(cf.rot), FromCols(V3(rawAx[0]), V3(rawAx[1]), V3(rawAx[2]))) : ctrl;
         Vec3 rawGrip = hasRaw ? ToComp(cf, { loc[0] + rawRel[0], loc[1] + rawRel[1], loc[2] + rawRel[2] }) : grip;
+        if (s == 1 && !lever) {
+            g_brutRightCtrlRot = rawCtrl;
+            g_brutRightCtrlAt = GetTickCount();
+        }
         if (s == 0) {
             g_brutLeftCtrlRot = rawCtrl;
             g_brutLeftCtrlOk = true;
@@ -5179,6 +5188,101 @@ static void HideRobotTorsoKeepLimbs(float* a, int n)
 
 static void PublishLocalVRPoseIfMP(uintptr_t pawn, bool inVehicle);
 
+// Bruticus's flamethrower in place of the fist (headset: "the flamethrower should take the hand's place and follow the
+// controller - now only the flame follows it"). Blast Off's barrel is two plates on the forearm, children of the elbow,
+// coaxial with it and ending at the wrist: R_CloudA_ElbowRobo12_XT the collar, R_CloudA_ElbowRobo10_XT the nozzle (the
+// flame's anchor). With the flamethrower out (the fist hidden by SizeLimbs) they turn about the wrist onto the right
+// controller's aim and slide forward into the fist's place, rigidly - their shape as SizeLimbs sized it; the empty hand
+// lets them back onto the forearm with the morph. Runs after SizeLimbs in the compose and the drawn-pose refresh alike.
+static void ApplyBruticusFlamethrowerBarrel(float* a, int n, bool liveDrawRefresh)
+{
+    static uintptr_t s_mesh = 0;
+    static int s_bone[2] = { -1, -1 };
+    if (!g_isBruticus) return;
+    if (s_mesh != g_sk.mesh) {
+        s_mesh = g_sk.mesh;
+        s_bone[0] = FindBone("R_CloudA_ElbowRobo12_XT");
+        s_bone[1] = FindBone("R_CloudA_ElbowRobo10_XT");
+        Log("body: Bruticus flamethrower barrel bones %d (collar) %d (nozzle)", s_bone[0], s_bone[1]);
+    }
+    const Arm& A = g_arm[1];
+    if (s_bone[0] < 0 && s_bone[1] < 0) return;
+    if (!g_armSolved[1] || A.elbow < 0 || A.hand < 0 || A.elbow >= n || A.hand >= n) return;
+    if (GetTickCount() - g_brutRightCtrlAt > 250 || CameraSceneOn()) return;
+    const float m = fminf(fmaxf(g_brutFlameMorph, 0.0f), 1.0f);
+    const float w = m * m * (3.0f - 2.0f * m);
+    if (w < 0.005f) return;
+    const Vec3 E = V3(a + A.elbow * 8 + 4), W = V3(a + A.hand * 8 + 4);
+    Vec3 fore = Sub(W, E);
+    const float fl = Len(fore);
+    if (fl < 1.0f) return;
+    fore = Scl(fore, 1.0f / fl);
+    const float fLenS = (A.bindOk && A.l2Ref > 1.0f) ? fl / A.l2Ref : 1.0f;
+    Vec3 aim = g_brutRightCtrlRot.col(0);
+    if (Len(aim) < 0.5f) return;
+    aim = Nrm(aim);
+    // the wrist bend, held at 100 deg (past that the barrel would fold back into the forearm)
+    const float cosAng = fminf(fmaxf(Dot(fore, aim), -1.0f), 1.0f);
+    float ang = acosf(cosAng);
+    Vec3 axis = Cross(fore, aim);
+    Mat3 D = { { { 1, 0, 0 }, { 0, 1, 0 }, { 0, 0, 1 } } };
+    if (Len(axis) > 1e-4f) {
+        axis = Nrm(axis);
+        ang = fminf(ang, 1.745f);
+        D = AxisAngle(axis, ang);
+    } else {
+        ang = 0.0f;
+    }
+    const Vec3 dir = Mul(D, fore);
+    // forward into the fist's place: the barrel (bind ~44 uu, wrist-ended) mostly ahead of the wrist, its rear end left
+    // in the forearm cuff; more of it forward as the wrist bends, so the rear end does not stick out of the forearm's side
+    const float sinAng = sinf(fminf(ang, 1.5708f));
+    const float adv = (kBrutBarrelAdvance + kBrutBarrelAdvanceBent * sinAng) * fLenS;
+    for (int i = 0; i < n; i++) {
+        if (!((s_bone[0] >= 0 && IsUnder(i, s_bone[0])) || (s_bone[1] >= 0 && IsUnder(i, s_bone[1])))) continue;
+        float* b = a + i * 8;
+        const Vec3 p0 = V3(b + 4);
+        const Vec3 p1 = Add(W, Add(Mul(D, Sub(p0, W)), Scl(dir, adv)));
+        float q1[4];
+        SetBoneRot(q1, Mul(D, BoneRot(b)));
+        float dq = b[0] * q1[0] + b[1] * q1[1] + b[2] * q1[2] + b[3] * q1[3];
+        const float sg = dq < 0.0f ? -1.0f : 1.0f;
+        float q[4], ql = 0.0f;
+        for (int c = 0; c < 4; c++) { q[c] = b[c] + (q1[c] * sg - b[c]) * w; ql += q[c] * q[c]; }
+        ql = sqrtf(ql);
+        if (ql > 1e-6f) for (int c = 0; c < 4; c++) b[c] = q[c] / ql;
+        b[4] = p0.x + (p1.x - p0.x) * w;
+        b[5] = p0.y + (p1.y - p0.y) * w;
+        b[6] = p0.z + (p1.z - p0.z) * w;
+    }
+    static uintptr_t s_listedMesh = 0;
+    if (!liveDrawRefresh && s_listedMesh != g_sk.mesh) {   // (once per mesh: what hangs on the right forearm)
+        s_listedMesh = g_sk.mesh;
+        for (int i = 0; i < n; i++) {
+            if (!IsUnder(i, A.elbow)) continue;
+            Vec3 d = Sub(V3(a + i * 8 + 4), W);
+            Log("body: Bruticus right forearm bone %d %s (parent %d) scale %.3f, %.1f ahead / %.1f off the axis%s",
+                i, g_sk.name[i], g_sk.parent[i], a[i * 8 + 7], Dot(d, dir) / fmaxf(fLenS, 0.05f),
+                Len(Sub(d, Scl(dir, Dot(d, dir)))) / fmaxf(fLenS, 0.05f),
+                (A.weapon >= 0 && IsUnder(i, A.weapon)) ? " [weapon]" : IsUnder(i, A.hand) ? " [hand]" : "");
+        }
+    }
+    static DWORD s_logAt = 0;
+    if (!liveDrawRefresh && GetTickCount() - s_logAt > 3000) {
+        s_logAt = GetTickCount();
+        float t[2] = { 0, 0 }, r[2] = { 0, 0 };
+        for (int k = 0; k < 2; k++) {
+            if (s_bone[k] < 0 || s_bone[k] >= n) continue;
+            Vec3 d = Sub(V3(a + s_bone[k] * 8 + 4), W);
+            t[k] = Dot(d, dir) / fmaxf(fLenS, 0.05f);
+            r[k] = Len(Sub(d, Scl(dir, Dot(d, dir)))) / fmaxf(fLenS, 0.05f);
+        }
+        Log("body: Bruticus barrel on the controller: morph %.2f, wrist bend %.0f deg, forward %.1f uu (x%.2f); "
+            "collar %.1f ahead / %.1f off the axis, nozzle %.1f / %.1f (bind uu from the wrist)",
+            w, ang * 57.2958f, adv, fLenS, t[0], r[0], t[1], r[1]);
+    }
+}
+
 static void RunRobotVRIK(uintptr_t comp, float* a, int n, bool liveDrawRefresh)
 {
     const float bw = WeaponsBodyWeight() * CameraCutsceneGlideBodyWeight();
@@ -5374,6 +5478,7 @@ static void RunRobotVRIK(uintptr_t comp, float* a, int n, bool liveDrawRefresh)
     }
     ArmsIK(comp, a, n, liveDrawRefresh);
     SizeLimbs(a, n);
+    ApplyBruticusFlamethrowerBarrel(a, n, liveDrawRefresh);
     if (!liveDrawRefresh) AlignBruticusFlamethrowerFX(comp, a, n, s_brutFlameNozzleBone);
     if (!liveDrawRefresh) CacheGiantKickNotifies(comp);
     if (brutRotorOn && brutNativeRotorOk && !CameraSceneOn() && g_armSolved[0]) {
