@@ -92,6 +92,7 @@ static DWORD WINAPI InitThread(LPVOID)
     for (int i = 0; i < 3000 && !g_engineUp; i++) Sleep(10);
     if (!g_engineUp) Log("init: no Direct3DCreate9 after 30 s - patching the code anyway");
     CameraStart();
+    DebugInstallExitGuards();
     BodyStart();
     InputBlockInstall();
     NetStart();

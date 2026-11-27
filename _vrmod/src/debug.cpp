@@ -1772,6 +1772,38 @@ static VOID WINAPI ExitProcessHook(UINT code)
     g_origExitProcess(code);
 }
 
+// Closing the game while its pause menu is open (user log 2026-11-27 01:26:33: C0000005 at TFOC.exe+74ED93 reading
+// 0x148, then a jump to 0): the menu's unpause runs in the exit teardown after the viewport client is detached, and its
+// native (exe+0x737B90) calls TnGameViewportClient's pause-effect end (exe+0x74ED90, __thiscall, no arguments,
+// this = viewport client + 0x10) through PC.Player.ViewportClient == NULL with no check - this = 0x10. With no viewport
+// client there is no pause effect to end: skip the call.
+typedef void(__fastcall* PFN_EndPauseEffect)(void* self, void* edx);
+static PFN_EndPauseEffect g_origEndPauseEffect;
+
+static void __fastcall EndPauseEffectHook(void* self, void* edx)
+{
+    if ((uintptr_t)self < 0x10000) {
+        static volatile long once;
+        if (!InterlockedExchange(&once, 1))
+            Log("exit: the pause menu's unpause found no viewport client (the game is closing) - pause effect end skipped");
+        return;
+    }
+    g_origEndPauseEffect(self, edx);
+}
+
+void DebugInstallExitGuards()
+{
+    uint8_t* exe = (uint8_t*)GetModuleHandleW(nullptr);
+    // push edi; mov edi, ecx; mov eax, [edi+0x138]; add eax, 0x10; cmp eax, 0x10
+    static const uint8_t sig[] = { 0x57, 0x8B, 0xF9, 0x8B, 0x87, 0x38, 0x01, 0x00, 0x00, 0x83, 0xC0, 0x10, 0x83, 0xF8, 0x10 };
+    void* f = exe + 0x74ED90;
+    if (!memcmp(f, sig, sizeof sig) && MH_CreateHook(f, (void*)EndPauseEffectHook, (void**)&g_origEndPauseEffect) == MH_OK &&
+        MH_EnableHook(f) == MH_OK)
+        Log("debug: exit guard on the pause effect end (no viewport client at exit) installed");
+    else
+        Log("debug: pause effect end not found - no exit guard");
+}
+
 // From DllMain (MinHook must be initialised before).
 void DebugStart()
 {

@@ -498,6 +498,7 @@ void LogDeepStack(const char* tag, const void* sp);   // camera.cpp: the exe ret
 
 // debug.cpp: tfocvr_cmd.txt script commands (virtual pad, watchpoints, object lookup) and crash logging
 void DebugStart();
+void DebugInstallExitGuards();   // InitThread, once the exe's code is final (after CameraStart)
 void FocusStart();
 bool DebugGetPad(XINPUT_GAMEPAD& out);   // true while a script drives the pad
 void LogMemory(const char* when);
