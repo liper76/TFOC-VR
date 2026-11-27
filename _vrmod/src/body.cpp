@@ -3837,8 +3837,8 @@ static struct { uintptr_t mesh; int n; int parent[512]; char name[512][40]; char
 static bool ResolveVehicleSkeleton(uintptr_t mesh)
 {
     if (g_vsk.mesh == mesh) return g_vsk.n > 0;
-    g_vsk.mesh = mesh;
     g_vsk.n = 0;
+    g_vsk.mesh = mesh;
     int idx = (int)ReadU32(mesh + kMeshRefIndex);
     uintptr_t table = ReadU32((uintptr_t)g_exe + kRefTableRva);
     if (idx < 0 || !table) return false;
@@ -3851,10 +3851,10 @@ static bool ResolveVehicleSkeleton(uintptr_t mesh)
         if (g_vsk.parent[i] >= i) g_vsk.parent[i] = -1;
         if (!FNameStr(ReadU32(b + kBoneName), g_vsk.name[i], sizeof g_vsk.name[i])) strcpy_s(g_vsk.name[i], "?");
     }
+    ObjName(mesh, g_vsk.meshName, sizeof g_vsk.meshName);   // (before n: the camera thread reads the name once n is set)
     g_vsk.n = n;
     char nm[160] = "?";
     ObjPath(mesh, nm, sizeof nm);
-    ObjName(mesh, g_vsk.meshName, sizeof g_vsk.meshName);
     Log("body: the vehicle mesh %s: %d bones", nm, n);
     return true;
 }
@@ -6568,13 +6568,38 @@ bool BodyVehicleSeatRot(float out[9])
 // top third of a hover; at 300 / 70 a hover is clean, looking down shows the nose's tip, the blades pass only over
 // the top of the view in fast flight, when the disc tips forward with the body, and a 30 cm lean back stays over the
 // hull)
+// Headset 2026-11-27 (the user liked Shockwave's jet view: "так было на всех самолетах, за исключением вертолетов по
+// типу Вортекса и, может быть, за исключением Птеродактиля"): every flying form gets that canopy seat but the Vortex
+// helicopter (its own, above) and Swoop's pterodactyl (the plain [VR] VehicleEyeForward / VehicleEyeHeight). The
+// skeleton read last is used only while it is this vehicle's mesh (a jet right after the helicopter had the
+// helicopter's seat until the new mesh was read); until then the character decides (TR_Vortex / TR_Swoop).
 bool BodyVehicleSeatDefault(float v[3])
 {
-    if (g_cfg.vehicleSeatOnMesh <= 0 || !g_vsk.n || !g_vehComp) return false;
-    if (WeaponsTRexForm() || strstr(g_vsk.meshName, "GrimlockALT")) { v[0] = 160.0f; v[1] = 410.0f; v[2] = 0.0f; return true; }
-    if (!strcmp(g_vsk.meshName, "VH_Vortex_SKEL")) { v[0] = 460.0f; v[1] = 75.0f; v[2] = 0.0f; return true; }
-    if (WeaponsFlyingForm()) { v[0] = 170.0f; v[1] = 100.0f; v[2] = 0.0f; return true; }
-    return false;
+    const uintptr_t vc = g_vehComp;
+    if (g_cfg.vehicleSeatOnMesh <= 0 || !vc) return false;
+    char who[48];
+    BodyCharacterName(who, sizeof who);
+    const bool meshNow = g_vsk.n > 0 && g_vsk.mesh && ReadU32(vc + g_off.skelMesh) == g_vsk.mesh;
+    const char* mn = meshNow ? g_vsk.meshName : "";
+    int kind = 0;   // 0 none (the [VR] default eyes), 1 T-Rex, 2 helicopter, 3 pterodactyl (none), 4 jet
+    if (WeaponsTRexForm() || strstr(mn, "GrimlockALT")) kind = 1;
+    else if (meshNow ? (ContainsCI(mn, "Vortex") || ContainsCI(mn, "Heli")) : !_stricmp(who, "Vortex")) kind = 2;
+    else if (ContainsCI(mn, "Swoop") || ContainsCI(mn, "Ptero") || !_stricmp(who, "Swoop")) kind = 3;
+    else if (WeaponsFlyingForm()) kind = 4;
+    static int s_kind = -1;
+    static uintptr_t s_vc;
+    if (kind != s_kind || vc != s_vc) {
+        static const char* const kName[5] = { "none (the [VR] eyes)", "the T-Rex's", "the helicopter's 460 / 75",
+                                              "none for the pterodactyl (the [VR] eyes)", "the jet canopy 170 / 100" };
+        Log("body: the vehicle's own seat: %s (mesh %s, character %s)", kName[kind], meshNow ? mn : "not read yet",
+            who[0] ? who : "-");
+        s_kind = kind;
+        s_vc = vc;
+    }
+    static const float kSeat[5][2] = { { 0, 0 }, { 160.0f, 410.0f }, { 460.0f, 75.0f }, { 0, 0 }, { 170.0f, 100.0f } };
+    if (kind == 0 || kind == 3) return false;
+    v[0] = kSeat[kind][0]; v[1] = kSeat[kind][1]; v[2] = 0.0f;
+    return true;
 }
 
 // The walk check (user, 2026-11-15: "pushing the stick, the hands are a little ahead of the controllers and the body

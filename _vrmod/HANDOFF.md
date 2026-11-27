@@ -21,6 +21,13 @@
   The bone listing under the right elbow is logged once per mesh ("forearm bone"). MockXR L04c checkpoint 3023,
   vrik3p 2: the nozzle ring turns with aim pitch 50 and yaw 40; the advance (how far onto the controller) is for the
   headset to judge.
+- **Task 5 done**: most of it was already in the 00:58 build (`BodyVehicleSeatDefault` gave every flying form 170 / 100,
+  camera.cpp skips the shared `[Vehicle.TnPlaneForm] Seat` >= 380 for anyone but Vortex). Added: Swoop's pterodactyl
+  (mesh or character `Swoop` / `Ptero`) gets no own seat (the `[VR]` VehicleEyeForward / VehicleEyeHeight); the
+  helicopter by mesh `Vortex` / `Heli`; the last skeleton read is used only while it is this vehicle's mesh (before,
+  the character decides), and a log line names the choice ("body: the vehicle's own seat: ..."). MockXR
+  `L09_FinalFight_BASE_m`, `checkpoint Jetfire` (tag "04 - Jetfire"): `VH_Jetfire_SKEL` -> the jet canopy, `state`
+  shows the eyes 170 forward / 100 up. (Final Fight checkpoints: `checkpoint list`; a playable jet is only there.)
 
 ### 1. Exact Workspace, Build, Save & Log Snapshot
 - **Current deployed DLL**: `BinariesVR\xinput1_3.dll` (`1,998,336 B`, `2026-11-27 00:58:08`, MD5 `B15AA9046A8EF4DBF4B7EBAD5015AD9A`).
