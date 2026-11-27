@@ -2,7 +2,10 @@
 
 ## ACTIVE HANDOFF — Overnight Bugfix, Regression Review & Autonomous Verification, 2026-11-27 (01:42 MSK)
 
-> **HANDOFF STATUS**: Paused at user's request (`"Стой. Пропиши все задачи в handoff. Я временно передам задачу другой нейросети."`). All background subagents have been stopped cleanly; no game/bridge processes are running; no uncompiled edits are sitting in `_vrmod\src\` relative to the `00:58:08` build below.
+> **2026-11-27 04:10, Claude**: tasks 1-6, 8 and the exit crash done and pushed (MockXR only); task 7 hardened and
+> logged on the client, cause unconfirmed (needs a real 2-PC match). Waiting for the headset test.
+>
+> **HANDOFF STATUS (old)**: Paused at user's request (`"Стой. Пропиши все задачи в handoff. Я временно передам задачу другой нейросети."`). All background subagents have been stopped cleanly; no game/bridge processes are running; no uncompiled edits are sitting in `_vrmod\src\` relative to the `00:58:08` build below.
 
 ### 0. Status (Claude, 2026-11-27; MockXR only, nothing seen in the headset yet)
 - **Task 1 done** (`7ef9f04`): `RefreshSkelAttachments` syncs a part to the root only when its `ParentAnimComponent` is the
@@ -28,6 +31,34 @@
   the character decides), and a log line names the choice ("body: the vehicle's own seat: ..."). MockXR
   `L09_FinalFight_BASE_m`, `checkpoint Jetfire` (tag "04 - Jetfire"): `VH_Jetfire_SKEL` -> the jet canopy, `state`
   shows the eyes 170 forward / 100 up. (Final Fight checkpoints: `checkpoint list`; a playable jet is only there.)
+- **Task 6 done** (`7367ad1`): two causes. (1) `AWorldInfo::ServerTravel` (exe+0x80BD30 -> inner exe+0x7840F0)
+  returns at once while `GameInfo.bHasNetworkError` is set (test at exe+0x78436B, GameInfo+0x1D0 mask 0x2000000);
+  offline Demonware sets it a few seconds into every listen match, so the host's switch AND boss mode's next-round
+  auto-travel did nothing. `EngineServerTravel` clears it first (logged). (2) "Host" pressed during a live listen match
+  ran the old restart path (back to the menu): `NetUiHost` now applies the new mode/map in place through
+  `NetUiUpdateServer` when `InListenMpMap()` (net mode 2 and the PC in an `MP_` map). Not from `UI_Lobby_m` (the
+  post-match lobby is net mode 2 too; a ServerTravel from there left no PC and no map) - there the old path stays.
+  MockXR: BRUT Desolation -> TDM Array in place, TDM Array -> BRUT Convoy (Bruticus spawned), boss timeout -> next
+  round. The lobby case is guarded by logic only (it needs a full 6-minute match to reach).
+- **Task 8 done** (`c62353b`): `TnJumpPad.HandleTouch` does store `_JumpPadTargetLocation` / `_JumpPadTime` on
+  Bruticus, but the launch goes through `TnAcrobaticsManager.Jump`, which refuses him (CanJump false). The host's
+  `BossJumpPadLaunch` consumes the time and, from PHYS_Walking, launches the boss pawn on a ballistic arc to the
+  target (aim Z + half height - 100, the world's gravity x GravityScale, speed cap 20000). MockXR: two Desolation pads,
+  host only - a remote boss player's client is corrected by the server (jitter possible, untested).
+- **Task 7 partly** (`c62353b`): clients had nothing re-applying the host's visibility fix. `BossModeClientTick`
+  (network clients, once a second while the host's boss packet says a boss match is on) runs `EnsureBruticusVisible`
+  on the Bruticus pawn (only a real Bruticus pawn: the boss player's normal pawn found by name hash is only logged -
+  the fix clears every component's hidden flag and would show a normal transformer's vehicle form) and logs once per
+  pawn what robot mesh it has ("boss: client sees the boss pawn ..."). The cause of the invisibility is not found:
+  a client cannot be run in MockXR. If it happens again, that client's log line says whether the mesh was there.
+- **Task 9**: exit crash `C0000005 at TFOC.exe+74ED93` (`a21e5e4`): closing the game while the pause menu is open.
+  The menu's unpause runs in the exit teardown after the viewport client is detached; its native (exe+0x737B90) calls
+  TnGameViewportClient's pause-effect end (exe+0x74ED90, `PauseMaterialEffect` / `PauseEffectActive`) through
+  `PC.Player.ViewportClient == NULL` with no check (this = 0x10 -> reads 0x148). `DebugInstallExitGuards` (debug.cpp,
+  from InitThread after CameraStart) hooks it and skips the call with no viewport client. MockXR: pause + WM_CLOSE
+  hit the guard ("exit: the pause menu's unpause found no viewport client"), the game ended with code 0 and no
+  exception; a normal pause / unpause still works. The second exception in the user's log (EIP 0) followed from the first.
+  Review of every diff since 00:58 done: one fix in it (the Task 7 name-hash match, above).
 
 ### 1. Exact Workspace, Build, Save & Log Snapshot
 - **Current deployed DLL**: `BinariesVR\xinput1_3.dll` (`1,998,336 B`, `2026-11-27 00:58:08`, MD5 `B15AA9046A8EF4DBF4B7EBAD5015AD9A`).
