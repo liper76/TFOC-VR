@@ -2794,3 +2794,308 @@ bool EnginePreloadBruticus(bool applyBossBalance)
         (unsigned)robodef, (unsigned)skel, (unsigned)flameCls, (unsigned)abilCls, applyBossBalance ? 1 : 0);
     return true;
 }
+
+// Suppress UE3 Actor/Component blocking collision AND Havok RB-vs-Pawn collision filter on a held/impaled actor
+// so holding physics canisters, debris chunks, or enemies in VR never prop-surfs or launches the player capsule!
+bool EngineSuppressActorPawnCollision(uintptr_t actor, uintptr_t pawn, SavedActorCollision& outSaved)
+{
+    outSaved = {};
+    if (!g_imgLo || !actor || !IsObj(actor)) return false;
+
+    static bool init = false;
+    static uintptr_t actorCls = 0, primCls = 0, smcCls = 0, skmcCls = 0;
+    static int oActBlock = -1, oActBlockRB = -1, oComps = -1, oColComp = -1, oBase = -1, oPawnMesh = -1;
+    static int oCompBlock = -1, oCompNonZero = -1, oCompBlockRB = -1, oRBChan = -1, oRBChans = -1;
+    static uint32_t mActBlock = 0, mActBlockRB = 0, mCompBlock = 0, mCompNonZero = 0, mCompBlockRB = 0;
+    static uint32_t mChPawn = 0, mChVeh = 0;
+    if (!init) {
+        init = true;
+        actorCls = FindObject("Engine.Actor");
+        primCls = PrimCls();
+        smcCls = FindObject("Engine.StaticMeshComponent");
+        skmcCls = FindObject("Engine.SkeletalMeshComponent");
+        oActBlock = PropOffset("Engine.Actor.bBlockActors", &mActBlock);
+        oActBlockRB = PropOffset("Engine.Actor.BlockRigidBody", &mActBlockRB);
+        oComps = PropOffset("Engine.Actor.Components");
+        oColComp = PropOffset("Engine.Actor.CollisionComponent");
+        oBase = PropOffset("Engine.Actor.Base");
+        oPawnMesh = PropOffset("Engine.Pawn.Mesh");
+        oCompBlock = PropOffset("Engine.PrimitiveComponent.BlockActors", &mCompBlock);
+        oCompNonZero = PropOffset("Engine.PrimitiveComponent.BlockNonZeroExtent", &mCompNonZero);
+        oCompBlockRB = PropOffset("Engine.PrimitiveComponent.BlockRigidBody", &mCompBlockRB);
+        oRBChan = PropOffset("Engine.PrimitiveComponent.RBChannel");
+        oRBChans = PropOffset("Engine.PrimitiveComponent.RBCollideWithChannels");
+        PropOffset("Engine.PrimitiveComponent.RBCollisionChannelContainer.Pawn", &mChPawn);
+        PropOffset("Engine.PrimitiveComponent.RBCollisionChannelContainer.Vehicle", &mChVeh);
+        if (!mChPawn) mChPawn = (1u << 2);
+        Log("engine: SuppressPawnCol init actBlk+%X/%X actRB+%X/%X compBlk+%X/%X nz+%X/%X ch+%X chans+%X mPawn=0x%X",
+            oActBlock, mActBlock, oActBlockRB, mActBlockRB, oCompBlock, mCompBlock,
+            oCompNonZero, mCompNonZero, oRBChan, oRBChans, mChPawn);
+    }
+    if (actorCls && !IsA(actor, actorCls)) return false;
+
+    uint32_t clearMask = mChPawn | mChVeh;
+    if (pawn && IsObj(pawn) && oRBChan >= 0) {
+        auto addPawnCh = [&](uintptr_t pc) {
+            if (!pc || !IsObj(pc) || (primCls && !IsA(pc, primCls))) return;
+            uint8_t ch = 0;
+            if (Rd(pc + oRBChan, &ch, 1) && ch > 0 && ch < 32) clearMask |= (1u << ch);
+        };
+        if (oColComp >= 0) addPawnCh(U32(pawn + oColComp));
+        if (oPawnMesh >= 0) addPawnCh(U32(pawn + oPawnMesh));
+    }
+    // Never clear bit 0 (RBCC_Default / world floor) so held RBs still collide with floors/walls when released!
+    clearMask &= ~1u;
+
+    outSaved.actor = actor;
+    outSaved.saved = true;
+
+    if (oActBlock >= 0 && mActBlock) {
+        uint32_t v = 0;
+        if (Rd(actor + oActBlock, &v, 4)) {
+            outSaved.origActorBlock = v & mActBlock;
+            *(volatile uint32_t*)(actor + oActBlock) = v & ~mActBlock;
+        }
+    }
+    if (oActBlockRB >= 0 && mActBlockRB) {
+        uint32_t v = 0;
+        if (Rd(actor + oActBlockRB, &v, 4)) {
+            outSaved.origActorBlockRB = v & mActBlockRB;
+            *(volatile uint32_t*)(actor + oActBlockRB) = v & ~mActBlockRB;
+        }
+    }
+
+    auto processComp = [&](uintptr_t c) {
+        if (!c || !IsObj(c) || (primCls && !IsA(c, primCls))) return;
+        for (int i = 0; i < outSaved.compCount; ++i)
+            if (outSaved.comps[i].comp == c) return;
+        if (outSaved.compCount >= 12) return;
+
+        auto& cs = outSaved.comps[outSaved.compCount++];
+        cs.comp = c;
+        cs.origCompFlags = 0;
+        if (oCompBlock >= 0 && mCompBlock) {
+            uint32_t v = 0;
+            if (Rd(c + oCompBlock, &v, 4)) {
+                cs.origCompFlags |= (v & mCompBlock);
+                *(volatile uint32_t*)(c + oCompBlock) = v & ~mCompBlock;
+            }
+        }
+        if (oCompNonZero >= 0 && mCompNonZero) {
+            uint32_t v = 0;
+            if (Rd(c + oCompNonZero, &v, 4)) {
+                cs.origCompFlags |= (v & mCompNonZero);
+                *(volatile uint32_t*)(c + oCompNonZero) = v & ~mCompNonZero;
+            }
+        }
+        if (oCompBlockRB >= 0 && mCompBlockRB) {
+            uint32_t v = 0;
+            if (Rd(c + oCompBlockRB, &v, 4)) cs.origCompFlags |= (v & mCompBlockRB);
+        }
+        if (oRBChans >= 0) {
+            uint32_t ch = 0;
+            if (Rd(c + oRBChans, &ch, 4)) {
+                cs.origRBChans = ch;
+                *(volatile uint32_t*)(c + oRBChans) = ch & ~clearMask;
+            }
+        }
+        // Only call vtable +0x23C (UPrimitiveComponent::UpdateRBCollisionChannels) on StaticMeshComponent / SkeletalMeshComponent!
+        if ((smcCls && IsA(c, smcCls)) || (skmcCls && IsA(c, skmcCls))) {
+            uintptr_t vt = U32(c);
+            uintptr_t fn = (vt >= g_imgLo && vt < g_imgHi) ? U32(vt + 0x23C) : 0;
+            if (fn >= g_imgLo && fn < g_imgHi) SehCallVoid0(fn, c);
+        }
+    };
+
+    if (oColComp >= 0) processComp(U32(actor + oColComp));
+    if (oComps >= 0) {
+        TArr arr = {};
+        if (Rd(actor + oComps, &arr.data, 12) && arr.data >= 0x10000 && arr.num > 0) {
+            uint32_t take = arr.num < 64u ? arr.num : 64u;
+            for (uint32_t i = 0; i < take; ++i) processComp(U32(arr.data + i * 4));
+        }
+    }
+    if (pawn && IsObj(pawn) && oBase >= 0 && U32(pawn + oBase) == actor) {
+        *(volatile uint32_t*)(pawn + oBase) = 0;
+    }
+
+    static int s_supLogs = 0;
+    if (s_supLogs < 12) {
+        s_supLogs++;
+        char cn[64] = "?";
+        ObjName(ObjClass(actor), cn, sizeof cn);
+        Log("engine: suppressed pawn collision on %s %08X (comps=%d clearMask=0x%X)",
+            cn, (unsigned)actor, outSaved.compCount, clearMask);
+    }
+    return true;
+}
+
+void EngineRestoreActorPawnCollision(SavedActorCollision& saved)
+{
+    if (!saved.saved) return;
+    static bool init = false;
+    static uintptr_t primCls = 0, smcCls = 0, skmcCls = 0;
+    static int oActBlock = -1, oActBlockRB = -1;
+    static int oCompBlock = -1, oCompNonZero = -1, oRBChans = -1;
+    static uint32_t mActBlock = 0, mActBlockRB = 0, mCompBlock = 0, mCompNonZero = 0;
+    if (!init) {
+        init = true;
+        primCls = PrimCls();
+        smcCls = FindObject("Engine.StaticMeshComponent");
+        skmcCls = FindObject("Engine.SkeletalMeshComponent");
+        oActBlock = PropOffset("Engine.Actor.bBlockActors", &mActBlock);
+        oActBlockRB = PropOffset("Engine.Actor.BlockRigidBody", &mActBlockRB);
+        oCompBlock = PropOffset("Engine.PrimitiveComponent.BlockActors", &mCompBlock);
+        oCompNonZero = PropOffset("Engine.PrimitiveComponent.BlockNonZeroExtent", &mCompNonZero);
+        oRBChans = PropOffset("Engine.PrimitiveComponent.RBCollideWithChannels");
+    }
+    if (saved.actor && IsObj(saved.actor)) {
+        if (oActBlock >= 0 && mActBlock) {
+            uint32_t v = 0;
+            if (Rd(saved.actor + oActBlock, &v, 4))
+                *(volatile uint32_t*)(saved.actor + oActBlock) = (v & ~mActBlock) | (saved.origActorBlock & mActBlock);
+        }
+        if (oActBlockRB >= 0 && mActBlockRB) {
+            uint32_t v = 0;
+            if (Rd(saved.actor + oActBlockRB, &v, 4))
+                *(volatile uint32_t*)(saved.actor + oActBlockRB) = (v & ~mActBlockRB) | (saved.origActorBlockRB & mActBlockRB);
+        }
+        for (int i = 0; i < saved.compCount; ++i) {
+            const auto& cs = saved.comps[i];
+            if (!cs.comp || !IsObj(cs.comp) || (primCls && !IsA(cs.comp, primCls))) continue;
+            if (oCompBlock >= 0 && mCompBlock) {
+                uint32_t v = 0;
+                if (Rd(cs.comp + oCompBlock, &v, 4))
+                    *(volatile uint32_t*)(cs.comp + oCompBlock) = (v & ~mCompBlock) | (cs.origCompFlags & mCompBlock);
+            }
+            if (oCompNonZero >= 0 && mCompNonZero) {
+                uint32_t v = 0;
+                if (Rd(cs.comp + oCompNonZero, &v, 4))
+                    *(volatile uint32_t*)(cs.comp + oCompNonZero) = (v & ~mCompNonZero) | (cs.origCompFlags & mCompNonZero);
+            }
+            if (oRBChans >= 0) {
+                *(volatile uint32_t*)(cs.comp + oRBChans) = cs.origRBChans;
+            }
+            if ((smcCls && IsA(cs.comp, smcCls)) || (skmcCls && IsA(cs.comp, skmcCls))) {
+                uintptr_t vt = U32(cs.comp);
+                uintptr_t fn = (vt >= g_imgLo && vt < g_imgHi) ? U32(vt + 0x23C) : 0;
+                if (fn >= g_imgLo && fn < g_imgHi) SehCallVoid0(fn, cs.comp);
+            }
+        }
+    }
+    saved = {};
+}
+
+// 100% pure VR pedestal canister grab: transitions the LabCanister_Grab_DSYS piece directly via its
+// HmGrabDestructionTrigger link (HmDestructiblePiece::ApplyDamageTrigger at TFOC.exe+0x8E5150 reads
+// DamageTypeCDO->DestructionTrigger and matches HmGrabDestructionTrigger), spawning TnThrowableDestructibleActor
+// and firing Kismet SeqEvent_HmDestructibleStateNotification ("Grabbed") with ZERO native TnGrabber animation!
+bool EngineTriggerDestructibleGrab(uintptr_t pedestalActor, uintptr_t pawn, uintptr_t hitComp,
+                                   const float pos[3], uintptr_t& outSpawned)
+{
+    outSpawned = 0;
+    if (!g_imgLo || !pedestalActor || !IsObj(pedestalActor)) return false;
+
+    static bool init = false;
+    static uintptr_t dtCls = 0, dtCdo = 0, hmDtCls = 0, grabTrigCls = 0, actorCls = 0;
+    static int oTrig = -1, oRecent = -1, oLastChunk = -1, oCtrl = -1;
+    if (!init) {
+        init = true;
+        hmDtCls = FindObject("HM_Engine.HmDamageType");
+        grabTrigCls = FindObject("HM_Engine.HmGrabDestructionTrigger");
+        actorCls = FindObject("Engine.Actor");
+        oTrig = PropOffset("HM_Engine.HmDamageType.DestructionTrigger");
+        oRecent = PropOffset("HM_Engine.HmDestructibleActorBase._RecentlySpawnedActors");
+        oLastChunk = PropOffset("TransGame.TnDestructibleActor._LastSpawnedChunk");
+        oCtrl = PropOffset("Engine.Pawn.Controller");
+
+        const char* clsNames[] = {
+            "TransGame.TnDamageTypePoke",
+            "TransGame.TnDamageTypeMelee",
+            "HM_Engine.HmDamageType",
+        };
+        const char* cdoNames[] = {
+            "TransGame.Default__TnDamageTypePoke",
+            "TransGame.Default__TnDamageTypeMelee",
+            "HM_Engine.Default__HmDamageType",
+        };
+        for (int i = 0; i < 3; i++) {
+            uintptr_t c = FindObject(clsNames[i]);
+            uintptr_t d = FindObject(cdoNames[i]);
+            if (c && d && IsObj(d) && IsA(d, c)) {
+                dtCls = c;
+                dtCdo = d;
+                break;
+            }
+            if (c && !dtCls) dtCls = c;
+        }
+        if (!dtCdo && dtCls) {
+            for (int off = 0x50; off <= 0xE0; off += 4) {
+                uintptr_t cand = U32(dtCls + off);
+                if (cand && IsObj(cand) && IsA(cand, dtCls)) {
+                    dtCdo = cand;
+                    Log("engine: PureVRCanister resolved CDO via UClass+%X", off);
+                    break;
+                }
+            }
+        }
+        Log("engine: PureVRCanister init dt=%08X cdo=%08X hmDt=%08X grabTrig=%08X trig+%X recent+%X last+%X",
+            (unsigned)dtCls, (unsigned)dtCdo, (unsigned)hmDtCls, (unsigned)grabTrigCls, oTrig, oRecent, oLastChunk);
+    }
+    if (!dtCls || !dtCdo || !grabTrigCls || oTrig < 0) {
+        Log("engine: PureVRCanister abort missing dt=%08X cdo=%08X trigCls=%08X oTrig=%d",
+            (unsigned)dtCls, (unsigned)dtCdo, (unsigned)grabTrigCls, oTrig);
+        return false;
+    }
+    uintptr_t cdo = dtCdo;
+    if (!IsObj(cdo) || (hmDtCls && !IsA(cdo, hmDtCls))) {
+        Log("engine: PureVRCanister bad CDO %08X (hmDt=%08X)", (unsigned)cdo, (unsigned)hmDtCls);
+        return false;
+    }
+
+    uint32_t prevRecentN = 0;
+    TArr rArr = {};
+    if (oRecent >= 0 && Rd(pedestalActor + oRecent, &rArr.data, 12) && rArr.num <= 128) prevRecentN = rArr.num;
+    uintptr_t prevLast = (oLastChunk >= 0) ? U32(pedestalActor + oLastChunk) : 0;
+    uintptr_t ctrl = (pawn && IsObj(pawn) && oCtrl >= 0) ? U32(pawn + oCtrl) : 0;
+
+    uint32_t origTrig = U32(cdo + oTrig);
+    char origNm[96] = "0";
+    if (origTrig && IsObj(origTrig)) ObjName(origTrig, origNm, sizeof origNm);
+    *(volatile uint32_t*)(cdo + oTrig) = (uint32_t)grabTrigCls;
+    float zeroMom[3] = { 0.0f, 0.0f, 0.0f };
+    bool called = EngineTakeDamage(pedestalActor, ctrl, pawn, hitComp, pos, zeroMom, 500.0f, dtCls);
+    *(volatile uint32_t*)(cdo + oTrig) = origTrig;
+
+    uint32_t newRecentN = prevRecentN;
+    if (oRecent >= 0 && Rd(pedestalActor + oRecent, &rArr.data, 12) && rArr.data >= 0x10000 && rArr.num <= 256) {
+        newRecentN = rArr.num;
+        for (int i = (int)newRecentN - 1; i >= (int)prevRecentN && i >= 0; --i) {
+            uintptr_t a = U32(rArr.data + (size_t)i * 4);
+            if (a && a != pedestalActor && IsObj(a) && (!actorCls || IsA(a, actorCls))) {
+                outSpawned = a;
+                break;
+            }
+        }
+        if (!outSpawned && newRecentN > 0) {
+            for (int i = (int)newRecentN - 1; i >= 0; --i) {
+                uintptr_t a = U32(rArr.data + (size_t)i * 4);
+                if (a && a != pedestalActor && IsObj(a) && (!actorCls || IsA(a, actorCls))) {
+                    outSpawned = a;
+                    break;
+                }
+            }
+        }
+    }
+    if (!outSpawned && oLastChunk >= 0) {
+        uintptr_t lc = U32(pedestalActor + oLastChunk);
+        if (lc && lc != prevLast && lc != pedestalActor && IsObj(lc) && (!actorCls || IsA(lc, actorCls))) {
+            outSpawned = lc;
+        }
+    }
+    char cn[64] = "?";
+    if (outSpawned) ObjName(ObjClass(outSpawned), cn, sizeof cn);
+    Log("engine: pure VR canister grab trigger on %08X (called=%d origTrig=%08X '%s' recent %u->%u) -> spawned %s %08X",
+        (unsigned)pedestalActor, called ? 1 : 0, origTrig, origNm, prevRecentN, newRecentN, cn, (unsigned)outSpawned);
+    return called;
+}

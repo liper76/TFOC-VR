@@ -519,6 +519,24 @@ void FocusStart();
 bool DebugGetPad(XINPUT_GAMEPAD& out);   // true while a script drives the pad
 void LogMemory(const char* when);
 
+// engine.cpp: held/impaled actor pawn-collision suppression & pure VR destructible grab trigger
+struct SavedActorCollision {
+    uintptr_t actor = 0;
+    bool saved = false;
+    uint32_t origActorBlock = 0;
+    uint32_t origActorBlockRB = 0;
+    int compCount = 0;
+    struct CompState {
+        uintptr_t comp = 0;
+        uint32_t origCompFlags = 0;
+        uint32_t origRBChans = 0;
+    } comps[12];
+};
+bool EngineSuppressActorPawnCollision(uintptr_t actor, uintptr_t pawn, SavedActorCollision& outSaved);
+void EngineRestoreActorPawnCollision(SavedActorCollision& saved);
+bool EngineTriggerDestructibleGrab(uintptr_t pedestalActor, uintptr_t pawn, uintptr_t hitComp,
+                                   const float pos[3], uintptr_t& outSpawned);
+
 // weapons.cpp: the player's weapons for the VR weapon wheel
 struct WeaponList {
     int count = 0;
@@ -651,7 +669,23 @@ bool PullHoldingProp(int hand);        // true while hand is physically holding 
 uintptr_t PullHeldActor(int hand);       // currently held prop actor for hand (0 if none)
 bool PullCanGrabProp(int hand);        // true when free hand is right next to a physically grabbable map prop
 bool PullWantInteract();
-bool PullWantNativeGrabPulse();
+bool PullHeldHandPose(int hand, float outSurfNWorld[3], float outCurl[4], float& outPalmPadUU);
+enum VRGrabHintKind {
+    kHintNone = 0,
+    kHintBreakRip = 1,   // Breakable destructible wall/cover -> Grip & pull to rip chunk off
+    kHintGrabProp = 2,   // Loose chunk / explosive canister / prop -> Grip to pick up
+    kHintGrabEnemy = 3,  // Live enemy or corpse part -> Grip to grab part
+    kHintClimb = 4       // Solid climbable wall/ledge -> Grip to climb
+};
+struct VRGrabHint {
+    bool active = false;
+    int kind = 0;
+    float posLocal[3] = {};
+    float normLocal[3] = {};
+    float radiusM = 0.05f;
+};
+bool PullHoverHintWorld(int hand, int& outKind, float outPosW[3], float outNormW[3], float& outRadUU);
+void VRSetGrabHint(int hand, const VRGrabHint& h);
 void PlantResetSites(bool forceIfActive = false);
 bool PullMeleeCooldown(int hand, float& progress01, bool& earlySwing);
 void PullBodyShoveProps(uintptr_t pawn, const float pawnLoc[3], const float pawnVel[3], float radiusUU, float massScale);

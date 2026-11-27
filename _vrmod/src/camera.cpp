@@ -1133,12 +1133,12 @@ static Vec3 WallStop(uintptr_t pawn, int h, const Vec3& head, const Vec3& target
             }
             st.lastSlideAt = cur;
             st.lastSlideTick = now;
-        } else if (rawTouch && now - st.lastSlideTick >= (isPhysicalSword ? 70u : 85u)) {
+        } else if (rawTouch && now - st.lastSlideTick >= (isPhysicalSword ? 55u : 85u)) {
             Vec3 dv = CSub(cur, st.lastSlideAt);
             float movedM = sqrtf(dv.x * dv.x + dv.y * dv.y + dv.z * dv.z) / fmaxf(ws, 1.0f);
-            if (movedM > (isPhysicalSword ? 0.024f : 0.035f)) {
+            if (movedM > (isPhysicalSword ? 0.015f : 0.035f)) {
                 if (isPhysicalSword && tipWall) {
-                    VRHapticEx(physH, fminf(0.10f + movedM * 1.4f, 0.26f), 0.018f, 275.0f);
+                    VRHapticEx(physH, fminf(0.12f + movedM * 2.2f, 0.34f), 0.022f, 235.0f);
                 } else {
                     VRBuzz(physH, fminf(0.045f + movedM * 0.9f, 0.11f), 0.012f);
                 }
@@ -1808,17 +1808,54 @@ bool CameraVRToWorld(const float local[3], float w[3], bool point)
 }
 
 
+static int s_climbHoverOn[2] = {};
+static Vec3 s_climbHoverW[2] = {};
+static DWORD s_climbHoverTick[2] = {};
+
 static void PullMarkToVR()
 {
+    auto worldToLocalXR = [&](const float wPos[3], bool point, float outL[3]) {
+        Mat3 body = RotatorToMat(0, (int)g_bodyYaw & 0xFFFF, 0);
+        Vec3 d = point ? CSub(Vec3{ wPos[0], wPos[1], wPos[2] }, g_base) : Vec3{ wPos[0], wPos[1], wPos[2] };
+        Vec3 u;
+        u.x = body.m[0][0] * d.x + body.m[1][0] * d.y + body.m[2][0] * d.z;   // (body transposed: world -> body axes)
+        u.y = body.m[0][1] * d.x + body.m[1][1] * d.y + body.m[2][1] * d.z;
+        u.z = body.m[0][2] * d.x + body.m[1][2] * d.y + body.m[2][2] * d.z;
+        float s = point ? (1.0f / kWorldScale) : 1.0f;
+        outL[0] = u.y * s; outL[1] = u.z * s; outL[2] = -u.x * s;   // (UE x fwd, y right, z up -> OpenXR)
+    };
+
     float c[3] = {}, r = 0;
-    if (!PullMarkWorld(c, r)) { VRSetPullMark(false, c, 0); return; }
-    Mat3 body = RotatorToMat(0, (int)g_bodyYaw & 0xFFFF, 0);
-    Vec3 d = CSub(Vec3{ c[0], c[1], c[2] }, g_base), u;
-    u.x = body.m[0][0] * d.x + body.m[1][0] * d.y + body.m[2][0] * d.z;   // (body transposed: world -> body axes)
-    u.y = body.m[0][1] * d.x + body.m[1][1] * d.y + body.m[2][1] * d.z;
-    u.z = body.m[0][2] * d.x + body.m[1][2] * d.y + body.m[2][2] * d.z;
-    float s = 1.0f / kWorldScale, local[3] = { u.y * s, u.z * s, -u.x * s };   // (UE x fwd, y right, z up -> OpenXR)
-    VRSetPullMark(true, local, r * s);
+    if (!PullMarkWorld(c, r)) {
+        VRSetPullMark(false, c, 0);
+    } else {
+        float local[3] = {};
+        worldToLocalXR(c, true, local);
+        VRSetPullMark(true, local, r / kWorldScale);
+    }
+
+    const DWORD now = GetTickCount();
+    for (int h = 0; h < 2; ++h) {
+        VRGrabHint hint = {};
+        int kind = 0;
+        float hw[3] = {}, hn[3] = {}, hrad = 0.0f;
+        if (PullHoverHintWorld(h, kind, hw, hn, hrad) && kind != kHintNone) {
+            hint.active = true;
+            hint.kind = kind;
+            hint.radiusM = hrad / kWorldScale;
+            worldToLocalXR(hw, true, hint.posLocal);
+            worldToLocalXR(hn, false, hint.normLocal);
+        } else if (s_climbHoverOn[h] && now - s_climbHoverTick[h] < 250u && !PullHoldingProp(h)) {
+            float cw[3] = { s_climbHoverW[h].x, s_climbHoverW[h].y, s_climbHoverW[h].z };
+            float cn[3] = { 0.0f, 0.0f, 1.0f };
+            hint.active = true;
+            hint.kind = kHintClimb;
+            hint.radiusM = 0.08f;
+            worldToLocalXR(cw, true, hint.posLocal);
+            worldToLocalXR(cn, false, hint.normLocal);
+        }
+        VRSetGrabHint(h, hint);
+    }
 }
 
 // The game's camera is turned at the point the head looks at (kSceneLookDist ahead): it is metres away from the head,
@@ -5807,6 +5844,20 @@ static void UpdateTightWallCollision(uintptr_t pawn)
     if (!runCrouchOnly && g_cfg.physClimb > 0 && !dashActive && !isBrut && !plantBusy && !interactNearby) {
         for (int h = 0; h < 2; ++h) {
             const bool dbgClimb = (g_pl.dbgClimbTest == 1 && h == 0);
+            const bool propPriority = !dbgClimb && (PullCanGrabProp(h) || PullHoldingProp(h));
+            if (!propPriority && !g_pl.hand[h].grabbed && g_pl.wantHandValid[h] && now - s_climbHoverTick[h] >= 50u) {
+                Vec3 hP = {}, hN = {};
+                bool hTop = false;
+                if (probeClimb(h, g_pl.wantHandW[h], hP, hN, hTop)) {
+                    s_climbHoverOn[h] = 1;
+                    s_climbHoverW[h] = hP;
+                } else {
+                    s_climbHoverOn[h] = 0;
+                }
+                s_climbHoverTick[h] = now;
+            } else if (propPriority || g_pl.hand[h].grabbed) {
+                s_climbHoverOn[h] = 0;
+            }
             const bool wantGrab = VRClimbGripHeld(h) || dbgClimb;
             const bool justPressed = wantGrab && !s_prevClimbGrip[h];
             s_prevClimbGrip[h] = wantGrab;
@@ -5818,10 +5869,9 @@ static void UpdateTightWallCollision(uintptr_t pawn)
                     g_pl.hand[h].releasedAt = now;
                 }
             } else {
-                // Edge-triggered climbing ONLY: player must bring hand near a wall/ledge and press Grip
-                // (180 ms fresh-press window). Holding Grip BEFORE approaching a wall will NEVER auto-stick!
+                // Edge-triggered climbing ONLY, yielding deterministically to any reachable breakable wall / prop / enemy:
                 const bool freshEdge = dbgClimb || (s_climbPressAt[h] != 0 && (now - s_climbPressAt[h] <= 180));
-                if (!g_pl.hand[h].grabbed && freshEdge && g_pl.wantHandValid[h] && now - g_pl.hand[h].releasedAt > 120) {
+                if (!propPriority && !g_pl.hand[h].grabbed && freshEdge && g_pl.wantHandValid[h] && now - g_pl.hand[h].releasedAt > 120) {
                     Vec3 aP = {}, aN = {};
                     bool isTop = false;
                     if (probeClimb(h, g_pl.wantHandW[h], aP, aN, isTop)) {
@@ -5844,6 +5894,7 @@ static void UpdateTightWallCollision(uintptr_t pawn)
         s_prevClimbGrip[0] = s_prevClimbGrip[1] = false;
         s_climbPressAt[0] = s_climbPressAt[1] = 0;
         g_pl.hand[0].grabbed = g_pl.hand[1].grabbed = false;
+        s_climbHoverOn[0] = s_climbHoverOn[1] = 0;
     }
 
     int grabN = 0;
@@ -6679,12 +6730,15 @@ static void __fastcall HookFillCameraCache(void* self, void* edx, TPOV* pov)
         UpdateTightWallCollision(0);
     }
     StepTimed("weapons", st, kPerfWeapons);
-    PullUpdate(CameraFirstPersonPawn());
-    GrenadesUpdate(CameraFirstPersonPawn());
-    PlantUpdate(CameraFirstPersonPawn());
-    LeverUpdate(CameraFirstPersonPawn());
-    DesignatorUpdate(CameraFirstPersonPawn());   // (the artillery ability by hand: the beam from the designator)
-    PullMarkToVR();
+    {
+        uintptr_t pPawn = CameraFirstPersonPawn();
+        PullUpdate(pPawn);
+        GrenadesUpdate(pPawn);
+        PlantUpdate(pPawn);
+        LeverUpdate(pPawn);
+        DesignatorUpdate(pPawn);
+        PullMarkToVR();
+    }
     StepTimed("pull / grenades", st, kPerfPullGren);
     UIScanStep();
     StepTimed("ui scan", st, kPerfUi);

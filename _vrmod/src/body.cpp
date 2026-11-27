@@ -2580,10 +2580,20 @@ void ArmsIK(uintptr_t comp, float* a, int n, bool liveDrawRefresh = false)
             Mat3 local = Frame(fl, tl);                                  // finger/thumb frame in the hand's frame
             Vec3 inward = Scl(rawCtrl.col(1), s ? -0.3f : 0.3f);
             handWant = Mul(Frame(rawCtrl.col(0), Add(rawCtrl.col(2), inward)), Tr(local));
-            // Half-Life: Alyx wall palm conformation: press a free hand against a wall/console and the palm flattens
-            // smoothly onto the surface normal while fingers point along the wall plane.
-            float wallNW[3] = {};
-            if (!lever && !(g_isBruticus && s == 1 && !VRRightEmpty()) && !PullHoldingProp(ctl) && CameraHandWallContact(ctl, wallNW, wallPressM)) {
+            // HIGGS / Half-Life: Alyx palm conformation (unified skeleton-invariant path for both held objects and free-hand walls):
+            float wallNW[3] = {}, holdNW[3] = {}, holdCurl[4] = {}, holdPad = 0.0f;
+            const bool canConform = !lever && !(g_isBruticus && s == 1 && !VRRightEmpty());
+            const bool heldSurf = canConform && PullHoldingProp(ctl) && PullHeldHandPose(ctl, holdNW, holdCurl, holdPad);
+            const bool freeWall = canConform && !heldSurf && !PullHoldingProp(ctl) && CameraHandWallContact(ctl, wallNW, wallPressM);
+            float conformW = 0.0f;
+            if (heldSurf) {
+                wallNW[0] = holdNW[0]; wallNW[1] = holdNW[1]; wallNW[2] = holdNW[2];
+                wallPressM = holdPad / fmaxf(0.014f * fmaxf(ws, 1.0f), 1e-3f) * 0.045f;
+                conformW = 0.58f;
+            } else if (freeWall) {
+                conformW = fminf(fmaxf(wallPressM / 0.045f, 0.25f), 0.90f);
+            }
+            if (heldSurf || freeWall) {
                 Vec3 nComp = Nrm(Mul(Tr(cf.rot), Vec3{ wallNW[0], wallNW[1], wallNW[2] }));
                 if (Len(nComp) > 0.5f) {
                     Vec3 f0 = rawCtrl.col(0);
@@ -2591,7 +2601,6 @@ void ArmsIK(uintptr_t comp, float* a, int n, bool liveDrawRefresh = false)
                     Vec3 fProj = Sub(f0, Scl(nComp, Dot(f0, nComp)));
                     Vec3 uProj = Sub(u0, Scl(nComp, Dot(u0, nComp)));
                     float fLen = Len(fProj);
-                    // When poking straight into a wall (small fProj), smoothly align fingers upward along the surface
                     if (fLen < 0.45f) {
                         if (Len(uProj) < 0.15f) {
                             Vec3 ref = fabsf(nComp.z) < 0.85f ? Vec3{ 0, 0, 1 } : Vec3{ 1, 0, 0 };
@@ -2604,14 +2613,13 @@ void ArmsIK(uintptr_t comp, float* a, int n, bool liveDrawRefresh = false)
                         Vec3 fingerDir = Nrm(fProj);
                         Vec3 thumbDir = (s == 1) ? Cross(fingerDir, nComp) : Cross(nComp, fingerDir);
                         if (Len(thumbDir) > 1e-3f) {
-                            Mat3 wallWant = Mul(Frame(fingerDir, Nrm(thumbDir)), Tr(local));
-                            float w = fminf(fmaxf(wallPressM / 0.045f, 0.25f), 0.90f);
+                            Mat3 surfWant = Mul(Frame(fingerDir, Nrm(thumbDir)), Tr(local));
                             float q0[4], q1[4], qb[4];
                             SetBoneRot(q0, handWant);
-                            SetBoneRot(q1, wallWant);
+                            SetBoneRot(q1, surfWant);
                             float dq = q0[0] * q1[0] + q0[1] * q1[1] + q0[2] * q1[2] + q0[3] * q1[3];
                             float sg = dq < 0.0f ? -1.0f : 1.0f;
-                            for (int c = 0; c < 4; ++c) qb[c] = q0[c] + (q1[c] * sg - q0[c]) * w;
+                            for (int c = 0; c < 4; ++c) qb[c] = q0[c] + (q1[c] * sg - q0[c]) * conformW;
                             handWant = BoneRot(qb);
                             wallConform = true;
                         }
@@ -2625,7 +2633,9 @@ void ArmsIK(uintptr_t comp, float* a, int n, bool liveDrawRefresh = false)
             handPos = Sub(rawGrip, Scl(Mul(handWant, fl), 0.5f * fminf(fmaxf(g_cfg.handScale, 0.1f), 2.0f) * handFit));
             if (wallConform) {
                 Vec3 nComp = Nrm(Mul(Tr(cf.rot), Vec3{ wallNW[0], wallNW[1], wallNW[2] }));
-                float padComp = (0.014f * fmaxf(ws, 1.0f) / fmaxf(cf.scale, 0.05f)) * fminf(fmaxf(wallPressM / 0.045f, 0.25f), 1.0f);
+                float padComp = heldSurf
+                    ? (holdPad / fmaxf(cf.scale, 0.05f))
+                    : ((0.014f * fmaxf(ws, 1.0f) / fmaxf(cf.scale, 0.05f)) * fminf(fmaxf(wallPressM / 0.045f, 0.25f), 1.0f));
                 handPos = Add(handPos, Scl(nComp, padComp));
             }
         } else {
@@ -2846,9 +2856,14 @@ void ArmsIK(uintptr_t comp, float* a, int n, bool liveDrawRefresh = false)
         if (!gunHand && g_cfg.fingerPoses) {   // (the gun hand keeps the game's fingers round the grip)
             float curl[4];
             VRFingerCurls(ctl, curl);
+            float hNW[3] = {}, hCurl[4] = {}, hPad = 0.0f;
             if (PullHoldingProp(ctl)) {
-                for (int k = 0; k < 3; k++) curl[k] = fmaxf(curl[k], 0.72f);
-                curl[3] = fmaxf(curl[3], 0.50f);
+                if (PullHeldHandPose(ctl, hNW, hCurl, hPad)) {
+                    for (int k = 0; k < 4; k++) curl[k] = fmaxf(curl[k], hCurl[k]);
+                } else {
+                    for (int k = 0; k < 3; k++) curl[k] = fmaxf(curl[k], 0.72f);
+                    curl[3] = fmaxf(curl[3], 0.50f);
+                }
             } else if (wallConform && wallPressM > 0.004f) {
                 // Half-Life: Alyx wall touch: splay fingers open flat onto the surface
                 float open = fminf(wallPressM / 0.035f, 1.0f) * 0.92f;

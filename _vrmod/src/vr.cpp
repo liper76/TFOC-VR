@@ -3495,7 +3495,7 @@ static void UpdateInput()
         }
         if (WeaponsWantPress()) g_in.weaponPulse = 6;   // (weapons.cpp: one press at a time towards the wheel's choice)
         if (isGrim && !isTRex && !cine) {
-            p.bRightTrigger = PullWantNativeGrabPulse() ? 255 : 0;   // Grip drives VR grab; RT pulses only for 3-stage canisters
+            p.bRightTrigger = 0;   // Grip drives pure VR grab & explosive canister detach (no flatscreen grab anim pulse)
         } else if (VRRightEmpty() && !isDuel) {
             p.bRightTrigger = 0;   // the gun put away: nothing to fire (never suppress triggers in Final Duel / The Choice!)
             if (!isBrut && !isGrim && !isTRex && !WeaponsVehicleForm())
@@ -5622,6 +5622,25 @@ void VRSetPullMark(bool on, const float local[3], float radiusM)
     std::lock_guard<std::mutex> lock(g_pullMarkMutex);
     g_pullMark.on = on;
     if (on) { g_pullMark.at = { local[0], local[1], local[2] }; g_pullMark.radius = radiusM; g_pullMark.tick = GetTickCount(); }
+}
+
+static std::mutex g_grabHintMutex;
+static struct { bool active; int kind; XrVector3f at; XrVector3f norm; float radius; DWORD tick; } g_grabHints[2];
+static Chain g_grabHintChains[5];
+
+void VRSetGrabHint(int hand, const VRGrabHint& h)
+{
+    if (hand != 0 && hand != 1) return;
+    std::lock_guard<std::mutex> lock(g_grabHintMutex);
+    auto& dst = g_grabHints[hand];
+    dst.active = h.active && (h.kind != kHintNone);
+    if (dst.active) {
+        dst.kind = h.kind;
+        dst.at = { h.posLocal[0], h.posLocal[1], h.posLocal[2] };
+        dst.norm = { h.normLocal[0], h.normLocal[1], h.normLocal[2] };
+        dst.radius = h.radiusM;
+        dst.tick = GetTickCount();
+    }
 }
 
 static bool UploadChain(Chain& c, UINT S, const std::vector<uint32_t>& px);
@@ -9755,6 +9774,110 @@ static bool BuildPullMark(const XrPosef& head, XrCompositionLayerQuad& q)
     return true;
 }
 
+static bool MakeGrabHintChain(int kind)
+{
+    if (kind < 1 || kind > 4) return false;
+    Chain& c = g_grabHintChains[kind];
+    if (c.sc) return true;
+    const UINT S = 64;
+    if (!CreateChain(c, S, S)) return false;
+    std::vector<uint32_t> px(S * S, 0);
+    const bool rgba = xr.format == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB || xr.format == DXGI_FORMAT_R8G8B8A8_UNORM;
+    auto clamp01 = [](float v) { return v < 0.0f ? 0.0f : v > 1.0f ? 1.0f : v; };
+
+    float cr = 0.2f, cg = 0.9f, cb = 1.0f;
+    if (kind == kHintBreakRip)       { cr = 1.00f; cg = 0.62f; cb = 0.14f; } // Amber fracture chevron
+    else if (kind == kHintGrabProp)  { cr = 0.22f; cg = 0.92f; cb = 1.00f; } // Cyan diamond
+    else if (kind == kHintGrabEnemy) { cr = 1.00f; cg = 0.28f; cb = 0.20f; } // Crimson-orange corners
+    else if (kind == kHintClimb)     { cr = 0.56f; cg = 0.86f; cb = 1.00f; } // Ice-blue ledge bracket
+
+    for (UINT y = 0; y < S; ++y) {
+        for (UINT x = 0; x < S; ++x) {
+            float u = (x + 0.5f - S * 0.5f) / (S * 0.5f);
+            float v = (y + 0.5f - S * 0.5f) / (S * 0.5f);
+            float ax = fabsf(u), ay = fabsf(v);
+            float shapeD = 1e9f;
+            if (kind == kHintBreakRip) {
+                // Hollow hexagon outline + fracture X cracks at center
+                float hexD = fabsf(fmaxf(ax * 0.866025f + ay * 0.5f, ay) - 0.72f);
+                float cross1 = fabsf(u - v) * 0.707f, cross2 = fabsf(u + v) * 0.707f;
+                float cracks = (fmaxf(ax, ay) < 0.42f) ? fminf(cross1, cross2) : 1e9f;
+                shapeD = fminf(hexD, cracks);
+            } else if (kind == kHintGrabProp) {
+                // Hollow diamond + central grip bead
+                float diamD = fabsf((ax + ay) * 0.707f - 0.54f);
+                float beadD = sqrtf(u * u + v * v) - 0.14f;
+                shapeD = fminf(diamD, fmaxf(beadD, 0.0f));
+            } else if (kind == kHintGrabEnemy) {
+                // Corner lock brackets + inner reticle ring
+                float boxD = fabsf(fmaxf(ax, ay) - 0.72f);
+                bool cornerZone = (ax > 0.36f && ay > 0.36f);
+                float ringD = fabsf(sqrtf(u * u + v * v) - 0.26f);
+                shapeD = fminf(cornerZone ? boxD : 1e9f, ringD);
+            } else {
+                // Climb ledge clamp bracket: horizontal top rail + side downward hooks
+                float bar = (ax <= 0.68f) ? fabsf(v + 0.42f) : 1e9f;
+                float legs = (v >= -0.42f && v <= 0.32f) ? fabsf(ax - 0.68f) : 1e9f;
+                float chev = (ax <= 0.38f) ? fabsf(v - (0.05f + ax * 0.8f)) : 1e9f;
+                shapeD = fminf(fminf(bar, legs), chev);
+            }
+            float stroke = clamp01((0.095f - shapeD) / 0.045f);
+            float halo = clamp01((0.175f - shapeD) / 0.08f) * 0.45f;
+            float a = fmaxf(stroke * 0.92f, halo);
+            if (a <= 0.01f) continue;
+            float mul = stroke * 0.92f;
+            uint32_t R = (uint32_t)(255.0f * cr * mul);
+            uint32_t G = (uint32_t)(255.0f * cg * mul);
+            uint32_t B = (uint32_t)(255.0f * cb * mul);
+            px[y * S + x] = (rgba ? (R | (G << 8) | (B << 16)) : (B | (G << 8) | (R << 16))) | ((uint32_t)(255.0f * a) << 24);
+        }
+    }
+    return UploadChain(c, S, px);
+}
+
+static int BuildGrabHints(const XrPosef& head, XrCompositionLayerQuad (&out)[2])
+{
+    if (!g_cfg.pullMark) return 0;
+    DWORD now = GetTickCount();
+    int emitted = 0;
+    for (int h = 0; h < 2; ++h) {
+        bool act = false;
+        int kind = 0;
+        XrVector3f at = {};
+        float rad = 0.05f;
+        {
+            std::lock_guard<std::mutex> lock(g_grabHintMutex);
+            const auto& g = g_grabHints[h];
+            if (g.active && g.kind >= 1 && g.kind <= 4 && now - g.tick < 260u) {
+                act = true;
+                kind = g.kind;
+                at = g.at;
+                rad = g.radius;
+            }
+        }
+        if (!act || !MakeGrabHintChain(kind)) continue;
+        float dx = at.x - head.position.x, dy = at.y - head.position.y, dz = at.z - head.position.z;
+        float dist = sqrtf(dx * dx + dy * dy + dz * dz);
+        if (dist < 0.04f) continue;
+        // Pull reticle slightly toward camera so it never sinks inside wall/mesh geometry
+        float pullM = std::min(dist * 0.14f, 0.16f);
+        XrVector3f pos = { at.x - (dx / dist) * pullM, at.y - (dy / dist) * pullM, at.z - (dz / dist) * pullM };
+        float pulse = 1.0f + 0.08f * sinf(now * 0.0085f + h * 1.57f);
+        float sz = std::max(std::min(rad * 1.10f, 0.22f), std::max(dist * 0.036f, 0.032f)) * pulse;
+        XrCompositionLayerQuad& q = out[emitted++];
+        q = { XR_TYPE_COMPOSITION_LAYER_QUAD };
+        q.layerFlags = XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT;
+        q.space = xr.localSpace;
+        q.eyeVisibility = XR_EYE_VISIBILITY_BOTH;
+        q.subImage.swapchain = g_grabHintChains[kind].sc;
+        q.subImage.imageRect = { { 0, 0 }, { 64, 64 } };
+        q.pose.orientation = head.orientation;
+        q.pose.position = pos;
+        q.size = { sz, sz };
+    }
+    return emitted;
+}
+
 // While the grip is adjusted (Menu + B) marks over the scene show the gun as it is being set (GripCalibUpdate), as
 // TWFC-VR's: green - the front grip (where the left hand holds it with both; yellow and bigger while the left grip
 // would take it or holds it); white - its grip (where the game's hand holds it); while the gun is held still (the gun
@@ -10423,7 +10546,7 @@ static struct SettingsMenu {
 } g_set;
 static Chain g_setChain;
 static Chain g_bossChain;
-static const UINT kBossHudW = 640, kBossHudH = 96;
+static const UINT kBossHudW = 640, kBossHudH = 76;
 static std::mutex g_flatShotMu;
 static std::string g_flatShotPath;
 
@@ -11799,6 +11922,41 @@ static bool DrawSettings()
     return true;
 }
 
+// Places a spatial Cybertronian visor overlay on the exact same lazy-following xr.localSpace HUD plane as BuildHud
+// (NO xr.viewSpace face-gluing!). rightNorm / upNorm are fractions of the full HUD width / height from center.
+static void PlaceOnHudPlane(const XrPosef& headPose, float rightNorm, float upNorm, float zPullM,
+                            XrPosef& outPose, float& outHudW, float& outHudH)
+{
+    const XrQuaternionf& o = headPose.orientation;
+    float fx = -2 * (o.x * o.z + o.y * o.w), fy = -2 * (o.y * o.z - o.x * o.w), fz = -(1 - 2 * (o.x * o.x + o.y * o.y));
+    float headYaw = atan2f(-fx, -fz), headPitch = asinf(std::max(-1.0f, std::min(1.0f, fy)));
+    float yaw = g_hudPoseInit ? g_hudYaw : headYaw;
+    float pitch = g_hudPoseInit ? g_hudPitch : headPitch;
+
+    float cy = cosf(yaw), sy = sinf(yaw), cp = cosf(pitch), sp = sinf(pitch);
+    float d = std::max(0.75f, g_cfg.hudDistance - zPullM);
+    float dx = -sy * cp, dyv = sp, dz = -cy * cp;
+    float rx = cy, ry = 0.0f, rz = -sy;
+    float ux = sy * sp, uy = cp, uz = cy * sp;
+
+    float hudW = std::max(0.60f, g_cfg.hudWidth);
+    float aspect = (g_hudChain.width > 0 && g_hudChain.height > 0)
+                 ? ((float)g_hudChain.height / (float)g_hudChain.width)
+                 : (9.0f / 16.0f);
+    float hudH = hudW * aspect;
+    outHudW = hudW;
+    outHudH = hudH;
+
+    float ox = dx * d + rx * (rightNorm * hudW) + ux * (upNorm * hudH);
+    float oy = dyv * d + ry * (rightNorm * hudW) + uy * (upNorm * hudH);
+    float oz = dz * d + rz * (rightNorm * hudW) + uz * (upNorm * hudH);
+    outPose.position = { headPose.position.x + ox, headPose.position.y + oy, headPose.position.z + oz };
+
+    float hy = yaw * 0.5f, hp = pitch * 0.5f;
+    float qy0 = sinf(hy), qw0 = cosf(hy), qx1 = sinf(hp), qw1 = cosf(hp);
+    outPose.orientation = { qw0 * qx1, qy0 * qw1, -qy0 * qx1, qw0 * qw1 };
+}
+
 static bool RenderBossHudPixels(std::vector<uint32_t>& px, const VrNetBossPkt& b, bool wantRgba)
 {
     const int W = (int)kBossHudW, H = (int)kBossHudH, cut = 12;
@@ -11825,21 +11983,30 @@ static bool RenderBossHudPixels(std::vector<uint32_t>& px, const VrNetBossPkt& b
     };
 
     const bool ended = (b.phase == kBossHuntersWin || b.phase == kBossBruticusWin);
-    COLORREF brdCol = (b.phase == kBossHuntersWin) ? RGB(64, 235, 255) : RGB(255, 148, 38);
-    drawChamfer(2, 2, W - 3, H - 3, cut, RGB(10, 18, 28), brdCol, 2);
+    COLORREF brdCol = (b.phase == kBossHuntersWin) ? RGB(72, 238, 255) : RGB(255, 162, 52);
+    const COLORREF bgPlate = RGB(6, 12, 20);
+    drawChamfer(2, 2, W - 3, H - 3, cut, bgPlate, brdCol, 2);
+    {
+        HPEN tickP = CreatePen(PS_SOLID, 2, brdCol);
+        HGDIOBJ op = SelectObject(dc, tickP);
+        MoveToEx(dc, 16, 4, nullptr); LineTo(dc, 44, 4);
+        MoveToEx(dc, W - 44, 4, nullptr); LineTo(dc, W - 16, 4);
+        MoveToEx(dc, 16, H - 5, nullptr); LineTo(dc, 44, H - 5);
+        MoveToEx(dc, W - 44, H - 5, nullptr); LineTo(dc, W - 16, H - 5);
+        SelectObject(dc, op); DeleteObject(tickP);
+    }
 
-    HFONT hdrF = CreateFontW(-20, 0, 0, 0, FW_BOLD, 0, 0, 0, DEFAULT_CHARSET, 0, 0, ANTIALIASED_QUALITY, 0, L"Bahnschrift SemiBold Condensed");
-    HFONT subF = CreateFontW(-17, 0, 0, 0, FW_BOLD, 0, 0, 0, DEFAULT_CHARSET, 0, 0, ANTIALIASED_QUALITY, 0, L"Bahnschrift SemiBold Condensed");
+    HFONT hdrF = CreateFontW(-19, 0, 0, 0, FW_BOLD, 0, 0, 0, DEFAULT_CHARSET, 0, 0, ANTIALIASED_QUALITY, 0, L"Bahnschrift SemiBold Condensed");
+    HFONT subF = CreateFontW(-16, 0, 0, 0, FW_BOLD, 0, 0, 0, DEFAULT_CHARSET, 0, 0, ANTIALIASED_QUALITY, 0, L"Bahnschrift SemiBold Condensed");
     HGDIOBJ oldF = SelectObject(dc, hdrF);
     SetBkMode(dc, TRANSPARENT);
 
-    // Top row: Title + Boss name | Role pill | Countdown MM:SS
     wchar_t titleBuf[96];
     swprintf_s(titleBuf, L"%ls  \x00B7  %S",
-               Tr(L"\x0411\x0420\x0423\x0422\x0418\x041A\x0423\x0421 \x0411\x041E\x0421\x0421 (1 vs 4)", L"BRUTICUS BOSS (1 vs 4)"),
+               Tr(L"\x0411\x0420\x0423\x0422\x0418\x041A\x0423\x0421 \x0411\x041E\x0421\x0421", L"BRUTICUS BOSS"),
                b.bossName[0] ? b.bossName : "Bruticus");
-    SetTextColor(dc, RGB(255, 180, 75));
-    RECT rT = { 18, 8, 330, 34 };
+    SetTextColor(dc, RGB(255, 192, 92));
+    RECT rT = { 18, 7, 332, 33 };
     DrawTextW(dc, titleBuf, -1, &rT, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
 
     uintptr_t localPawn = CameraFirstPersonPawn();
@@ -11850,47 +12017,46 @@ static bool RenderBossHudPixels(std::vector<uint32_t>& px, const VrNetBossPkt& b
     if (localIsBoss) wcscpy_s(roleBuf, Tr(L"\x0412\x042B \x2014 \x0411\x0420\x0423\x0422\x0418\x041A\x0423\x0421", L"YOU ARE BRUTICUS"));
     else swprintf_s(roleBuf, L"%ls (%u/%u)", Tr(L"\x041E\x0425\x041E\x0422\x041D\x0418\x041A\x0418", L"HUNTERS"),
                     (unsigned)b.huntersAlive, (unsigned)std::max<uint8_t>(1, b.huntersTotal));
-    drawChamfer(336, 9, 514, 33, 5, localIsBoss ? RGB(88, 34, 14) : RGB(16, 62, 86),
-                localIsBoss ? RGB(255, 148, 38) : RGB(64, 225, 255), 1);
+    drawChamfer(338, 8, 514, 32, 5, localIsBoss ? RGB(72, 28, 12) : RGB(14, 52, 74),
+                localIsBoss ? RGB(255, 152, 42) : RGB(72, 230, 255), 1);
     SelectObject(dc, subF);
-    SetTextColor(dc, localIsBoss ? RGB(255, 224, 168) : RGB(195, 248, 255));
-    RECT rRole = { 336, 9, 514, 33 };
+    SetTextColor(dc, localIsBoss ? RGB(255, 228, 172) : RGB(198, 248, 255));
+    RECT rRole = { 338, 8, 514, 32 };
     DrawTextW(dc, roleBuf, -1, &rRole, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
 
     wchar_t tmBuf[24];
     swprintf_s(tmBuf, L"%02u:%02u", (unsigned)(b.timeLeftSec / 60), (unsigned)(b.timeLeftSec % 60));
     SelectObject(dc, hdrF);
-    SetTextColor(dc, b.timeLeftSec <= 30 ? RGB(255, 92, 72) : RGB(230, 250, 255));
-    RECT rTm = { 520, 8, W - 18, 34 };
+    SetTextColor(dc, b.timeLeftSec <= 30 ? RGB(255, 96, 76) : RGB(232, 252, 255));
+    RECT rTm = { 520, 7, W - 18, 33 };
     DrawTextW(dc, tmBuf, -1, &rTm, DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
 
-    // Health + Shield bar
-    const int bx0 = 18, by0 = 40, bx1 = W - 18, by1 = 68;
-    drawChamfer(bx0, by0, bx1, by1, 5, RGB(18, 26, 36), RGB(56, 130, 168), 1);
+    const int bx0 = 18, by0 = 38, bx1 = W - 18, by1 = 66;
+    drawChamfer(bx0, by0, bx1, by1, 5, RGB(12, 18, 26), RGB(62, 148, 192), 1);
     float hpFrac = b.bossHpMax > 1.0f ? std::min(1.0f, std::max(0.0f, b.bossHp / b.bossHpMax)) : 0.0f;
     float shFrac = b.bossShieldMax > 1.0f ? std::min(1.0f, std::max(0.0f, b.bossShield / b.bossShieldMax)) : 0.0f;
     int bw = bx1 - bx0 - 4;
     int hpW = (int)(bw * hpFrac);
     if (hpW > 1) {
         RECT rHp = { bx0 + 2, by0 + 2, bx0 + 2 + hpW, by1 - 2 };
-        HBRUSH hb = CreateSolidBrush(RGB(224, 62, 42));
+        HBRUSH hb = CreateSolidBrush(RGB(232, 68, 44));
         FillRect(dc, &rHp, hb); DeleteObject(hb);
     }
     int shW = (int)(bw * shFrac);
     if (shW > 1) {
-        RECT rSh = { bx0 + 2, by0 + 2, bx0 + 2 + shW, by0 + 7 };
-        HBRUSH sb = CreateSolidBrush(RGB(64, 235, 255));
+        RECT rSh = { bx0 + 2, by0 + 2, bx0 + 2 + shW, by0 + 6 };
+        HBRUSH sb = CreateSolidBrush(RGB(72, 238, 255));
         FillRect(dc, &rSh, sb); DeleteObject(sb);
     }
     wchar_t hpTxt[96];
     if (ended) {
         wcscpy_s(hpTxt, b.phase == kBossHuntersWin
-                 ? Tr(L"\x041F\x041E\x0411\x0415\x0414\x0410 \x041E\x0425\x041E\x0422\x041D\x0418\x041A\x041E\x0412 \x2014 \x0411\x0420\x0423\x0422\x0418\x041A\x0423\x0421 \x041F\x041E\x0412\x0415\x0420\x0416\x0415\x041D!", L"HUNTERS WIN \x2014 BRUTICUS DEFEATED!")
-                 : Tr(L"\x0412\x0420\x0415\x041C\x042F \x0412\x042B\x0428\x041B\x041E \x2014 \x041F\x041E\x0411\x0415\x0414\x0410 \x0411\x0420\x0423\x0422\x0418\x041A\x0423\x0421\x0410!", L"TIME EXPIRED \x2014 BRUTICUS WINS!"));
+                 ? Tr(L"\x041F\x041E\x0411\x0415\x0414\x0410 \x041E\x0425\x041E\x0422\x041D\x0418\x041A\x041E\x0412!", L"HUNTERS WIN!")
+                 : Tr(L"\x041F\x041E\x0411\x0415\x0414\x0410 \x0411\x0420\x0423\x0422\x0418\x041A\x0423\x0421\x0410!", L"BRUTICUS WINS!"));
     } else if (b.phase == kBossWaiting) {
         wcscpy_s(hpTxt, Tr(L"\x041F\x041E\x0414\x0413\x041E\x0422\x041E\x0412\x041A\x0410 \x0411\x0420\x0423\x0422\x0418\x041A\x0423\x0421\x0410...", L"SPAWNING BRUTICUS..."));
     } else {
-        swprintf_s(hpTxt, L"HP: %.0f / %.0f   |   %ls: %.0f", b.bossHp, b.bossHpMax,
+        swprintf_s(hpTxt, L"HP %.0f / %.0f   |   %ls %.0f", b.bossHp, b.bossHpMax,
                    Tr(L"\x0429\x0418\x0422", L"SHIELD"), b.bossShield);
     }
     SelectObject(dc, subF);
@@ -11898,24 +12064,18 @@ static bool RenderBossHudPixels(std::vector<uint32_t>& px, const VrNetBossPkt& b
     RECT rHpTxt = { bx0, by0, bx1, by1 };
     DrawTextW(dc, hpTxt, -1, &rHpTxt, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
 
-    // Bottom hint row
-    SetTextColor(dc, RGB(145, 212, 236));
-    RECT rBtm = { 18, 70, W - 18, 92 };
-    DrawTextW(dc, localIsBoss
-              ? Tr(L"\x0426\x0435\x043B\x044C: \x0432\x044B\x0436\x0438\x0442\x044C \x0434\x043E \x043A\x043E\x043D\x0446\x0430 \x0442\x0430\x0439\x043C\x0435\x0440\x0430 \x0438 \x0441\x0434\x0435\x0440\x0436\x0430\x0442\x044C \x043E\x0445\x043E\x0442\x043D\x0438\x043A\x043E\x0432", L"Goal: survive until the timer ends")
-              : Tr(L"\x0426\x0435\x043B\x044C: \x0443\x043D\x0438\x0447\x0442\x043E\x0436\x0438\x0442\x044C \x0411\x0440\x0443\x0442\x0438\x043A\x0443\x0441\x0430 \x0434\x043E \x043E\x043A\x043E\x043D\x0447\x0430\x043D\x0438\x044F \x0442\x0430\x0439\x043C\x0435\x0440\x0430", L"Goal: defeat Bruticus before time runs out"),
-              -1, &rBtm, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-
     GdiFlush();
     const uint32_t* src = (const uint32_t*)bits;
     px.assign((size_t)W * H, 0);
     for (int yy = 0; yy < H; ++yy) {
-        const float scan = (yy & 2) ? 0.94f : 1.0f;
+        const float scan = (yy & 2) ? 0.92f : 1.0f;
         for (int xx = 0; xx < W; ++xx) {
             uint32_t c = src[yy * W + xx];
             if ((c & 0x00FFFFFF) == 0) { px[yy * W + xx] = 0; continue; }
-            const float a = 0.90f;
-            uint32_t bC = (uint32_t)((c & 0xFF) * a * scan), gC = (uint32_t)(((c >> 8) & 0xFF) * a * scan), rC = (uint32_t)(((c >> 16) & 0xFF) * a * scan);
+            const int b0 = (int)(c & 0xFF), g0 = (int)((c >> 8) & 0xFF), r0 = (int)((c >> 16) & 0xFF);
+            const bool isBg = (r0 <= 16 && g0 <= 24 && b0 <= 32);
+            const float a = isBg ? 0.56f : 0.88f;
+            uint32_t bC = (uint32_t)(b0 * a * scan), gC = (uint32_t)(g0 * a * scan), rC = (uint32_t)(r0 * a * scan);
             px[yy * W + xx] = (wantRgba ? (rC | (gC << 8) | (bC << 16)) : (bC | (gC << 8) | (rC << 16))) | ((uint32_t)(255 * a) << 24);
         }
     }
@@ -11924,7 +12084,7 @@ static bool RenderBossHudPixels(std::vector<uint32_t>& px, const VrNetBossPkt& b
     return true;
 }
 
-static bool BuildBossHud(XrCompositionLayerQuad& q)
+static bool BuildBossHud(const XrPosef& head, XrCompositionLayerQuad& q)
 {
     VrNetBossPkt b = {};
     if (!NetGetBossState(b)) return false;
@@ -11952,25 +12112,28 @@ static bool BuildBossHud(XrCompositionLayerQuad& q)
     XrSwapchainImageReleaseInfo ri = { XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO };
     xrReleaseSwapchainImage(g_bossChain.sc, &ri);
 
+    XrPosef hudPose = {};
+    float hudW = 1.4f, hudH = 0.8f;
+    PlaceOnHudPlane(head, 0.0f, 0.41f, 0.02f, hudPose, hudW, hudH);
+    const float w = hudW * 0.48f;
     q = { XR_TYPE_COMPOSITION_LAYER_QUAD };
     q.layerFlags = XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT;
-    q.space = xr.viewSpace;
+    q.space = xr.localSpace;
     q.eyeVisibility = XR_EYE_VISIBILITY_BOTH;
     q.subImage.swapchain = g_bossChain.sc;
     q.subImage.imageRect = { { 0, 0 }, { (int32_t)kBossHudW, (int32_t)kBossHudH } };
-    q.pose.orientation = { 0, 0, 0, 1 };
-    q.pose.position = { 0.0f, 0.34f, -1.25f };
-    q.size = { 0.72f, 0.108f };
+    q.pose = hudPose;
+    q.size = { w, w * (float)kBossHudH / (float)kBossHudW };
     return true;
 }
 
-static const UINT kKickHudW = 360, kKickHudH = 80;
+static const UINT kKickHudW = 256, kKickHudH = 64;
 static Chain g_kickHudChain;
 
 static bool RenderKickHudPixels(std::vector<uint32_t>& px, int state, int tenths, int barStep, bool earlyWarn,
                                 float fadeAlpha, bool wantRgba)
 {
-    const int W = (int)kKickHudW, H = (int)kKickHudH, cut = 10;
+    const int W = (int)kKickHudW, H = (int)kKickHudH, cut = 9;
     BITMAPINFO bi = {};
     bi.bmiHeader = { sizeof(BITMAPINFOHEADER), W, -H, 1, 32, BI_RGB };
     void* bits = nullptr;
@@ -11994,40 +12157,39 @@ static bool RenderKickHudPixels(std::vector<uint32_t>& px, int state, int tenths
     };
 
     const bool ready = (state == 2);
-    const COLORREF bgCol = earlyWarn ? RGB(42, 12, 14) : RGB(12, 18, 28);
-    const COLORREF accCol = ready ? RGB(52, 248, 255)
-                          : earlyWarn ? RGB(255, 58, 44)
-                          : RGB(255, 170, 48);
+    const COLORREF bgCol = earlyWarn ? RGB(28, 8, 10) : RGB(6, 12, 20);
+    const COLORREF accCol = ready ? RGB(64, 244, 255)
+                          : earlyWarn ? RGB(255, 68, 52)
+                          : RGB(255, 178, 56);
     drawChamfer(2, 2, W - 3, H - 3, cut, bgCol, accCol, 2);
 
-    // Stylized armored cyber-boot icon + impact chevrons on the left badge
-    drawChamfer(12, 11, 66, 67, 7, RGB(20, 32, 46), accCol, 1);
+    // Compact stylized Cybertronian boot glyph on the left badge
+    drawChamfer(9, 9, 48, 54, 6, RGB(12, 22, 34), accCol, 1);
     {
         HBRUSH bootBr = CreateSolidBrush(accCol);
         HPEN bootPn = CreatePen(PS_SOLID, 2, accCol);
         HGDIOBJ ob = SelectObject(dc, bootBr), op = SelectObject(dc, bootPn);
         POINT bootPts[6] = {
-            { 25, 20 }, { 39, 20 }, { 42, 39 }, { 56, 44 }, { 56, 52 }, { 23, 52 }
+            { 18, 15 }, { 29, 15 }, { 31, 30 }, { 42, 34 }, { 42, 41 }, { 17, 41 }
         };
         Polygon(dc, bootPts, 6);
-        MoveToEx(dc, 22, 57, nullptr); LineTo(dc, 39, 62); LineTo(dc, 57, 57);
-        MoveToEx(dc, 27, 61, nullptr); LineTo(dc, 39, 65); LineTo(dc, 52, 61);
+        MoveToEx(dc, 16, 46, nullptr); LineTo(dc, 29, 50); LineTo(dc, 43, 46);
         SelectObject(dc, op); SelectObject(dc, ob);
         DeleteObject(bootBr); DeleteObject(bootPn);
     }
 
-    HFONT lblF = CreateFontW(-19, 0, 0, 0, FW_BOLD, 0, 0, 0, DEFAULT_CHARSET, 0, 0, ANTIALIASED_QUALITY, 0, L"Bahnschrift SemiBold Condensed");
-    HFONT numF = CreateFontW(-28, 0, 0, 0, FW_HEAVY, 0, 0, 0, DEFAULT_CHARSET, 0, 0, ANTIALIASED_QUALITY, 0, L"Bahnschrift SemiBold Condensed");
+    HFONT lblF = CreateFontW(-16, 0, 0, 0, FW_BOLD, 0, 0, 0, DEFAULT_CHARSET, 0, 0, ANTIALIASED_QUALITY, 0, L"Bahnschrift SemiBold Condensed");
+    HFONT numF = CreateFontW(-23, 0, 0, 0, FW_HEAVY, 0, 0, 0, DEFAULT_CHARSET, 0, 0, ANTIALIASED_QUALITY, 0, L"Bahnschrift SemiBold Condensed");
     HGDIOBJ oldF = SelectObject(dc, lblF);
     SetBkMode(dc, TRANSPARENT);
 
-    SetTextColor(dc, ready ? RGB(150, 252, 255) : earlyWarn ? RGB(255, 165, 150) : RGB(220, 232, 245));
+    SetTextColor(dc, ready ? RGB(158, 252, 255) : earlyWarn ? RGB(255, 168, 152) : RGB(222, 236, 248));
     const wchar_t* title = ready
         ? Tr(L"\x0423\x0414\x0410\x0420 \x041D\x041E\x0413\x041E\x0419", L"STOMP KICK")
         : earlyWarn
-        ? Tr(L"\x041F\x0415\x0420\x0415\x0417\x0410\x0420\x042F\x0414\x041A\x0410", L"ON COOLDOWN")
+        ? Tr(L"\x041F\x0415\x0420\x0415\x0417\x0410\x0420\x042F\x0414\x041A\x0410", L"COOLDOWN")
         : Tr(L"\x0423\x0414\x0410\x0420 \x041D\x041E\x0413\x041E\x0419", L"STOMP KICK");
-    RECT rLbl = { 76, 10, 246, 40 };
+    RECT rLbl = { 56, 7, 174, 32 };
     DrawTextW(dc, title, -1, &rLbl, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
 
     wchar_t numBuf[32];
@@ -12037,25 +12199,25 @@ static bool RenderKickHudPixels(std::vector<uint32_t>& px, int state, int tenths
         swprintf_s(numBuf, Tr(L"%d.%d \x0441", L"%d.%ds"), tenths / 10, tenths % 10);
     }
     SelectObject(dc, numF);
-    SetTextColor(dc, ready ? RGB(52, 248, 255) : earlyWarn ? RGB(255, 92, 76) : RGB(255, 224, 130));
-    RECT rNum = { 242, 7, 346, 44 };
+    SetTextColor(dc, ready ? RGB(64, 244, 255) : earlyWarn ? RGB(255, 96, 78) : RGB(255, 226, 136));
+    RECT rNum = { 172, 5, W - 11, 35 };
     DrawTextW(dc, numBuf, -1, &rNum, DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
 
-    // Bottom segmented recharge bar (x=76..344, y=49..67)
-    const int bx0 = 76, bx1 = 344, by0 = 49, by1 = 67;
+    // Compact bottom segmented recharge track (x=56..244, y=40..53)
+    const int bx0 = 56, bx1 = W - 12, by0 = 40, by1 = 53;
     RECT rTrk = { bx0, by0, bx1, by1 };
-    HBRUSH trkBr = CreateSolidBrush(RGB(18, 28, 42));
+    HBRUSH trkBr = CreateSolidBrush(RGB(14, 22, 34));
     FillRect(dc, &rTrk, trkBr); DeleteObject(trkBr);
     const int fillW = ready ? (bx1 - bx0) : std::max(2, ((bx1 - bx0) * barStep) / 48);
     RECT rFill = { bx0, by0, bx0 + fillW, by1 };
     HBRUSH fillBr = CreateSolidBrush(accCol);
     FillRect(dc, &rFill, fillBr); DeleteObject(fillBr);
     if (!ready && fillW > 3) {
-        RECT rEdge = { bx0 + fillW - 3, by0, bx0 + fillW, by1 };
-        HBRUSH edgeBr = CreateSolidBrush(RGB(255, 250, 230));
+        RECT rEdge = { bx0 + fillW - 2, by0, bx0 + fillW, by1 };
+        HBRUSH edgeBr = CreateSolidBrush(RGB(255, 250, 235));
         FillRect(dc, &rEdge, edgeBr); DeleteObject(edgeBr);
     }
-    HPEN divPn = CreatePen(PS_SOLID, 2, RGB(12, 18, 28));
+    HPEN divPn = CreatePen(PS_SOLID, 2, RGB(8, 14, 22));
     HGDIOBJ op = SelectObject(dc, divPn);
     for (int s = 1; s < 5; ++s) {
         int sx = bx0 + ((bx1 - bx0) * s) / 5;
@@ -12067,15 +12229,17 @@ static bool RenderKickHudPixels(std::vector<uint32_t>& px, int state, int tenths
     GdiFlush();
     const uint32_t* src = (const uint32_t*)bits;
     px.assign((size_t)W * H, 0);
-    const float aBase = 0.90f * fadeAlpha;
     for (int yy = 0; yy < H; ++yy) {
-        const float scan = (yy & 2) ? 0.94f : 1.0f;
+        const float scan = (yy & 2) ? 0.92f : 1.0f;
         for (int xx = 0; xx < W; ++xx) {
             uint32_t c = src[yy * W + xx];
             if ((c & 0x00FFFFFF) == 0) { px[yy * W + xx] = 0; continue; }
-            uint32_t bC = (uint32_t)((c & 0xFF) * aBase * scan);
-            uint32_t gC = (uint32_t)(((c >> 8) & 0xFF) * aBase * scan);
-            uint32_t rC = (uint32_t)(((c >> 16) & 0xFF) * aBase * scan);
+            const int b0 = (int)(c & 0xFF), g0 = (int)((c >> 8) & 0xFF), r0 = (int)((c >> 16) & 0xFF);
+            const bool isBg = (r0 <= 18 && g0 <= 26 && b0 <= 36);
+            const float aBase = (isBg ? 0.56f : 0.90f) * fadeAlpha;
+            uint32_t bC = (uint32_t)(b0 * aBase * scan);
+            uint32_t gC = (uint32_t)(g0 * aBase * scan);
+            uint32_t rC = (uint32_t)(r0 * aBase * scan);
             px[yy * W + xx] = (wantRgba ? (rC | (gC << 8) | (bC << 16)) : (bC | (gC << 8) | (rC << 16))) | ((uint32_t)(255 * aBase) << 24);
         }
     }
@@ -12084,9 +12248,9 @@ static bool RenderKickHudPixels(std::vector<uint32_t>& px, int state, int tenths
     return true;
 }
 
-static bool BuildKickCooldownHud(XrCompositionLayerQuad& q)
+static bool BuildKickCooldownHud(const XrPosef& head, XrCompositionLayerQuad& q)
 {
-    if (!xr.viewSpace || !(BodyIsBruticus() || (BodyIsGrimlock() && !WeaponsTRexForm()))) return false;
+    if (!xr.localSpace || !(BodyIsBruticus() || (BodyIsGrimlock() && !WeaponsTRexForm()))) return false;
     if (WeaponsVehicleForm() || CameraSceneOn() || SettingsIsOpen() || StoreInUse() || UIMenuCapturesInput() || WheelIsOpen())
         return false;
 
@@ -12132,17 +12296,20 @@ static bool BuildKickCooldownHud(XrCompositionLayerQuad& q)
     float pulse = 1.0f;
     if (earlyWarn) {
         float u = (float)(now - kEarly) / 340.0f;
-        pulse = 1.0f + 0.07f * sinf(u * 3.14159265f * 3.0f);
+        pulse = 1.0f + 0.06f * sinf(u * 3.14159265f * 3.0f);
     }
+    XrPosef hudPose = {};
+    float hudW = 1.4f, hudH = 0.8f;
+    PlaceOnHudPlane(head, 0.27f, -0.35f, 0.02f, hudPose, hudW, hudH);
+    const float w = std::max(0.18f, hudW * 0.165f) * pulse;
     q = { XR_TYPE_COMPOSITION_LAYER_QUAD };
     q.layerFlags = XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT;
-    q.space = xr.viewSpace;
+    q.space = xr.localSpace;
     q.eyeVisibility = XR_EYE_VISIBILITY_BOTH;
     q.subImage.swapchain = g_kickHudChain.sc;
     q.subImage.imageRect = { { 0, 0 }, { (int32_t)kKickHudW, (int32_t)kKickHudH } };
-    q.pose.orientation = { 0, 0, 0, 1 };
-    q.pose.position = { 0.0f, -0.22f, -1.25f };
-    q.size = { 0.34f * pulse, 0.076f * pulse };
+    q.pose = hudPose;
+    q.size = { w, w * (float)kKickHudH / (float)kKickHudW };
     return true;
 }
 
@@ -12877,6 +13044,9 @@ static void PresentFrame(ID3D11Texture2D* bb)
         const uint32_t marksFrom = count;   // (the marks: the first left out over the runtime's layer limit)
         XrCompositionLayerQuad pullMark;
         if (playMarks && BuildPullMark(head, pullMark)) layers[count++] = (const XrCompositionLayerBaseHeader*)&pullMark;
+        XrCompositionLayerQuad grabHints[2];
+        for (int i = 0, k = playMarks ? BuildGrabHints(head, grabHints) : 0; i < k; ++i)
+            layers[count++] = (const XrCompositionLayerBaseHeader*)&grabHints[i];
         XrCompositionLayerQuad gripMarks[10];
         for (int i = 0, k = playMarks ? BuildGripMarks(head, gripMarks, 10) : 0; i < k; i++) layers[count++] = (const XrCompositionLayerBaseHeader*)&gripMarks[i];
         XrCompositionLayerQuad plantMarks[3];
@@ -12919,9 +13089,9 @@ static void PresentFrame(ID3D11Texture2D* bb)
                 layers[count++] = (const XrCompositionLayerBaseHeader*)&setRay;
         }
         XrCompositionLayerQuad bossHud;
-        if (playMarks && BuildBossHud(bossHud)) layers[count++] = (const XrCompositionLayerBaseHeader*)&bossHud;
+        if (playMarks && BuildBossHud(head, bossHud)) layers[count++] = (const XrCompositionLayerBaseHeader*)&bossHud;
         XrCompositionLayerQuad kickHud;
-        if (playMarks && count < 48 && (!g_maxLayers || (count - (marksTo - marksFrom)) < g_maxLayers) && BuildKickCooldownHud(kickHud))
+        if (playMarks && count < 48 && (!g_maxLayers || (count - (marksTo - marksFrom)) < g_maxLayers) && BuildKickCooldownHud(head, kickHud))
             layers[count++] = (const XrCompositionLayerBaseHeader*)&kickHud;
         if (g_maxLayers && count > g_maxLayers) {   // over the runtime's limit: the last marks left out (the panels kept)
             const uint32_t drop = std::min(count - g_maxLayers, marksTo - marksFrom);
