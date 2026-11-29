@@ -10,6 +10,7 @@
 #include "MinHook.h"
 #include <winsock2.h>
 #include <ws2tcpip.h>
+#include <tlhelp32.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -819,6 +820,71 @@ std::wstring Utf8ToW(const char* s)
     return w;
 }
 
+uint64_t ProcCreateTime(HANDLE h)
+{
+    FILETIME c = {}, e = {}, k = {}, u = {};
+    if (!h || !GetProcessTimes(h, &c, &e, &k, &u)) return 0;
+    return ((uint64_t)c.dwHighDateTime << 32) | c.dwLowDateTime;
+}
+
+// Bridges left over by a game that is gone (killed / crashed before NetShutdown sent QUIT; old bridges don't watch
+// their game): such a bridge holds the control port, so ours quits at start ("Ctrl: failed to bind") and Steam shows
+// Spacewar only for a moment. A bridge is an orphan when its parent process is gone, isn't TFOC.exe, or is a newer
+// process with a reused id; a live TFOC.exe's bridge (another game on this PC) is left alone.
+int KillOrphanBridges(DWORD keepPid)
+{
+    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    if (snap == INVALID_HANDLE_VALUE) return 0;
+    std::vector<PROCESSENTRY32W> all;
+    PROCESSENTRY32W pe = { sizeof(pe) };
+    for (BOOL ok = Process32FirstW(snap, &pe); ok; ok = Process32NextW(snap, &pe)) all.push_back(pe);
+    CloseHandle(snap);
+    int killed = 0;
+    for (const PROCESSENTRY32W& b : all) {
+        if (_wcsicmp(b.szExeFile, L"tfocvr_steam_bridge.exe") || b.th32ProcessID == keepPid) continue;
+        HANDLE hb = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE | SYNCHRONIZE, FALSE, b.th32ProcessID);
+        if (!hb) continue;
+        const uint64_t bornB = ProcCreateTime(hb);
+        bool parentOk = false;
+        for (const PROCESSENTRY32W& p : all) {
+            if (p.th32ProcessID != b.th32ParentProcessID || _wcsicmp(p.szExeFile, L"TFOC.exe")) continue;
+            HANDLE hp = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, p.th32ProcessID);
+            DWORD code = 0;
+            parentOk = hp && GetExitCodeProcess(hp, &code) && code == STILL_ACTIVE && ProcCreateTime(hp) <= bornB;
+            if (hp) CloseHandle(hp);
+        }
+        if (!parentOk) {
+            const BOOL t = TerminateProcess(hb, 0);
+            if (t) WaitForSingleObject(hb, 1000);
+            Log("net: steam bridge pid %lu has no game (parent pid %lu gone): %s", b.th32ProcessID,
+                b.th32ParentProcessID, t ? "ended" : "could not end it");
+            killed += t ? 1 : 0;
+        }
+        CloseHandle(hb);
+    }
+    return killed;
+}
+
+// The bridge dies with this game even when the game is killed or crashes: a kill-on-close job holds it (its handle
+// closes with the game), and the bridge watches its --parent too
+HANDLE BridgeJob()
+{
+    static HANDLE job = nullptr;
+    static bool tried = false;
+    if (!tried) {
+        tried = true;
+        job = CreateJobObjectW(nullptr, nullptr);
+        JOBOBJECT_EXTENDED_LIMIT_INFORMATION li = {};
+        li.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        if (job && !SetInformationJobObject(job, JobObjectExtendedLimitInformation, &li, sizeof(li))) {
+            CloseHandle(job);
+            job = nullptr;
+        }
+        if (!job) Log("net: no job object for the steam bridge (err %lu)", GetLastError());
+    }
+    return job;
+}
+
 bool EnsureBridgeStarted()
 {
     {
@@ -829,6 +895,9 @@ bool EnsureBridgeStarted()
             CloseHandle(g_bridgeProc);
             g_bridgeProc = nullptr;
             if (GetTickCount() - g_bridgeStartTick < 5000) {
+                // exit 1: the control port is held - by an orphaned bridge most likely, ended here
+                if (code == 1 && KillOrphanBridges(0)) Log("net: steam bridge: an orphaned bridge held port %d",
+                                                           g_cfg.netControlPort);
                 if (++g_bridgeQuickExits == 3) {
                     g_bridgeGiveUpTick = GetTickCount();
                     Log("net: steam bridge quit right after start 3 times (exit %lu; port %d held by another bridge?) - "
@@ -848,14 +917,20 @@ bool EnsureBridgeStarted()
         return false;
     }
     wchar_t cmd[512];
-    swprintf_s(cmd, L"\"%ls\" --appid %d --ctrl-port %d --game-port %d --tunnel-port %d --pose-port %d --token %S",
-               exe.c_str(), g_cfg.netSteamAppId, g_cfg.netControlPort, g_cfg.netGamePort, g_cfg.netTunnelPort, g_cfg.netBridgePosePort, g_bridgeToken.c_str());
+    swprintf_s(cmd, L"\"%ls\" --appid %d --ctrl-port %d --game-port %d --tunnel-port %d --pose-port %d --parent %lu --token %S",
+               exe.c_str(), g_cfg.netSteamAppId, g_cfg.netControlPort, g_cfg.netGamePort, g_cfg.netTunnelPort,
+               g_cfg.netBridgePosePort, GetCurrentProcessId(), g_bridgeToken.c_str());
     STARTUPINFOW si = { sizeof(si) };
     PROCESS_INFORMATION pi = {};
-    if (!CreateProcessW(exe.c_str(), cmd, nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, dir.c_str(), &si, &pi)) {
+    if (!CreateProcessW(exe.c_str(), cmd, nullptr, nullptr, FALSE, CREATE_NO_WINDOW | CREATE_SUSPENDED, nullptr,
+                        dir.c_str(), &si, &pi)) {
         Log("net: failed to start steam bridge (err %lu)", GetLastError());
         return false;
     }
+    HANDLE job = BridgeJob();
+    if (job && !AssignProcessToJobObject(job, pi.hProcess))
+        Log("net: steam bridge not put in the job (err %lu): its --parent watch ends it with the game", GetLastError());
+    ResumeThread(pi.hThread);
     CloseHandle(pi.hThread);
     {
         std::lock_guard<std::mutex> lk(g_bridgeMu);
@@ -1213,6 +1288,27 @@ void PumpHostBeacon()
     }
 }
 
+// the subnet broadcast address of each IPv4 adapter that is up (loopback and point-to-point /32 left out)
+std::vector<in_addr> SubnetBroadcasts(SOCKET s)
+{
+    std::vector<in_addr> v;
+    INTERFACE_INFO ii[32] = {};
+    DWORD got = 0;
+    if (WSAIoctl(s, SIO_GET_INTERFACE_LIST, nullptr, 0, ii, sizeof(ii), &got, nullptr, nullptr) != 0) return v;
+    for (DWORD i = 0; i < got / sizeof(INTERFACE_INFO) && i < 32; i++) {
+        const u_long f = ii[i].iiFlags;
+        if (!(f & IFF_UP) || (f & IFF_LOOPBACK)) continue;
+        const uint32_t a = ii[i].iiAddress.AddressIn.sin_addr.s_addr, m = ii[i].iiNetmask.AddressIn.sin_addr.s_addr;
+        if (!a || !m || m == 0xFFFFFFFFu) continue;
+        in_addr b = {};
+        b.s_addr = a | ~m;
+        bool dup = false;
+        for (const in_addr& x : v) dup = dup || x.s_addr == b.s_addr;
+        if (!dup) v.push_back(b);
+    }
+    return v;
+}
+
 struct LanReply {
     std::string ip;
     int gamePort = 7777;
@@ -1283,6 +1379,23 @@ void RunUnifiedRefresh(const std::vector<std::string>* extraIps = nullptr, uint3
         inet_pton(AF_INET, "127.0.0.1", &aLoop);
         sendProbe(aBcast);
         sendProbe(aLoop);
+        // 255.255.255.255 leaves by one network adapter only: each adapter's own subnet broadcast as well (a VPN LAN
+        // such as Radmin / Hamachi / ZeroTier, a second network card)
+        {
+            static std::string s_lastNets;
+            std::string nets;
+            for (const in_addr& b : SubnetBroadcasts(ps)) {
+                sendProbe(b);
+                char ipStr[32] = "";
+                inet_ntop(AF_INET, &b, ipStr, sizeof(ipStr));
+                nets += nets.empty() ? ipStr : std::string(", ") + ipStr;
+            }
+            if (nets != s_lastNets) {
+                s_lastNets = nets;
+                Log("net: LAN query to 255.255.255.255 and the adapters' broadcasts: %s",
+                    nets.empty() ? "(none found)" : nets.c_str());
+            }
+        }
         if (extraIps) {
             for (const auto& ip : *extraIps) {
                 in_addr a = {};
@@ -1312,7 +1425,7 @@ void RunUnifiedRefresh(const std::vector<std::string>* extraIps = nullptr, uint3
             }
         }
 
-        while (GetTickCount() - tSent < 350) {
+        while (GetTickCount() - tSent < 600) {   // (a VPN LAN or Wi-Fi answers in 100-300 ms)
             PumpHostBeacon();
             for (int k = 0; k < 32; ++k) {
                 char rbuf[1024];
@@ -1470,8 +1583,10 @@ DWORD WINAPI NetThread(LPVOID)
     WSADATA wsa = {};
     WSAStartup(MAKEWORD(2, 2), &wsa);
     DWORD lastPing = 0;
-    bool ensureTried = false;
     bool bridgeBlocked = false;
+    // Steam (Spacewar) from the game's start, not from the first multiplayer menu: an orphaned bridge ended first
+    KillOrphanBridges(0);
+    bool ensureTried = g_cfg.netSteamAppId > 0 && EnsureBridgeStarted();
     while (!g_stop) {
         PumpHostBeacon();
         std::string req;
@@ -1512,7 +1627,7 @@ DWORD WINAPI NetThread(LPVOID)
         }
         const std::string sendStr = req.empty() ? "PING" : req;
         std::string resp;
-        bool ok = SendBridgeCmd(sendStr, resp, req.empty() ? 200 : 3500);
+        bool ok = SendBridgeCmd(sendStr, resp, req.empty() ? 200 : req == "SELFTEST" ? 15000 : 3500);   // (the self-test looks for its lobby ~10 s)
         if (req.empty()) {
             lastPing = GetTickCount();
             if (ok) ApplyStatusResponse(resp);
@@ -1523,13 +1638,19 @@ DWORD WINAPI NetThread(LPVOID)
             continue;
         }
         if (resp.find("ERR reason=unauthorized") == 0) {
-            // An older orphaned bridge process holds the UDP control port; stop respawning duplicates
+            // Another bridge (not ours: another token) holds the UDP control port. An orphan is ended and ours
+            // started again; a live game's bridge (another TFOC on this PC) blocks ours: stop respawning duplicates
+            const int ended = KillOrphanBridges(0);
             {
                 std::lock_guard<std::mutex> lk(g_bridgeMu);
                 if (g_bridgeProc) { CloseHandle(g_bridgeProc); g_bridgeProc = nullptr; }
+                if (ended) g_bridgeQuickExits = 0;
             }
             ensureTried = true;
-            bridgeBlocked = true;
+            bridgeBlocked = !ended;
+            if (ended) EnsureBridgeStarted();
+            Log("net: the control port %d answers with another token: %s", g_cfg.netControlPort,
+                ended ? "an orphaned bridge ended, ours started" : "another game's bridge, Steam off here");
         }
         if (!ok) {
             std::lock_guard<std::mutex> lk(g_mu);
@@ -3082,9 +3203,9 @@ std::wstring NetMigrNote()
     else if (g_mig.phase == kMigrJoining) k = kMnJoin;
     else if (g_mig.note != kMnSeek && g_mig.note != kMnJoin && (int)(g_mig.noteUntil - GetTickCount()) > 0) k = g_mig.note;
     switch (k) {
-    case kMnSucc:   return L"\u0425\u043E\u0441\u0442 \u0432\u044B\u0448\u0435\u043B: \u0442\u0435\u043F\u0435\u0440\u044C \u0432\u044B \u0445\u043E\u0441\u0442 \u0438 \u0430\u0434\u043C\u0438\u043D \u0441\u0435\u0440\u0432\u0435\u0440\u0430";
-    case kMnSeek:   return L"\u0425\u043E\u0441\u0442 \u0432\u044B\u0448\u0435\u043B: \u0438\u0449\u0435\u043C \u0441\u0435\u0440\u0432\u0435\u0440 \u043D\u043E\u0432\u043E\u0433\u043E \u0445\u043E\u0441\u0442\u0430...";
-    case kMnJoin:   return L"\u041F\u043E\u0434\u043A\u043B\u044E\u0447\u0435\u043D\u0438\u0435 \u043A \u0441\u0435\u0440\u0432\u0435\u0440\u0443 \u043D\u043E\u0432\u043E\u0433\u043E \u0445\u043E\u0441\u0442\u0430...";
+    case kMnSucc:   return L"\x0422\x0435\x043F\x0435\x0440\x044C \x0432\x044B \x0445\x043E\x0441\x0442 \x0438 \x0430\x0434\x043C\x0438\x043D \x0441\x0435\x0440\x0432\x0435\x0440\x0430";
+    case kMnSeek:   return L"\x0425\x043E\x0441\x0442 \x0432\x044B\x0448\x0435\x043B: \x0438\x0449\x0435\x043C \x043D\x043E\x0432\x044B\x0439 \x0441\x0435\x0440\x0432\x0435\x0440...";
+    case kMnJoin:   return L"\x0412\x0445\x043E\x0434 \x043D\x0430 \x0441\x0435\x0440\x0432\x0435\x0440 \x043D\x043E\x0432\x043E\x0433\x043E \x0445\x043E\x0441\x0442\x0430...";
     case kMnFail:   return L"\u0421\u0435\u0440\u0432\u0435\u0440 \u043D\u043E\u0432\u043E\u0433\u043E \u0445\u043E\u0441\u0442\u0430 \u043D\u0435 \u043D\u0430\u0439\u0434\u0435\u043D";
     case kMnDone:   return L"\u0421\u0435\u0440\u0432\u0435\u0440 \u043F\u0435\u0440\u0435\u0448\u0451\u043B \u043A \u043D\u043E\u0432\u043E\u043C\u0443 \u0445\u043E\u0441\u0442\u0443";
     case kMnClosed: return L"\u0425\u043E\u0441\u0442 \u043E\u0441\u0442\u0430\u043D\u043E\u0432\u0438\u043B \u0441\u0435\u0440\u0432\u0435\u0440";

@@ -368,6 +368,38 @@
   answers `ERR reason=unauthorized`); the lobby shows the player name as "По умолчанию"; Host Game's map row clips a
   long name ("Зажигание (Gladiato").
 
+### 0c. Multiplayer fixes, 2026-11-30 (Claude; MockXR plus a real Steam selftest)
+- **Spacewar never showed in Steam / no Steam servers** (user: entering the game doesn't show Spacewar in Steam).
+  Cause: orphan `tfocvr_steam_bridge.exe` processes from earlier games (one from a killed test, pid 29572) held ctrl
+  port 27770, so every new bridge failed to bind and quit within a second (exit 1): Steam saw Spacewar start and stop.
+  Fix: net.cpp `KillOrphanBridges()` at NetThread start ends bridges whose parent game is gone; each bridge goes into
+  a Job Object with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` (it dies with the game, even when the game is killed); the
+  bridge gets `--parent <pid>` and quits once that process is gone (steam_bridge.cpp). The bridge now starts with
+  NetThread (game start), not on the first refresh / host, so Steam shows Spacewar as soon as the game runs.
+- **Bridge selftest**: `tfocvr_steam_bridge.exe --appid 480 --selftest` (cwd `BinariesVR\steam_bridge`) inits Steam,
+  creates a lobby, finds it in the lobby list (with retries) and logs PASS (exit 0) or FAIL (exit 2/3/4). PASS here.
+- **Test caveat**: processes started from Claude's shell read a stale HKCU (`Valve\Steam\ActiveProcess` pid=0), so
+  the test game's bridge can't init Steam (pause menu "Лобби Steam: нет") - a test artifact, not a product bug. Run
+  Steam checks outside that process tree: a hidden .vbs (`WScript.Shell.Run ..., 0, True`) started by `explorer.exe`.
+- **LAN servers not listed**: the LAN query went only to 255.255.255.255, which Windows sends out of one interface -
+  here Radmin VPN - so the real LAN never got it. Fix: `SubnetBroadcasts()` (WSAIoctl `SIO_GET_INTERFACE_LIST`) adds
+  each up adapter's directed broadcast (e.g. 192.168.1.255) to the query in `RunUnifiedRefresh`. Checked: `mp refresh`
+  found the listen server (lan=1).
+- **Text past the button borders** (Find Game, host settings). Limits measured in the MockXR overlay dump (1000 px):
+  a row shows ~38 characters (netui `kRowMax` = 36, `Clip()` cuts with "..."); the description under the selected
+  row 3 lines of ~35 characters (a 4th runs over the next row); the settings' value column ~19; the pause menu 60+.
+  Server rows read `[Steam] TDM - Радар  3/10  45 мс` (map without its "(Array)"; host name, full mode / map and
+  address go to the description; the rows' font has no "·", it drew a gap, so rows and the pause menu use "-").
+  The settings' map row shows a name over 19 characters by its English part only ("Gladiator", "Desolation",
+  "Corrosion"): ASCII, so the map setter still matches it on any code page. The status row is `Steam: <name, 12 chars>  |  серверов: N` (per-source counts,
+  ports and AppID in its description); a server note or the host migration state takes the row while it lasts.
+  Shorter empty-list, Direct IP ("Вход по IP: ") and TCP texts; access values "Steam, LAN и IP" / "Только LAN и IP" /
+  "Только по IP"; the settings' last row "Порты UDP: 7777 и 27779"; host migration notes cut to <= 32 characters.
+- **Menu dumps**: the front end is drawn into `mockxr_<n>_overlay1.bmp`, not the eye dumps.
+- **Checked in MockXR**: Find Game's status / empty / server rows and their descriptions (2 servers from a python fake
+  LAN responder on UDP 27779 answering `TFOCVR_Q` with `TFOCVR_A tok=.. sid=.. name=".." mode=TDM map=MP_.._BASE_m
+  players=3 max=10 port=..`, one with a 43-character host name), TDM's host settings. Not checked: a real second PC.
+
 ### 1. Exact Workspace, Build, Save & Log Snapshot
 - **Current deployed DLL**: `BinariesVR\xinput1_3.dll` (`2,061,312 B`, `2026-11-27 15:32:26`, MD5 `601F189D0483ED6BE79FD1A5EFA9968A`; menu reorder).
 - **Build command**: `cmd /c "_vrmod\build.bat"` (PowerShell 5.1 does not support `&&`; build outputs `BUILD OK` and deploys directly to `BinariesVR\xinput1_3.dll`).
