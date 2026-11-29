@@ -60,6 +60,9 @@ NetUiState NetGetUiState();
 uint32_t NetUiVersion();
 void NetUiStepMode(int dir);
 void NetUiStepMap(int dir);
+void NetUiSelect(int mode, int map);         // map < 0: keep the current one if it fits
+int NetUiModeByTag(const char* tag);         // "TDM" -> 2 ... (-1 unknown)
+int NetUiMapCount(int mode);
 void NetUiHost();
 void NetUiUpdateServer();
 bool NetIsHostingServer();

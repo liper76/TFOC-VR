@@ -215,6 +215,29 @@
     is 76 px ("ДВИЖЕНИЕ", Bahnschrift SemiBold Condensed 21 px, measured with PIL). A tab is 96 px with 8 px chamfers.
     To check in game: `settings 1 <tab>` + `flatshot`, every tab, scroll through WEAPONS / DISPLAY (21-22 rows).
 
+### 0b. Status (Claude, 2026-11-29; MockXR only): our netplay inside the game's own Scaleform front end (`netui.cpp`)
+- **Goal**: the native main menu Multiplayer / Escalation, the Teletraan lobby and its menus drive our netplay (no
+  overlay, no repacked .xxx). Everything goes through the menus' ActionScript bindings (`*ActionScriptBinding`), each a
+  `ProcessEvent` that net.cpp's hook hands to `NativeUiProcessEvent` first; a handled call never reaches Demonware.
+- **Done and checked in MockXR**: Multiplayer opens `UI_Lobby_m` (TnLobbyGame) without the "connecting to Teletraan 1"
+  wait. Find Game (`<TnMenuItems:Playlists>`) lists our servers plus three rows: 0 Refresh ("Поиск серверов..." while
+  it runs), 1 Direct IP, 2 source filter (all / Steam / LAN). Private Game lists the modes plus Deathmatch and Bruticus
+  1v4; its settings screen's map row picks our map, Create Game = `NetUiHost`. Invite = `NetUiInvite`.
+- **Live redraw of Find Game**: when the rows change (`NetUiVersion`), `FindGameWatch` closes the menu and calls
+  `findGame_mc.onClick()` to build it anew, then puts the focus back on the row it was on. Two things made this work:
+  - The lobby's `GFxMoviePlayer` is taken from the outer of the binding that `GetCollectionRowCount` came on
+    (`MovieInfo` name `MPLobby_GFX`), not from ui.cpp's `UIMoviePlayers` scan (that finds the lobby only after ~50 s,
+    so `GfxQueue("gfxcall MPLobby_GFX:...")` is no use there). netui calls GFx `Invoke` / `SetVariable` itself.
+  - The calls must not run inside ActionScript. This UE3 has no `PlayerController.PlayerTick`; `mp nui petrace 1000`
+    in the lobby showed the actor timers `TnPlayerReplicationInfo.UpdateHeadset` (20/s) and `Actor.Timer` (2/s), so
+    the watch runs on those. The new menu's frame script resets the focus to row 0 on the next Advance, so the focus
+    is set on the tick after `GetCollectionRowCount` (`g_fgCounted`), 2 s at most.
+- **Debug** (`mp nui ...`): `rows`, `swfdump <name|*> [dir]` (the movies' .gfx for an AS2 disassembly), `petrace <ms>`.
+- **Not done yet**: Escalation's playlist (`PlayPlaylist(7)`) still goes the native way; Direct IP not tried in game;
+  Teletraan lobby stage 2 (countdown -> `NetUiHost`, player list kick / teams / Bruticus, settings) not started.
+- **Seen, not touched**: the Steam bridge restarts on every refresh (ctrl port 27770 held by another bridge, pid of
+  another session; `SteamAPI_Init` fails); the lobby shows the player name as "По умолчанию".
+
 ### 1. Exact Workspace, Build, Save & Log Snapshot
 - **Current deployed DLL**: `BinariesVR\xinput1_3.dll` (`2,061,312 B`, `2026-11-27 15:32:26`, MD5 `601F189D0483ED6BE79FD1A5EFA9968A`; menu reorder).
 - **Build command**: `cmd /c "_vrmod\build.bat"` (PowerShell 5.1 does not support `&&`; build outputs `BUILD OK` and deploys directly to `BinariesVR\xinput1_3.dll`).

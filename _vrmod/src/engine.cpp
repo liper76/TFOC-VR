@@ -578,6 +578,9 @@ int PropOffset(const char* path, uint32_t* boolMask)
 
 uint32_t ReadU32(uintptr_t a, bool* ok) { return U32(a, ok); }
 
+// a name's FNames index (netui.cpp's "mp call" Name arguments; the FName value is index << 14)
+bool EngineNameIndex(const char* name, uint32_t* idx) { return idx && LookupNameIndex(name, *idx); }
+
 bool FNameStr(uint32_t f, char* out, int n)
 {
     if (!NameStr(f >> 14, out, n)) return false;

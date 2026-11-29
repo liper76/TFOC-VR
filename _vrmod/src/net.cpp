@@ -6,6 +6,7 @@
 #include "common.h"
 #include "net.h"
 #include "bossmode.h"
+#include "netui.h"
 #include "MinHook.h"
 #include <winsock2.h>
 #include <ws2tcpip.h>
@@ -339,8 +340,173 @@ void ReadFStrAscii(uintptr_t addr, char* out, int cap)
     out[o] = 0;
 }
 
+// ---- the Scaleform UI's calls into the game ("net astrace [ms] [filter]") ----
+// The menus' ActionScript reaches UnrealScript through the HM_Engine/TransGame *ActionScriptBinding objects
+// (Online.OpenPartyLobby, DataStore.ReadValue("<CurrentGame:IsHost>"), ...), called through UObject::ProcessEvent.
+// Each distinct call (function, arguments, result) is logged once, with its parameters decoded from the UFunction's
+// UProperty chain (UStruct::Children +0x30, UField::Next +0x2C; UProperty +0x30 Offset<<20, +0x38 flags, +0x40 bool mask).
+volatile bool g_asTraceActive = false;
+volatile bool g_asTraceAll = false;   // log every call, not each distinct one once
+volatile DWORD g_asTraceUntil = 0;
+char g_asTraceFilter[64] = "ActionScriptBinding";
+std::unordered_map<uintptr_t, uint8_t> g_asFuncFilter;   // g_traceMu
+std::unordered_map<std::string, int> g_asSeen;           // g_traceMu
+volatile long g_asLogged = 0;
+
+constexpr uint32_t kCpfParm = 0x80u, kCpfOutParm = 0x100u, kCpfReturnParm = 0x400u;
+
+void FStrUtf8(uintptr_t addr, char* out, int cap)
+{
+    out[0] = 0;
+    struct FStrRaw { uint32_t ptr; int32_t num; int32_t max; } fs = {};
+    if (!ReadMem(addr, &fs, sizeof(fs)) || !fs.ptr || fs.num <= 0 || fs.num > 4096) return;
+    wchar_t wbuf[256] = {};
+    int take = std::min((int)fs.num, 255);
+    if (!ReadMem(fs.ptr, wbuf, (size_t)take * 2)) return;
+    wbuf[take] = 0;
+    for (int i = 0; i < take && wbuf[i]; i++) if (wbuf[i] == L'\r' || wbuf[i] == L'\n') wbuf[i] = L' ';
+    WideCharToMultiByte(CP_UTF8, 0, wbuf, -1, out, cap, nullptr, nullptr);
+    out[cap - 1] = 0;
+}
+
+// UStructProperty's UScriptStruct*: the first pointer after the UProperty part that is a ScriptStruct (found once)
+int g_structPropOff = 0;
+uintptr_t StructOfProp(uintptr_t field)
+{
+    char cn[32];
+    if (g_structPropOff > 0) {
+        uintptr_t s = ReadU32(field + g_structPropOff);
+        return (s && ObjName(ObjClass(s), cn, sizeof cn) && !_stricmp(cn, "ScriptStruct")) ? s : 0;
+    }
+    for (int off = 0x3C; off <= 0x50; off += 4) {
+        uintptr_t s = ReadU32(field + off);
+        if (s && ObjName(ObjClass(s), cn, sizeof cn) && !_stricmp(cn, "ScriptStruct")) {
+            g_structPropOff = off;
+            Log("astrace: StructProperty's struct at +0x%X", off);
+            return s;
+        }
+    }
+    return 0;
+}
+
+// "Name=value, ..." of a property chain at base: mode 0 in parameters, 1 out/return parameters, 2 every field (a
+// struct's members; empty / zero ones left out)
+void FormatFields(uintptr_t first, uintptr_t base, int mode, char* out, int cap, int depth)
+{
+    int o = 0;
+    out[0] = 0;
+    uintptr_t field = first;
+    for (int guard = 0; field && guard < 48 && o < cap - 8; guard++, field = ReadU32(field + 0x2C)) {
+        uint32_t flags = ReadU32(field + 0x38);
+        if (mode != 2) {
+            if (!(flags & kCpfParm)) continue;
+            const bool isOut = (flags & (kCpfOutParm | kCpfReturnParm)) != 0;
+            if ((mode == 1) != isOut) continue;
+        }
+        char nm[64] = "?", cls[48] = "?", val[300] = "";
+        ObjName(field, nm, sizeof nm);
+        ObjName(ObjClass(field), cls, sizeof cls);
+        if (!strstr(cls, "Property")) continue;
+        uintptr_t a = base + (ReadU32(field + 0x30) >> 20);
+        if (mode == 2) {   // a struct member: leave out the empty ones
+            uint32_t v0 = ReadU32(a), v1 = ReadU32(a + 4);
+            if (!_stricmp(cls, "StrProperty") || !_stricmp(cls, "ArrayProperty")) { if (!v1) continue; }
+            else if (!_stricmp(cls, "ByteProperty")) { if (!(v0 & 0xFF)) continue; }
+            else if (!_stricmp(cls, "BoolProperty")) { uint32_t m = ReadU32(field + 0x40); if (!(v0 & (m ? m : 1))) continue; }
+            else if (_stricmp(cls, "StructProperty") && !v0) continue;
+        }
+        if (!_stricmp(cls, "StrProperty")) {
+            char s[280];
+            FStrUtf8(a, s, sizeof s);
+            _snprintf_s(val, _TRUNCATE, "\"%s\"", s);
+        } else if (!_stricmp(cls, "IntProperty")) {
+            _snprintf_s(val, _TRUNCATE, "%d", (int)ReadU32(a));
+        } else if (!_stricmp(cls, "FloatProperty")) {
+            float f = 0; ReadMem(a, &f, 4);
+            _snprintf_s(val, _TRUNCATE, "%g", f);
+        } else if (!_stricmp(cls, "BoolProperty")) {
+            uint32_t m = ReadU32(field + 0x40);
+            _snprintf_s(val, _TRUNCATE, "%s", (ReadU32(a) & (m ? m : 1)) ? "true" : "false");
+        } else if (!_stricmp(cls, "ByteProperty")) {
+            uint8_t b = 0; ReadMem(a, &b, 1);
+            _snprintf_s(val, _TRUNCATE, "%u", b);
+        } else if (!_stricmp(cls, "NameProperty")) {
+            char s[96] = "?"; FNameStr(ReadU32(a), s, sizeof s);
+            _snprintf_s(val, _TRUNCATE, "'%s'", s);
+        } else if (!_stricmp(cls, "ObjectProperty") || !_stricmp(cls, "ClassProperty") || !_stricmp(cls, "ComponentProperty")) {
+            uintptr_t p = ReadU32(a);
+            char s[128] = "None";
+            if (p && !ObjName(p, s, sizeof s)) _snprintf_s(s, _TRUNCATE, "%08X", (unsigned)p);
+            _snprintf_s(val, _TRUNCATE, "%s", s);
+        } else if (!_stricmp(cls, "ArrayProperty")) {
+            _snprintf_s(val, _TRUNCATE, "[%d]", (int)ReadU32(a + 4));
+        } else if (!_stricmp(cls, "StructProperty") && depth < 2) {
+            uintptr_t st = StructOfProp(field);
+            char sub[290] = "";
+            if (st) FormatFields(ReadU32(st + 0x30), a, 2, sub, sizeof sub, depth + 1);
+            if (st) _snprintf_s(val, _TRUNCATE, "{%s}", sub);
+            else _snprintf_s(val, _TRUNCATE, "<%s>", cls);
+        } else {
+            _snprintf_s(val, _TRUNCATE, "<%s>", cls);
+        }
+        int w = _snprintf_s(out + o, cap - o, _TRUNCATE, "%s%s=%s", o ? ", " : "", nm, val);
+        if (w < 0) break;
+        o += w;
+    }
+}
+
+void FormatFuncParms(uintptr_t func, uintptr_t parms, bool outs, char* out, int cap)
+{
+    FormatFields(ReadU32(func + 0x30), parms, outs ? 1 : 0, out, cap, 0);
+}
+
+// true: func is a traced UI binding call and has been run (logged around the call)
+bool AsTraceCall(void* obj, void* func, void* parms, void* result)
+{
+    uint8_t match = 0;
+    {
+        std::lock_guard<std::mutex> lk(g_traceMu);
+        auto it = g_asFuncFilter.find((uintptr_t)func);
+        if (it != g_asFuncFilter.end()) {
+            match = it->second;
+        } else {
+            char path[192] = "";
+            if (ObjPath((uintptr_t)func, path, sizeof path) &&
+                (!strcmp(g_asTraceFilter, "*") || ContainsCI(path, g_asTraceFilter)))
+                match = 1;
+            if (g_asFuncFilter.size() > 16384) g_asFuncFilter.clear();
+            g_asFuncFilter[(uintptr_t)func] = match;
+        }
+    }
+    if (!match || g_asLogged >= 1500) return false;
+    char ins[700] = "";
+    if (parms) FormatFuncParms((uintptr_t)func, (uintptr_t)parms, false, ins, sizeof ins);
+    const bool replaced = NativeUiProcessEvent(obj, func, parms, result);
+    if (!replaced) g_origProcessEvent(obj, func, parms, result);
+    char outs[700] = "", path[192] = "?", objName[96] = "?";
+    if (parms) FormatFuncParms((uintptr_t)func, (uintptr_t)parms, true, outs, sizeof outs);
+    ObjPath((uintptr_t)func, path, sizeof path);
+    ObjName((uintptr_t)obj, objName, sizeof objName);
+    std::string key = std::string(path) + "(" + ins + ")" + outs;
+    int n;
+    {
+        std::lock_guard<std::mutex> lk(g_traceMu);
+        n = ++g_asSeen[key];
+    }
+    if ((n == 1 || g_asTraceAll) && InterlockedIncrement(&g_asLogged) <= 1500)
+        Log("astrace: %s.%s(%s)%s%s%s", objName, strrchr(path, '.') ? strrchr(path, '.') + 1 : path, ins, *outs ? " -> " : "", outs,
+            replaced ? " [netui]" : "");
+    return true;
+}
+
 void __fastcall HookProcessEvent(void* obj, void*, void* func, void* parms, void* result)
 {
+    NativeUiPump(obj, func);
+    if (g_asTraceActive) {
+        if (GetTickCount() > g_asTraceUntil) g_asTraceActive = false;
+        else if (AsTraceCall(obj, func, parms, result)) return;
+    }
+    if (NativeUiProcessEvent(obj, func, parms, result)) return;
     if (!g_netTraceActive || GetTickCount() > g_netTraceUntil) {
         g_origProcessEvent(obj, func, parms, result);
         return;
@@ -1505,6 +1671,17 @@ DWORD WINAPI NetPoseThread(LPVOID)
 
 }  // namespace
 
+// netui.cpp: the original UObject::ProcessEvent (a handled binding call that still wants the game's own behaviour)
+void NetCallOrigProcessEvent(void* obj, void* func, void* parms, void* result)
+{
+    if (g_origProcessEvent) g_origProcessEvent(obj, func, parms, result);
+}
+
+void NetFormatFuncParms(uintptr_t func, uintptr_t parms, bool outs, char* out, int cap)
+{
+    FormatFuncParms(func, parms, outs, out, cap);
+}
+
 bool NetSetTcpDriver(bool enable)
 {
     uint8_t* base = (uint8_t*)GetModuleHandleW(nullptr);
@@ -1568,6 +1745,10 @@ bool NetSetTcpDriver(bool enable)
 void NetStart()
 {
     InstallOnlineDisconnectHook();
+    // UObject::ProcessEvent stays hooked: the game's own menus call into UnrealScript through it, and netui.cpp
+    // answers a few of those calls (Multiplayer / Escalation, the lobby) with our netplay
+    InstallNetTraceHooks();
+    NativeUiStart();
     if (g_cfg.netUseTcpDriver) NetSetTcpDriver(true);
     g_hostInstanceId = GetCurrentProcessId() ^ GetTickCount();
     if (!g_hostInstanceId) g_hostInstanceId = 1;
@@ -1668,6 +1849,33 @@ void NetUiStepMap(int dir)
     MapListForMode(g_ui.selMode, cnt);
     g_ui.selMap = (g_ui.selMap + cnt + (dir >= 0 ? 1 : -1)) % cnt;
     g_ui.version++;
+}
+
+// netui.cpp (the game's own lobby screens): pick a mode / map directly (map < 0: keep the current one if it fits)
+void NetUiSelect(int mode, int map)
+{
+    std::lock_guard<std::mutex> lk(g_mu);
+    const int m = std::max(0, std::min(mode, kModeCount - 1));
+    int cnt = 0;
+    MapListForMode(m, cnt);
+    if (map < 0) map = (m == g_ui.selMode) ? g_ui.selMap : 0;
+    g_ui.selMode = m;
+    g_ui.selMap = std::max(0, std::min(map, cnt - 1));
+    g_ui.version++;
+}
+
+int NetUiModeByTag(const char* tag)   // "TDM" -> 2 ... ("SV": the co-op Escalation), -1 unknown
+{
+    for (int i = 0; tag && i < kModeCount; i++)
+        if (!_stricmp(kModes[i].tag, tag)) return i;
+    return -1;
+}
+
+int NetUiMapCount(int mode)
+{
+    int cnt = 0;
+    MapListForMode(mode, cnt);
+    return cnt;
 }
 
 void NetUiHost()
@@ -2199,6 +2407,70 @@ void NetHandleCommand(const char* args)
             NetUiAddSavedServer(addr, name);
             return;
         }
+        return;
+    }
+    if (NativeUiCommand(args)) return;
+    if (!_stricmp(args, "astrace 0")) {
+        g_asTraceActive = false;
+        Log("astrace: off (%ld logged)", g_asLogged);
+        return;
+    }
+    if (!_stricmp(args, "astrace") || !_strnicmp(args, "astrace ", 8)) {
+        // mp astrace [ms] [filter] [all]: each distinct UI binding call once (all: every call); filter matches the
+        // function's path, "*" every function
+        DWORD dur = 120000;
+        char filt[64] = "", flag[16] = "";
+        int ms = 0;
+        if (!_strnicmp(args, "astrace ", 8))
+            sscanf_s(args + 8, "%d %63s %15s", &ms, filt, (unsigned)sizeof filt, flag, (unsigned)sizeof flag);
+        if (ms > 100) dur = (DWORD)ms;
+        g_asTraceAll = !_stricmp(flag, "all");
+        InstallNetTraceHooks();
+        {
+            std::lock_guard<std::mutex> lk(g_traceMu);
+            strcpy_s(g_asTraceFilter, *filt ? filt : "ActionScriptBinding");
+            g_asFuncFilter.clear();
+            g_asSeen.clear();
+        }
+        g_asLogged = 0;
+        g_asTraceUntil = GetTickCount() + dur;
+        g_asTraceActive = true;
+        Log("astrace: armed for %lu ms, filter \"%s\"%s", dur, g_asTraceFilter, g_asTraceAll ? ", every call" : "");
+        return;
+    }
+    if (!_strnicmp(args, "asfuncs ", 8)) {
+        // net asfuncs <path filter>: the UFunctions whose path has it, with their parameters and native entry
+        const char* filt = args + 8;
+        uintptr_t exe = (uintptr_t)GetModuleHandleW(nullptr);
+        int shown = 0;
+        for (uint32_t i = 0, n = ObjCount(); i < n && shown < 400; i++) {
+            uintptr_t o = ObjAt(i);
+            if (!o) continue;
+            char cls[32] = "", path[192] = "";
+            if (!ObjName(ObjClass(o), cls, sizeof cls) || _stricmp(cls, "Function")) continue;
+            if (!ObjPath(o, path, sizeof path) || !ContainsCI(path, filt)) continue;
+            char sig[600] = "", ret[200] = "";
+            // a parms-less layout read: names and types only (offsets from address 0)
+            uintptr_t field = ReadU32(o + 0x30);
+            int w = 0;
+            for (int g = 0; field && g < 32; g++, field = ReadU32(field + 0x2C)) {
+                uint32_t fl = ReadU32(field + 0x38);
+                if (!(fl & kCpfParm)) continue;
+                char nm[64] = "?", pc[48] = "?";
+                ObjName(field, nm, sizeof nm);
+                ObjName(ObjClass(field), pc, sizeof pc);
+                if (fl & kCpfReturnParm) { _snprintf_s(ret, _TRUNCATE, " : %s", pc); continue; }
+                int k = _snprintf_s(sig + w, sizeof sig - w, _TRUNCATE, "%s%s%s %s@%u", w ? ", " : "",
+                    (fl & kCpfOutParm) ? "out " : "", pc, nm, ReadU32(field + 0x30) >> 20);
+                if (k < 0) break;
+                w += k;
+            }
+            uintptr_t fn = ReadU32(o + 0x68);
+            Log("asfuncs: %s(%s)%s flags=%08X func=%s+0x%X", path, sig, ret, ReadU32(o + 0x54),
+                (fn >= exe && fn < exe + 0x2000000) ? "exe" : "?", (unsigned)(fn - exe));
+            shown++;
+        }
+        Log("asfuncs: %d shown", shown);
         return;
     }
     if (!_stricmp(args, "trace 0")) {
