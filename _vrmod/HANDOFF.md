@@ -326,9 +326,44 @@
   - **Bans are by player name** for this game session: every Steam join comes through the bridge from 127.0.0.1 and
     there is no PreLogin to refuse a login, so a banned name is kicked again as soon as it is in (`SrvWatch`).
   - **Not checked**: kick / ban on a real second client (no second instance here); whether the destroyed
-    PlayerController really drops the remote connection. Admin hand-over when the host leaves: not possible as is -
-    the listen server is the host's game and ends with it; a hand-over needs host migration (the bridge picking a new
-    host, the others reconnecting to it).
+    PlayerController really drops the remote connection. Admin hand-over when the host leaves: done as host
+    migration, stage 4 below.
+- **Stage 4 (2026-11-29, MockXR only): host migration - the server and its admin go to a random player when the host
+  leaves**
+  - **The listen server can't outlive its host**, so a hand-over is a new server: a random other player hosts the same
+    mode / map / options (max players, access, time limit, points), and the others reconnect to it. Match progress
+    (scores, time) is lost: the map starts over.
+  - **Packets** (`VrNetMigrPkt`, 96 bytes, magic `TVRM`, net.h) go over the VR pose UDP port (27780, or the bridge's
+    pose relay for Steam players): each client in a match sends a heartbeat (`kMigrBeat`) every 1 s; the host keeps the
+    live senders (4 s), picks a successor at random (kept while its heartbeat goes on) and sends everyone its plan
+    (`kMigrPlan`) every 1 s: the server token, the successor's id and LAN IP, mode, map and the host options.
+  - **One token per server lineage**: a host makes a token; the successor hosts with the token it got
+    (`g_migAdoptToken`). The host's LAN beacon answers `migr=<token>` and its Steam lobby gets the `migr` tag
+    (bridge `MIGR <tok>`, `CmdList` shows `migr=`) - only once the host's own map has loaded, so a seeking client never
+    joins a front end.
+  - **The host leaves** (pause menu "Покинуть сервер (он перейдёт другому игроку)", `NetUiLeave`, `mp nui srv leave`,
+    a direct join to another server): the plan goes 3 times in 120 ms with `kMigrNow`. "Остановить сервер для всех"
+    (`NetUiStopServer`, `mp nui srv stop`) sends `kMigrClosed` instead: no hand-over. With no other player the pause
+    menu shows the old "stop the server" item only.
+  - **A client** keeps the plan only while in a match (`g_migInMatchTick`, 3 s) and not within 15 s after leaving /
+    being kicked itself (`ignoreUntil`). It acts on `kMigrNow` or 6 s without a plan (the host's game died):
+    the successor itself hosts (`MigrBecomeHost`: the mode / map checked against our lists, options clamped); the
+    others seek (`MigrStartSeek`: `MIGR_SEEK` = a refresh with the token and the probe IPs = the successor's LAN IP and
+    the old server's IP, every 3 s, 90 s at most), join the server whose `migr` is the token (non-Steam preferred;
+    `ConnectServerEntry(srv, migrating=true)`), and if no match 45 s after the join seek again. `NetMigrNote()` shows
+    the state (seeking / joining / "теперь вы хост и админ" / not found / the host stopped the server) in the pause
+    menus and Find Game's status row.
+  - **Debug**: `mp migr` (state), `mp migr fakeplan self|other [now]` (a plan as if from a host: self = this game
+    becomes the host, other = it seeks a successor 0x1234 at 127.0.0.1).
+  - **Checked in MockXR** (one game + a python fake client that sends heartbeats to 27780 and prints the plans): the
+    host marks the server up when MP_Array loads, picks the fake client as successor and sends it plans; the pause
+    menu's server control shows the two new items; `srv leave` -> 3 plans with NOW; `fakeplan self now` -> this game
+    hosts with the adopted token, its beacon answers `migr=<token>`, it picks its own successor; `srv stop` -> 3
+    plans with CLOSED; `fakeplan other now` -> a seek every 3 s and "not found" at 90 s.
+  - **Not checked / limits**: two real games (only one instance here): the client's travel to the new server and the
+    Steam path (the new bridge exe with `MIGR` and the TVRM relay isn't deployed while another session's bridge runs).
+    Bans aren't handed over. A successor reached by IP over the internet needs its game port forwarded. A crashed
+    host is noticed only after 6 s without a plan.
 - **Seen, not touched**: the Steam bridge can't start while another session's bridge holds ctrl port 27770 (`HOST`
   answers `ERR reason=unauthorized`); the lobby shows the player name as "По умолчанию"; Host Game's map row clips a
   long name ("Зажигание (Gladiato").

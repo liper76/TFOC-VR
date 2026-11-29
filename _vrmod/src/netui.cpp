@@ -170,6 +170,9 @@ const wchar_t* const kTxtPmMap = L"\u041A\u0430\u0440\u0442\u0430: ";
 const wchar_t* const kTxtPmMode = L"\u0420\u0435\u0436\u0438\u043C: ";
 const wchar_t* const kTxtPmUnban = L"\u0421\u043D\u044F\u0442\u044C \u0431\u043B\u043E\u043A\u0438\u0440\u043E\u0432\u043A\u0438 (%d)";
 const wchar_t* const kTxtPmInvite = L"\u041F\u0440\u0438\u0433\u043B\u0430\u0441\u0438\u0442\u044C \u0434\u0440\u0443\u0433\u0430 Steam";
+// the host with a successor (host migration): leaving hands the server over, "stop" ends it for everyone
+const wchar_t* const kTxtPmHandover = L"\x041F\x043E\x043A\x0438\x043D\x0443\x0442\x044C \x0441\x0435\x0440\x0432\x0435\x0440 (\x043E\x043D \x043F\x0435\x0440\x0435\x0439\x0434\x0451\x0442 \x0434\x0440\x0443\x0433\x043E\x043C\x0443 \x0438\x0433\x0440\x043E\x043A\x0443)";
+const wchar_t* const kTxtPmStopAll = L"\x041E\x0441\x0442\x0430\x043D\x043E\x0432\x0438\x0442\x044C \x0441\x0435\x0440\x0432\x0435\x0440 \x0434\x043B\x044F \x0432\x0441\x0435\x0445";
 const wchar_t* const kTxtPmStop = L"\u041E\u0441\u0442\u0430\u043D\u043E\u0432\u0438\u0442\u044C \u0441\u0435\u0440\u0432\u0435\u0440 (\u0432 \u0433\u043B\u0430\u0432\u043D\u043E\u0435 \u043C\u0435\u043D\u044E)";
 const wchar_t* const kTxtPmLeave = L"\u041E\u0442\u043A\u043B\u044E\u0447\u0438\u0442\u044C\u0441\u044F \u043E\u0442 \u0441\u0435\u0440\u0432\u0435\u0440\u0430";
 const wchar_t* const kTxtPmList = L"\u0418\u0433\u0440\u043E\u043A\u0438 \u043D\u0430 \u0441\u0435\u0440\u0432\u0435\u0440\u0435";
@@ -948,6 +951,8 @@ std::vector<Row> MakeRows()
     {
         std::wstring t = st.bridgeOnline ? kTxtStSteam + W(st.steamName) : std::wstring(kTxtStNoSteam);
         if (!g_srvNote.empty() && (int)(GetTickCount() - g_srvNoteUntil) < 0) t = g_srvNote + L"  |  " + t;
+        const std::wstring migNote = NetMigrNote();   // the host left: seeking / joining its successor's server
+        if (!migNote.empty()) t = migNote + L"  |  " + t;
         wchar_t b[192];
         if (g_searching) t += kTxtStSearch;
         else { swprintf_s(b, kTxtStFound, (int)found.size(), nSrc[kSrvSteam], nSrc[kSrvLan], nSrc[kSrvSaved]); t += b; }
@@ -2147,6 +2152,8 @@ std::string PmHostMenu(void* view, const std::string& A, uintptr_t pc)
     std::string root;
     const std::string m = PmSub(view, A, "", kTxtPmServer, &root);
     if (m.empty()) return {};
+    const std::wstring migNote = NetMigrNote();   // "the host left: you host the server now"
+    if (!migNote.empty()) PmItem(view, A, m, migNote);
     PmItem(view, A, m, NetFormatServerModeMap(hi.modeTag, hi.mapPkg, "", false));
     PmItem(view, A, m, Fmt(kTxtPmPlayers, humans, std::max(hi.maxPlayers, humans)));
     PmItem(view, A, m, kTxtPmAdmin);
@@ -2190,7 +2197,13 @@ std::string PmHostMenu(void* view, const std::string& A, uintptr_t pc)
     PmItem(view, A, st, hi.steamLobby ? kTxtPmSteamYes : kTxtPmSteamNo);
 
     if (hi.steamLobby) PmItem(view, A, m, kTxtPmInvite, "invite");
-    PmItem(view, A, m, kTxtPmStop, "stop");
+    // a successor named (a player whose game takes servers over): leaving hands the server to it, "stop" ends it
+    if (NetMigrSuccessor()) {
+        PmItem(view, A, m, kTxtPmHandover, "leave");
+        PmItem(view, A, m, kTxtPmStopAll, "stop");
+    } else {
+        PmItem(view, A, m, kTxtPmStop, "stop");
+    }
     return root;
 }
 
@@ -2218,6 +2231,8 @@ std::string PmClientMenu(void* view, const std::string& A, uintptr_t pc)
     std::string root;
     const std::string m = PmSub(view, A, "", kTxtPmServerCl, &root);
     if (m.empty()) return {};
+    const std::wstring migNote = NetMigrNote();   // "the server went over to its new host"
+    if (!migNote.empty()) PmItem(view, A, m, migNote);
     PmItem(view, A, m, NetFormatServerModeMap(tag, pkg, "", false));
     PmItem(view, A, m, Fmt(kTxtPmPlayers, humans, std::max(maxP, humans)));
     PmPlayerList(view, A, m, pl);
@@ -2370,8 +2385,8 @@ bool SrvRun(const std::string& cmd, uintptr_t cur)
     } else if (!_stricmp(c, "invite")) {
         NetUiInvite();
     } else if (!_stricmp(c, "stop")) {
-        Log("netui: srv: server stopped by its host");
-        NetUiLeave();
+        Log("netui: srv: server stopped by its host (for everyone, no hand-over)");
+        NetUiStopServer();
     } else {
         Log("netui: srv %s: unknown / out of range (mode %d)", cmd.c_str(), mode);
     }
@@ -2398,6 +2413,7 @@ void SrvDrain(uintptr_t cur)
 // ClientWasKicked
 void SrvWatch()
 {
+    NetMigrTick();   // host migration: the host's readiness, a client's hand-over when its host leaves (any net mode)
     const uintptr_t pc = CameraPlayerController();
     const int nm = NetModeOf(pc);
     if ((nm == 2 || nm == 3) && !g_tickFns[0]) {   // (a match hosted / joined without the lobby movie)

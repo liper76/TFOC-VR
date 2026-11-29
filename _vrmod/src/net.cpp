@@ -205,6 +205,117 @@ VrNetBossPkt g_netBossPkt = {};
 DWORD g_netBossTick = 0;
 bool g_netBossValid = false;
 
+// Host migration (net.h): the host's plan to its clients each second (the successor it picked at random among the
+// players whose game sends heartbeats, mode, map, options, the server's token); a client keeps the last plan and acts
+// on it when the host leaves (the plan's kMigrNow) or goes silent: the successor hosts the server, the others seek it.
+enum MigrPhase { kMigrIdle = 0, kMigrSeek = 1, kMigrJoining = 2 };
+enum MigrNoteKind { kMnNone = 0, kMnSucc, kMnSeek, kMnJoin, kMnFail, kMnDone, kMnClosed, kMnBad };
+struct MigrState {
+    bool planValid = false;      // a client's: the host's last plan
+    VrNetMigrPkt plan = {};
+    DWORD planTick = 0;
+    std::string planSrvIp;       // the server it came from ("" a Steam P2P join)
+    int phase = kMigrIdle;       // seeking / joining the successor's server
+    uint32_t token = 0;
+    DWORD deadline = 0, joinAt = 0, nextSeek = 0;
+    bool seekQueued = false;
+    std::vector<std::string> probeIps;
+    int note = kMnNone;
+    DWORD noteUntil = 0;
+    uint64_t succId = 0;         // the host's current pick
+    DWORD ignoreUntil = 0;       // a client that left its server itself ignores that server's plans till then
+};
+std::mutex g_migMu;              // after g_mu / g_poseMu, never the other way
+MigrState g_mig;
+volatile DWORD g_migInMatchTick = 0;   // a client's last tick in a match (game thread)
+// the host's (under g_mu): the server's token, kept by a successor (NetUiHost adopts it)
+uint32_t g_migToken = 0, g_migAdoptToken = 0;
+bool g_migReady = false;               // its map is up: the beacon and the Steam lobby show the token
+uint64_t g_migTaggedLobby = 0;
+volatile long g_migLeaveFlag = 0;      // kMigrNow / kMigrClosed: the host leaves, the pose thread sends the plan 3 times
+volatile long g_migLeaveSent = 0;
+
+void QueueBridgeReq(const std::string& req);
+
+uint32_t MigrRandom()
+{
+    LARGE_INTEGER qp = {};
+    QueryPerformanceCounter(&qp);
+    uint64_t x = (uint64_t)qp.QuadPart ^ ((uint64_t)GetCurrentThreadId() << 32) ^ ((uint64_t)GetTickCount() << 13);
+    x += 0x9E3779B97F4A7C15ull;
+    x = (x ^ (x >> 30)) * 0xBF58476D1CE4E5B9ull;
+    x = (x ^ (x >> 27)) * 0x94D049BB133111EBull;
+    return (uint32_t)(x ^ (x >> 31));
+}
+
+uint32_t MigrNewToken()
+{
+    uint32_t t = 0;
+    while (!t) t = MigrRandom() ^ (g_hostInstanceId * 2654435761u);
+    return t;
+}
+
+void MigrSetNote(int kind, DWORD ms)   // under g_migMu
+{
+    g_mig.note = kind;
+    g_mig.noteUntil = GetTickCount() + ms;
+}
+
+// A client forgets the host's plan (it joins or hosts something else, it left the match itself)
+void MigrForget(bool keepNote = true)
+{
+    std::lock_guard<std::mutex> lk(g_migMu);
+    g_mig.planValid = false;
+    g_mig.phase = kMigrIdle;
+    g_mig.seekQueued = false;
+    g_mig.ignoreUntil = GetTickCount() + 15000;   // the old server's plans still on the way
+    if (!keepNote) g_mig.note = kMnNone;
+}
+
+// The host leaves: its clients get the plan with kMigrNow (the successor takes over) or kMigrClosed (the server ends)
+// at once, before the pose socket closes. Game thread; waits for the pose thread's 3 sends (~100 ms).
+void MigrHostLeaving(uint8_t flag)
+{
+    bool hosting = false;
+    uint32_t tok = 0;
+    {
+        std::lock_guard<std::mutex> lk(g_mu);
+        hosting = g_hostBeaconActive;
+        tok = g_migToken;
+    }
+    if (!hosting || !tok) return;
+    uint64_t succ = 0;
+    {
+        std::lock_guard<std::mutex> lk(g_migMu);
+        succ = g_mig.succId;
+    }
+    bool steamLobby = false;
+    {
+        std::lock_guard<std::mutex> lk(g_mu);
+        steamLobby = (g_ui.role == "HOST" && g_ui.lobbyId != 0 && g_migTaggedLobby == g_ui.lobbyId);
+    }
+    // the old lobby (Steam hands it to a member) must not look like the successor's to the seeking clients
+    if (steamLobby) QueueBridgeReq("MIGR 0");
+    InterlockedExchange(&g_migLeaveSent, 0);
+    InterlockedExchange(&g_migLeaveFlag, (long)flag);
+    const DWORD t0 = GetTickCount();
+    while (g_migLeaveSent < 3 && GetTickCount() - t0 < 400) Sleep(10);
+    const long sent = g_migLeaveSent;
+    InterlockedExchange(&g_migLeaveFlag, 0);
+    {
+        std::lock_guard<std::mutex> lk(g_mu);
+        g_migToken = 0;
+        g_migReady = false;
+        g_migTaggedLobby = 0;
+    }
+    {
+        std::lock_guard<std::mutex> lk(g_migMu);
+        g_mig.succId = 0;
+    }
+    Log("net: migration: the host leaves (%s, successor %016llx, %ld sends)",
+        flag == kMigrClosed ? "server stopped for all" : "hand-over", (unsigned long long)succ, sent);
+}
+
 bool g_netTraceHooksInstalled = false;
 volatile bool g_netTraceActive = false;
 volatile bool g_netTraceAuto = false;
@@ -263,6 +374,18 @@ void __fastcall HookHandleOnlineDisconnect(void* pcVfs, void*, uint32_t reason)
         int nm = LiveGameNetMode();
         bool hadBridgeSession = false;
         const bool bridgeRunning = IsBridgeRunning();
+        MigrHostLeaving(kMigrNow);   // the host quits: its successor takes the server over
+        {
+            // A client quitting while its host still sends plans forgets them; a held kMigrNow / kMigrClosed plan or a
+            // silent host (the server is gone, the engine drops to the menu) is kept for NetMigrTick.
+            std::lock_guard<std::mutex> lk(g_migMu);
+            if (g_mig.phase == kMigrIdle && g_mig.planValid && !(g_mig.plan.flags & (kMigrNow | kMigrClosed)) &&
+                GetTickCount() - g_mig.planTick < 2500) {
+                g_mig.planValid = false;
+                g_mig.ignoreUntil = GetTickCount() + 15000;
+                Log("net: migration: quit while the host is up, its plan dropped");
+            }
+        }
         {
             std::lock_guard<std::mutex> lk(g_mu);
             hadBridgeSession = (bridgeRunning || g_ui.role != "IDLE" || g_ui.lobbyId != 0 || g_hostBeaconActive);
@@ -821,6 +944,7 @@ void ApplyStatusResponse(const std::string& resp)
                 sscanf_s(ExtractField(ln, "members").c_str(), "%d/%d", &info.members, &info.maxMembers);
                 info.mode = ExtractField(ln, "mode");
                 info.map = ExtractField(ln, "map");
+                info.migr = (uint32_t)strtoul(ExtractField(ln, "migr").c_str(), nullptr, 10);
                 info.host = ExtractField(ln, "host");
                 if (info.lobbyId) g_ui.lobbies.push_back(info);
             }
@@ -1024,10 +1148,16 @@ void PumpHostBeacon()
 {
     bool active = false;
     std::string modeTag, mapPkg, steamName;
-    int maxPlayers = 4, members = 0, peers = 0;
+    int maxPlayers = 4, members = 0, peers = 0, access = 0;
+    uint32_t migTok = 0;
+    bool migReady = false;
     {
         std::lock_guard<std::mutex> lk(g_mu);
-        active = g_hostBeaconActive && g_hostAccess < 2;   // "IP only": the LAN query gets no answer
+        // "IP only": the LAN query gets no answer, but a migrating client's query with the server's token does
+        access = g_hostAccess;
+        migTok = g_migToken;
+        migReady = g_migReady;
+        active = g_hostBeaconActive && (access < 2 || (migTok && migReady));
         modeTag = g_hostModeTag;
         mapPkg = g_hostMapPkg;
         maxPlayers = g_hostMaxPlayers;
@@ -1067,10 +1197,15 @@ void PumpHostBeacon()
         while (*p == ' ' || *p == '\t') ++p;
         while (*p && tok.size() < 32 && (isalnum((unsigned char)*p) || *p == '_' || *p == '-')) tok.push_back(*p++);
         if (tok.empty()) tok = "0";
+        while (*p == ' ' || *p == '\t') ++p;
+        const uint32_t askTok = (uint32_t)strtoul(p, nullptr, 10);   // a migrating client's: the server's token
+        if (access >= 2 && !(migTok && migReady && askTok == migTok)) continue;
+        char migField[24] = "";
+        if (migTok && migReady) _snprintf_s(migField, _TRUNCATE, " migr=%u", migTok);
         char reply[512];
         int rlen = _snprintf_s(reply, _TRUNCATE,
-            "TFOCVR_A tok=%s sid=%u name=\"%s\" mode=%s map=%s players=%d max=%d port=%d",
-            tok.c_str(), g_hostInstanceId, hostName.c_str(),
+            "TFOCVR_A tok=%s sid=%u%s name=\"%s\" mode=%s map=%s players=%d max=%d port=%d",
+            tok.c_str(), g_hostInstanceId, migField, hostName.c_str(),
             modeTag.empty() ? "SV" : modeTag.c_str(),
             mapPkg.empty() ? "ESC_Ark_BASE_m" : mapPkg.c_str(),
             players, std::max(1, maxPlayers), g_cfg.netGamePort);
@@ -1089,9 +1224,12 @@ struct LanReply {
     int players = 1;
     int maxPlayers = 4;
     int pingMs = 0;
+    uint32_t migr = 0;
 };
 
-void RunUnifiedRefresh()
+// extraIps: a migrating client's probes (the successor's address); migrTok: the server's token in the query, so a
+// successor serving "IP only" answers it too
+void RunUnifiedRefresh(const std::vector<std::string>* extraIps = nullptr, uint32_t migrTok = 0)
 {
     EnsureBridgeStarted();
     std::string bridgeResp;
@@ -1126,7 +1264,8 @@ void RunUnifiedRefresh()
 
         uint32_t tokNum = GetTickCount() ^ 0x5A3C19u;
         char qbuf[64];
-        int qlen = _snprintf_s(qbuf, _TRUNCATE, "TFOCVR_Q %u", tokNum);
+        int qlen = migrTok ? _snprintf_s(qbuf, _TRUNCATE, "TFOCVR_Q %u %u", tokNum, migrTok)
+                           : _snprintf_s(qbuf, _TRUNCATE, "TFOCVR_Q %u", tokNum);
         char tokStr[32];
         _snprintf_s(tokStr, _TRUNCATE, "%u", tokNum);
 
@@ -1144,6 +1283,12 @@ void RunUnifiedRefresh()
         inet_pton(AF_INET, "127.0.0.1", &aLoop);
         sendProbe(aBcast);
         sendProbe(aLoop);
+        if (extraIps) {
+            for (const auto& ip : *extraIps) {
+                in_addr a = {};
+                if (inet_pton(AF_INET, ip.c_str(), &a) == 1 && a.s_addr != aLoop.s_addr) sendProbe(a);
+            }
+        }
 
         for (size_t i = 0; i < saved.size(); ++i) {
             in_addr direct = {};
@@ -1197,6 +1342,7 @@ void RunUnifiedRefresh()
                 rep.players = std::max(1, atoi(ExtractField(ln, "players").c_str()));
                 rep.maxPlayers = std::max(rep.players, atoi(ExtractField(ln, "max").c_str()));
                 rep.pingMs = std::max(0, (int)(GetTickCount() - tSent));
+                rep.migr = (uint32_t)strtoul(ExtractField(ln, "migr").c_str(), nullptr, 10);
 
                 replyByIpPort[rep.addr] = rep;
                 replyByIp[rep.ip] = rep;
@@ -1233,6 +1379,7 @@ void RunUnifiedRefresh()
             e.pingMs = -1;
             e.online = true;
             e.isLocalSelf = (g_ui.lobbyId != 0 && lb.lobbyId == g_ui.lobbyId);
+            e.migr = lb.migr;
             merged.push_back(std::move(e));
             ++cSteam;
         }
@@ -1249,6 +1396,7 @@ void RunUnifiedRefresh()
             e.pingMs = r.pingMs;
             e.online = true;
             e.isLocalSelf = (r.sid != 0 && r.sid == g_hostInstanceId);
+            e.migr = r.migr;
             merged.push_back(std::move(e));
             ++cLan;
         }
@@ -1279,6 +1427,7 @@ void RunUnifiedRefresh()
                 e.pingMs = matched->pingMs;
                 e.online = true;
                 e.isLocalSelf = (matched->sid != 0 && matched->sid == g_hostInstanceId);
+                e.migr = matched->migr;
             } else {
                 e.players = 0;
                 e.maxPlayers = 0;
@@ -1307,12 +1456,14 @@ void RunUnifiedRefresh()
         for (size_t idx = 0; idx < g_ui.servers.size(); ++idx) {
             const auto& s = g_ui.servers[idx];
             const char* sn = (s.source == kSrvSteam) ? "STEAM" : (s.source == kSrvLan) ? "LAN" : "IP";
-            Log("net: server[%d] src=%s name=\"%s\" mode=%s map=%s addr=%s players=%d/%d ping=%d online=%d self=%d",
+            Log("net: server[%d] src=%s name=\"%s\" mode=%s map=%s addr=%s players=%d/%d ping=%d online=%d self=%d migr=%u",
                 (int)idx, sn, s.name.c_str(), s.mode.c_str(), s.map.c_str(), s.address.c_str(),
-                s.players, s.maxPlayers, s.pingMs, s.online ? 1 : 0, s.isLocalSelf ? 1 : 0);
+                s.players, s.maxPlayers, s.pingMs, s.online ? 1 : 0, s.isLocalSelf ? 1 : 0, s.migr);
         }
     }
 }
+
+void RunMigrSeek();   // below: a migrating client looks for its successor's server (NetThread)
 
 DWORD WINAPI NetThread(LPVOID)
 {
@@ -1336,6 +1487,12 @@ DWORD WINAPI NetThread(LPVOID)
                 activeHost = g_hostBeaconActive;
             }
             WaitForSingleObject(g_wakeEv, activeHost ? 25 : 200);
+            continue;
+        }
+        if (req == "MIGR_SEEK") {
+            if (!bridgeBlocked) EnsureBridgeStarted();
+            RunMigrSeek();
+            lastPing = GetTickCount();
             continue;
         }
         if (req == "REFRESH_ALL") {
@@ -1536,6 +1693,11 @@ DWORD WINAPI NetPoseThread(LPVOID)
     std::unordered_map<uint64_t, LanPosePeer> lanPeers;
     DWORD lastSendTick = 0, lastPruneTick = 0;
     uint16_t txSeq = 0;
+    // host migration: the host's candidates (the players whose game sends the heartbeat), by sender id
+    struct MigrPeer { sockaddr_in addr; DWORD lastTick; bool steam; };
+    std::unordered_map<uint64_t, MigrPeer> migPeers;
+    DWORD lastPlanTick = 0, lastBeatTick = 0;
+    uint16_t migSeq = 0;
 
     auto reopenSocket = [&](bool asHost) {
         if (ps != INVALID_SOCKET) { closesocket(ps); ps = INVALID_SOCKET; }
@@ -1558,18 +1720,28 @@ DWORD WINAPI NetPoseThread(LPVOID)
         }
         ps = s;
         sockIsHost = asHost;
+        migPeers.clear();
     };
 
     while (!g_stop) {
         bool hostActive = false, bridgeOnline = false;
         std::string role;
         uint64_t steamId = 0;
+        uint32_t migToken = 0;
+        int migAccess = 0;
+        std::string migMode, migMap;
+        bool migSteamLobby = false;
         {
             std::lock_guard<std::mutex> lk(g_mu);
             hostActive = g_hostBeaconActive;
             bridgeOnline = g_ui.bridgeOnline;
             role = g_ui.role;
             steamId = g_ui.steamId;
+            migToken = g_migToken;
+            migAccess = g_hostAccess;
+            migMode = g_hostModeTag;
+            migMap = g_hostMapPkg;
+            migSteamLobby = (role == "HOST" && g_ui.lobbyId != 0);
         }
         if (ps == INVALID_SOCKET || sockIsHost != hostActive) reopenSocket(hostActive);
 
@@ -1593,6 +1765,72 @@ DWORD WINAPI NetPoseThread(LPVOID)
                 const bool loopOk = (g_allowLoopbackUntil && (int)(g_allowLoopbackUntil - now) > 0);
                 const bool fromBridge = (ntohl(from.sin_addr.s_addr) == INADDR_LOOPBACK &&
                                          ntohs(from.sin_port) == (uint16_t)g_cfg.netBridgePosePort);
+
+                if (got == (int)sizeof(VrNetMigrPkt) && *(const uint32_t*)rbuf == kVrMigrMagic) {
+                    VrNetMigrPkt mp = {};
+                    memcpy(&mp, rbuf, sizeof(mp));
+                    if (mp.version != 1) continue;
+                    mp.mode[sizeof(mp.mode) - 1] = 0;
+                    mp.map[sizeof(mp.map) - 1] = 0;
+                    if (mp.kind == kMigrBeat && hostActive) {
+                        // a client's heartbeat: it can take the server over (its game has the hand-over code)
+                        if (!mp.senderId || mp.senderId == myId) continue;
+                        if (fromBridge && role != "HOST") continue;
+                        auto mit = migPeers.find(mp.senderId);
+                        if (mit != migPeers.end()) {
+                            MigrPeer& pr = mit->second;
+                            const bool fresh = now - pr.lastTick < 4000;
+                            if (fresh && pr.steam != fromBridge) continue;   // the same id on the other path
+                            if (fresh && !fromBridge && (pr.addr.sin_addr.s_addr != from.sin_addr.s_addr ||
+                                                         pr.addr.sin_port != from.sin_port)) continue;   // anti-spoof
+                            if (now - pr.lastTick < 300) continue;   // rate limit
+                            pr.addr = fromBridge ? sockaddr_in{} : from;
+                            pr.steam = fromBridge;
+                            pr.lastTick = now;
+                        } else {
+                            if (migPeers.size() >= 32) continue;
+                            if (!fromBridge) {
+                                bool dupAddr = false;
+                                for (const auto& kv : migPeers) {
+                                    if (!kv.second.steam && now - kv.second.lastTick < 4000 &&
+                                        kv.second.addr.sin_addr.s_addr == from.sin_addr.s_addr &&
+                                        kv.second.addr.sin_port == from.sin_port) { dupAddr = true; break; }
+                                }
+                                if (dupAddr) continue;   // one address, one player
+                            }
+                            migPeers.emplace(mp.senderId, MigrPeer{ fromBridge ? sockaddr_in{} : from, now, fromBridge });
+                        }
+                    } else if (mp.kind == kMigrPlan && !hostActive) {
+                        // the host's plan: only from our server (its pose port) or our Steam host via the bridge
+                        bool okSrc = false;
+                        if (fromBridge) okSrc = (role == "CLIENT");
+                        else {
+                            in_addr srvIn = {};
+                            okSrc = !curSrvIp.empty() && inet_pton(AF_INET, curSrvIp.c_str(), &srvIn) == 1 &&
+                                    from.sin_addr.s_addr == srvIn.s_addr && ntohs(from.sin_port) == (uint16_t)g_cfg.netPosePort;
+                        }
+                        if (!okSrc || !mp.token) continue;
+                        std::lock_guard<std::mutex> lk(g_migMu);
+                        if (g_mig.phase == kMigrJoining && mp.token == g_mig.token) {
+                            g_mig.phase = kMigrIdle;   // the successor's server sends its plan: we are in
+                            MigrSetNote(kMnDone, 8000);
+                            Log("net: migration: joined the successor's server (token %u)", mp.token);
+                        }
+                        // kept only in a match (a client gone to the menu / kicked gets the old host's plans a while)
+                        const DWORD inMatch = g_migInMatchTick;
+                        if (g_mig.phase == kMigrIdle && (int)(g_mig.ignoreUntil - now) <= 0 && inMatch &&
+                            now - inMatch <= 3000) {
+                            if (!g_mig.planValid || g_mig.plan.succId != mp.succId || g_mig.plan.flags != mp.flags)
+                                Log("net: migration: plan token %u successor %016llx flags %u (%s)", mp.token,
+                                    (unsigned long long)mp.succId, mp.flags, fromBridge ? "Steam" : curSrvIp.c_str());
+                            g_mig.plan = mp;
+                            g_mig.planValid = true;
+                            g_mig.planTick = now;
+                            g_mig.planSrvIp = fromBridge ? std::string() : curSrvIp;
+                        }
+                    }
+                    continue;
+                }
 
                 if (got == (int)sizeof(VrNetBossPkt) && *(const uint32_t*)rbuf == kVrBossMagic) {
                     if (hostActive && !loopOk) continue;   // Host never accepts boss state from clients
@@ -1759,8 +1997,88 @@ DWORD WINAPI NetPoseThread(LPVOID)
             }
         }
 
+        // Host migration: the host's plan to its clients, a client's heartbeat to its host
+        if (ps != INVALID_SOCKET) {
+            const long leaveFlag = g_migLeaveFlag;
+            const bool leaving = leaveFlag && g_migLeaveSent < 3;
+            sockaddr_in bdst = {};
+            bdst.sin_family = AF_INET;
+            bdst.sin_port = htons((uint16_t)g_cfg.netBridgePosePort);
+            inet_pton(AF_INET, "127.0.0.1", &bdst.sin_addr);
+            if (hostActive && migToken && now - lastPlanTick >= (leaving ? 40u : 1000u)) {
+                lastPlanTick = now;
+                // the successor: kept while its heartbeat goes on, else a random one of the live candidates
+                uint64_t succ = 0;
+                {
+                    std::lock_guard<std::mutex> lk(g_migMu);
+                    succ = g_mig.succId;
+                }
+                auto sit = migPeers.find(succ);
+                if (succ && (sit == migPeers.end() || now - sit->second.lastTick > 4000)) succ = 0;
+                if (!succ) {
+                    std::vector<uint64_t> cands;
+                    for (const auto& kv : migPeers) if (now - kv.second.lastTick <= 4000) cands.push_back(kv.first);
+                    if (!cands.empty()) {
+                        succ = cands[MigrRandom() % cands.size()];
+                        Log("net: migration: successor %016llx (%s, of %d)", (unsigned long long)succ,
+                            migPeers[succ].steam ? "Steam" : "LAN", (int)cands.size());
+                    }
+                    std::lock_guard<std::mutex> lk(g_migMu);
+                    g_mig.succId = succ;
+                }
+                const NetHostOptions o = HostOptions();
+                VrNetMigrPkt mp = {};
+                mp.magic = kVrMigrMagic;
+                mp.version = 1;
+                mp.kind = kMigrPlan;
+                mp.flags = (uint8_t)((leaving ? leaveFlag : 0) | (migSteamLobby ? kMigrSteam : 0));
+                mp.access = (uint8_t)std::min(std::max(migAccess, 0), 2);
+                mp.senderId = myId;
+                mp.token = migToken;
+                mp.succId = succ;
+                auto sp = migPeers.find(succ);
+                mp.succIp = (succ && sp != migPeers.end() && !sp->second.steam) ? sp->second.addr.sin_addr.s_addr : 0;
+                mp.maxPlayers = (int16_t)o.maxPlayers;
+                mp.timeLimit = (int16_t)o.timeLimit;
+                mp.pointsToWin = (int16_t)std::min(o.pointsToWin, 32000);
+                mp.seq = ++migSeq;
+                strncpy_s(mp.mode, migMode.c_str(), _TRUNCATE);
+                strncpy_s(mp.map, migMap.c_str(), _TRUNCATE);
+                for (const auto& kv : migPeers) {
+                    if (kv.second.steam || now - kv.second.lastTick > 10000) continue;
+                    sendto(ps, (const char*)&mp, sizeof(mp), 0, (const sockaddr*)&kv.second.addr, sizeof(kv.second.addr));
+                }
+                if (bridgeOnline && role == "HOST")
+                    sendto(ps, (const char*)&mp, sizeof(mp), 0, (const sockaddr*)&bdst, sizeof(bdst));
+                if (leaving) InterlockedIncrement(&g_migLeaveSent);
+            }
+            if (!hostActive && now - lastBeatTick >= 1000 && g_migInMatchTick && now - g_migInMatchTick < 3000) {
+                lastBeatTick = now;
+                VrNetMigrPkt mp = {};
+                mp.magic = kVrMigrMagic;
+                mp.version = 1;
+                mp.kind = kMigrBeat;
+                mp.senderId = myId;
+                mp.seq = ++migSeq;
+                in_addr ip = {};
+                if (!curSrvIp.empty() && inet_pton(AF_INET, curSrvIp.c_str(), &ip) == 1) {
+                    sockaddr_in dst = {};
+                    dst.sin_family = AF_INET;
+                    dst.sin_port = htons((uint16_t)g_cfg.netPosePort);
+                    dst.sin_addr = ip;
+                    sendto(ps, (const char*)&mp, sizeof(mp), 0, (const sockaddr*)&dst, sizeof(dst));
+                }
+                if (bridgeOnline && role == "CLIENT")
+                    sendto(ps, (const char*)&mp, sizeof(mp), 0, (const sockaddr*)&bdst, sizeof(bdst));
+            }
+        }
+
         if (now - lastPruneTick >= 500) {
             lastPruneTick = now;
+            for (auto it = migPeers.begin(); it != migPeers.end();) {
+                if (now - it->second.lastTick > 10000) it = migPeers.erase(it);
+                else ++it;
+            }
             for (auto it = lanPeers.begin(); it != lanPeers.end();) {
                 if (now - it->second.lastTick > 10000) it = lanPeers.erase(it);
                 else ++it;
@@ -2014,6 +2332,7 @@ void NetUiHost()
             return;
         }
     }
+    MigrForget();   // a client's old plan is void once it hosts
     {
         std::lock_guard<std::mutex> lk(g_mu);
         mode = std::max(0, std::min(g_ui.selMode, kModeCount - 1));
@@ -2049,6 +2368,12 @@ void NetUiHost()
         const int maxP = EffectiveMaxPlayers(mode, o);
         {
             std::lock_guard<std::mutex> lk(g_mu);
+            // the server's hand-over token: a successor keeps the old server's, a running server keeps its own
+            if (g_migAdoptToken) g_migToken = g_migAdoptToken;
+            else if (!g_hostBeaconActive || !g_migToken) g_migToken = MigrNewToken();
+            g_migAdoptToken = 0;
+            g_migReady = false;
+            g_migTaggedLobby = 0;
             g_hostBeaconActive = true;
             g_hostModeTag = md.tag;
             g_hostMapPkg = maps[mi].pkg;
@@ -2075,6 +2400,9 @@ void NetUiHost()
         std::lock_guard<std::mutex> lk(g_mu);
         g_hostBeaconActive = false;
         g_hostTravelUrl.clear();
+        g_migToken = 0;
+        g_migAdoptToken = 0;
+        g_migReady = false;
         g_ui.busy = false;
         g_ui.noteRu = L"\x0417\x0430\x043F\x0443\x0449\x0435\x043D\x0430 \x0441\x043E\x043B\x043E-\x042D\x0441\x043A\x0430\x043B\x0430\x0446\x0438\x044F";
         g_ui.noteEn = L"Solo Escalation started";
@@ -2128,6 +2456,7 @@ void NetUiUpdateServer()
     const int maxP = EffectiveMaxPlayers(mode, o);
     {
         std::lock_guard<std::mutex> lk(g_mu);
+        if (!g_migToken) { g_migToken = MigrNewToken(); g_migReady = false; g_migTaggedLobby = 0; }
         g_hostBeaconActive = true;
         g_hostModeTag = md.tag;
         g_hostMapPkg = maps[mi].pkg;
@@ -2183,8 +2512,12 @@ void NetUiSetServerFilter(int filter)
     g_ui.version++;
 }
 
-static bool ConnectServerEntry(const NetServerEntry& srv)
+static bool ConnectServerEntry(const NetServerEntry& srv, bool migrating = false)
 {
+    if (!migrating) {
+        MigrHostLeaving(kMigrNow);
+        MigrForget();
+    }
     if (srv.source == kSrvSteam) {
         if (srv.isLocalSelf) {
             std::lock_guard<std::mutex> lk(g_mu);
@@ -2327,6 +2660,8 @@ void NetUiDirectJoin()
         Log("net: security: blocked invalid NetDirectAddr \"%s\"", raw);
         return;
     }
+    MigrHostLeaving(kMigrNow);
+    MigrForget();
     {
         std::lock_guard<std::mutex> lk(g_mu);
         g_hostBeaconActive = false;
@@ -2347,6 +2682,21 @@ void NetUiDirectJoin()
 void NetJoinFailed()
 {
     {
+        std::lock_guard<std::mutex> lk(g_migMu);
+        if (g_mig.phase == kMigrJoining) {
+            const DWORD now = GetTickCount();
+            if ((int)(g_mig.deadline - now) > 0) {
+                g_mig.phase = kMigrSeek;
+                g_mig.nextSeek = now;
+                Log("net: migration: the successor's server didn't answer, seeking again");
+            } else {
+                g_mig.phase = kMigrIdle;
+                MigrSetNote(kMnFail, 15000);
+                Log("net: migration: the successor's server didn't answer, giving up");
+            }
+        }
+    }
+    {
         std::lock_guard<std::mutex> lk(g_mu);
         g_ui.busy = false;
         g_ui.noteRu = L"\x0421\x0435\x0440\x0432\x0435\x0440 \x043D\x0435 \x043E\x0442\x0432\x0435\x0447\x0430\x0435\x0442: \x043F\x043E\x0434\x043A\x043B\x044E\x0447\x0435\x043D\x0438\x0435 \x043E\x0442\x043C\x0435\x043D\x0435\x043D\x043E";
@@ -2358,6 +2708,8 @@ void NetJoinFailed()
 
 void NetUiLeave()
 {
+    MigrHostLeaving(kMigrNow);   // the host leaves: a random player takes the server over (NetUiStopServer: no)
+    MigrForget();
     {
         std::lock_guard<std::mutex> lk(g_mu);
         g_hostBeaconActive = false;
@@ -2467,6 +2819,277 @@ void NetApplyLiveHostOptions()
         QueueBridgeReq(cmd);
     } else if (hasLobby) {
         QueueBridgeReq("LEAVE");
+    }
+}
+
+// ---- Host migration (net.h): the game thread's part ----
+
+namespace {
+
+// NetThread (MIGR_SEEK): a migrating client lists the servers (its probes carry the server's token, so a successor
+// serving "IP only" answers too) and joins the one with the server's token: LAN / saved before Steam
+void RunMigrSeek()
+{
+    uint32_t tok = 0;
+    std::vector<std::string> ips;
+    {
+        std::lock_guard<std::mutex> lk(g_migMu);
+        g_mig.seekQueued = false;
+        if (g_mig.phase != kMigrSeek) return;
+        tok = g_mig.token;
+        ips = g_mig.probeIps;
+    }
+    RunUnifiedRefresh(&ips, tok);
+    NetServerEntry pick;
+    bool found = false, inSteamLobby = false;
+    {
+        std::lock_guard<std::mutex> lk(g_mu);
+        for (const auto& e : g_ui.servers) {
+            if (e.migr != tok || e.isLocalSelf || !e.online) continue;
+            if (!found || (pick.source == kSrvSteam && e.source != kSrvSteam)) { pick = e; found = true; }
+        }
+        inSteamLobby = g_ui.role == "CLIENT" && g_ui.lobbyId != 0;
+    }
+    if (!found) {
+        Log("net: migration: the successor's server isn't up yet (token %u)", tok);
+        return;
+    }
+    {
+        std::lock_guard<std::mutex> lk(g_migMu);
+        if (g_mig.phase != kMigrSeek || g_mig.token != tok) return;
+        g_mig.phase = kMigrJoining;
+        g_mig.joinAt = GetTickCount();
+    }
+    Log("net: migration: the successor's server: %s \"%s\" %s %s", pick.id.c_str(), pick.name.c_str(),
+        pick.mode.c_str(), pick.map.c_str());
+    // a LAN / IP join: the old Steam lobby (Steam handed it to a member) is left
+    if (pick.source != kSrvSteam && inSteamLobby) QueueBridgeReq("LEAVE");
+    if (!ConnectServerEntry(pick, true)) {
+        std::lock_guard<std::mutex> lk(g_migMu);
+        if (g_mig.phase == kMigrJoining) g_mig.phase = kMigrSeek;
+    }
+}
+
+uint64_t MigrMyIds(uint64_t& steamId)
+{
+    {
+        std::lock_guard<std::mutex> lk(g_mu);
+        steamId = g_ui.steamId;
+    }
+    std::lock_guard<std::mutex> lk(g_poseMu);
+    return g_myPoseSenderId;
+}
+
+// The successor: it hosts the plan's mode, map and options with the server's token
+void MigrBecomeHost(const VrNetMigrPkt& plan)
+{
+    const int m = NetUiModeByTag(plan.mode);
+    int mapIdx = -1;
+    if (m >= 0 && kModes[m].listen) {
+        int cnt = 0;
+        const MapDef* maps = MapListForMode(m, cnt);
+        for (int i = 0; i < cnt; ++i)
+            if (!_stricmp(maps[i].pkg, plan.map)) { mapIdx = i; break; }
+    }
+    if (m < 0 || mapIdx < 0) {
+        std::lock_guard<std::mutex> lk(g_migMu);
+        MigrSetNote(kMnBad, 15000);
+        Log("net: migration: the plan's mode/map \"%s\" \"%s\" can't be hosted", plan.mode, plan.map);
+        return;
+    }
+    NetHostOptions o;
+    o.maxPlayers = std::max(0, std::min((int)plan.maxPlayers, 16));
+    o.access = std::max(0, std::min((int)plan.access, 2));
+    o.timeLimit = std::max(0, std::min((int)plan.timeLimit, 240));
+    o.pointsToWin = std::max(0, std::min((int)plan.pointsToWin, 9999));
+    NetUiSelect(m, mapIdx);
+    NetSetHostOptions(o);
+    {
+        std::lock_guard<std::mutex> lk(g_mu);
+        g_migAdoptToken = plan.token;
+    }
+    {
+        std::lock_guard<std::mutex> lk(g_migMu);
+        MigrSetNote(kMnSucc, 15000);
+    }
+    Log("net: migration: the host left, we host the server now (%s %s, token %u, max %d, access %d)", plan.mode,
+        plan.map, plan.token, o.maxPlayers, o.access);
+    NetUiHost();
+}
+
+// The others: they look for the successor's server (its address as the old host saw it, the old server's, the LAN,
+// the Steam lobbies), 90 s
+void MigrStartSeek(const VrNetMigrPkt& plan, const std::string& oldSrvIp)
+{
+    std::vector<std::string> ips;
+    if (plan.succIp) {
+        in_addr a = {};
+        a.s_addr = plan.succIp;
+        char b[32] = "";
+        inet_ntop(AF_INET, &a, b, sizeof b);
+        if ((ntohl(plan.succIp) >> 24) != 127 && b[0]) ips.push_back(b);   // loopback: the old host's machine
+    }
+    if (!oldSrvIp.empty() && std::find(ips.begin(), ips.end(), oldSrvIp) == ips.end()) ips.push_back(oldSrvIp);
+    const DWORD now = GetTickCount();
+    std::string ipList;
+    for (const auto& ip : ips) ipList += (ipList.empty() ? "" : ",") + ip;
+    {
+        std::lock_guard<std::mutex> lk(g_migMu);
+        g_mig.phase = kMigrSeek;
+        g_mig.token = plan.token;
+        g_mig.deadline = now + 90000;
+        g_mig.nextSeek = now;
+        g_mig.joinAt = 0;
+        g_mig.seekQueued = false;
+        g_mig.probeIps = ips;
+        MigrSetNote(kMnSeek, 0);
+    }
+    Log("net: migration: the host left, seeking successor %016llx's server (token %u, probes %s)",
+        (unsigned long long)plan.succId, plan.token, ipList.empty() ? "LAN/Steam" : ipList.c_str());
+}
+
+}  // namespace
+
+void NetMigrTick()
+{
+    const DWORD now = GetTickCount();
+    const int nm = LiveGameNetMode();
+    if (nm == 3) g_migInMatchTick = now;
+
+    // the host: its server is "up" for seeking clients once its map is loaded (the beacon's migr=, the lobby's tag)
+    bool hosting = false, ready = false, roleHost = false;
+    uint32_t tok = 0;
+    int access = 0;
+    uint64_t lobby = 0, tagged = 0;
+    {
+        std::lock_guard<std::mutex> lk(g_mu);
+        hosting = g_hostBeaconActive;
+        tok = g_migToken;
+        ready = g_migReady;
+        access = g_hostAccess;
+        roleHost = g_ui.role == "HOST";
+        lobby = g_ui.lobbyId;
+        tagged = g_migTaggedLobby;
+    }
+    if (hosting && tok && !ready && nm == 2) {
+        uintptr_t pc = CameraPlayerController();
+        char path[256] = "";
+        if (pc && ObjPath(pc, path, sizeof path) && (!_strnicmp(path, "MP_", 3) || !_strnicmp(path, "ESC_", 4))) {
+            {
+                std::lock_guard<std::mutex> lk(g_mu);
+                if (g_migToken == tok) g_migReady = true;
+            }
+            ready = true;
+            Log("net: migration: the server is up (token %u)", tok);
+        }
+    }
+    if (hosting && tok && ready && access < 1 && roleHost && lobby && lobby != tagged) {
+        {
+            std::lock_guard<std::mutex> lk(g_mu);
+            g_migTaggedLobby = lobby;
+        }
+        char cmd[32];
+        _snprintf_s(cmd, _TRUNCATE, "MIGR %u", tok);
+        QueueBridgeReq(cmd);
+    }
+
+    // a client: the host's plan when the host leaves (kMigrNow) or goes silent
+    bool act = false, queueSeek = false;
+    VrNetMigrPkt plan = {};
+    std::string planSrv;
+    {
+        std::lock_guard<std::mutex> lk(g_migMu);
+        if (g_mig.phase == kMigrIdle && g_mig.planValid) {
+            if (hosting || !g_migInMatchTick || now - g_migInMatchTick > 30000) {
+                g_mig.planValid = false;   // not ours any more (it hosts, or it left the match long ago)
+            } else if (g_mig.plan.flags & kMigrClosed) {
+                g_mig.planValid = false;
+                MigrSetNote(kMnClosed, 12000);
+                Log("net: migration: the host stopped the server");
+            } else if ((g_mig.plan.flags & kMigrNow) || now - g_mig.planTick > 6000) {
+                act = true;
+                plan = g_mig.plan;
+                planSrv = g_mig.planSrvIp;
+                g_mig.planValid = false;
+                Log("net: migration: the host %s", (plan.flags & kMigrNow) ? "left" : "went silent 6 s");
+            }
+        }
+        if (g_mig.phase == kMigrSeek) {
+            if ((int)(now - g_mig.deadline) >= 0) {
+                g_mig.phase = kMigrIdle;
+                MigrSetNote(kMnFail, 15000);
+                Log("net: migration: the successor's server wasn't found in 90 s");
+            } else if ((int)(now - g_mig.nextSeek) >= 0 && !g_mig.seekQueued) {
+                g_mig.nextSeek = now + 3000;
+                g_mig.seekQueued = true;
+                queueSeek = true;
+            }
+        } else if (g_mig.phase == kMigrJoining) {
+            if (nm == 3 && now - g_mig.joinAt > 20000) {
+                g_mig.phase = kMigrIdle;
+                MigrSetNote(kMnDone, 8000);
+                Log("net: migration: in the successor's match");
+            } else if (now - g_mig.joinAt > 45000) {
+                if ((int)(g_mig.deadline - now) > 0) {
+                    g_mig.phase = kMigrSeek;
+                    g_mig.nextSeek = now;
+                } else {
+                    g_mig.phase = kMigrIdle;
+                    MigrSetNote(kMnFail, 15000);
+                }
+                Log("net: migration: no match 45 s after the join, %s", g_mig.phase == kMigrSeek ? "seeking again" : "giving up");
+            }
+        }
+    }
+    if (queueSeek) QueueBridgeReq("MIGR_SEEK");
+    if (act) {
+        uint64_t steamId = 0;
+        const uint64_t myId = MigrMyIds(steamId);
+        if (!plan.succId) {
+            std::lock_guard<std::mutex> lk(g_migMu);
+            MigrSetNote(kMnClosed, 12000);
+            Log("net: migration: no successor (no other player's game sent the heartbeat), the server is over");
+        } else if (plan.succId == myId || (steamId && plan.succId == steamId)) {
+            MigrBecomeHost(plan);
+        } else {
+            MigrStartSeek(plan, planSrv);
+        }
+    }
+}
+
+// The host ends the server for everyone: its clients get kMigrClosed (no hand-over), then it leaves
+void NetUiStopServer()
+{
+    MigrHostLeaving(kMigrClosed);
+    NetUiLeave();
+}
+
+uint64_t NetMigrSuccessor()
+{
+    {
+        std::lock_guard<std::mutex> lk(g_mu);
+        if (!g_hostBeaconActive || !g_migToken) return 0;
+    }
+    std::lock_guard<std::mutex> lk(g_migMu);
+    return g_mig.succId;
+}
+
+std::wstring NetMigrNote()
+{
+    std::lock_guard<std::mutex> lk(g_migMu);
+    int k = kMnNone;
+    if (g_mig.phase == kMigrSeek) k = kMnSeek;
+    else if (g_mig.phase == kMigrJoining) k = kMnJoin;
+    else if (g_mig.note != kMnSeek && g_mig.note != kMnJoin && (int)(g_mig.noteUntil - GetTickCount()) > 0) k = g_mig.note;
+    switch (k) {
+    case kMnSucc:   return L"\u0425\u043E\u0441\u0442 \u0432\u044B\u0448\u0435\u043B: \u0442\u0435\u043F\u0435\u0440\u044C \u0432\u044B \u0445\u043E\u0441\u0442 \u0438 \u0430\u0434\u043C\u0438\u043D \u0441\u0435\u0440\u0432\u0435\u0440\u0430";
+    case kMnSeek:   return L"\u0425\u043E\u0441\u0442 \u0432\u044B\u0448\u0435\u043B: \u0438\u0449\u0435\u043C \u0441\u0435\u0440\u0432\u0435\u0440 \u043D\u043E\u0432\u043E\u0433\u043E \u0445\u043E\u0441\u0442\u0430...";
+    case kMnJoin:   return L"\u041F\u043E\u0434\u043A\u043B\u044E\u0447\u0435\u043D\u0438\u0435 \u043A \u0441\u0435\u0440\u0432\u0435\u0440\u0443 \u043D\u043E\u0432\u043E\u0433\u043E \u0445\u043E\u0441\u0442\u0430...";
+    case kMnFail:   return L"\u0421\u0435\u0440\u0432\u0435\u0440 \u043D\u043E\u0432\u043E\u0433\u043E \u0445\u043E\u0441\u0442\u0430 \u043D\u0435 \u043D\u0430\u0439\u0434\u0435\u043D";
+    case kMnDone:   return L"\u0421\u0435\u0440\u0432\u0435\u0440 \u043F\u0435\u0440\u0435\u0448\u0451\u043B \u043A \u043D\u043E\u0432\u043E\u043C\u0443 \u0445\u043E\u0441\u0442\u0443";
+    case kMnClosed: return L"\u0425\u043E\u0441\u0442 \u043E\u0441\u0442\u0430\u043D\u043E\u0432\u0438\u043B \u0441\u0435\u0440\u0432\u0435\u0440";
+    case kMnBad:    return L"\u041F\u043B\u0430\u043D \u043F\u0435\u0440\u0435\u0434\u0430\u0447\u0438 \u0441\u0435\u0440\u0432\u0435\u0440\u0430 \u043D\u0435\u0433\u043E\u0434\u0435\u043D";
+    default:        return std::wstring();
     }
 }
 
@@ -2873,6 +3496,8 @@ void NetHandleCommand(const char* args)
         while (*addrRaw == ' ') addrRaw++;
         std::string h, addr; int pt = 0;
         if (NormalizeServerAddr(addrRaw, g_cfg.netGamePort, h, pt, addr)) {
+            MigrHostLeaving(kMigrNow);
+            MigrForget();
             {
                 std::lock_guard<std::mutex> lk(g_mu);
                 g_hostBeaconActive = false;
@@ -2887,6 +3512,73 @@ void NetHandleCommand(const char* args)
         } else {
             Log("net: security: blocked invalid join addr \"%s\"", addrRaw);
         }
+        return;
+    }
+    if (!_stricmp(args, "migr") || !_strnicmp(args, "migr ", 5)) {
+        const char* sub = args + 4;
+        while (*sub == ' ') sub++;
+        if (!_strnicmp(sub, "fakeplan", 8)) {
+            // "migr fakeplan self|other [now]": a plan as if from our server's host, the successor us or another
+            const bool self = strstr(sub, "self") != nullptr;
+            const bool nowFlag = strstr(sub, " now") != nullptr;
+            uint64_t steamId = 0;
+            const uint64_t myId = MigrMyIds(steamId);
+            const NetHostOptions o = HostOptions();
+            int m = 0, mi = 0;
+            {
+                std::lock_guard<std::mutex> lk(g_mu);
+                m = std::max(0, std::min(g_ui.selMode, kModeCount - 1));
+                mi = g_ui.selMap;
+            }
+            VrNetMigrPkt mp = {};
+            mp.magic = kVrMigrMagic;
+            mp.version = 1;
+            mp.kind = kMigrPlan;
+            mp.flags = nowFlag ? kMigrNow : 0;
+            mp.access = (uint8_t)std::max(0, std::min(o.access, 2));
+            mp.senderId = 0x7E57u;
+            mp.token = MigrNewToken();
+            mp.succId = self ? (steamId ? steamId : myId) : 0x1234u;
+            in_addr lo = {};
+            inet_pton(AF_INET, "127.0.0.1", &lo);
+            mp.succIp = lo.s_addr;
+            mp.maxPlayers = (int16_t)o.maxPlayers;
+            mp.timeLimit = (int16_t)o.timeLimit;
+            mp.pointsToWin = (int16_t)std::min(o.pointsToWin, 32000);
+            strncpy_s(mp.mode, NetModeTag(m).c_str(), _TRUNCATE);
+            strncpy_s(mp.map, NetMapPackage(m, mi).c_str(), _TRUNCATE);
+            const DWORD now = GetTickCount();
+            g_migInMatchTick = now;
+            {
+                std::lock_guard<std::mutex> lk(g_migMu);
+                g_mig.phase = kMigrIdle;
+                g_mig.plan = mp;
+                g_mig.planValid = true;
+                g_mig.planTick = now;
+                g_mig.planSrvIp = "127.0.0.1";
+                g_mig.ignoreUntil = 0;
+            }
+            Log("net: migr fakeplan: token %u successor %016llx (%s) %s %s flags %u", mp.token,
+                (unsigned long long)mp.succId, self ? "us" : "another", mp.mode, mp.map, mp.flags);
+            return;
+        }
+        uint64_t succ = NetMigrSuccessor();
+        uint32_t tok = 0;
+        bool ready = false;
+        uint64_t tagged = 0;
+        {
+            std::lock_guard<std::mutex> lk(g_mu);
+            tok = g_migToken;
+            ready = g_migReady;
+            tagged = g_migTaggedLobby;
+        }
+        std::lock_guard<std::mutex> lk(g_migMu);
+        Log("net: migr host token=%u ready=%d tagged=%llu successor=%016llx | client plan=%d (token %u succ %016llx "
+            "flags %u age %lu ms) phase=%d seekToken=%u note=%d inMatchAge=%lu ms",
+            tok, ready ? 1 : 0, (unsigned long long)tagged, (unsigned long long)succ, g_mig.planValid ? 1 : 0,
+            g_mig.plan.token, (unsigned long long)g_mig.plan.succId, g_mig.plan.flags,
+            g_mig.planValid ? (unsigned long)(GetTickCount() - g_mig.planTick) : 0ul, g_mig.phase, g_mig.token,
+            g_mig.note, g_migInMatchTick ? (unsigned long)(GetTickCount() - g_migInMatchTick) : 0ul);
         return;
     }
     if (!_strnicmp(args, "steam ", 6)) {

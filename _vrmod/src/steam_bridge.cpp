@@ -548,17 +548,19 @@ static void PumpTunnel()
         }
     }
 
-    // 3) Steam P2P Channel 2 (VR IK Pose Sync 124 B 'TVRP' & Boss State Sync 64 B 'TVRB') <-> local UDP poseSock
+    // 3) Steam P2P Channel 2 (VR IK Pose Sync 124 B 'TVRP', Boss State Sync 64 B 'TVRB', host migration 96 B 'TVRM':
+    //    the host's hand-over plan to the members / a member's heartbeat to the host) <-> local UDP poseSock
     for (int lim2 = 0; lim2 < 32 && net->IsP2PPacketAvailable(&msgSz, 2); ++lim2) {
         if (net->ReadP2PPacket(buf, sizeof(buf), &msgSz, &sender, 2)) {
             const uint32_t magic = (msgSz >= 4) ? *(uint32_t*)buf : 0u;
             const bool isPose = (msgSz == 124 && magic == 0x50525654u);
             const bool isBoss = (msgSz == 64  && magic == 0x42525654u);
-            if (!isPose && !isBoss) continue;
+            const bool isMigr = (msgSz == 96  && magic == 0x4D525654u);
+            if (!isPose && !isBoss && !isMigr) continue;
             uint64_t sid = sender.ConvertToUint64();
             if (g_st.role == kHost && (!IsLobbyMember(sid) || isBoss)) continue;   // host never accepts boss state from clients
             if (g_st.role == kClient && sid != g_st.hostId) continue;
-            if (g_st.role == kHost && isPose) memcpy(buf + 8, &sid, sizeof(sid));   // stamp authoritative Steam senderId
+            if (g_st.role == kHost && (isPose || isMigr)) memcpy(buf + 8, &sid, sizeof(sid));   // stamp authoritative Steam senderId
             g_st.poseRx++;
             if (g_st.poseSock != INVALID_SOCKET && g_st.poseClientKnown) {
                 sendto(g_st.poseSock, (const char*)buf, (int)msgSz, 0,
@@ -586,7 +588,17 @@ static void PumpTunnel()
             const uint32_t magic = (r >= 4) ? *(uint32_t*)buf : 0u;
             const bool isPose = (r == 124 && magic == 0x50525654u);
             const bool isBoss = (r == 64  && magic == 0x42525654u && g_st.role == kHost);
-            if (isPose || isBoss) {
+            const bool isMigr = (r == 96  && magic == 0x4D525654u);
+            if (isMigr) {   // reliable: the host's last plan when it leaves must get through
+                if (g_st.role == kHost && g_st.lobbyId) {
+                    RefreshLobbyMembersCache(now);
+                    for (uint64_t mid : g_st.cachedMembers) {
+                        if (mid && mid != g_st.myId) net->SendP2PPacket(CSteamID(mid), buf, (uint32_t)r, k_EP2PSendReliable, 2);
+                    }
+                } else if (g_st.role == kClient && g_st.hostId) {
+                    net->SendP2PPacket(CSteamID(g_st.hostId), buf, (uint32_t)r, k_EP2PSendReliable, 2);
+                }
+            } else if (isPose || isBoss) {
                 if (g_st.role == kHost && g_st.lobbyId) {
                     RefreshLobbyMembersCache(now);
                     for (uint64_t mid : g_st.cachedMembers) {
@@ -701,11 +713,13 @@ static std::string CmdList()
         const char* mode = mm->GetLobbyData(lid, "mode");
         const char* map  = mm->GetLobbyData(lid, "map");
         const char* host = mm->GetLobbyData(lid, "host");
-        char ln[320];
-        _snprintf_s(ln, _TRUNCATE, "L id=%llu members=%d/%d mode=%s map=%s host=\"%s\"\n",
+        const char* migr = mm->GetLobbyData(lid, "migr");   // the server's hand-over token (a successor's lobby)
+        char ln[352];
+        _snprintf_s(ln, _TRUNCATE, "L id=%llu members=%d/%d mode=%s map=%s migr=%lu host=\"%s\"\n",
                     (unsigned long long)id, mem, maxM,
                     SanitizeToken(mode && *mode ? mode : "?").c_str(),
                     SanitizeToken(map  && *map  ? map  : "?").c_str(),
+                    migr && *migr ? strtoul(migr, nullptr, 10) : 0ul,
                     SanitizeToken(host && *host ? host : "?").c_str());
         out += ln;
     }
@@ -846,6 +860,17 @@ int wmain(int argc, wchar_t** argv)
                 char md[32] = "SV", mp[64] = "ESC_Ark_BASE_m"; int mx = 4;
                 sscanf_s(cmdPtr + 7, "%31s %63s %d", md, (unsigned)sizeof(md), mp, (unsigned)sizeof(mp), &mx);
                 resp = CmdUpdate(md, mp, mx);
+            } else if (!strncmp(cmdPtr, "MIGR ", 5)) {
+                // host migration: the hosted lobby carries the server's token, the old host's players find it by that
+                if (g_st.steamOk && g_st.role == kHost && g_st.lobbyId) {
+                    char tok[16];
+                    _snprintf_s(tok, _TRUNCATE, "%lu", strtoul(cmdPtr + 5, nullptr, 10));
+                    g_api.Matchmaking()->SetLobbyData(CSteamID(g_st.lobbyId), "migr", tok);
+                    BridgeLog("Lobby: %llu hand-over token %s", (unsigned long long)g_st.lobbyId, tok);
+                    resp = BuildStatusLine("OK");
+                } else {
+                    resp = BuildStatusLine("ERR reason=not_host");
+                }
             } else if (!strcmp(cmdPtr, "LIST")) {
                 resp = CmdList();
             } else if (!strncmp(cmdPtr, "JOIN ", 5)) {
