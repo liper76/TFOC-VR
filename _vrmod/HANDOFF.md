@@ -287,7 +287,48 @@
     it without a null check, and offline there is none. net.cpp hooks it and skips the call when the session isn't
     there (`net: skipped the session registrant update ...`). Then the game goes back to the party lobby (its own
     behaviour on a listen lobby); B there goes to the main menu.
-  - **Not done**: kick (needs a second client to test).
+- **Stage 3 (2026-11-29, MockXR only): the Network tab's options and server admin in the native menus**
+  - **Find Game is the server list**: row 0 is the status (the old tab's "Steam / Network status": "Steam: в сети как
+    <name>" or "Steam недоступен: только LAN и IP", then "найдено серверов: N (Steam a, LAN b, IP c)" or "поиск
+    серверов..."; its description has the game port, LAN query port and AppID). Then the servers themselves, one row
+    each (mode, map, players, ping; "(ваш сервер)" / "(не проверен)"; the description under the selected row: host,
+    players, ping, address or "через Steam"), or one "Серверов не найдено" row; then Refresh, Direct IP, the source
+    filter (all / Steam / LAN / saved IPs) and the TCP net driver toggle (this run only; nothing is written to the
+    ini). Refresh fills the rows in place (the live redraw above).
+  - **Private Game's settings screen** has our rows under the map row: max players (2..the mode's max), access (for
+    all: Steam, LAN, IP / no Steam: LAN, IP / IP only) and a server info row (UDP game / LAN query ports). Their reads
+    run on the map row's field (`StrSwap`, the data store has no field of ours); WriteValue on Create sets
+    `NetHostOptions` (`OptOf` / `OptLabel` / `OptCurrent`).
+  - **Pause menu (ESC in a match on a server)**: `PauseMenu_GFX`'s `openRootMenu` reads its title
+    (`<Strings:UIText.Pause.Paused>`); inside that ReadValue netui puts one item before Quit into the anchor's
+    `MultiplayerMenuProvider` / `CampaignMenuProvider`: "Управление сервером" (host) / "Сервер" (client), a submenu
+    built from the menu's own item objects (`<arr>.slice(0,0)` kept at `<anchor>.vrsrv_<n>`). An item with a
+    `subMenuProvider` opens a submenu; an action item is the menu's own `callback "debugConsoleCommand"` +
+    `debugCommand "vrsrv ..."` + `closeMenu`, which arrives as `HmExternalInterface.Debug.ConsoleCommand` and netui
+    takes ("vrsrv" only) into `SrvQueue`; an item with neither is an info row. Host: mode + map, "Игроки: n из m",
+    "Администратор: вы (хост)", players on the server, kick, ban, unban (n), server settings (mode, map, max players,
+    access, restart the match, net driver, ports, Steam lobby), invite a Steam friend, stop the server (to the main
+    menu). Client: players (n of m), the server address, the player list (the host marked), disconnect. Checked in MockXR as host on MP_Array TDM: the item and
+    submenus show (Cyrillic renders), "Макс. игроков" -> 8 went through ConsoleCommand (`vrsrv max 8`, the
+    GameInfo's MaxPlayers set), access, restart (the map reloads, a new controller) and stop (back to the main menu).
+  - **Commands are run by the pump** (`SrvDrain`) on an actor timer event (`UpdateHeadset` / `Actor.Timer`) or after
+    1.5 s, never while the target controller / pawn is the object being processed. `mp nui srv [list | kick <id> |
+    ban <id> | unban | max <n> | access <0-2> | map <i> | mode <2-6> | restart | invite | stop | leave]` is the same
+    from the debug console. `SrvWatch` (once a second) gives the LAN beacon the human count and kicks banned names.
+  - **Kick in TFOC**: the cooked script has no `AccessControl.KickPlayer`, `GameInfo.PreLogin`,
+    `GetPlayerNetworkAddress` or a `Destroy` function object, and `Engine.Actor` has no `Owner`. Players are matched to
+    controllers through `WorldInfo.ControllerList` (+0x430) -> `Controller.NextController` (+0x1DC) and
+    `Controller.PlayerReplicationInfo`; "remote" = a PlayerController whose `Player` is a NetConnection. `SrvKick`
+    does what KickPlayer does: the pawn's `Suicide`, the controller's `ClientWasKicked` (a client RPC; our client
+    hooks it, shows "Вас выгнали с сервера" in Find Game's status row and leaves 0.3 s later), then
+    `Actor.LifeSpanExpired` (= `Destroy()`: for a remote PlayerController UE3 closes the connection's control
+    channel) with `LifeSpan` 0.001 as a fallback. A kicked controller still there 3 s later is logged.
+  - **Bans are by player name** for this game session: every Steam join comes through the bridge from 127.0.0.1 and
+    there is no PreLogin to refuse a login, so a banned name is kicked again as soon as it is in (`SrvWatch`).
+  - **Not checked**: kick / ban on a real second client (no second instance here); whether the destroyed
+    PlayerController really drops the remote connection. Admin hand-over when the host leaves: not possible as is -
+    the listen server is the host's game and ends with it; a hand-over needs host migration (the bridge picking a new
+    host, the others reconnecting to it).
 - **Seen, not touched**: the Steam bridge can't start while another session's bridge holds ctrl port 27770 (`HOST`
   answers `ERR reason=unauthorized`); the lobby shows the player name as "По умолчанию"; Host Game's map row clips a
   long name ("Зажигание (Gladiato").
