@@ -666,10 +666,11 @@ std::string NativeMapPkg(int id)
 }
 
 // <CurrentGame:MapCompatibilityTag> of the game view: the maps' CompatibleGameTypes hold SV, TDM, DOM, CTF, HH
+// (BRUT: OnBossMapTypes adds it to the boss maps')
 std::string MapCompatTag(int mode)
 {
     const std::string t = NetModeTag(mode);
-    return t == "DM" || t == "BRUT" ? "TDM" : t;   // ours: played on the team modes' maps
+    return t == "DM" ? "TDM" : t;   // Deathmatch: played on the team modes' maps
 }
 
 // the game view's map row picked a map (Online.SetSelectedMapID): the one we'll host, if it's in our mode's table
@@ -1311,12 +1312,50 @@ bool OnRowEnabled(void* obj, void* func, void* parms, void* result)
     return true;
 }
 
+bool IsBossView() { return g_gameView && NetModeTag(g_viewMode) == "BRUT"; }
+
+// Bruticus' game view: its map row keeps the <TnMenuItems:Maps> rows whose CompatibleGameTypes hold
+// <CurrentGame:MapCompatibilityTag> ("BRUT" there, MapCompatTag): BRUT is added to our boss maps' (net.cpp kBossMaps).
+// The row's map comes from a second read of its mapid column on a copy of the parameters.
+bool OnBossMapTypes(void* obj, void* func, void* parms, void* result, const Parm* ret, const Parm* tp)
+{
+    NetCallOrigProcessEvent(obj, func, parms, result);
+    static uint32_t s_idName = 0;
+    uint32_t idx = 0;
+    for (const char* n : { "mapid", "MapId", "MapID" })
+        if (!s_idName && EngineNameIndex(n, &idx)) s_idName = idx << 14;
+    if (!s_idName) return true;
+    const bool str = !_stricmp(ret->cls, "StrProperty");
+    const int retSize = str ? 12 : 24;   // an FString, or a GFxMoviePlayer.ASValue (S at +12)
+    std::vector<uint8_t> tmp((size_t)std::max(ParmsSize((uintptr_t)func), ret->off + retSize) + 16, 0);
+    memcpy(tmp.data(), parms, (size_t)ParmsSize((uintptr_t)func));
+    memset(tmp.data() + ret->off, 0, (size_t)retSize);   // its own return string (parms' stays as it is)
+    memcpy(tmp.data() + tp->off, &s_idName, 4);
+    NetCallOrigProcessEvent(obj, func, tmp.data(), nullptr);
+    const int id = _wtoi(ArgStrW(tmp.data(), ret).c_str());
+    wchar_t* const own = *(wchar_t**)(tmp.data() + ret->off + (str ? 0 : 12));
+    if (own && AppRealloc()) AppRealloc()(own, 0, 0);
+    const std::string pkg = id > 0 ? NativeMapPkg(id) : std::string();
+    for (int i = 0, n = pkg.empty() ? 0 : NetUiMapCount(g_viewMode); i < n; i++)
+        if (!_stricmp(NetMapPackage(g_viewMode, i).c_str(), pkg.c_str())) {
+            SetRetStr(parms, ret, ArgStrW(parms, ret) + L",BRUT");
+            break;
+        }
+    return true;
+}
+
 bool OnReadColl(void* obj, void* func, void* parms, void* result)
 {
-    const Coll c = CollOf(StrArg(kFnReadColl, parms));
+    const std::string m = StrArg(kFnReadColl, parms);
+    const Coll c = CollOf(m);
     const Parm* ret = FnRet(kFnReadColl);
     const Parm* rp = FnParm(kFnReadColl, "RowIndex");
     const Parm* tp = FnParm(kFnReadColl, "columnTag");
+    if (ret && tp && IsBossView() && !_stricmp(m.c_str(), "<TnMenuItems:Maps>")) {
+        char t[64] = "";
+        FNameStr(*(uint32_t*)((uint8_t*)parms + tp->off), t, sizeof t);
+        return !_stricmp(t, "CompatibleGameTypes") && OnBossMapTypes(obj, func, parms, result, ret, tp);
+    }
     if (c == kCollNone || !ret || !rp || !tp) return false;
     const int row = *(int*)((uint8_t*)parms + rp->off);
     char tag[64] = "";

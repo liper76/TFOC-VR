@@ -255,7 +255,7 @@
 - **Teletraan lobby, stage 2** (checked in MockXR unless noted):
   - **Game view**: Private Game's Create Game (and Escalation's Host Game) opens the lobby movie's own game view
     (`ShowGameView`: mode title / icon, map picture, Start Game) instead of hosting at once. `<CurrentGame:GameMode*>`,
-    `MapSelectionMethod` (1) and `MapCompatibilityTag` (our mode's: DM and Bruticus use the TDM maps) are answered for
+    `MapSelectionMethod` (1) and `MapCompatibilityTag` (our mode's; DM uses the TDM maps) are answered for
     it, so its map row lists our mode's maps (`TnDataProvider_MapInfo` mapid <-> package); a pick
     (`SetSelectedMapID`) is the map we host. Start Game (`BeginLobbyExitCountdown`) counts down 5 s on the movie's own
     "starting in N" (the GRI's `CurrentCountdown`), then `NetUiHost`.
@@ -274,8 +274,20 @@
     not an engine error string (`GameEngine.CurrentErrorTitle/Message` are empty) nor ActionScript, but the front
     end PC's native login sequence (`TnPlayerControllerFrontEnd.LoginSequenceStatus` +0x800, enum
     `EOnlineLoginSequenceStatus`, 4 after the alert) restarted by `QuitToMainMenu` -> `OnOpenFrontEnd`. Not fixed.
-  - **Not done**: kick (needs a second client to test), the game lobby's Settings item, Escalation difficulty (not
-    checked), the Bruticus mode's map row lists all TDM maps.
+  - **Bruticus map row**: the tag is "BRUT", which no map's `CompatibleGameTypes` has; netui reads that field
+    (`<TnMenuItems:Maps>`) and, for a row whose `mapid` is one of our 6 Bruticus maps, appends ",BRUT", so the row
+    lists only those 6 (Array, Convoy, Tempest, Launch, Desolation, Corrosion), in the game's order.
+  - **Escalation difficulty** is the game's own and needs nothing: the game view's "Уровень сложности" row calls
+    `TnGameActionScriptBinding.SetSurvivalDifficulty` (0 easy .. 2 hard), and in the match the host's
+    `TnPlayerControllerSurvival._SurvivalDifficulty` is the pick (checked: 2). A client sends its own through
+    `ServerUpdateSurvivalDifficulty` (untested). The game lobby's Settings item opens the game's own options (works).
+  - **Crash fix, leaving a listen lobby**: after a match quit the game's `UI_Lobby_m` is a listen server (netMode 2);
+    leaving its game view ("Выйти из игры" -> "Да") crashed (C0000005 at +0x39A6B0): the party
+    `TnReservationBeacon`'s cleanup (+0x39A630) looks up the named session "Party" in GEngine's sessions and uses
+    it without a null check, and offline there is none. net.cpp hooks it and skips the call when the session isn't
+    there (`net: skipped the session registrant update ...`). Then the game goes back to the party lobby (its own
+    behaviour on a listen lobby); B there goes to the main menu.
+  - **Not done**: kick (needs a second client to test).
 - **Seen, not touched**: the Steam bridge can't start while another session's bridge holds ctrl port 27770 (`HOST`
   answers `ERR reason=unauthorized`); the lobby shows the player name as "По умолчанию"; Host Game's map row clips a
   long name ("Зажигание (Gladiato").

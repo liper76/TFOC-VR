@@ -37,6 +37,11 @@ constexpr uint32_t kRvaCharLoadJne           = 0x255FC7u;   // UTnCharacterScrip
 constexpr uint32_t kRvaHandleOnlineDisconnect = 0x93B2C0u;   // ATnPlayerControllerOnline::HandleOnlineDisconnect(uint8 reason), __thiscall, ret 4
 constexpr uint32_t kRvaLobbyOnlineErr         = 0x2497C0u;   // ATnPlayerControllerLobby::vtable[+0x570] Demonware session error + ShowErrorDialog
 constexpr uint32_t kRvaOnlineErr              = 0x1FC260u;   // ATnPlayerControllerOnline::vtable[+0x570] Demonware SetPendingError
+// __thiscall(uint8), ret 4, a TnReservationBeacon's cleanup (called at +0x2E17A9, leaving a listen lobby): looks up
+// its named session this+0x44 ("Party") in GEngine(+0x65C) sessions (+0xEC array of 0x24, +0xF0 count) and flags the
+// registrants, with no check that it was found - offline there is none, it read [0+0x10] and the game crashed
+constexpr uint32_t kRvaSessionRegistrantFlag  = 0x39A630u;
+constexpr uint32_t kRvaGEngine                = 0x15D1FDCu;   // UEngine* GEngine
 constexpr uint32_t kRvaProcessEvent          = 0x328C60u;
 constexpr uint32_t kRvaFn4923B0       = 0x4923B0u;
 constexpr uint32_t kRvaFn71C710       = 0x71C710u;
@@ -196,6 +201,8 @@ typedef void(__thiscall* OnlineSessionErrFn_t)(void* pcVfs, uint32_t sessionName
 HandleOnlineDisconnectFn_t g_origHandleOnlineDisconnect = nullptr;
 OnlineSessionErrFn_t g_origLobbyOnlineErr = nullptr;
 OnlineSessionErrFn_t g_origOnlineErr = nullptr;
+typedef void(__thiscall* SessionRegistrantFlagFn_t)(void* self, uint32_t flag);
+SessionRegistrantFlagFn_t g_origSessionRegistrantFlag = nullptr;
 bool g_disconnectHookInstalled = false;
 
 static int LiveGameNetMode()
@@ -283,6 +290,39 @@ void __fastcall HookOnlineErr(void* pcVfs, void*, uint32_t sessionName, uint8_t 
     g_origOnlineErr(pcVfs, sessionName, errType);
 }
 
+// 1: the session kRvaSessionRegistrantFlag looks up is there; 0: it isn't (the original would crash); -1: unreadable
+int NamedSessionThere(const uint8_t* self, uint32_t* name)
+{
+    __try {
+        const uintptr_t eng = *(const uintptr_t*)((const uint8_t*)GetModuleHandleW(nullptr) + kRvaGEngine);
+        const uint8_t* const os = eng ? *(const uint8_t* const*)(eng + 0x65C) : nullptr;
+        if (!os) return -1;
+        *name = *(const uint32_t*)(self + 0x44);
+        const int n = *(const int*)(os + 0xF0);
+        const uint8_t* const arr = *(const uint8_t* const*)(os + 0xEC);
+        for (int i = 0; i < n; i++)
+            if (*(const uint32_t*)(arr + i * 0x24) == *name) return 1;
+        return 0;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return -1;
+    }
+}
+
+void __fastcall HookSessionRegistrantFlag(void* self, void*, uint32_t flag)
+{
+    uint32_t name = 0;
+    const int there = self ? NamedSessionThere((const uint8_t*)self, &name) : -1;
+    if (there != 1) {
+        char t[64] = "?", path[160] = "?";
+        FNameStr(name, t, sizeof t);
+        if (IsLiveObject((uintptr_t)self)) ObjPath((uintptr_t)self, path, sizeof path);   // (it may be no UObject)
+        Log("net: skipped the session registrant update of %08X (%.80s): session \"%s\" %s (the game's code would crash)",
+            (unsigned)(uintptr_t)self, path, t, there ? "unreadable" : "not there offline");
+        return;
+    }
+    g_origSessionRegistrantFlag(self, flag);
+}
+
 void InstallOnlineDisconnectHook()
 {
     if (g_disconnectHookInstalled) return;
@@ -300,9 +340,13 @@ void InstallOnlineDisconnectHook()
     MH_STATUS s3 = MH_CreateHook(base + kRvaOnlineErr, (void*)HookOnlineErr,
                                  (void**)&g_origOnlineErr);
     if (s3 == MH_OK) s3 = MH_EnableHook(base + kRvaOnlineErr);
-    Log("net: HandleOnlineDisconnect=%s LobbyErr=%s OnlineErr=%s (RVAs +0x%X/+0x%X/+0x%X)",
+    MH_STATUS s4 = MH_CreateHook(base + kRvaSessionRegistrantFlag, (void*)HookSessionRegistrantFlag,
+                                 (void**)&g_origSessionRegistrantFlag);
+    if (s4 == MH_OK) s4 = MH_EnableHook(base + kRvaSessionRegistrantFlag);
+    Log("net: HandleOnlineDisconnect=%s LobbyErr=%s OnlineErr=%s SessionRegistrantFlag=%s (RVAs +0x%X/+0x%X/+0x%X/+0x%X)",
         (s == MH_OK) ? "ok" : "fail", (s2 == MH_OK) ? "ok" : "fail", (s3 == MH_OK) ? "ok" : "fail",
-        kRvaHandleOnlineDisconnect, kRvaLobbyOnlineErr, kRvaOnlineErr);
+        (s4 == MH_OK) ? "ok" : "fail", kRvaHandleOnlineDisconnect, kRvaLobbyOnlineErr, kRvaOnlineErr,
+        kRvaSessionRegistrantFlag);
 }
 
 typedef void(__thiscall* ProcessEventFn_t)(void* obj, void* func, void* parms, void* result);
