@@ -252,7 +252,30 @@
   movie has one; not one under a `Default__` object). `cancel` through it drops the pending level at once.
 - **Steam bridge backoff**: a bridge that quits within 5 s of its start 3 times in a row is not restarted for a minute
   (log "steam bridge quit right after start 3 times"); before, every refresh / host started one more.
-- **Not done yet**: Teletraan lobby stage 2 (countdown -> `NetUiHost`, player list kick / teams / Bruticus, settings).
+- **Teletraan lobby, stage 2** (checked in MockXR unless noted):
+  - **Game view**: Private Game's Create Game (and Escalation's Host Game) opens the lobby movie's own game view
+    (`ShowGameView`: mode title / icon, map picture, Start Game) instead of hosting at once. `<CurrentGame:GameMode*>`,
+    `MapSelectionMethod` (1) and `MapCompatibilityTag` (our mode's: DM and Bruticus use the TDM maps) are answered for
+    it, so its map row lists our mode's maps (`TnDataProvider_MapInfo` mapid <-> package); a pick
+    (`SetSelectedMapID`) is the map we host. Start Game (`BeginLobbyExitCountdown`) counts down 5 s on the movie's own
+    "starting in N" (the GRI's `CurrentCountdown`), then `NetUiHost`.
+  - **Lobby watch**: the lobby GRI's `TnGameReplicationInfoLobby.RefreshLobbyDataStores` (a 1 s timer) tells netui it
+    is on a lobby map it didn't travel to (a match quit from its pause menu, the post-match lobby), so the menus
+    work there too. The lobby game's class is looked up each time (a match's travel unloads TransContent and the old
+    class pointer went stale).
+  - **Escalation quit**: the game sends every pause-menu quit (`HandleOnlineDisconnect` reason 0) to `UI_Lobby_m`;
+    after a quit from an `ESC_` map (`NativeUiNoteQuit`) netui travels on to the Escalation lobby.
+  - **Switch team** (X in the game lobby, `TnOnlineActionScriptBinding.SwitchTeam`, which does nothing offline):
+    toggles Autobots / Decepticons (`NetSetTeamPref`); net.cpp adds `?Team=N` to the host URL and to Steam / LAN /
+    saved joins of TDM / DOM / CTF / HH (the game mode's Login reads it). `<PlayerOwner:TeamID>` reads the pick (the
+    lobby PRI's is 255). Checked: a host after X is TeamID 1, `TnFactionTeamDecepticons`. The lobby screen shows no
+    team of its own for one player (only the click sound), and a client's `?Team` is untested (needs 2 instances).
+  - **"ТРЕВОГА: Для участия в сетевых играх необходимо войти..."** after leaving the lobby (B, "Покинуть приемную"):
+    not an engine error string (`GameEngine.CurrentErrorTitle/Message` are empty) nor ActionScript, but the front
+    end PC's native login sequence (`TnPlayerControllerFrontEnd.LoginSequenceStatus` +0x800, enum
+    `EOnlineLoginSequenceStatus`, 4 after the alert) restarted by `QuitToMainMenu` -> `OnOpenFrontEnd`. Not fixed.
+  - **Not done**: kick (needs a second client to test), the game lobby's Settings item, Escalation difficulty (not
+    checked), the Bruticus mode's map row lists all TDM maps.
 - **Seen, not touched**: the Steam bridge can't start while another session's bridge holds ctrl port 27770 (`HOST`
   answers `ERR reason=unauthorized`); the lobby shows the player name as "По умолчанию"; Host Game's map row clips a
   long name ("Зажигание (Gladiato").

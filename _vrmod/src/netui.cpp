@@ -56,6 +56,9 @@ enum NuFn {
     kFnColHeader,
     kFnEditPlaylist,
     kFnStoreFields,
+    kFnSetSelectedMap,
+    kFnLobbyRefresh,
+    kFnSwitchTeam,
     kFnCount
 };
 struct FnDef { const char* name; const char* cls; };   // cls "": the first binding class that has it
@@ -77,9 +80,13 @@ const FnDef kFns[kFnCount] = {
     { "GetCollectionColumnHeader", "HmDataStoreActionScriptBinding" },
     { "EditPlaylist", "TnOnlineActionScriptBinding" },
     { "GetDataStoreFields", "HmDataStoreActionScriptBinding" },
+    { "SetSelectedMapID", "TnOnlineActionScriptBinding" },
+    { "RefreshLobbyDataStores", "TnGameReplicationInfoLobby" },   // the lobby GRI's 1 s timer: we're on a lobby map
+    { "SwitchTeam", "TnOnlineActionScriptBinding" },   // the game lobby's X (offline the game's does nothing)
 };
 const char* const kBindingClasses[] = {
     "TnOnlineActionScriptBinding", "TnAccountActionScriptBinding", "HmDataStoreActionScriptBinding",
+    "TnGameReplicationInfoLobby",   // (TransGame, as the bindings)
 };
 
 volatile uintptr_t g_fn[kFnCount] = {};
@@ -121,6 +128,18 @@ bool ClassNameIs(uintptr_t o, const char* name)
 }
 
 uintptr_t ClassNamed(const char* n) { return FindObject(n, FindObject("Class")); }
+
+// a class's first live instance (not its Default__ object)
+uintptr_t FirstInstance(uintptr_t cls)
+{
+    for (uint32_t i = 0, n = cls ? ObjCount() : 0; i < n; i++) {
+        const uintptr_t x = ObjAt(i);
+        if (!x || ObjClass(x) != cls) continue;
+        char nm[96];
+        if (ObjName(x, nm, sizeof nm) && strncmp(nm, "Default__", 9)) return x;
+    }
+    return 0;
+}
 
 // UStruct.SuperField's offset, from a known pair (the same probe as debug.cpp); Children right after it (+8)
 int SuperOff()
@@ -440,16 +459,7 @@ uintptr_t ParseObj(const std::string& t)
 {
     if (t.size() >= 3 && (t[0] == '0') && (t[1] == 'x' || t[1] == 'X')) return (uintptr_t)strtoul(t.c_str() + 2, nullptr, 16);
     uintptr_t o = FindObject(t.c_str());
-    if (o && ClassNameIs(o, "Class")) {   // a class name: its first live instance
-        for (uint32_t i = 0, n = ObjCount(); i < n; i++) {
-            uintptr_t x = ObjAt(i);
-            if (!x || ObjClass(x) != o) continue;
-            char nm[96];
-            if (ObjName(x, nm, sizeof nm) && strncmp(nm, "Default__", 9)) return x;
-        }
-        return 0;
-    }
-    return o;
+    return o && ClassNameIs(o, "Class") ? FirstInstance(o) : o;   // a class name: its first live instance
 }
 
 void QueueCall(const std::vector<std::string>& tk)
@@ -518,10 +528,14 @@ uintptr_t g_lobbyCls = 0;
 char g_lobbyState[64] = "";
 bool g_partyAnswered = false;
 bool g_refreshedInLobby = false;
+bool g_quitFromEsc = false;        // the last pause-menu quit left an Escalation map (the game still goes to UI_Lobby_m)
 
-void Travel(const char* url, int kind)
+void GameViewReset();   // the game lobby's (below)
+
+// watch the lobby map we're going to (or are on): kind 1 Multiplayer, 2 Escalation
+void WatchLobby(int kind, DWORD forMs)
 {
-    NetSetTcpDriver(true);
+    GameViewReset();
     g_lobbyKind = kind;
     g_lobbyGame = 0;
     g_lobbyState[0] = 0;
@@ -530,7 +544,14 @@ void Travel(const char* url, int kind)
     g_escFind = false;
     // Escalation's Host Game opens the co-op settings straight away (no EditGameMode): its map row is ours from the start
     g_editMode = kind == 2 ? NetUiModeByTag("SV") : -1;
-    g_watchUntil = GetTickCount() + 120000;
+    const DWORD t = GetTickCount() + forMs;
+    g_watchUntil = t ? t : 1;
+}
+
+void Travel(const char* url, int kind)
+{
+    NetSetTcpDriver(true);
+    WatchLobby(kind, 120000);
     GfxQueueClientTravel(url);
     Log("netui: -> native lobby %s (ClientTravel, TCP driver)", url);
 }
@@ -557,15 +578,195 @@ void SetLobbyType(void* binding, const std::string& gts)
 
 uintptr_t FindLobbyGame()
 {
-    if (!g_lobbyCls) g_lobbyCls = ClassNamed("TnLobbyGame");
-    if (!g_lobbyCls) return 0;
+    // looked up each time: TransContent's class, a new one once a match's travel has unloaded the package
+    g_lobbyCls = ClassNamed("TnLobbyGame");
+    return FirstInstance(g_lobbyCls);
+}
+
+// ---- the game lobby: Private Game's Create Game shows the lobby movie's own game view (the lobby GRI's LobbyType 1:
+// mode, map picture, Start Game). Start Game (BeginLobbyExitCountdown) counts down on the movie's own "starting in N"
+// (the GRI's CurrentCountdown, DecrementCountdown with its tick sound), then NetUiHost. B is the game's own "leave the
+// game?" box (QuitToMainMenu). ----
+constexpr int kCountdownSecs = 5;
+constexpr DWORD kHostWaitMs = 20000;   // NetUiHost's travel has left the lobby map by then
+uintptr_t g_gri = 0;
+bool g_gameView = false;
+int g_viewMode = 0;            // our mode index (net.cpp kModes) the game view shows
+int g_countLeft = -1;          // >= 0: counting down
+DWORD g_countNext = 0;
+DWORD g_hostWaitUntil = 0;     // != 0: NetUiHost called, its travel not seen yet
+DWORD g_mapSyncUntil = 0;      // != 0: put the map row on our map (GameViewMapSync) until then
+int g_viewMapId = -1;          // the game's id (TnDataProvider_MapInfo.mapid) of the map we'll host
+bool g_mapRefresh = false;     // the GRI's SelectedMapID to set to it (the map picture), from a tick
+
+uintptr_t LobbyGri()
+{
+    static uintptr_t cls = 0;
+    if (!cls) cls = ClassNamed("TnGameReplicationInfoLobby");
+    if (g_gri && IsLiveObject(g_gri) && ObjClass(g_gri) == cls) return g_gri;
+    return g_gri = FirstInstance(cls);
+}
+
+// a GRI field ("TnGameReplicationInfo.CurrentCountdown"), null if it or the GRI isn't there
+uint32_t* GriField(const char* field, uint32_t* mask = nullptr)
+{
+    const uintptr_t g = LobbyGri();
+    char path[128];
+    sprintf_s(path, "TransGame.%s", field);
+    const int off = g ? PropOffset(path, mask) : -1;
+    if (off < 0) { Log("netui: %s not set (%s)", path, g ? "no such field" : "no lobby GRI"); return nullptr; }
+    return (uint32_t*)(g + off);
+}
+void GriInt(const char* field, int v) { if (uint32_t* p = GriField(field)) *p = (uint32_t)v; }
+void GriBool(const char* field, bool v)
+{
+    uint32_t m = 0;
+    if (uint32_t* p = GriField(field, &m)) *p = v ? (*p | (m ? m : 1u)) : (*p & ~(m ? m : 1u));
+}
+void GriCall(const char* fn)
+{
+    const uintptr_t g = LobbyGri();
+    const uintptr_t f = g ? FuncOnClass(ObjClass(g), fn) : 0;
+    if (!f) { Log("netui: %s not called (no lobby GRI or function)", fn); return; }
+    std::vector<uint8_t> buf((size_t)std::max(ParmsSize(f), 4) + 16, 0);
+    NetCallOrigProcessEvent((void*)g, (void*)f, buf.data(), nullptr);
+}
+
+// The game's own maps (TnDataProvider_MapInfo: <TnMenuItems:Maps>' rows): mapid is what <CurrentGame:SelectedMapID>
+// holds (the movie shows that map's picture and name), MapFilename the package. A map package's id (-1 if none) or,
+// byId, an id's package ("" if none).
+bool NativeMapFind(int& id, std::string& pkg, bool byId)
+{
+    static uintptr_t cls = 0;
+    if (!cls) cls = ClassNamed("TnDataProvider_MapInfo");
+    const int offFile = PropOffset("TransGame.TnDataProvider_MapInfo.MapFilename");
+    const int offId = PropOffset("TransGame.TnDataProvider_MapInfo.mapid");
+    if (!cls || offFile < 0 || offId < 0) return false;
     for (uint32_t i = 0, n = ObjCount(); i < n; i++) {
-        uintptr_t x = ObjAt(i);
-        if (!x || ObjClass(x) != g_lobbyCls) continue;
-        char nm[96];
-        if (ObjName(x, nm, sizeof nm) && strncmp(nm, "Default__", 9)) return x;
+        const uintptr_t x = ObjAt(i);
+        if (!x || ObjClass(x) != cls) continue;
+        if (byId ? (int)ReadU32(x + offId) != id : _stricmp(ReadFStr((const uint8_t*)(x + offFile)).c_str(), pkg.c_str()))
+            continue;
+        if (byId) pkg = ReadFStr((const uint8_t*)(x + offFile));
+        else id = (int)ReadU32(x + offId);
+        return true;
     }
-    return 0;
+    return false;
+}
+int NativeMapId(const std::string& pkg)
+{
+    int id = -1;
+    std::string p = pkg;
+    return NativeMapFind(id, p, false) ? id : -1;
+}
+std::string NativeMapPkg(int id)
+{
+    std::string p;
+    return NativeMapFind(id, p, true) ? p : std::string();
+}
+
+// <CurrentGame:MapCompatibilityTag> of the game view: the maps' CompatibleGameTypes hold SV, TDM, DOM, CTF, HH
+std::string MapCompatTag(int mode)
+{
+    const std::string t = NetModeTag(mode);
+    return t == "DM" || t == "BRUT" ? "TDM" : t;   // ours: played on the team modes' maps
+}
+
+// the game view's map row picked a map (Online.SetSelectedMapID): the one we'll host, if it's in our mode's table
+void GameViewPickMap(int id)
+{
+    if (id == g_viewMapId) return;
+    const std::string pkg = id > 0 ? NativeMapPkg(id) : std::string();
+    int idx = -1;
+    for (int i = 0, n = pkg.empty() ? 0 : NetUiMapCount(g_viewMode); i < n && idx < 0; i++)
+        if (!_stricmp(NetMapPackage(g_viewMode, i).c_str(), pkg.c_str())) idx = i;
+    if (idx < 0) {
+        Log("netui: game lobby map id %d (%s): not one we host in mode %d - the row goes back to id %d", id,
+            pkg.empty() ? "?" : pkg.c_str(), g_viewMode, g_viewMapId);
+        g_mapSyncUntil = GetTickCount() + 3000;
+        g_mapRefresh = true;
+        return;
+    }
+    NetUiSelect(g_viewMode, idx);
+    g_viewMapId = id;
+    g_mapRefresh = true;
+    Log("netui: game lobby map -> %s (id %d, our map %d)", pkg.c_str(), id, idx);
+}
+
+void GameViewReset()
+{
+    g_gameView = false;
+    g_countLeft = -1;
+    g_hostWaitUntil = 0;
+    g_mapSyncUntil = 0;
+    g_mapRefresh = false;
+    g_viewMapId = -1;
+    g_gri = 0;
+}
+
+void ShowGameView()
+{
+    if (!LobbyGri()) { Log("netui: no lobby GRI: hosting straight away"); NetUiHost(); return; }
+    const NetUiState st = NetGetUiState();
+    const std::string pkg = NetMapPackage(st.selMode, st.selMap);
+    const int mapId = NativeMapId(pkg);
+    g_gameView = true;
+    g_viewMode = st.selMode;
+    g_viewMapId = mapId;
+    g_mapRefresh = false;
+    g_countLeft = -1;
+    g_hostWaitUntil = 0;
+    GriInt("TnGameReplicationInfoLobby.LobbyType", 1);
+    GriBool("TnGameReplicationInfoLobby.IsHost", true);
+    GriBool("TnGameReplicationInfoLobby.CanHostRequestGameStart", true);
+    GriBool("TnGameReplicationInfo.IsCountingDown", false);
+    GriInt("TnGameReplicationInfo.CurrentCountdown", 0);
+    if (mapId >= 0) GriInt("TnGameReplicationInfo.SelectedMapID", mapId);
+    GriCall("RefreshLobbyDataStores");
+    g_mapSyncUntil = GetTickCount() + 8000;
+    Log("netui: game lobby: mode %d, map %s (game's id %d)", st.selMode, pkg.c_str(), mapId);
+}
+
+void StartCountdown()
+{
+    if (g_countLeft >= 0 || g_hostWaitUntil) return;
+    g_countLeft = kCountdownSecs;
+    g_countNext = GetTickCount() + 1000;
+    GriInt("TnGameReplicationInfo.CurrentCountdown", kCountdownSecs);
+    GriBool("TnGameReplicationInfo.IsCountingDown", true);
+    GriCall("RefreshLobbyDataStores");
+    Log("netui: Start Game: %d s countdown", kCountdownSecs);
+}
+
+void StopCountdown()
+{
+    g_countLeft = -1;
+    g_hostWaitUntil = 0;
+    GriBool("TnGameReplicationInfo.IsCountingDown", false);
+    GriInt("TnGameReplicationInfo.CurrentCountdown", 0);
+    GriCall("RefreshLobbyDataStores");
+}
+
+// game thread (the pump): a countdown step a second, NetUiHost at 0
+void GameViewTick()
+{
+    const DWORD now = GetTickCount();
+    if (g_hostWaitUntil) {
+        if ((int)(now - g_hostWaitUntil) < 0) return;
+        Log("netui: still in the lobby %lu s after NetUiHost: Start Game is back", kHostWaitMs / 1000);
+        StopCountdown();
+        return;
+    }
+    if (g_countLeft < 0 || (int)(now - g_countNext) < 0) return;
+    g_countNext = now + 1000;
+    if (!LobbyGri()) { g_countLeft = -1; return; }
+    if (--g_countLeft > 0) { GriCall("DecrementCountdown"); return; }
+    // the last step by hand: the GRI's own countdown end may start the game's (Demonware) match
+    GriInt("TnGameReplicationInfo.CurrentCountdown", 0);
+    GriCall("RefreshLobbyDataStores");
+    g_hostWaitUntil = (now + kHostWaitMs) | 1;
+    Log("netui: countdown done -> NetUiHost");
+    NetUiHost();
 }
 
 void RefreshServers();   // Find Game's
@@ -579,6 +780,7 @@ void LobbyWatch()
         Log("netui: lobby game gone");
         g_lobbyGame = 0;
         g_watchUntil = 0;   // left the lobby map
+        GameViewReset();
         return;
     }
     if (!g_lobbyGame) {
@@ -811,6 +1013,82 @@ bool GfxReadVar(void* view, const char* path, bool* b, char* s, size_t cap)
         return false;
     }
     return got;
+}
+
+// a number variable of the movie; false: none / another type
+bool GfxReadNum(void* view, const char* path, double* n)
+{
+    GfxVal v = {};
+    bool got = false;
+    __try {
+        auto get = (GfxGetFn)(*(uintptr_t**)view)[0x44 / 4];
+        if (get(view, nullptr, &v, path) && (v.type & 0xF) == 3) { *n = v.n; got = true; }
+        if ((v.type & 0x40) && v.iface)
+            ((GfxReleaseFn)((uintptr_t)GetModuleHandleW(nullptr) + kRvaGfxRelease))(v.iface, nullptr, &v, v.p);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+    return got;
+}
+
+bool GfxSetNum(void* view, const char* path, double n)
+{
+    GfxVal v = {};
+    v.type = 3;
+    v.n = n;
+    __try {
+        return ((GfxSetFn)(*(uintptr_t**)view)[0x40 / 4])(view, nullptr, path, &v, 1);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+// The game view's map row (selectMap_mc: updateMapArray's createSelectionData starts it on its first map) put on the
+// map we'll host, as the movie's own menus set their default: currentSelectionIndex. Also the GRI's SelectedMapID
+// (the map picture) after a pick. A tick's, no ActionScript running.
+constexpr const char* kGameMapRow = "_root.lobby_mc.menuAnchor_mc.gameMainMenu_mc.selectMap_mc";
+
+void GameViewMapSync()
+{
+    if (g_mapRefresh) {
+        g_mapRefresh = false;
+        uint32_t* sel = GriField("TnGameReplicationInfo.SelectedMapID");
+        if (sel && g_viewMapId >= 0 && (int)*sel != g_viewMapId) {
+            Log("netui: lobby GRI SelectedMapID %d -> %d", (int)*sel, g_viewMapId);
+            *sel = (uint32_t)g_viewMapId;
+            GriCall("RefreshLobbyDataStores");
+        }
+    }
+    if (!g_mapSyncUntil) return;
+    if ((int)(GetTickCount() - g_mapSyncUntil) > 0) {
+        g_mapSyncUntil = 0;
+        Log("netui: game lobby map row: no map list to put on id %d", g_viewMapId);
+        return;
+    }
+    void* view = LobbyView();
+    char path[200];
+    double len = 0;
+    sprintf_s(path, "%s.selectionData.length", kGameMapRow);
+    if (!view || !GfxReadNum(view, path, &len) || len < 1) return;   // not built yet
+    const int n = (int)len;
+    for (int i = 0; i < n && i < 100; i++) {
+        double id = -1;
+        sprintf_s(path, "%s.selectionData.%d.MapId", kGameMapRow, i);
+        if (!GfxReadNum(view, path, &id)) {
+            Log("netui: game lobby map row: entry %d has no MapId", i);
+            break;
+        }
+        if ((int)id != g_viewMapId) continue;
+        g_mapSyncUntil = 0;
+        double cur = -1;
+        sprintf_s(path, "%s.currentSelectionIndex", kGameMapRow);
+        GfxReadNum(view, path, &cur);
+        const bool ok = (int)cur == i || GfxSetNum(view, path, i);
+        Log("netui: game lobby map row: entry %d of %d (id %d, was %d)%s", i, n, g_viewMapId, (int)cur, ok ? "" : " - failed");
+        return;
+    }
+    g_mapSyncUntil = 0;
+    Log("netui: game lobby map row: id %d not among its %d maps", g_viewMapId, n);
 }
 
 // The party menu's Find Game button, as clicked: the playlists menu. In Escalation's lobby the button calls
@@ -1093,6 +1371,35 @@ bool OnReadValue(void* obj, void* func, void* parms, void* result)
         }
         return true;
     }
+    if (ret && g_lobbyGame && g_lobbyKind == 1 && NetTeamPref() >= 0 && !_stricmp(m.c_str(), "<PlayerOwner:TeamID>")) {
+        // the team picked with "Switch team" (the lobby PRI's own: 255, none)
+        NetCallOrigProcessEvent(obj, func, parms, result);
+        SetRetStr(parms, ret, std::to_wstring(NetTeamPref()));
+        return true;
+    }
+    const bool modeName = !_stricmp(m.c_str(), "<CurrentGame:GameModeFriendlyName>");
+    if (ret && g_gameView && (modeName || !_stricmp(m.c_str(), "<CurrentGame:GameModeTag>"))) {
+        // the game view's title and mode icon: the mode we'll host (the lobby GRI's are the lobby map's own)
+        NetCallOrigProcessEvent(obj, func, parms, result);
+        std::string tag = NetModeTag(g_viewMode);
+        if (tag == "BRUT") tag = "TDM";   // the movie has no icon of its own for Bruticus
+        SetRetStr(parms, ret, modeName ? NetModeLabel(g_viewMode, false) : W(tag));
+        return true;
+    }
+    const bool mapMethod = !_stricmp(m.c_str(), "<CurrentGame:MapSelectionMethod>");
+    if (ret && g_gameView && (mapMethod || !_stricmp(m.c_str(), "<CurrentGame:MapCompatibilityTag>"))) {
+        // the game view's map row: the host picks (method 1), from the maps of our mode (the lobby map's own: none)
+        NetCallOrigProcessEvent(obj, func, parms, result);
+        const std::wstring v = mapMethod ? L"1" : W(MapCompatTag(g_viewMode));
+        const std::wstring was = ArgStrW(parms, ret);
+        static int s_logged = 0;
+        if (was != v && s_logged < 8) {
+            s_logged++;
+            Log("netui: %s \"%s\" -> \"%s\" (game lobby)", m.c_str(), U8(was).c_str(), U8(v).c_str());
+        }
+        SetRetStr(parms, ret, v);
+        return true;
+    }
     const bool rules = !_stricmp(m.c_str(), "<CurrentGame:GameModeFriendlyRules>");
     if (ret && rules && g_descRow >= 0) {
         // the playlists menu's selectionUpdated: EditPlaylist(the row's id), then this as the row's description
@@ -1229,7 +1536,8 @@ void PeTrace(void* obj, void* func)
 void NativeUiPump(void* obj, void* func)
 {
     if (g_peTraceUntil && GetCurrentThreadId() == g_gameTid) PeTrace(obj, func);
-    if (g_inPump || (!g_pending && !g_watchUntil && !g_joinWatchUntil) || GetCurrentThreadId() != g_gameTid) return;
+    if (g_inPump || (!g_pending && !g_watchUntil && !g_joinWatchUntil && !g_gameView) || GetCurrentThreadId() != g_gameTid)
+        return;
     g_inPump = true;
     if (g_pending) {
         std::vector<QueuedCall> q;
@@ -1241,6 +1549,8 @@ void NativeUiPump(void* obj, void* func)
         for (QueuedCall& c : q) RunCall(c);
     }
     if (g_watchUntil) LobbyWatch();
+    if (g_gameView) GameViewTick();
+    if (g_gameView && IsTickFn(func)) GameViewMapSync();
     if (g_joinWatchUntil) JoinWatch();
     if (g_lobbyGame && IsTickFn(func)) FindGameWatch();   // (no ActionScript runs)
     g_inPump = false;
@@ -1250,6 +1560,14 @@ void NativeUiNoteJoin()
 {
     const DWORD t = GetTickCount() + 60000;
     g_joinWatchUntil = t ? t : 1;
+}
+
+void NativeUiNoteQuit()
+{
+    char path[160] = "";
+    const uintptr_t pc = CameraPlayerController();
+    g_quitFromEsc = pc && ObjPath(pc, path, sizeof path) && !_strnicmp(path, "ESC_", 4);
+    if (g_quitFromEsc) Log("netui: quit from Escalation map %.40s: to the Escalation lobby after the game's UI_Lobby_m", path);
 }
 
 bool NativeUiProcessEvent(void* obj, void* func, void* parms, void* result)
@@ -1313,10 +1631,10 @@ bool NativeUiProcessEvent(void* obj, void* func, void* parms, void* result)
         const std::string name = parms ? FirstStrIn(f, parms) : std::string();
         int mode = NetUiModeByTag(name.c_str());
         if (mode < 0) mode = g_editMode;
-        Log("netui: PlayPrivateGame(\"%s\") -> mode %d%s", name.c_str(), mode, lobbyUi && mode >= 0 ? ", hosting" : "");
+        Log("netui: PlayPrivateGame(\"%s\") -> mode %d%s", name.c_str(), mode, lobbyUi && mode >= 0 ? ", game lobby" : "");
         if (!lobbyUi || mode < 0) return false;
         NetUiSelect(mode, -1);
-        NetUiHost();
+        ShowGameView();   // Start Game there hosts
         return true;
     }
     case kFnEditPlaylist: {
@@ -1354,8 +1672,62 @@ bool NativeUiProcessEvent(void* obj, void* func, void* parms, void* result)
     case kFnBeginLobbyExit: {
         char ins[600] = "";
         if (parms) NetFormatFuncParms(f, (uintptr_t)parms, false, ins, sizeof ins);
-        Log("netui: %s(%s)", kFns[which].name, ins);
+        Log("netui: %s(%s)%s", kFns[which].name, ins, g_gameView ? " -> our countdown" : "");
+        if (!g_gameView || GetCurrentThreadId() != g_gameTid) return false;
+        StartCountdown();
+        return true;
+    }
+    case kFnLobbyRefresh:
+        // a lobby map we didn't travel to: the game's own (a match quit from its pause menu, the post-match lobby)
+        if (!g_watchUntil && GetCurrentThreadId() == g_gameTid) {
+            char path[160] = "?";
+            ObjPath((uintptr_t)obj, path, sizeof path);
+            const int kind = !_strnicmp(path, "UI_Lobby_ESC", 12) ? 2 : 1;
+            if (kind == 1 && g_quitFromEsc) {
+                g_quitFromEsc = false;
+                Log("netui: on lobby map %.40s after an Escalation quit: -> the Escalation lobby", path);
+                Travel("UI_Lobby_ESC_m?game=TransContent.TnLobbyGame?GameTeamStatus=2", 2);
+                return false;
+            }
+            g_quitFromEsc = false;
+            WatchLobby(kind, 15000);   // LobbyWatch keeps it going once it finds the lobby game
+            Log("netui: on lobby map %s, not by our travel: watching it (%s)", path, kind == 2 ? "Escalation" : "Multiplayer");
+        }
         return false;
+    case kFnSwitchTeam: {
+        // the game lobby's "Switch team" (X): the team we'll host / join with (net.cpp's ?Team=N URL option)
+        // (no parameters: parms may be null, so not lobbyUi)
+        if (!g_lobby || GetCurrentThreadId() != g_gameTid || !g_lobbyGame || g_lobbyKind != 1) return false;
+        if (g_gameView && !NetModeHasTeams(NetModeTag(g_viewMode))) {
+            Log("netui: Switch team: %s has no teams", NetModeTag(g_viewMode).c_str());
+            return true;
+        }
+        const int t = NetTeamPref() == 1 ? 0 : 1;
+        NetSetTeamPref(t);
+        Log("netui: Switch team -> %s", t ? "Decepticons (Team=1)" : "Autobots (Team=0)");
+        GriCall("RefreshLobbyDataStores");
+        return true;
+    }
+    case kFnSetSelectedMap: {
+        // the game view's map row (selectionUpdated)
+        const Parm* ip = lobbyUi ? FnParm(kFnSetSelectedMap, nullptr, "IntProperty") : nullptr;
+        const int id = ip ? *(int*)((uint8_t*)parms + ip->off) : -1;
+        if (!g_gameView || !ip) {
+            Log("netui: SetSelectedMapID(%d)", id);
+            return false;
+        }
+        if (g_mapSyncUntil) {
+            // the row's own start (its first map) before it's put on ours
+            Log("netui: SetSelectedMapID(%d) before the map row's sync: kept id %d", id, g_viewMapId);
+            return true;
+        }
+        if (id == g_viewMapId) return true;
+        uint32_t* sel = GriField("TnGameReplicationInfo.SelectedMapID");
+        const int before = sel ? (int)*sel : -1;
+        NetCallOrigProcessEvent(obj, func, parms, result);
+        Log("netui: SetSelectedMapID(%d): the GRI's SelectedMapID %d -> %d", id, before, sel ? (int)*sel : -1);
+        GameViewPickMap(id);
+        return true;
     }
     default:
         return false;

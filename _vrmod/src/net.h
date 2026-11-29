@@ -76,6 +76,11 @@ void NetJoinFailed();                        // netui: the server didn't answer 
 void NetUiLeave();
 std::wstring NetModeLabel(int modeIdx, bool en);
 std::wstring NetMapLabel(int modeIdx, int mapIdx, bool en);
+std::string NetMapPackage(int modeIdx, int mapIdx);   // "ESC_Ark_BASE_m"
+std::string NetModeTag(int modeIdx);                  // "SV", "TDM", ... "BRUT"
+bool NetModeHasTeams(const std::string& modeTag);     // TDM, DOM, CTF, HH: the team choice (?Team=N) counts there
+void NetSetTeamPref(int team);                        // the lobby's "Switch team": 0 Autobots, 1 Decepticons, -1 the game's
+int NetTeamPref();
 std::wstring NetFormatServerModeMap(const std::string& modeTag, const std::string& mapPkg, const std::string& fallbackAddr, bool en);
 
 constexpr uint32_t kVrPoseMagic = 0x50525654u; // 'TVRP'

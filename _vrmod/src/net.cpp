@@ -134,6 +134,23 @@ std::string g_hostModeTag = "SV";
 std::string g_hostMapPkg = "ESC_Ark_BASE_m";
 std::string g_hostTravelUrl;
 int g_hostMaxPlayers = 4;
+
+// The team the player picked in the game lobby ("Switch team", netui): a "?Team=N" URL option the game mode's Login
+// reads (MockXR 2026-11-29: a TDM host with Team=1 spawned a Decepticon, with Team=0 an Autobot). -1: the game's pick.
+volatile int g_teamPref = -1;
+std::string g_joinModeTag;   // the Steam lobby being joined: its mode (the bridge's JOIN answer does the travel)
+
+bool IsTeamModeTag(const std::string& tag)
+{
+    return !_stricmp(tag.c_str(), "TDM") || !_stricmp(tag.c_str(), "DOM") || !_stricmp(tag.c_str(), "CTF") ||
+           !_stricmp(tag.c_str(), "HH");
+}
+
+std::string TeamUrlOption(const std::string& modeTag)
+{
+    const int t = g_teamPref;
+    return (t == 0 || t == 1) && IsTeamModeTag(modeTag) ? "?Team=" + std::to_string(t) : std::string();
+}
 uint32_t g_hostInstanceId = 0;
 SOCKET g_beaconSock = INVALID_SOCKET;
 
@@ -233,6 +250,7 @@ void __fastcall HookHandleOnlineDisconnect(void* pcVfs, void*, uint32_t reason)
         SetConnectedServerAddr("");
         if (hadBridgeSession) QueueBridgeReq("LEAVE");
         Log("net: voluntary quit to main menu (reason=0, netMode=%d)", nm);
+        NativeUiNoteQuit();   // (the game goes on to UI_Lobby_m, also from an Escalation map)
     }
     g_origHandleOnlineDisconnect(pcVfs, reason);
 }
@@ -768,9 +786,9 @@ std::string BuildTravelUrl(int modeIdx, int mapIdx)
         _snprintf_s(buf, _TRUNCATE, "%s?Game=TransContent.TnVersusGame?GameModeTag=TDM?GameTeamStatus=3?MaxPlayers=%d?TimeLimit=6?PointsToWin=999?listen",
                     maps[mi].pkg, kModes[m].maxPlayers);
     } else {
-        _snprintf_s(buf, _TRUNCATE, "%s?Game=%s?GameModeTag=%s?GameTeamStatus=%d?MaxPlayers=%d%s",
+        _snprintf_s(buf, _TRUNCATE, "%s?Game=%s?GameModeTag=%s?GameTeamStatus=%d?MaxPlayers=%d%s%s",
                     maps[mi].pkg, kModes[m].gameClass, kModes[m].tag, kModes[m].teamStatus,
-                    kModes[m].maxPlayers, kModes[m].listen ? "?listen" : "");
+                    kModes[m].maxPlayers, TeamUrlOption(kModes[m].tag).c_str(), kModes[m].listen ? "?listen" : "");
     }
     return buf;
 }
@@ -1303,7 +1321,12 @@ DWORD WINAPI NetThread(LPVOID)
             if (resp.rfind("OK ", 0) == 0 && addr == expectedTunnel) {
                 NetSetTcpDriver(true);
                 NativeUiNoteJoin();   // netui watches the connection: no answer -> cancelled
-                GfxQueueClientTravel(addr.c_str());
+                std::string joinMode;
+                {
+                    std::lock_guard<std::mutex> lk(g_mu);
+                    joinMode = g_joinModeTag;
+                }
+                GfxQueueClientTravel((addr + TeamUrlOption(joinMode)).c_str());
                 std::lock_guard<std::mutex> lk(g_mu);
                 g_ui.busy = false;
                 g_ui.noteRu = L"\x041F\x043E\x0434\x043A\x043B\x044E\x0447\x0435\x043D\x0438\x0435 \x043A Steam-\x043B\x043E\x0431\x0431\x0438...";
@@ -2070,6 +2093,7 @@ static bool ConnectServerEntry(const NetServerEntry& srv)
             std::lock_guard<std::mutex> lk(g_mu);
             g_hostBeaconActive = false;
             g_hostTravelUrl.clear();
+            g_joinModeTag = srv.mode;
             g_ui.busy = true;
             g_ui.noteRu = L"\x0412\x0445\x043E\x0434 \x0432 Steam-\x043B\x043E\x0431\x0431\x0438: " + Utf8ToW(srv.name.c_str());
             g_ui.noteEn = L"Joining Steam lobby: " + Utf8ToW(srv.name.c_str());
@@ -2111,8 +2135,9 @@ static bool ConnectServerEntry(const NetServerEntry& srv)
     SetConnectedServerAddr(addr.c_str());
     if (!_stricmp(srv.mode.c_str(), "BRUT")) GfxQueueBruticusPreload(true);
     NativeUiNoteJoin();   // netui watches the connection: no answer -> cancelled
-    GfxQueueClientTravel(addr.c_str());
-    Log("net: connecting server id=%s addr=%s name=\"%s\"", srv.id.c_str(), addr.c_str(), srv.name.c_str());
+    const std::string url = addr + TeamUrlOption(srv.mode);
+    GfxQueueClientTravel(url.c_str());
+    Log("net: connecting server id=%s url=%s name=\"%s\"", srv.id.c_str(), url.c_str(), srv.name.c_str());
     return true;
 }
 
@@ -2257,6 +2282,22 @@ std::wstring NetMapLabel(int modeIdx, int mapIdx, bool en)
     int mi = std::max(0, std::min(mapIdx, cnt - 1));
     return en ? maps[mi].en : maps[mi].ru;
 }
+
+std::string NetMapPackage(int modeIdx, int mapIdx)
+{
+    int cnt = 0;
+    const MapDef* maps = MapListForMode(modeIdx, cnt);
+    return maps[std::max(0, std::min(mapIdx, cnt - 1))].pkg;
+}
+
+std::string NetModeTag(int modeIdx)
+{
+    return kModes[std::max(0, std::min(modeIdx, kModeCount - 1))].tag;
+}
+
+bool NetModeHasTeams(const std::string& modeTag) { return IsTeamModeTag(modeTag); }
+void NetSetTeamPref(int team) { g_teamPref = team == 0 || team == 1 ? team : -1; }
+int NetTeamPref() { return g_teamPref; }
 
 std::wstring NetFormatServerModeMap(const std::string& modeTag, const std::string& mapPkg, const std::string& fallbackAddr, bool en)
 {
