@@ -6,7 +6,11 @@ void NativeUiStart();                                                      // ne
 bool NativeUiProcessEvent(void* obj, void* func, void* parms, void* result);   // true: handled (no original call)
 void NativeUiPump(void* obj, void* func);                                  // game thread: "mp call"s, the lobby watch
 bool NativeUiCommand(const char* args);                                    // "mp nui ...", "mp call ...", "mp travel ..."
+void NativeUiNoteJoin();                                                   // a join's ClientTravel queued: watch it
 
 // net.cpp
 void NetCallOrigProcessEvent(void* obj, void* func, void* parms, void* result);
 void NetFormatFuncParms(uintptr_t func, uintptr_t parms, bool outs, char* out, int cap);
+
+// engine.cpp
+bool EngineDebugConsoleCommand(const char* cmd);   // a console command through the Scaleform debug binding

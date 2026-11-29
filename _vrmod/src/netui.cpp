@@ -54,6 +54,8 @@ enum NuFn {
     kFnReadValue,
     kFnWriteValue,
     kFnColHeader,
+    kFnEditPlaylist,
+    kFnStoreFields,
     kFnCount
 };
 struct FnDef { const char* name; const char* cls; };   // cls "": the first binding class that has it
@@ -73,6 +75,8 @@ const FnDef kFns[kFnCount] = {
     { "ReadValue", "HmDataStoreActionScriptBinding" },
     { "WriteValue", "HmDataStoreActionScriptBinding" },
     { "GetCollectionColumnHeader", "HmDataStoreActionScriptBinding" },
+    { "EditPlaylist", "TnOnlineActionScriptBinding" },
+    { "GetDataStoreFields", "HmDataStoreActionScriptBinding" },
 };
 const char* const kBindingClasses[] = {
     "TnOnlineActionScriptBinding", "TnAccountActionScriptBinding", "HmDataStoreActionScriptBinding",
@@ -87,6 +91,8 @@ volatile bool g_login = false;
 volatile bool g_lobby = true;
 char g_lobbyMap[96] = "";        // "" = by the button (UI_Lobby_m / UI_Lobby_ESC_m)
 volatile int g_lobbyKind = 0;    // the lobby we sent the player to: 1 Multiplayer, 2 Escalation
+int g_editMode = -1;             // our mode index (net.cpp kModes) of the mode the host settings show
+bool g_escFind = false;          // Escalation's Find Game was clicked: open our list on the next actor tick
 
 // ---- Russian texts (\u escapes: the sources aren't compiled as UTF-8) ----
 const wchar_t* const kTxtRefresh = L"\u041E\u0431\u043D\u043E\u0432\u0438\u0442\u044C \u0441\u043F\u0438\u0441\u043E\u043A \u0441\u0435\u0440\u0432\u0435\u0440\u043E\u0432";
@@ -99,6 +105,12 @@ const wchar_t* const kTxtDm = L"\u0411\u043E\u0439 \u043D\u0430\u0441\u043C\u043
 const wchar_t* const kTxtBrut = L"\u0411\u0440\u0443\u0442\u0438\u043A\u0443\u0441 1 \u043F\u0440\u043E\u0442\u0438\u0432 4";
 const wchar_t* const kTxtMap = L"\u041A\u0430\u0440\u0442\u0430";
 const wchar_t* const kTxtDmRules = L"\u041A\u0430\u0436\u0434\u044B\u0439 \u0441\u0430\u043C \u0437\u0430 \u0441\u0435\u0431\u044F: \u043F\u043E\u0431\u0435\u0436\u0434\u0430\u0435\u0442 \u0438\u0433\u0440\u043E\u043A \u0441 \u043D\u0430\u0438\u0431\u043E\u043B\u044C\u0448\u0438\u043C \u0447\u0438\u0441\u043B\u043E\u043C \u0443\u0431\u0438\u0439\u0441\u0442\u0432.";
+// Find Game's descriptions (under the selected row)
+const wchar_t* const kTxtDescServer = L"\u041F\u043E\u0434\u043A\u043B\u044E\u0447\u0438\u0442\u044C\u0441\u044F \u043A \u0441\u0435\u0440\u0432\u0435\u0440\u0443 ";
+const wchar_t* const kTxtDescSteam = L"\u0421\u0435\u0440\u0432\u0435\u0440 \u0432 Steam: \u043F\u043E\u0434\u043A\u043B\u044E\u0447\u0435\u043D\u0438\u0435 \u0447\u0435\u0440\u0435\u0437 Steam.";
+const wchar_t* const kTxtDescRefresh = L"\u0418\u0441\u043A\u0430\u0442\u044C \u0441\u0435\u0440\u0432\u0435\u0440\u044B \u0432 Steam, \u0432 \u043B\u043E\u043A\u0430\u043B\u044C\u043D\u043E\u0439 \u0441\u0435\u0442\u0438 \u0438 \u0432 \u0441\u043E\u0445\u0440\u0430\u043D\u0451\u043D\u043D\u043E\u043C \u0441\u043F\u0438\u0441\u043A\u0435.";
+const wchar_t* const kTxtDescDirect = L"\u041F\u043E\u0434\u043A\u043B\u044E\u0447\u0438\u0442\u044C\u0441\u044F \u043A \u0430\u0434\u0440\u0435\u0441\u0443 \u0438\u0437 tfocvr.ini ([Network] NetDirectAddr).";
+const wchar_t* const kTxtDescFilter = L"\u041A\u0430\u043A\u0438\u0435 \u0441\u0435\u0440\u0432\u0435\u0440\u044B \u043F\u043E\u043A\u0430\u0437\u044B\u0432\u0430\u0442\u044C: \u0432\u0441\u0435, Steam, LAN \u0438\u043B\u0438 \u0441\u043E\u0445\u0440\u0430\u043D\u0451\u043D\u043D\u044B\u0435.";
 const wchar_t* const kTxtBrutRules = L"\u041E\u0434\u0438\u043D \u0438\u0433\u0440\u043E\u043A - \u0411\u0440\u0443\u0442\u0438\u043A\u0443\u0441, \u0447\u0435\u0442\u0432\u0435\u0440\u043E \u043E\u0445\u043E\u0442\u043D\u0438\u043A\u043E\u0432 \u043F\u0440\u043E\u0442\u0438\u0432 \u043D\u0435\u0433\u043E.";
 
 // ---- reflection helpers ----
@@ -515,9 +527,32 @@ void Travel(const char* url, int kind)
     g_lobbyState[0] = 0;
     g_partyAnswered = false;
     g_refreshedInLobby = false;
+    g_escFind = false;
+    // Escalation's Host Game opens the co-op settings straight away (no EditGameMode): its map row is ours from the start
+    g_editMode = kind == 2 ? NetUiModeByTag("SV") : -1;
     g_watchUntil = GetTickCount() + 120000;
     GfxQueueClientTravel(url);
     Log("netui: -> native lobby %s (ClientTravel, TCP driver)", url);
+}
+
+// The party lobby type, <CurrentGame:GameTeamStatus>: the lobby menus branch on it (Escalation's Find Game and Host
+// Game on GTS_SingleTeamGame). The native OpenPartyLobby sets it; we skip that one, so we set it as it would.
+void SetLobbyType(void* binding, const std::string& gts)
+{
+    const uintptr_t fn = binding && !gts.empty() ? FuncOnClass(ObjClass((uintptr_t)binding), "SetPartyLobbyType") : 0;
+    if (!fn) { Log("netui: SetPartyLobbyType not called (%s)", gts.empty() ? "no type" : "not found"); return; }
+    std::vector<uint8_t> buf((size_t)std::max(ParmsSize(fn), 4) + 16, 0);
+    const std::wstring ws = W(gts);
+    std::vector<int> strs;
+    for (const Parm& p : Parms(fn))
+        if (!_stricmp(p.cls, "StrProperty") && p.off >= 0 && p.off + 12 <= (int)buf.size()) {
+            const uint32_t v[3] = { (uint32_t)(uintptr_t)ws.c_str(), (uint32_t)ws.size() + 1, (uint32_t)ws.size() + 1 };
+            memcpy(buf.data() + p.off, v, 12);
+            strs.push_back(p.off);
+        }   // IconicMode stays false
+    NetCallOrigProcessEvent(binding, (void*)fn, buf.data(), nullptr);
+    for (int off : strs) memset(buf.data() + off, 0, 12);   // ours, not the engine's allocator
+    Log("netui: SetPartyLobbyType(\"%s\")", gts.c_str());
 }
 
 uintptr_t FindLobbyGame()
@@ -582,10 +617,23 @@ void LobbyWatch()
 
 // ---- Find Game: our servers as the playlist rows ----
 enum RowKind { kRowServer, kRowRefresh, kRowDirect, kRowFilter };
-struct Row { RowKind kind; std::string id; std::wstring text; std::string modeTag; int players = 0; };
+struct Row {
+    RowKind kind; std::string id; std::wstring text; std::string modeTag; int players = 0; std::wstring desc;
+    std::wstring who;   // a join's target, as its row says it waits / got no answer
+};
 std::vector<Row> g_rows;          // as last counted (GetCollectionRowCount): the reads and PlayPlaylist index it
 constexpr int kRowIdBase = 9000;  // PlaylistId of row i
+int g_descRow = -1;               // the row the menu selected (EditPlaylist): the description read next is its
 bool g_searching = false;         // our refresh runs (net.cpp's busy is also set by hosting / joining)
+// the join watch (JoinWatch): the row that started the last join says it waits / got no answer
+bool g_joinRowSet = false;
+RowKind g_joinKind = kRowDirect;
+std::string g_joinId;
+DWORD g_pendSince = 0;            // the engine's pending connection, first seen
+DWORD g_joinFailUntil = 0;        // "no answer" shown until
+const wchar_t* const kTxtJoining = L"\x041F\x043E\x0434\x043A\x043B\x044E\x0447\x0435\x043D\x0438\x0435: ";
+const wchar_t* const kTxtNoAnswer = L"\x041D\x0435\x0442 \x043E\x0442\x0432\x0435\x0442\x0430: ";
+const wchar_t* const kTxtDescNoAnswer = L"\x0421\x0435\x0440\x0432\x0435\x0440 \x043D\x0435 \x043E\x0442\x0432\x0435\x0442\x0438\x043B \x0437\x0430 25 \x0441: \x043F\x043E\x0434\x043A\x043B\x044E\x0447\x0435\x043D\x0438\x0435 \x043E\x0442\x043C\x0435\x043D\x0435\x043D\x043E.";
 
 std::vector<Row> MakeRows()
 {
@@ -596,6 +644,9 @@ std::vector<Row> MakeRows()
         if (st.serverFilter == 1 && s.source != kSrvSteam) continue;
         if (st.serverFilter == 2 && s.source != kSrvLan) continue;
         if (st.serverFilter == 3 && s.source != kSrvSaved) continue;
+        // as the game splits them: Escalation's lobby lists the Escalation servers, Multiplayer's the others
+        // (a server that hasn't told its mode: both)
+        if (!s.mode.empty() && !_stricmp(s.mode.c_str(), "SV") != (g_lobbyKind == 2)) continue;
         if ((int)rows.size() >= 40) break;
         Row r;
         r.kind = kRowServer;
@@ -610,12 +661,21 @@ std::vector<Row> MakeRows()
         t += tail;
         if (s.pingMs >= 0) { swprintf_s(tail, L"  %d ms", s.pingMs); t += tail; }
         r.text = t;
+        r.desc = s.address.empty() ? std::wstring(kTxtDescSteam) : kTxtDescServer + W(s.address);
+        r.who = W(s.name.empty() ? s.address : s.name);
         rows.push_back(r);
     }
-    rows.push_back({ kRowRefresh, "", g_searching ? kTxtSearching : kTxtRefresh });
-    rows.push_back({ kRowDirect, "", std::wstring(kTxtDirect) + W(g_cfg.netDirectAddr[0] ? g_cfg.netDirectAddr : "127.0.0.1:7777") });
+    rows.push_back({ kRowRefresh, "", g_searching ? kTxtSearching : kTxtRefresh, "", 0, kTxtDescRefresh });
+    const std::wstring direct = W(g_cfg.netDirectAddr[0] ? g_cfg.netDirectAddr : "127.0.0.1:7777");
+    rows.push_back({ kRowDirect, "", kTxtDirect + direct, "", 0, kTxtDescDirect, direct });
     const wchar_t* fl = st.serverFilter == 1 ? L"Steam" : st.serverFilter == 2 ? L"LAN" : st.serverFilter == 3 ? kTxtSaved : kTxtAll;
-    rows.push_back({ kRowFilter, "", std::wstring(kTxtFilter) + fl });
+    rows.push_back({ kRowFilter, "", std::wstring(kTxtFilter) + fl, "", 0, kTxtDescFilter });
+    const bool failed = g_joinFailUntil && (int)(GetTickCount() - g_joinFailUntil) < 0;
+    for (Row& r : rows)
+        if (g_joinRowSet && (g_pendSince || failed) && r.kind == g_joinKind && r.id == g_joinId) {
+            r.text = (g_pendSince ? kTxtJoining : kTxtNoAnswer) + r.who + (g_pendSince ? L"..." : L"");
+            if (!g_pendSince) r.desc = kTxtDescNoAnswer;
+        }
     return rows;
 }
 
@@ -646,7 +706,7 @@ void RefreshServers()
 // The movie player: the outer of the data store binding the menu asks for its rows (OnRowCount) - ui.cpp's list of
 // the movie players is filled by a slow scan (the lobby's shows up in it some 50 s after the lobby opens).
 const char* const kPlaylistsMenu = "_root.lobby_mc.menuAnchor_mc.menuMultiplayerPlaylists_mc";
-const char* const kFindGameButton = "_root.lobby_mc.menuAnchor_mc.partyMainMenu_mc.findGame_mc";
+const char* const kPartyMenu = "_root.lobby_mc.menuAnchor_mc.partyMainMenu_mc";
 
 // GFx 3.3's GFxValue and GFxMovieView's GetVariable (vtable +0x44), SetVariable (+0x40) and Invoke (+0x5C), as gfx.cpp
 struct GfxVal { void* iface; unsigned type; union { double n; bool b; const char* s; void* p; }; };
@@ -682,7 +742,8 @@ bool LobbyPlayerLive()
 void NoteLobbyBinding(void* binding)
 {
     if (!binding || LobbyPlayerLive()) return;
-    const uintptr_t m = ObjOuter((uintptr_t)binding);
+    uintptr_t m = ObjOuter((uintptr_t)binding);
+    for (int up = 0; m && up < 3 && !IsLobbyPlayer(m); up++) m = ObjOuter(m);
     if (!IsLobbyPlayer(m)) return;
     g_lobbyPlayer = m;
     g_lobbyPlayerCls = ObjClass(m);
@@ -752,6 +813,22 @@ bool GfxReadVar(void* view, const char* path, bool* b, char* s, size_t cap)
     return got;
 }
 
+// The party menu's Find Game button, as clicked: the playlists menu. In Escalation's lobby the button calls
+// PlayPlaylist(7) (matchmaking) instead: the menu's GameTeamStatus (read once, when it opened) decides, so it is a
+// team game's for the click and put back after.
+bool OpenPlaylists(void* view)
+{
+    char path[160], gts[48] = "";
+    sprintf_s(path, "%s.GameTeamStatus", kPartyMenu);
+    const bool single = GfxReadVar(view, path, nullptr, gts, sizeof gts) && !_stricmp(gts, "GTS_SingleTeamGame");
+    if (single) GfxSetText(view, path, "GTS_TeamGame");
+    char click[160];
+    sprintf_s(click, "%s.findGame_mc.onClick", kPartyMenu);
+    const bool ok = GfxCall(view, click);
+    if (single) GfxSetText(view, path, gts);
+    return ok;
+}
+
 uint32_t g_fgVer = 0;
 DWORD g_fgNext = 0;
 int g_fgFocus = -1;          // the row to put the focus back on, once the menu opened anew has read its rows
@@ -761,6 +838,11 @@ DWORD g_fgFocusUntil = 0;
 void FindGameWatch()
 {
     const DWORD now = GetTickCount();
+    if (g_escFind) {
+        g_escFind = false;
+        void* view = LobbyView();
+        Log("netui: Escalation Find Game -> our server list%s", view && OpenPlaylists(view) ? "" : " - failed");
+    }
     if (g_fgFocus >= 0 && (g_fgCounted || (int)(now - g_fgFocusUntil) > 0)) {
         char path[160], item[32];
         sprintf_s(item, "listItem%d_mc", g_fgFocus);
@@ -795,8 +877,7 @@ void FindGameWatch()
     g_fgFocusUntil = now + 2000;
     sprintf_s(path, "%s.closeMenu", kPlaylistsMenu);
     const bool closed = GfxCall(view, path);
-    sprintf_s(path, "%s.onClick", kFindGameButton);
-    const bool opened = GfxCall(view, path);   // (its frame script reads the rows in the movie's next Advance)
+    const bool opened = OpenPlaylists(view);   // (its frame script reads the rows in the movie's next Advance)
     Log("netui: Find Game rows changed (%d -> %d rows): menu opened anew (%d%d), focus row %d", had, (int)rows.size(),
         closed, opened, to);
 }
@@ -806,6 +887,12 @@ void RunRow(int i)
     if (i < 0 || i >= (int)g_rows.size()) { Log("netui: Find Game row %d out of range", i); return; }
     const Row r = g_rows[i];
     Log("netui: Find Game row %d: %s", i, U8(r.text).c_str());
+    if (r.kind == kRowServer || r.kind == kRowDirect) {
+        g_joinRowSet = true;
+        g_joinKind = r.kind;
+        g_joinId = r.id;
+        g_joinFailUntil = 0;
+    }
     switch (r.kind) {
     case kRowServer: NetUiConnectServer(r.id); break;
     case kRowRefresh: RefreshServers(); break;
@@ -814,9 +901,70 @@ void RunRow(int i)
     }
 }
 
+// ---- joins: a connection the server doesn't answer is cancelled ----
+// ClientTravel to an address leaves the engine's GameEngine.GPendingLevel (a NetPendingLevel) until the server
+// answers; with nothing listening at the address it stays there ~60 s (the engine's own connect timeout) with no
+// message, the menu just sits. After kJoinWaitMs it gets the "cancel" console command (GameEngine::Exec:
+// CancelPending; through the Scaleform debug binding, engine.cpp EngineDebugConsoleCommand - this build has no
+// Actor.ConsoleCommand), net.cpp's status says so and Find Game's row that started it reads "no answer".
+// net.cpp's joins (Find Game, the VR menu, "mp join") start it.
+constexpr DWORD kJoinWaitMs = 25000;
+volatile DWORD g_joinWatchUntil = 0;   // set from net.cpp's thread too
+uintptr_t g_gameEngine = 0;
+int g_offPendingLevel = -2;
+DWORD g_joinNext = 0;
+
+void ForceFindGameRedraw() { g_fgVer = NetUiVersion() - 1; }   // its rows compared anew
+
+void JoinWatch()
+{
+    const DWORD now = GetTickCount();
+    if ((int)(now - g_joinNext) < 0) return;
+    g_joinNext = now + 500;
+    if (g_offPendingLevel == -2) g_offPendingLevel = PropOffset("Engine.GameEngine.GPendingLevel");
+    if (g_offPendingLevel < 0) { g_joinWatchUntil = 0; return; }
+    if (!g_gameEngine) {
+        const uintptr_t cls = ClassNamed("GameEngine");
+        char nm[64];
+        for (uint32_t i = 0, n = ObjCount(); cls && i < n && !g_gameEngine; i++) {
+            const uintptr_t x = ObjAt(i);
+            if (x && IsA(x, cls) && ObjName(x, nm, sizeof nm) && strncmp(nm, "Default__", 9)) g_gameEngine = x;
+        }
+        if (!g_gameEngine) { g_joinNext = now + 5000; return; }
+    }
+    const uintptr_t pending = ReadU32(g_gameEngine + g_offPendingLevel);
+    if (!pending) {
+        if (g_pendSince) {   // answered: the map loads
+            g_pendSince = 0;
+            g_joinRowSet = false;
+            ForceFindGameRedraw();
+        }
+        if (g_joinFailUntil && (int)(now - g_joinFailUntil) > 0) {
+            g_joinFailUntil = 0;
+            g_joinRowSet = false;
+            ForceFindGameRedraw();
+        }
+        if (!g_joinFailUntil && (int)(now - g_joinWatchUntil) > 0) g_joinWatchUntil = 0;
+        return;
+    }
+    g_joinWatchUntil = now + 60000;
+    if (!g_pendSince) {
+        g_pendSince = now;
+        Log("netui: connecting (pending level %08X)", (unsigned)pending);
+        ForceFindGameRedraw();
+        return;
+    }
+    if (now - g_pendSince < kJoinWaitMs) return;
+    Log("netui: no answer from the server in %u s - connection cancelled", (unsigned)(kJoinWaitMs / 1000));
+    if (!EngineDebugConsoleCommand("cancel")) Log("netui: the cancel didn't run: the engine gives up by itself in ~60 s");
+    g_pendSince = 0;
+    g_joinFailUntil = now + 20000;
+    g_joinNext = now + 1000;
+    NetJoinFailed();
+}
+
 // ---- Private Game: the game modes list + ours, the host settings' map row ----
 int g_nativeModes = -1;      // the game's own GameModes rows (4: TDM DOM CTF HH)
-int g_editMode = -1;         // our mode index (net.cpp kModes) of the mode the host settings show
 struct ExtraMode { const char* tag; const wchar_t* const* name; const wchar_t* const* rules; };
 const ExtraMode kExtraModes[] = { { "DM", &kTxtDm, &kTxtDmRules }, { "BRUT", &kTxtBrut, &kTxtBrutRules } };
 constexpr int kExtraModeCount = sizeof kExtraModes / sizeof kExtraModes[0];
@@ -935,9 +1083,27 @@ bool OnReadValue(void* obj, void* func, void* parms, void* result)
 {
     const std::string m = StrArg(kFnReadValue, parms);
     const Parm* ret = FnRet(kFnReadValue);
+    if (ret && g_lobbyKind == 2 && g_watchUntil && !_stricmp(m.c_str(), "<CurrentGame:GameTeamStatus>")) {
+        // our Escalation lobby (should SetPartyLobbyType's value not have lasted the travel)
+        NetCallOrigProcessEvent(obj, func, parms, result);
+        const std::wstring was = ArgStrW(parms, ret);
+        if (was != L"GTS_SingleTeamGame") {
+            Log("netui: GameTeamStatus \"%s\" -> GTS_SingleTeamGame (Escalation lobby)", U8(was).c_str());
+            SetRetStr(parms, ret, L"GTS_SingleTeamGame");
+        }
+        return true;
+    }
+    const bool rules = !_stricmp(m.c_str(), "<CurrentGame:GameModeFriendlyRules>");
+    if (ret && rules && g_descRow >= 0) {
+        // the playlists menu's selectionUpdated: EditPlaylist(the row's id), then this as the row's description
+        const int row = g_descRow;
+        g_descRow = -1;
+        NetCallOrigProcessEvent(obj, func, parms, result);
+        if (row < (int)g_rows.size()) SetRetStr(parms, ret, g_rows[row].desc);
+        return true;
+    }
     if (!ret || g_editMode < 0) return false;
     const bool mapPick = !_stricmp(m.c_str(), "<TnGameSettings:MapSelectionMethod>");
-    const bool rules = !_stricmp(m.c_str(), "<CurrentGame:GameModeFriendlyRules>");
     if (!mapPick && !rules) return false;
     NetCallOrigProcessEvent(obj, func, parms, result);
     auto set = [&](const std::wstring& t) { SetRetStr(parms, ret, t); };
@@ -1063,7 +1229,7 @@ void PeTrace(void* obj, void* func)
 void NativeUiPump(void* obj, void* func)
 {
     if (g_peTraceUntil && GetCurrentThreadId() == g_gameTid) PeTrace(obj, func);
-    if (g_inPump || (!g_pending && !g_watchUntil) || GetCurrentThreadId() != g_gameTid) return;
+    if (g_inPump || (!g_pending && !g_watchUntil && !g_joinWatchUntil) || GetCurrentThreadId() != g_gameTid) return;
     g_inPump = true;
     if (g_pending) {
         std::vector<QueuedCall> q;
@@ -1075,8 +1241,15 @@ void NativeUiPump(void* obj, void* func)
         for (QueuedCall& c : q) RunCall(c);
     }
     if (g_watchUntil) LobbyWatch();
+    if (g_joinWatchUntil) JoinWatch();
     if (g_lobbyGame && IsTickFn(func)) FindGameWatch();   // (no ActionScript runs)
     g_inPump = false;
+}
+
+void NativeUiNoteJoin()
+{
+    const DWORD t = GetTickCount() + 60000;
+    g_joinWatchUntil = t ? t : 1;
 }
 
 bool NativeUiProcessEvent(void* obj, void* func, void* parms, void* result)
@@ -1106,6 +1279,10 @@ bool NativeUiProcessEvent(void* obj, void* func, void* parms, void* result)
             const bool esc = ContainsCI(gts, "Single") || ContainsCI(gts, "Esc");   // GTS_SingleTeamGame = Escalation
             std::string url = *g_lobbyMap ? g_lobbyMap : (esc ? "UI_Lobby_ESC_m" : "UI_Lobby_m");
             if (!strchr(url.c_str(), '?')) url += "?game=TransContent.TnLobbyGame";
+            // the lobby game's own GameTeamStatus (EGameTeamStatus, by number as net.cpp's host URLs: 2 single team, 3 teams)
+            const int gtsNum = esc ? 2 : ContainsCI(gts, "Team") ? 3 : -1;
+            if (gtsNum >= 0 && !ContainsCI(url, "GameTeamStatus=")) url += "?GameTeamStatus=" + std::to_string(gtsNum);
+            SetLobbyType(obj, gts);
             Travel(url.c_str(), esc ? 2 : 1);
             return true;
         }
@@ -1123,6 +1300,11 @@ bool NativeUiProcessEvent(void* obj, void* func, void* parms, void* result)
         const Parm* ip = lobbyUi ? FnParm(kFnPlayPlaylist, nullptr, "IntProperty") : nullptr;
         const int id = ip ? *(int*)((uint8_t*)parms + ip->off) : -1;
         Log("netui: PlayPlaylist(%d)", id);
+        if (id >= 0 && id < kRowIdBase && g_lobbyKind == 2 && g_lobbyGame) {
+            NoteLobbyBinding(obj);
+            g_escFind = true;   // Escalation's Find Game: our list (not under the button's own onClick)
+            return true;
+        }
         if (id < kRowIdBase) return false;
         RunRow(id - kRowIdBase);
         return true;
@@ -1135,6 +1317,26 @@ bool NativeUiProcessEvent(void* obj, void* func, void* parms, void* result)
         if (!lobbyUi || mode < 0) return false;
         NetUiSelect(mode, -1);
         NetUiHost();
+        return true;
+    }
+    case kFnEditPlaylist: {
+        const Parm* ip = lobbyUi ? FnParm(kFnEditPlaylist, nullptr, "IntProperty") : nullptr;
+        const int id = ip ? *(int*)((uint8_t*)parms + ip->off) : -1;
+        g_descRow = id >= kRowIdBase ? id - kRowIdBase : -1;
+        return g_descRow >= 0;   // one of ours: not a playlist the game knows
+    }
+    case kFnStoreFields: {
+        // the host settings' fields: Escalation's (SV) has no map choice - ours is added (as the versus modes' own row)
+        const Parm* ret = FnRet(kFnStoreFields);
+        if (!lobbyUi || g_editMode < 0 || !ret || _stricmp(StrArg(kFnStoreFields, parms).c_str(), "TnGameSettings"))
+            return false;
+        NetCallOrigProcessEvent(obj, func, parms, result);
+        std::wstring v = ArgStrW(parms, ret);
+        if (v.find(L"MapSelectionMethod") == std::wstring::npos) {
+            v += v.empty() ? L"MapSelectionMethod" : L",MapSelectionMethod";
+            SetRetStr(parms, ret, v);
+            Log("netui: host settings: map row added (mode %d)", g_editMode);
+        }
         return true;
     }
     case kFnShowInviteUI:

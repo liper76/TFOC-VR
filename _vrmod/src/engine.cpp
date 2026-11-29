@@ -1137,33 +1137,9 @@ bool EngineServerTravel(uintptr_t pc, const char* url, bool bAbsolute, bool bSki
     return ok;
 }
 
-bool EngineConsoleCommand(uintptr_t pc, const char* cmd)
+// obj.fn(cmd): a function whose parameter at +oStr is one FString (the string lives on our stack for the call)
+static bool CallWithCommand(uintptr_t obj, uintptr_t fn, int oStr, const char* cmd)
 {
-    if (!pc || !cmd || !*cmd || !IsObj(pc) || !ObjCount()) return false;
-    static bool init;
-    static uintptr_t fnCmd;
-    static uint16_t parmsSz;
-    static int oCmd = -1;
-    if (!init) {
-        init = true;
-        uintptr_t fnCls = FindObject("Function", FindObject("Class"));
-        fnCmd = FindObject("Engine.Actor.ConsoleCommand", fnCls);
-        if (!fnCmd) fnCmd = FindObject("Engine.PlayerController.ConsoleCommand", fnCls);
-        if (fnCmd) {
-            uintptr_t ownerCls = ObjOuter(fnCmd);
-            if (!ownerCls || !IsA(pc, ownerCls)) fnCmd = 0;
-        }
-        if (fnCmd) {
-            parmsSz = EngineFuncParmsSize(fnCmd);
-            oCmd = EngineFuncParamOffset(fnCmd, "Command");
-            if (oCmd < 0 && parmsSz >= 12) oCmd = 0;
-            char fp[160] = ""; ObjPath(fnCmd, fp, sizeof fp);
-            Log("engine: ConsoleCommand %08X (%s, parms %u): Command+%X", (unsigned)fnCmd, fp, (unsigned)parmsSz, oCmd);
-        } else {
-            Log("engine: ConsoleCommand UFunction not found");
-        }
-    }
-    if (!fnCmd || parmsSz < 12 || parmsSz > 96 || oCmd < 0) return false;
     wchar_t wbuf[256] = {};
     int n = 0;
     for (; cmd[n] && n < 254; n++) wbuf[n] = (wchar_t)(unsigned char)cmd[n];
@@ -1171,9 +1147,67 @@ bool EngineConsoleCommand(uintptr_t pc, const char* cmd)
     struct FStr { wchar_t* data; int32_t num; int32_t max; };
     FStr fs = { wbuf, n + 1, n + 1 };
     alignas(16) uint8_t buf[96] = {};
-    memcpy(buf + oCmd, &fs, sizeof fs);
+    memcpy(buf + oStr, &fs, sizeof fs);
+    return EngineProcessEvent(obj, fn, buf);
+}
+
+// TFOC's shipping build has no Actor.ConsoleCommand; the Scaleform debug binding's ConsoleCommand(Cmd) still runs
+// one (GameEngine::Exec: "cancel" drops GPendingLevel). Any live binding does - a menu movie's or the HUD's, not one
+// under a Default__ object. Game thread (or where gfx's queue runs).
+bool EngineDebugConsoleCommand(const char* cmd)
+{
+    if (!cmd || !*cmd || !ObjCount()) return false;
+    static uintptr_t cls, fn, inst;
+    static int oCmd = -1;
+    if (!fn) {
+        cls = FindObject("TransGame.TnDebugActionScriptBinding", FindObject("Class"));
+        fn = cls ? FindObject("TransGame.TnDebugActionScriptBinding.ConsoleCommand", FindObject("Function", FindObject("Class"))) : 0;
+        if (!fn) return false;
+        const uint16_t sz = EngineFuncParmsSize(fn);
+        oCmd = EngineFuncParamOffset(fn, "Cmd");
+        if (sz < 12 || sz > 96) oCmd = -1;
+        Log("engine: debug binding ConsoleCommand %08X (parms %u): Cmd+%X", (unsigned)fn, (unsigned)sz, oCmd);
+    }
+    if (oCmd < 0) return false;
+    if (!inst || !IsObj(inst) || ObjClass(inst) != cls) {
+        inst = 0;
+        char path[256];
+        for (uint32_t i = 0, n = ObjCount(); i < n && !inst; i++) {
+            const uintptr_t o = ObjAt(i);
+            if (o && ObjClass(o) == cls && ObjPath(o, path, sizeof path) && !strstr(path, "Default__")) inst = o;
+        }
+    }
+    if (!inst) { Log("engine: console \"%s\": no live TnDebugActionScriptBinding", cmd); return false; }
+    Log("engine: console \"%s\" via TnDebugActionScriptBinding %08X", cmd, (unsigned)inst);
+    return CallWithCommand(inst, fn, oCmd, cmd);
+}
+
+bool EngineConsoleCommand(uintptr_t pc, const char* cmd)
+{
+    if (!pc || !cmd || !*cmd || !IsObj(pc) || !ObjCount()) return false;
+    static bool init;
+    static uintptr_t fnCmd;
+    static int oCmd = -1;
+    if (!init) {
+        init = true;
+        uintptr_t fnCls = FindObject("Function", FindObject("Class"));
+        fnCmd = FindObject("Engine.Actor.ConsoleCommand", fnCls);
+        if (!fnCmd) fnCmd = FindObject("Engine.PlayerController.ConsoleCommand", fnCls);
+        if (fnCmd) {
+            const uint16_t parmsSz = EngineFuncParmsSize(fnCmd);
+            oCmd = EngineFuncParamOffset(fnCmd, "Command");
+            if (oCmd < 0 && parmsSz >= 12) oCmd = 0;
+            if (parmsSz < 12 || parmsSz > 96) oCmd = -1;
+            char fp[160] = ""; ObjPath(fnCmd, fp, sizeof fp);
+            Log("engine: ConsoleCommand %08X (%s, parms %u): Command+%X", (unsigned)fnCmd, fp, (unsigned)parmsSz, oCmd);
+        } else {
+            Log("engine: no Actor.ConsoleCommand in this build: the debug binding's is used");
+        }
+    }
+    const uintptr_t ownerCls = fnCmd ? ObjOuter(fnCmd) : 0;
+    if (!fnCmd || oCmd < 0 || !ownerCls || !IsA(pc, ownerCls)) return EngineDebugConsoleCommand(cmd);
     Log("engine: ConsoleCommand(\"%s\") on PC %08X", cmd, (unsigned)pc);
-    return EngineProcessEvent(pc, fnCmd, buf);
+    return CallWithCommand(pc, fnCmd, oCmd, cmd);
 }
 
 bool EngineCauseEvent(uintptr_t pc, const char* evName)

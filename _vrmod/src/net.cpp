@@ -122,6 +122,9 @@ HANDLE g_wakeEv = nullptr;
 HANDLE g_thread = nullptr;
 std::mutex g_bridgeMu;
 HANDLE g_bridgeProc = nullptr;
+DWORD g_bridgeStartTick = 0;      // when g_bridgeProc was started
+int g_bridgeQuickExits = 0;       // bridges in a row that quit within seconds (e.g. another bridge holds the port)
+DWORD g_bridgeGiveUpTick = 0;     // when the respawning stopped after those
 volatile bool g_stop = false;
 volatile bool g_tcpPatched = false;
 std::string g_bridgeToken;
@@ -620,6 +623,17 @@ bool EnsureBridgeStarted()
             if (GetExitCodeProcess(g_bridgeProc, &code) && code == STILL_ACTIVE) return true;
             CloseHandle(g_bridgeProc);
             g_bridgeProc = nullptr;
+            if (GetTickCount() - g_bridgeStartTick < 5000) {
+                if (++g_bridgeQuickExits == 3) {
+                    g_bridgeGiveUpTick = GetTickCount();
+                    Log("net: steam bridge quit right after start 3 times (exit %lu; port %d held by another bridge?) - "
+                        "not restarted for a minute", code, g_cfg.netControlPort);
+                }
+            } else g_bridgeQuickExits = 0;
+        }
+        if (g_bridgeQuickExits >= 3) {
+            if (GetTickCount() - g_bridgeGiveUpTick < 60000) return false;
+            g_bridgeQuickExits = 2;   // one more try: another quick exit stops the respawning again
         }
     }
     std::wstring dir = ModDir() + L"steam_bridge\\";
@@ -641,6 +655,7 @@ bool EnsureBridgeStarted()
     {
         std::lock_guard<std::mutex> lk(g_bridgeMu);
         g_bridgeProc = pi.hProcess;
+        g_bridgeStartTick = GetTickCount();
     }
     Log("net: started tfocvr_steam_bridge.exe (pid %lu, appId %d, ctrl %d, game %d, tunnel %d)",
         pi.dwProcessId, g_cfg.netSteamAppId, g_cfg.netControlPort, g_cfg.netGamePort, g_cfg.netTunnelPort);
@@ -1287,6 +1302,7 @@ DWORD WINAPI NetThread(LPVOID)
             _snprintf_s(expectedTunnel, _TRUNCATE, "127.0.0.1:%d", g_cfg.netTunnelPort);
             if (resp.rfind("OK ", 0) == 0 && addr == expectedTunnel) {
                 NetSetTcpDriver(true);
+                NativeUiNoteJoin();   // netui watches the connection: no answer -> cancelled
                 GfxQueueClientTravel(addr.c_str());
                 std::lock_guard<std::mutex> lk(g_mu);
                 g_ui.busy = false;
@@ -2094,6 +2110,7 @@ static bool ConnectServerEntry(const NetServerEntry& srv)
     NetSetTcpDriver(true);
     SetConnectedServerAddr(addr.c_str());
     if (!_stricmp(srv.mode.c_str(), "BRUT")) GfxQueueBruticusPreload(true);
+    NativeUiNoteJoin();   // netui watches the connection: no answer -> cancelled
     GfxQueueClientTravel(addr.c_str());
     Log("net: connecting server id=%s addr=%s name=\"%s\"", srv.id.c_str(), addr.c_str(), srv.name.c_str());
     return true;
@@ -2193,7 +2210,21 @@ void NetUiDirectJoin()
     NetClearBossState();
     NetSetTcpDriver(true);
     SetConnectedServerAddr(addr.c_str());
+    NativeUiNoteJoin();   // netui watches the connection: no answer -> cancelled
     GfxQueueClientTravel(addr.c_str());
+}
+
+// netui's join watch: the server didn't answer, the engine's pending connection was cancelled
+void NetJoinFailed()
+{
+    {
+        std::lock_guard<std::mutex> lk(g_mu);
+        g_ui.busy = false;
+        g_ui.noteRu = L"\x0421\x0435\x0440\x0432\x0435\x0440 \x043D\x0435 \x043E\x0442\x0432\x0435\x0447\x0430\x0435\x0442: \x043F\x043E\x0434\x043A\x043B\x044E\x0447\x0435\x043D\x0438\x0435 \x043E\x0442\x043C\x0435\x043D\x0435\x043D\x043E";
+        g_ui.noteEn = L"No answer from the server: connection cancelled";
+        g_ui.version++;
+    }
+    SetConnectedServerAddr("");
 }
 
 void NetUiLeave()
@@ -2639,6 +2670,7 @@ void NetHandleCommand(const char* args)
             NetClearBossState();
             NetSetTcpDriver(true);
             SetConnectedServerAddr(addr.c_str());
+            NativeUiNoteJoin();   // netui watches the connection: no answer -> cancelled
             GfxQueueClientTravel(addr.c_str());
         } else {
             Log("net: security: blocked invalid join addr \"%s\"", addrRaw);

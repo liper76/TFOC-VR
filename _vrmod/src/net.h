@@ -72,6 +72,7 @@ void NetUiSetServerFilter(int filter);
 bool NetUiConnectServer(const std::string& serverId);
 void NetUiInvite();
 void NetUiDirectJoin();
+void NetJoinFailed();                        // netui: the server didn't answer a join, the connection was cancelled
 void NetUiLeave();
 std::wstring NetModeLabel(int modeIdx, bool en);
 std::wstring NetMapLabel(int modeIdx, int mapIdx, bool en);

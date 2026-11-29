@@ -233,10 +233,29 @@
     the watch runs on those. The new menu's frame script resets the focus to row 0 on the next Advance, so the focus
     is set on the tick after `GetCollectionRowCount` (`g_fgCounted`), 2 s at most.
 - **Debug** (`mp nui ...`): `rows`, `swfdump <name|*> [dir]` (the movies' .gfx for an AS2 disassembly), `petrace <ms>`.
-- **Not done yet**: Escalation's playlist (`PlayPlaylist(7)`) still goes the native way; Direct IP not tried in game;
-  Teletraan lobby stage 2 (countdown -> `NetUiHost`, player list kick / teams / Bruticus, settings) not started.
-- **Seen, not touched**: the Steam bridge restarts on every refresh (ctrl port 27770 held by another bridge, pid of
-  another session; `SteamAPI_Init` fails); the lobby shows the player name as "По умолчанию".
+- **Escalation** (checked in MockXR): the main menu's Escalation opens the same lobby with `?GameTeamStatus=2` in the
+  URL (3 for team modes; the GTS ReadValue fallback stays for an URL without it). Its Find Game (`PlayPlaylist(7)`,
+  `g_escFind`) shows our server list filtered to SV; Host Game's settings show the game's own map row ("Карта",
+  LEFT/RIGHT picks an ESC map), Create Game hosts `ESC_<map>_BASE_m?Game=TransContent.TnSurvivalGame?...?listen`.
+  `GetDataStoreFields("TnGameSettings")` gets `,MapSelectionMethod` appended in our edit mode when the game's list
+  lacks it (`kFnStoreFields`; Escalation's already has it, so no log line there).
+- **Row descriptions**: Find Game / Private Game rows carry a `desc` shown under the selected row (Refresh, Direct IP:
+  "Подключиться к адресу из tfocvr.ini ([Network] NetDirectAddr).", a server's address, the modes' rules).
+- **Joins that get no answer** (`JoinWatch`, checked with Direct IP to a closed 127.0.0.1:7777): ClientTravel leaves
+  `GameEngine.GPendingLevel` (+0x5A8, a NetPendingLevel) set; the engine itself gives up only after ~60 s, silently.
+  The row that started the join reads "Подключение: <addr>..." while it waits; after 25 s netui runs the `cancel`
+  console command, the row reads "Нет ответа: <addr>" with "Сервер не ответил за 25 с: подключение отменено." for
+  20 s, and net.cpp's status note says so (`NetJoinFailed`). net.cpp's 4 join sites call `NativeUiNoteJoin()`.
+- **Console commands**: this shipping build has **no `Engine.Actor.ConsoleCommand`** (nor PlayerController's), so
+  `EngineConsoleCommand` (and `vrcmd console ...`) never ran anything. It now falls back to
+  `EngineDebugConsoleCommand`: `TransGame.TnDebugActionScriptBinding.ConsoleCommand(Cmd)` on a live binding (each menu
+  movie has one; not one under a `Default__` object). `cancel` through it drops the pending level at once.
+- **Steam bridge backoff**: a bridge that quits within 5 s of its start 3 times in a row is not restarted for a minute
+  (log "steam bridge quit right after start 3 times"); before, every refresh / host started one more.
+- **Not done yet**: Teletraan lobby stage 2 (countdown -> `NetUiHost`, player list kick / teams / Bruticus, settings).
+- **Seen, not touched**: the Steam bridge can't start while another session's bridge holds ctrl port 27770 (`HOST`
+  answers `ERR reason=unauthorized`); the lobby shows the player name as "По умолчанию"; Host Game's map row clips a
+  long name ("Зажигание (Gladiato").
 
 ### 1. Exact Workspace, Build, Save & Log Snapshot
 - **Current deployed DLL**: `BinariesVR\xinput1_3.dll` (`2,061,312 B`, `2026-11-27 15:32:26`, MD5 `601F189D0483ED6BE79FD1A5EFA9968A`; menu reorder).
