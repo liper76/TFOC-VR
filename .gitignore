@@ -35,3 +35,6 @@ __pycache__/
 
 # game-derived dumps written by the mod
 tfocvr_*.txt
+
+# Valve's Steamworks redistributable for the Spacewar bridge (copies whose game folder lacks one)
+!/_vrmod/installer/files/Steam_api.dll

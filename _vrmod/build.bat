@@ -24,6 +24,6 @@ copy /y "%ROOT%build\xinput1_3.dll" "%ROOT%..\BinariesVR\" >nul || (echo DEPLOY 
 copy /y "%XR%\Win32\bin\openxr_loader.dll" "%ROOT%..\BinariesVR\" >nul
 if not exist "%ROOT%..\BinariesVR\steam_bridge" mkdir "%ROOT%..\BinariesVR\steam_bridge"
 copy /y "%ROOT%build\tfocvr_steam_bridge.exe" "%ROOT%..\BinariesVR\steam_bridge\" >nul || (echo BRIDGE DEPLOY FAILED & exit /b 1)
-copy /y "%ROOT%..\BinariesVR\Steam_api.dll" "%ROOT%..\BinariesVR\steam_bridge\" >nul
+copy /y "%ROOT%installer\files\Steam_api.dll" "%ROOT%..\BinariesVR\steam_bridge\" >nul || (echo STEAM_API DEPLOY FAILED & exit /b 1)
 if not exist "%ROOT%..\BinariesVR\steam_bridge\steam_appid.txt" (echo 480>"%ROOT%..\BinariesVR\steam_bridge\steam_appid.txt")
 echo BUILD OK

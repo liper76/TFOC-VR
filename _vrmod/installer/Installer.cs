@@ -68,6 +68,7 @@ static class Setup
         { "dgVoodoo_mp.conf",        @"BinariesMP\dgVoodoo.conf" },
         { "tfocvr_steam_bridge.exe", @"BinariesMP\steam_bridge\tfocvr_steam_bridge.exe" },
         { "steam_bridge_appid.txt",  @"BinariesMP\steam_bridge\steam_appid.txt" },
+        { "Steam_api.dll",           @"BinariesMP\steam_bridge\Steam_api.dll" },
         { "launch_mp.bat",           @"Launch Multiplayer.bat" },
         { "launch_mp.bat",           "\u0417\u0430\u043f\u0443\u0441\u043a \u041c\u0443\u043b\u044c\u0442\u0438\u043f\u043b\u0435\u0435\u0440\u0430.bat" },
         { "readme_mp_en.txt",        @"Multiplayer - instructions.txt" },
@@ -79,6 +80,7 @@ static class Setup
         { "dgVoodoo.conf",           @"BinariesVR\dgVoodoo.conf" },
         { "tfocvr_steam_bridge.exe", @"BinariesVR\steam_bridge\tfocvr_steam_bridge.exe" },
         { "steam_bridge_appid.txt",  @"BinariesVR\steam_bridge\steam_appid.txt" },
+        { "Steam_api.dll",           @"BinariesVR\steam_bridge\Steam_api.dll" },
         { "ark_hangar.jpg",          @"BinariesVR\menu_rooms\ark_hangar.jpg" },
         { "ark_bridge.jpg",          @"BinariesVR\menu_rooms\ark_bridge.jpg" },
         { "cybertron_deck.jpg",      @"BinariesVR\menu_rooms\cybertron_deck.jpg" },
@@ -258,9 +260,9 @@ static class Setup
             File.Copy(src, Path.Combine(dstDir, f), true);
             log("Binaries\\" + f + " -> " + TargetDirName);
         }
-        // Copy Steam_api.dll into steam_bridge so Spacewar 480 bridge runs cleanly without bundling Valve binaries
+        // The setup carries Valve's Steam_api.dll for the Spacewar 480 bridge (Payload); the game's own is only a fallback
         string steamApiSrc = Path.Combine(bin, "Steam_api.dll");
-        if (File.Exists(steamApiSrc)) {
+        if (Res("Steam_api.dll") == null && File.Exists(steamApiSrc)) {
             string bridgeDir = Path.Combine(dstDir, "steam_bridge");
             Directory.CreateDirectory(bridgeDir);
             File.Copy(steamApiSrc, Path.Combine(bridgeDir, "Steam_api.dll"), true);
