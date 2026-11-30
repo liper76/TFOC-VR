@@ -148,8 +148,67 @@ static SetRTFn g_origSetRT;
 
 static IDirect3DSurface9* g_frameRT;   // the frame's target our layer replaced (restored before the present)
 
+// ---- the layers' alpha: true coverage ----
+// The HUD's draws blend with one blend for colour and alpha: SRCALPHA/INVSRCALPHA leaves a*a in alpha, the filters'
+// cached bitmaps (glows, shadows: premultiplied, ONE/INVSRCALPHA) leave a. No one curve takes both back: sqrt (as
+// before) made the faint ends of the glows' quads look like dark boxes around the HUD's parts. While a layer of ours
+// is the target, alpha blends on its own: ONE/INVSRCALPHA after normal and premultiplied draws (the coverage "over"
+// leaves), kept for additive ones and the rest; the game's own separate-alpha states are held back and given back
+// when the target changes.
+typedef HRESULT(STDMETHODCALLTYPE* PFN_SetRS9)(IDirect3DDevice9*, D3DRENDERSTATETYPE, DWORD);
+static PFN_SetRS9 g_oSetRS9;
+static bool g_onLayer;
+static DWORD g_rsDst = D3DBLEND_INVSRCALPHA;   // the colour's DESTBLEND as the game set it
+static DWORD g_rsKept[4];                       // the game's: SEPARATEALPHABLENDENABLE, SRCBLENDALPHA, DESTBLENDALPHA, BLENDOPALPHA
+static const D3DRENDERSTATETYPE kRsAlpha[4] = { D3DRS_SEPARATEALPHABLENDENABLE, D3DRS_SRCBLENDALPHA, D3DRS_DESTBLENDALPHA,
+                                                D3DRS_BLENDOPALPHA };
+
+static void ApplyLayerAlpha(IDirect3DDevice9* dev)
+{
+    bool over = g_rsDst == D3DBLEND_INVSRCALPHA;
+    g_oSetRS9(dev, D3DRS_SEPARATEALPHABLENDENABLE, TRUE);
+    g_oSetRS9(dev, D3DRS_SRCBLENDALPHA, over ? D3DBLEND_ONE : D3DBLEND_ZERO);
+    g_oSetRS9(dev, D3DRS_DESTBLENDALPHA, over ? D3DBLEND_INVSRCALPHA : D3DBLEND_ONE);
+    g_oSetRS9(dev, D3DRS_BLENDOPALPHA, D3DBLENDOP_ADD);
+}
+
+static void LayerAlphaOn(IDirect3DDevice9* dev)
+{
+    if (!g_oSetRS9 || !dev) return;
+    if (!g_onLayer) {
+        static const DWORD def[4] = { FALSE, D3DBLEND_ONE, D3DBLEND_ZERO, D3DBLENDOP_ADD };
+        for (int i = 0; i < 4; i++)
+            if (FAILED(dev->GetRenderState(kRsAlpha[i], &g_rsKept[i]))) g_rsKept[i] = def[i];
+        if (FAILED(dev->GetRenderState(D3DRS_DESTBLEND, &g_rsDst))) g_rsDst = D3DBLEND_INVSRCALPHA;
+        g_onLayer = true;
+    }
+    ApplyLayerAlpha(dev);
+}
+
+static void LayerAlphaOff(IDirect3DDevice9* dev)
+{
+    if (!g_onLayer) return;
+    g_onLayer = false;
+    if (!g_oSetRS9 || !dev) return;
+    for (int i = 0; i < 4; i++) g_oSetRS9(dev, kRsAlpha[i], g_rsKept[i]);
+}
+
+static HRESULT STDMETHODCALLTYPE HSetRS9(IDirect3DDevice9* d, D3DRENDERSTATETYPE st, DWORD v)
+{
+    if (!g_onLayer) return g_oSetRS9(d, st, v);
+    for (int i = 0; i < 4; i++)
+        if (st == kRsAlpha[i]) { g_rsKept[i] = v; return D3D_OK; }   // held back: ours stay until the target changes
+    HRESULT hr = g_oSetRS9(d, st, v);
+    if (st == D3DRS_DESTBLEND && v != g_rsDst) {
+        g_rsDst = v;
+        ApplyLayerAlpha(d);
+    }
+    return hr;
+}
+
 static void UnbindLayer(IDirect3DDevice9* dev)
 {
+    LayerAlphaOff(dev);
     if (!g_frameRT) return;
     IDirect3DSurface9* cur = nullptr;
     if (SUCCEEDED(dev->GetRenderTarget(0, &cur)) && cur) {
@@ -180,6 +239,7 @@ static HRESULT STDMETHODCALLTYPE HPresent9(IDirect3DDevice9* d, const RECT* a, c
 static HRESULT STDMETHODCALLTYPE HReset9(IDirect3DDevice9* d, D3DPRESENT_PARAMETERS* pp)
 {
     UnbindLayer(d);
+    g_onLayer = false;
     D3D9BeforeReset();
     g_reticleOut = nullptr;
     g_subtitleOut = nullptr;
@@ -200,8 +260,12 @@ static void HookDevice9(IDirect3DDevice9* dev)
     void** vt = *(void***)dev;
     MH_CreateHook(vt[17], (void*)HPresent9, (void**)&g_oPresent9);   // IDirect3DDevice9::Present
     MH_CreateHook(vt[16], (void*)HReset9, (void**)&g_oReset9);       // IDirect3DDevice9::Reset
+    MH_CreateHook(vt[57], (void*)HSetRS9, (void**)&g_oSetRS9);       // IDirect3DDevice9::SetRenderState
     MH_EnableHook(vt[17]);
     MH_EnableHook(vt[16]);
+    if (MH_EnableHook(vt[57]) != MH_OK) g_oSetRS9 = nullptr;
+    Log("hud: SetRenderState %s: the layers' alpha %s", g_oSetRS9 ? "hooked" : "NOT hooked",
+        g_oSetRS9 ? "blends on its own" : "stays a*a");
 }
 
 // Is one of the exe's return addresses (rva) on the stack just above this frame?
@@ -241,6 +305,7 @@ static void __fastcall HookSetRT(void* self, void* edx, void* rt, void* depth)
     bool trace = g_rtTrace > 0;
     if (trace) { g_rtTrace--; TraceSetRT(self, rt, _AddressOfReturnAddress()); }
     if (g_frameRT) { g_frameRT->Release(); g_frameRT = nullptr; }   // the HUD's drawing ended: the call binds another target
+    LayerAlphaOff(D3D9Device());
     g_origSetRT(self, edx, rt, depth);
     int eye = VRDrawEye();
     IDirect3DDevice9* dev = D3D9Device();
@@ -266,6 +331,7 @@ static void __fastcall HookSetRT(void* self, void* edx, void* rt, void* depth)
     D3DVIEWPORT9 vp;
     dev->GetViewport(&vp);
     dev->SetRenderTarget(0, L.surf9);
+    LayerAlphaOn(dev);
     if (!L.cleared) {   // once in each eye's drawing: both eyes draw the HUD into it, the right eye's is shown
         dev->Clear(0, nullptr, D3DCLEAR_TARGET, 0, 1.0f, 0);
         L.cleared = true;
@@ -278,6 +344,9 @@ static void __fastcall HookSetRT(void* self, void* edx, void* rt, void* depth)
 
 // gfx.cpp, in the HUD movie's drawing: the HUD's drawing goes to our layers just now
 bool HudSplitActive() { return g_frameRT != nullptr; }
+
+// vr.cpp's panel shader: the layers' alpha is their coverage (blended on its own, see above), not a*a
+bool HudTrueAlpha() { return g_oSetRS9 != nullptr; }
 
 // gfx.cpp: where the coming draws of the HUD's drawing go - kHudEyes: the eye image, kHudPanel, kHudReticle
 void HudSetLayer(int layer)
@@ -295,6 +364,8 @@ void HudSetLayer(int layer)
     D3DVIEWPORT9 vp;
     dev->GetViewport(&vp);
     dev->SetRenderTarget(0, to);
+    if (L) LayerAlphaOn(dev);
+    else LayerAlphaOff(dev);
     if (L && !L->cleared) {
         dev->Clear(0, nullptr, D3DCLEAR_TARGET, 0, 1.0f, 0);
         L->cleared = true;
@@ -345,11 +416,21 @@ static void SaveLayer(ID3D11Texture2D* tex, const wchar_t* name)
             uint8_t* o = &px[(size_t)(d.Height - 1 - y) * row];   // (bottom-up)
             for (UINT x = 0; x < d.Width; x++, s += 4, o += 3) {
                 float r = s[bgra ? 2 : 0] / 255.0f, g = s[1] / 255.0f, b = s[bgra ? 0 : 2] / 255.0f;
-                float a = std::min(1.0f, std::max(sqrtf(s[3] / 255.0f), std::max(r, std::max(g, b))));
+                float a0 = HudTrueAlpha() ? s[3] / 255.0f : sqrtf(s[3] / 255.0f);
+                float a = std::min(1.0f, std::max(a0, std::max(r, std::max(g, b))));
                 float bg = 0.3f * (1.0f - a);
                 o[0] = (uint8_t)(std::min(1.0f, b + bg) * 255);
                 o[1] = (uint8_t)(std::min(1.0f, g + bg) * 255);
                 o[2] = (uint8_t)(std::min(1.0f, r + bg) * 255);
+            }
+        }
+        {   // the raw layer too (BGRA rows after width, height): its coverage as drawn
+            FILE* rf = nullptr;
+            if (!_wfopen_s(&rf, (ModDir() + name + L".raw").c_str(), L"wb") && rf) {
+                fwrite(&d.Width, 4, 1, rf);
+                fwrite(&d.Height, 4, 1, rf);
+                for (UINT y = 0; y < d.Height; y++) fwrite((const uint8_t*)m.pData + (size_t)y * m.RowPitch, 4, d.Width, rf);
+                fclose(rf);
             }
         }
         g_imm->Unmap(st, 0);

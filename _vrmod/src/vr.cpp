@@ -67,7 +67,9 @@ float4 PS(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target {
     float a = 1;
     // the HUD layer: drawn onto transparent black with SRCALPHA/INVSRCALPHA, so rgb is premultiplied and alpha ends
     // up as a*a; additive elements may leave alpha at 0, so their brightness counts as coverage
-    if (hud > 0.5) a = saturate(max(sqrt(saturate(s.a)), max(c.r, max(c.g, c.b))));
+    // (hud 2: hud.cpp blends the layers' alpha on its own, so it is the coverage as it is)
+    if (hud > 1.5) a = saturate(max(s.a, max(c.r, max(c.g, c.b))));
+    else if (hud > 0.5) a = saturate(max(sqrt(saturate(s.a)), max(c.r, max(c.g, c.b))));
     // Thin Cybertronian framing bezel inside the cropped 16:9 menu rect (curves cleanly with cylinder layers)
     if (bezelOn > 0.5) {
         float2 bsz = max(bezelRect.zw - bezelRect.xy, float2(0.05, 0.05));
@@ -106,6 +108,8 @@ float4 PSExtent(float4 pos : SV_Position) : SV_Target {
     return m.xxxx;
 }
 )";
+
+bool HudTrueAlpha();   // hud.cpp: the HUD layers' alpha is their coverage (not a*a)
 
 struct Blitter {
     ID3D11VertexShader* vs = nullptr;
@@ -172,7 +176,7 @@ struct Blitter {
     {
         if (!dc || !imm) return;
         float consts[16] = {
-            linearize ? 1.0f : 0.0f, hud ? 1.0f : 0.0f, circular ? 1.0f : 0.0f, scopeRect ? 1.0f : 0.0f,
+            linearize ? 1.0f : 0.0f, hud ? (HudTrueAlpha() ? 2.0f : 1.0f) : 0.0f, circular ? 1.0f : 0.0f, scopeRect ? 1.0f : 0.0f,
             0, 0, 1, 1,
             0, 0, 1, 1,
             bezelRect ? 1.0f : 0.0f, 0, 0, 0
