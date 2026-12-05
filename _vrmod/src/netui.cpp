@@ -1042,6 +1042,7 @@ void LobbyWatch()
         Log("netui: lobby game gone");
         g_lobbyGame = 0;
         g_watchUntil = 0;   // left the lobby map
+        if (!ServerBrowserIsDemoMode()) ServerBrowserSetOpen(false);
         GameViewReset();
         return;
     }
@@ -1647,6 +1648,7 @@ void JoinWatch()
         if (g_pendSince) {   // answered: the map loads
             g_pendSince = 0;
             g_joinRowSet = false;
+            if (!ServerBrowserIsDemoMode()) ServerBrowserSetOpen(false);
             ForceFindGameRedraw();
         }
         if (g_joinFailUntil && (int)(now - g_joinFailUntil) > 0) {
@@ -2907,7 +2909,10 @@ void NativeUiPump(void* obj, void* func)
     if (g_gameView && IsTickFn(func)) GameViewMapSync();
     if (g_joinWatchUntil) JoinWatch();
     if (wantLobbyTick) FindGameWatch();   // (no ActionScript runs)
-    else if (ServerBrowserIsOpen()) ServerBrowserGameTick();
+    else if (ServerBrowserIsOpen()) {
+        if (!ServerBrowserIsDemoMode() && !g_lobbyGame) ServerBrowserSetOpen(false);
+        else ServerBrowserGameTick();
+    }
     g_inPump = false;
 }
 

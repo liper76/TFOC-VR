@@ -92,8 +92,23 @@ static DWORD Merged(PFN_GetState fn, DWORD user, XINPUT_STATE* st)
     if (user != 0 || !st) return r;
     static DWORD packet;
     const bool realOk = (r == ERROR_SUCCESS);
-    if (!realOk) { ZeroMemory(st, sizeof *st); r = ERROR_SUCCESS; }
     XINPUT_GAMEPAD v;
+    if (!g_cfg.vrEnabled) {
+        const bool hasDbg = DebugGetPad(v);
+        if (!realOk && !hasDbg) return r;
+        if (!realOk) { ZeroMemory(st, sizeof *st); r = ERROR_SUCCESS; }
+        if (hasDbg) { MergePad(st->Gamepad, v); st->dwPacketNumber += ++packet; }
+        if (ServerBrowserIsOpen() && ServerBrowserHandleGamepad(st->Gamepad)) {
+            st->Gamepad = {};
+            return r;
+        }
+        if (BossModeLocalIsGrabbedHunter(nullptr)) {
+            st->Gamepad.sThumbLX = 0;
+            st->Gamepad.sThumbLY = 0;
+        }
+        return r;
+    }
+    if (!realOk) { ZeroMemory(st, sizeof *st); r = ERROR_SUCCESS; }
     if (VRGetPad(v)) {
         if (realOk) {
             static bool loggedReal;
@@ -176,7 +191,7 @@ extern "C" DWORD WINAPI Proxy_XInputSetState(DWORD user, XINPUT_VIBRATION* v)
 {
     LoadReal();
     DWORD r = real.setState ? real.setState(user, v) : ERROR_DEVICE_NOT_CONNECTED;
-    if (user != 0) return r;
+    if (user != 0 || !g_cfg.vrEnabled) return r;
     if (v) VRSetRumble(v->wLeftMotorSpeed / 65535.0f, v->wRightMotorSpeed / 65535.0f);
     return ERROR_SUCCESS;
 }
@@ -185,7 +200,7 @@ extern "C" DWORD WINAPI Proxy_XInputGetCapabilities(DWORD user, DWORD flags, XIN
 {
     LoadReal();
     DWORD r = real.getCaps ? real.getCaps(user, flags, caps) : ERROR_DEVICE_NOT_CONNECTED;
-    if (r != ERROR_SUCCESS && user == 0 && caps) {
+    if (g_cfg.vrEnabled && r != ERROR_SUCCESS && user == 0 && caps) {
         *caps = {};
         caps->Type = XINPUT_DEVTYPE_GAMEPAD;
         caps->SubType = XINPUT_DEVSUBTYPE_GAMEPAD;

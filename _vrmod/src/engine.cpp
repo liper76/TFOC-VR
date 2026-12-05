@@ -2956,6 +2956,15 @@ bool EnginePreloadBruticus(bool applyBossBalance)
             }
         }
         robodef = FindObject("TR_Bruticus_ROBODEF_p.Bruticus_ROBODEF");
+        // Explicitly root top-level Bruticus UPackage containers so travel GC never unloads them
+        static const char* const kBrutPkgs[] = {
+            "TR_Bruticus_ROBODEF_p", "TR_Bruticus_ROBO_p", "WEP_BruticusFlamethrower_p",
+            "FX_WPN_Bruticus_p", "WEP_ExplosivePath_p", "TR_Bruticus_MS_p", "BL_CHR_BRUTICUS"
+        };
+        for (const char* pkgNm : kBrutPkgs) {
+            uintptr_t po = FindObject(pkgNm);
+            if (po && IsObj(po)) { addRoot(po); ++rooted; }
+        }
         // Explicitly root core references on Bruticus_ROBODEF (MeshSet parts/materials/SkelMesh/AnimTree/AnimSets)
         if (robodef && IsObj(robodef)) {
             addRoot(robodef);

@@ -98,7 +98,7 @@ static LRESULT CALLBACK GameWndProc(HWND h, UINT msg, WPARAM w, LPARAM l)
                 return 0;
         }
     }
-    if (msg >= WM_LBUTTONDOWN && msg <= WM_MOUSELAST) Log("focus: mouse message %X at %d,%d", msg, (short)LOWORD(l), (short)HIWORD(l));
+    if (g_cfg.vrEnabled && msg >= WM_LBUTTONDOWN && msg <= WM_MOUSELAST) Log("focus: mouse message %X at %d,%d", msg, (short)LOWORD(l), (short)HIWORD(l));
     return CallWindowProcW(g_origWndProc, h, msg, w, l);
 }
 

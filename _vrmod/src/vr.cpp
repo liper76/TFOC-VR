@@ -13800,8 +13800,9 @@ static void FlatOverlayPresent(IDXGISwapChain* sc)
     sc->GetDesc(&sd);
 
     DWORD now = GetTickCount();
-    bool f9 = (GetAsyncKeyState(VK_F9) & 0x8000) != 0;
-    bool esc = (GetAsyncKeyState(VK_ESCAPE) & 0x8000) != 0;
+    const bool fgOk = (!sd.OutputWindow || g_cfg.alwaysFocused || GetForegroundWindow() == sd.OutputWindow);
+    bool f9 = fgOk && ((GetAsyncKeyState(VK_F9) & 0x8000) != 0);
+    bool esc = fgOk && ((GetAsyncKeyState(VK_ESCAPE) & 0x8000) != 0);
     long dbgSet = InterlockedExchange(&g_dbgSettings, -1);
     long dbgTab = InterlockedExchange(&g_dbgSetTab, -1);
     long dbgSub = InterlockedExchange(&g_dbgSetSubView, -1);

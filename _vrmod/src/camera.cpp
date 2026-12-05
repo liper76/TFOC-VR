@@ -309,6 +309,7 @@ static int CountXboxBindings(uintptr_t pi)
 
 static void PreferGamepad(uintptr_t cam)
 {
+    if (!g_cfg.vrEnabled || !VRIsRunning()) return;
     auto& p = g_pad;
     if (!p.ready) return;
     HookPreferGamepadRead();
@@ -8512,7 +8513,7 @@ static void __fastcall HookViewportDraw(void* viewport, void* edx)
         }
     }
     if (!held) {
-        const bool wantMpMenuLook = CameraInGameplay() && UIMenuCapturesInput() && !StoreInUse();
+        const bool wantMpMenuLook = g_cfg.vrEnabled && VRIsRunning() && CameraInGameplay() && UIMenuCapturesInput() && !StoreInUse();
         if (wantMpMenuLook != g_mpMenuLookOff) {
             g_mpMenuLookOff = wantMpMenuLook;
             MenuLookOff(wantMpMenuLook);
@@ -8721,7 +8722,7 @@ void CameraStart()
         auto nt = (IMAGE_NT_HEADERS*)(exe + ((IMAGE_DOS_HEADER*)exe)->e_lfanew);
         g_exeLo = (uintptr_t)exe;
         g_exeHi = g_exeLo + nt->OptionalHeader.SizeOfImage;
-        InstallNearClip(exe);
+        if (g_cfg.vrEnabled) InstallNearClip(exe);
         // SetLocationRotationFromPOV: push esi; mov esi, ecx; call ...; test eax, eax; jne +0x39; mov eax, [esp+8]
         static const uint8_t setPov[] = { 0x56, 0x8B, 0xF1, 0xE8 }, setPov2[] = { 0x85, 0xC0, 0x75, 0x39, 0x8B, 0x44, 0x24, 0x08 };
         void* sp = exe + kSetFromPOVRva;

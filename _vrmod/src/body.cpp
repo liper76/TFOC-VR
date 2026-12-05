@@ -568,6 +568,9 @@ static Vec3 g_wristAxisW[2] = {};
 static Vec3 g_wristNormW[2] = {};
 static DWORD g_wristFrameTick[2] = {};
 static float g_brutFlameMorph = 1.0f;
+static std::atomic<DWORD> g_brutFlameActiveTick{ 0 };
+static float g_brutFlameOrig[3] = {}, g_brutFlameDir[3] = { 1, 0, 0 };
+static std::atomic<uint8_t> g_brutKickSeq{ 0 };
 // Bruticus's flamethrower barrel moved forward off the wrist onto the controller (bind uu, x the forearm's length scale):
 // straight wrist / extra at a 90 deg bend
 static const float kBrutBarrelAdvance = 20.0f, kBrutBarrelAdvanceBent = 12.0f;
@@ -5952,6 +5955,11 @@ static void AlignBruticusFlamethrowerFX(uintptr_t comp, const float* a = nullptr
             else s_reattached[s_reattachedN - 1] = v;
         }
         bool act = s_actOff > 0 && s_actMask && (ReadU32(v + s_actOff) & s_actMask) != 0;
+        if (act) {
+            g_brutFlameActiveTick.store(now, std::memory_order_relaxed);
+            g_brutFlameOrig[0] = nozzle[0]; g_brutFlameOrig[1] = nozzle[1]; g_brutFlameOrig[2] = nozzle[2];
+            g_brutFlameDir[0]  = aimFwd.x;  g_brutFlameDir[1]  = aimFwd.y;  g_brutFlameDir[2]  = aimFwd.z;
+        }
         if (act && now - s_logAt > 2000) {
             s_logAt = now;
             Log("body: Bruticus FlamethrowerTorch_FX %08X aligned 1:1 to VR aim: nozzle=(%.0f %.0f %.0f) fwd=(%.2f %.2f %.2f)",
@@ -8723,6 +8731,52 @@ void __fastcall HookCompose(void* comp, void* edx, float arg)
         }
         OnRemotePawnSmooth((uintptr_t)comp);
         if (canCache) ApplyBruticusArmorPlates((uintptr_t)comp, curMeshC, curRa, curRn);
+        // Remote Bruticus attack visuals (FlamethrowerTorch_FX & Heliblade_Shield_FX) on MP clients
+        if (canCache && BossModeIsMatchActive() && !BossModeLocalIsBoss()) {
+            const RemoteSkel* bRsk = ResolveRemoteSkel(curMeshC);
+            if (bRsk && bRsk->isBruticus) {
+                bool rFlame = false, rShield = false;
+                uint8_t rKick = 0;
+                if (BossModeGetRemoteAttackState(rFlame, rShield, rKick)) {
+                    static int s_rfInit = 0, s_rfAtt = -1, s_rfTmpl = -1, s_rfAct = -1, s_rfHid = -1;
+                    static uint32_t s_rfActM = 0, s_rfHidM = 0;
+                    static uintptr_t s_rfPsc = 0;
+                    if (!s_rfInit) {
+                        s_rfInit = 1;
+                        s_rfPsc  = FindObject("Engine.ParticleSystemComponent");
+                        s_rfAtt  = PropOffset("Engine.SkeletalMeshComponent.Attachments");
+                        s_rfTmpl = PropOffset("Engine.ParticleSystemComponent.Template");
+                        s_rfAct  = PropOffset("Engine.ParticleSystemComponent.bIsActive", &s_rfActM);
+                        s_rfHid  = PropOffset("Engine.PrimitiveComponent.HiddenGame", &s_rfHidM);
+                    }
+                    if (s_rfPsc && s_rfAtt > 0 && s_rfTmpl > 0) {
+                        uintptr_t ad = ReadU32((uintptr_t)comp + s_rfAtt);
+                        uint32_t an = ReadU32((uintptr_t)comp + s_rfAtt + 4);
+                        for (uint32_t i = 0; ad >= 0x10000 && i < an && i < 64; ++i) {
+                            uintptr_t psc = ReadU32(ad + i * 0x30);
+                            if (!psc || !IsLiveObject(psc) || !IsA(psc, s_rfPsc)) continue;
+                            uintptr_t tm = ReadU32(psc + s_rfTmpl);
+                            char tn[96] = "";
+                            if (!tm || !IsLiveObject(tm) || !ObjName(tm, tn, sizeof tn)) continue;
+                            bool isFlameFx = ContainsCI(tn, "FlamethrowerTorch");
+                            bool isShieldFx = ContainsCI(tn, "Heliblade_Shield");
+                            if (!isFlameFx && !isShieldFx) continue;
+                            bool wantOn = isFlameFx ? rFlame : rShield;
+                            if (s_rfAct > 0 && s_rfActM) {
+                                uint32_t w = ReadU32(psc + s_rfAct);
+                                uint32_t nw = wantOn ? (w | s_rfActM) : (w & ~s_rfActM);
+                                if (nw != w) *(volatile uint32_t*)(psc + s_rfAct) = nw;
+                            }
+                            if (s_rfHid > 0 && s_rfHidM) {
+                                uint32_t w = ReadU32(psc + s_rfHid);
+                                uint32_t nw = wantOn ? (w & ~s_rfHidM) : (w | s_rfHidM);
+                                if (nw != w) *(volatile uint32_t*)(psc + s_rfHid) = nw;
+                            }
+                        }
+                    }
+                }
+            }
+        }
         if (canCache && (s_frameCache.find((uintptr_t)comp) != s_frameCache.end() || s_frameCache.size() < 32)) {
             auto& ent = s_frameCache[(uintptr_t)comp];
             ent.lastFrame = gf;
@@ -9635,6 +9689,16 @@ bool BodyWeaponMuzzleOffset(float outRightUpFwdM[3])
 // (not posed for half a second - vehicle form, a scene, no body: the right hand)
 int BodyGunSide() { return GetTickCount() - g_gunSideAt < 500 ? g_gunSideSeen : 1; }
 bool BodyIsBruticus() { return g_isBruticus; }
+bool BodyIsBruticusFiringFlame(float outOrigin[3], float outDir[3])
+{
+    if (!g_isBruticus) return false;
+    DWORD tk = g_brutFlameActiveTick.load(std::memory_order_relaxed);
+    if (!tk || (GetTickCount() - tk) > 250u) return false;
+    if (outOrigin) { outOrigin[0] = g_brutFlameOrig[0]; outOrigin[1] = g_brutFlameOrig[1]; outOrigin[2] = g_brutFlameOrig[2]; }
+    if (outDir)    { outDir[0]    = g_brutFlameDir[0];  outDir[1]    = g_brutFlameDir[1];  outDir[2]    = g_brutFlameDir[2]; }
+    return true;
+}
+uint8_t BodyBruticusKickSeq() { return g_brutKickSeq.load(std::memory_order_relaxed); }
 float BodyGunMorph() { return g_gunMorphLive.load(std::memory_order_relaxed); }
 bool BodyIsGrimlock() { return g_isGrimlock; }
 bool BodyNativeMeleeBusy(float& progress01)

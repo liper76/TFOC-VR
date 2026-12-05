@@ -16,3 +16,4 @@ void BossModeUpdateHeldHunter(const float holdPos[3], const float vel[3], bool s
 bool BossModeLocalIsGrabbedHunter(float outPos[3]);
 bool BossModeIsGrabbingHunterNow();
 bool BossModeConsumeForceReleaseGrab();
+bool BossModeGetRemoteAttackState(bool& firingFlame, bool& shieldActive, uint8_t& kickSeq);

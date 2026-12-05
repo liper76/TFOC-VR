@@ -24,12 +24,12 @@ using Microsoft.Win32;
 [assembly: AssemblyTitle("TFOC VR mod setup")]
 [assembly: AssemblyProduct("Transformers: Fall of Cybertron VR mod")]
 #endif
-[assembly: AssemblyVersion("0.3.0.0")]
-[assembly: AssemblyFileVersion("0.3.0.0")]
+[assembly: AssemblyVersion("0.3.1.0")]
+[assembly: AssemblyFileVersion("0.3.1.0")]
 
 static class Setup
 {
-    public const string Version = "0.3.0";
+    public const string Version = "0.3.1";
     // The Steam TFOC.exe the mod was made for (PE timestamp 1347326875). Other mods (DLSS feeders...) may patch the
     // one in Binaries: then an existing good target copy is kept.
     public const string KnownExeMd5 = "5c17d8024bc3f09b6f312088f9e7e133";
@@ -49,7 +49,11 @@ static class Setup
 
     // Game files the isolated copy needs (other mods' DLLs in Binaries - ReShade, dgVoodoo... - are skipped;
     // the mod brings its own D3D9.dll).
-    static readonly string[] GameFileNames = { "TFOC.exe", "binkw32.dll", "fmodex.dll", "nvtt.dll", "Steam.dll", "Steam_api.dll", "Steamclient.dll" };
+    static readonly string[] GameFileNames = {
+        "TFOC.exe", "binkw32.dll", "fmodex.dll", "nvtt.dll",
+        "Steam.dll", "Steam_api.dll", "Steamclient.dll",
+        "steam_api.ini", "steam_emu.ini", "SKIDROW.ini", "ALI213.ini", "3DMGAME.ini"
+    };
     static readonly string[] RequiredFiles = { "TFOC.exe", "binkw32.dll", "fmodex.dll" };
 
     static List<string> GameFiles(string bin)
@@ -260,6 +264,30 @@ static class Setup
             if (!File.Exists(src)) throw new FileNotFoundException(T("Game file not found: ", "\u041d\u0435 \u043d\u0430\u0439\u0434\u0435\u043d \u0444\u0430\u0439\u043b \u0438\u0433\u0440\u044b: ") + src);
             File.Copy(src, Path.Combine(dstDir, f), true);
             log("Binaries\\" + f + " -> " + TargetDirName);
+        }
+        // Guarantee Steam_api.dll & nvtt.dll exist right next to TFOC.exe in BinariesVR / BinariesMP
+        // (some installs keep them in the game root or omit Steam_api.dll from Binaries\)
+        string dstSteamApi = Path.Combine(dstDir, "Steam_api.dll");
+        if (!File.Exists(dstSteamApi)) {
+            string rootSteamApi = Path.Combine(game, "Steam_api.dll");
+            if (File.Exists(rootSteamApi)) {
+                File.Copy(rootSteamApi, dstSteamApi, true);
+                log(@"Steam_api.dll -> " + TargetDirName);
+            } else {
+                var bundledSteamApi = Res("Steam_api.dll");
+                if (bundledSteamApi != null) {
+                    File.WriteAllBytes(dstSteamApi, bundledSteamApi);
+                    log(@"Steam_api.dll (bundled) -> " + TargetDirName);
+                }
+            }
+        }
+        string dstNvtt = Path.Combine(dstDir, "nvtt.dll");
+        if (!File.Exists(dstNvtt)) {
+            string rootNvtt = Path.Combine(game, "nvtt.dll");
+            if (File.Exists(rootNvtt)) {
+                File.Copy(rootNvtt, dstNvtt, true);
+                log(@"nvtt.dll -> " + TargetDirName);
+            }
         }
         // The setup carries Valve's Steam_api.dll for the Spacewar 480 bridge (Payload); the game's own is only a fallback
         string steamApiSrc = Path.Combine(bin, "Steam_api.dll");

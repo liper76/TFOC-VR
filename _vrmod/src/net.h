@@ -190,9 +190,11 @@ enum VrBossPhase : uint8_t {
     kBossBruticusWin = 4,
 };
 enum VrBossFlags : uint8_t {
-    kVrBossRotation   = 1 << 0,
-    kVrBossGrabbing   = 1 << 1,
-    kVrBossClientGrab = 1 << 2,
+    kVrBossRotation     = 1 << 0,
+    kVrBossGrabbing     = 1 << 1,
+    kVrBossClientGrab   = 1 << 2,
+    kVrBossFiringFlame  = 1 << 3,
+    kVrBossShieldActive = 1 << 4,
 };
 
 #pragma pack(push, 1)
@@ -219,7 +221,8 @@ struct VrNetBossPkt {
     float    grabPos[3];      // world pos of grabbed Hunter in Bruticus's hand
     uint8_t  armorPlateCount; // popcount(armorIntactMask & 0x7F)
     uint16_t armorStageMask;  // 2 bits per plate i=0..6: 0=intact(>66%), 1=cracked(<=66%), 2=heavy(<=33%), 3=broken(0%)
-    uint8_t  reserved[5];
+    uint8_t  kickSeq;         // increments on Bruticus stomp-kick for remote client visual sync
+    uint8_t  reserved[4];
 };
 #pragma pack(pop)
 static_assert(sizeof(VrNetBossPkt) == 88, "VrNetBossPkt must be 88 bytes");

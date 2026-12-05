@@ -173,6 +173,10 @@ BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, LPVOID)
             g_cfg.eyeForward, g_cfg.vrControllers);
         if (!g_cfg.vrEnabled) {
             g_cfg.renderWidth = g_cfg.renderHeight = 0;
+            g_cfg.vrControllers = 0;
+            g_cfg.blockMouseKeyboard = 0;
+            g_cfg.singleThreadRender = 0;
+            g_cfg.stereoPerFrame = 0;
             wchar_t multiEnv[8] = {};
             if (GetEnvironmentVariableW(L"TFOCVR_ALLOW_MULTI", multiEnv, 8) > 0 && multiEnv[0] == L'1') {
                 g_cfg.alwaysFocused = 1;

@@ -2113,7 +2113,7 @@ void GfxTick()
         g_pendingBrutPreload = 0;
     }
     const bool travelPending = !switchUrl.empty() || !travelUrl.empty() || !serverTravelUrl.empty();
-    if (brutPreload > 0 && !travelPending) EnginePreloadBruticus(brutPreload >= 2);
+    if (brutPreload > 0) EnginePreloadBruticus(brutPreload >= 2);
     for (const auto& cp : checkpoints) EngineCheckpoint(cp.c_str());
     if (travelPending || !consoleCmds.empty() || !causeEvents.empty()) {
         uintptr_t pc = CameraPlayerController();

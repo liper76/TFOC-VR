@@ -433,6 +433,12 @@ void ConfigReloadIfChanged()
     next.vrMode = keep.vrMode;
     next.singleThreadRender = keep.singleThreadRender;
     next.stereoPerFrame = keep.stereoPerFrame;
+    if (!next.vrEnabled) {
+        next.vrControllers = 0;
+        next.blockMouseKeyboard = 0;
+        next.singleThreadRender = 0;
+        next.stereoPerFrame = 0;
+    }
     g_cfg = next;
     Log("config reloaded: worldScale %.0f eyeHeight %.0f camera %d aim %d snap %d", g_cfg.worldScale,
         g_cfg.eyeHeight, g_cfg.cameraMode, g_cfg.aimMode, g_cfg.snapTurnDeg);

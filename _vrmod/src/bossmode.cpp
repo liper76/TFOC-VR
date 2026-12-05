@@ -1960,6 +1960,97 @@ static void StripBruticusActiveItems(uintptr_t bossPawn, DWORD now)
     }
 }
 
+static bool CallOnRepCharacterDataSafe(uintptr_t fnAddr, uintptr_t pri)
+{
+    if (!fnAddr || !pri) return false;
+    __try {
+        typedef void(__thiscall* OnRepCdFn)(void* priVfs);
+        ((OnRepCdFn)fnAddr)((void*)(pri + 0x10));
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+// Client-side reconstruction of Bruticus when UConnectionPackageMap serialized ChassisType/_Blueprint as NULL.
+static void RepairClientBruticusPawn(uintptr_t boss, DWORD now)
+{
+    static uintptr_t s_lastPawn = 0;
+    static DWORD s_lastTryAt = 0;
+    static int s_tries = 0;
+    if (boss != s_lastPawn) { s_lastPawn = boss; s_lastTryAt = 0; s_tries = 0; }
+    if (s_tries >= 10 || (s_lastTryAt && (now - s_lastTryAt) < 1000u)) return;
+    s_lastTryAt = now;
+    ++s_tries;
+
+    static int oPawnPri = -2, oSelChar = -2, oRepData = -2, oRepCd = -2, oBp = -2, oSemiOpac = -2;
+    static int oRf = -2, oFormMesh = -2, oSkel = -2;
+    static uintptr_t s_onRepFn = 0;
+    static int s_onRepChecked = 0;
+    if (oPawnPri == -2) {
+        oPawnPri  = PropOffset("Engine.Pawn.PlayerReplicationInfo");
+        oSelChar  = PropOffset("TransGame.TnPlayerReplicationInfo._SelectedCharacter");
+        oRepData  = PropOffset("TransGame.TnPlayerReplicationInfo.ReplicatedCharacterData");
+        oRepCd    = PropOffset("TransGame.TnPlayerReplicationInfo.CharacterDataReplicationStruct.CD");
+        oBp       = PropOffset("TransGame.TnPawn._Blueprint");
+        oSemiOpac = PropOffset("TransGame.TnPawn.SemiTransparentRenderingOpacity");
+        oRf       = PropOffset("TransGame.TnPawn._RobotForm");
+        oFormMesh = PropOffset("TransGame.TnTransformerForm._MeshComponent");
+        oSkel     = PropOffset("Engine.SkeletalMeshComponent.SkeletalMesh");
+    }
+    if (!s_onRepChecked) {
+        s_onRepChecked = 1;
+        uintptr_t base = (uintptr_t)GetModuleHandleW(nullptr);
+        uintptr_t fn = base + 0x17E4E0u;
+        const uint8_t kSig[12] = { 0x83, 0xEC, 0x10, 0x53, 0x56, 0x8B, 0xF1, 0x57, 0x8D, 0x9E, 0x70, 0x02 };
+        if (base && memcmp((const void*)fn, kSig, sizeof kSig) == 0) {
+            s_onRepFn = fn;
+            Log("boss: client OnRepReplicatedCharacterData verified at %08X", (unsigned)s_onRepFn);
+        } else {
+            Log("boss: client OnRepReplicatedCharacterData prologue MISMATCH at %08X", (unsigned)fn);
+        }
+    }
+
+    uintptr_t brutDef = FindObject("TR_Bruticus_ROBODEF_p.Bruticus_ROBODEF");
+    uintptr_t flameCls = FindObject("TransContent.TnWeaponBruticusFlameThrower");
+    uintptr_t abilCls = FindObject("TransContent.TnAbilityExplosionPathBruticus");
+    if (!brutDef || !IsLiveObject(brutDef)) return;
+
+    uintptr_t bpBefore = (oBp >= 0) ? ReadU32Local(boss + oBp) : 0;
+    uintptr_t rfBefore = (oRf >= 0) ? ReadU32Local(boss + oRf) : 0;
+
+    if (oBp >= 0 && bpBefore != brutDef) {
+        uint32_t v = (uint32_t)brutDef;
+        memcpy((void*)(boss + oBp), &v, 4);
+    }
+    if (oSemiOpac >= 0) {
+        float op = 1.0f;
+        if (ReadMem(boss + oSemiOpac, &op, 4) && op < 0.99f) {
+            float one = 1.0f;
+            memcpy((void*)(boss + oSemiOpac), &one, 4);
+        }
+    }
+
+    uintptr_t bossPri = (oPawnPri >= 0) ? ReadU32Local(boss + oPawnPri) : 0;
+    bool calledRep = false;
+    if (bossPri && IsLiveObject(bossPri)) {
+        if (oSelChar >= 0) PatchCharacterDataInPlace(bossPri + oSelChar, brutDef, flameCls, abilCls, 1);
+        if (oRepData >= 0 && oRepCd >= 0) PatchCharacterDataInPlace(bossPri + oRepData + oRepCd, brutDef, flameCls, abilCls, 1);
+        if (s_onRepFn) calledRep = CallOnRepCharacterDataSafe(s_onRepFn, bossPri);
+    }
+    EnsureBruticusVisible(boss);
+    EngineSetPawnCollisionSize(boss, 260.0f, 620.0f);
+
+    uintptr_t rfAfter = (oRf >= 0) ? ReadU32Local(boss + oRf) : 0;
+    uintptr_t fmAfter = (rfAfter && IsLiveObject(rfAfter) && oFormMesh >= 0) ? ReadU32Local(rfAfter + oFormMesh) : 0;
+    uintptr_t skAfter = (fmAfter && IsLiveObject(fmAfter) && oSkel >= 0) ? ReadU32Local(fmAfter + oSkel) : 0;
+    char skNm[64] = "none";
+    if (skAfter && IsLiveObject(skAfter)) ObjName(skAfter, skNm, sizeof skNm);
+    Log("boss: client repaired boss pawn %08X (try %d, pri=%08X onRep=%d bp=%08X->%08X rf=%08X->%08X mesh=%s)",
+        (unsigned)boss, s_tries, (unsigned)bossPri, calledRep ? 1 : 0,
+        (unsigned)bpBefore, (unsigned)brutDef, (unsigned)rfBefore, (unsigned)rfAfter, skNm);
+}
+
 // Client side of "Bruticus sometimes spawns invisible" (MP, 2026-11-27): the host's fix-up (EnsureBruticusVisible at
 // spawn and for 3 s after match start) only ever touched the host's own copy of the pawn - nothing on a client
 // re-applied it. While the host's boss packet says a boss match is on, once a second find the boss pawn (the host's
@@ -2017,7 +2108,9 @@ static void BossModeClientTick(uintptr_t pc, DWORD now)
 
     if (now - g_boss.lastClientTick < 500u) return;
     g_boss.lastClientTick = now;
-    if (!EngineBruticusLoaded()) return;
+    if (!EngineBruticusLoaded()) {
+        if (!EnginePreloadBruticus(true)) return;
+    }
 
     static int oPcPawn = -2, oPawnList = -2, oNextPawn = -2, oWorldInfo = -2, oRf = -2, oFormMesh = -2, oSkel = -2;
     static int oDel = -2;
@@ -2047,7 +2140,18 @@ static void BossModeClientTick(uintptr_t pc, DWORD now)
     }
     if (!boss) return;
     g_boss.lastBossPawn = boss;
-    if (isBrut && boss != local) EnsureBruticusVisible(boss);
+    if (boss != local) {
+        uintptr_t rf = (oRf >= 0) ? ReadU32Local(boss + oRf) : 0;
+        uintptr_t fm = (rf && IsLiveObject(rf) && oFormMesh >= 0) ? ReadU32Local(rf + oFormMesh) : 0;
+        uintptr_t sk = (fm && IsLiveObject(fm) && oSkel >= 0) ? ReadU32Local(fm + oSkel) : 0;
+        uintptr_t brutSkel = FindObject("TR_Bruticus_ROBO_p.SkelMesh.RB_Bruticus_SKEL");
+        bool hasBrutMesh = (sk && brutSkel && sk == brutSkel);
+        if (!isBrut || !hasBrutMesh) {
+            RepairClientBruticusPawn(boss, now);
+        } else {
+            EnsureBruticusVisible(boss);
+        }
+    }
     static uintptr_t s_logged = 0;
     if (s_logged != boss) {
         s_logged = boss;
@@ -2422,6 +2526,31 @@ void BossModeTick()
     if (g_boss.bossSpawnedAsBruticus) {
         if (g_boss.bossPC) BlockBruticusEquipmentPickup(g_boss.bossPC);
         if (bossPawn) StripBruticusActiveItems(bossPawn, now);
+        // Host-authoritative Bruticus flamethrower cone burn vs MP Hunters (TnWeaponBruticusFlameThrower is SP-only)
+        static DWORD s_lastBurnAt = 0;
+        float fOrig[3] = {}, fDir[3] = {};
+        if (g_boss.phase == kBossActive && bossPawn && (now - s_lastBurnAt >= 200u) &&
+            BodyIsBruticusFiringFlame(fOrig, fDir)) {
+            s_lastBurnAt = now;
+            static int oLocBurn = -2;
+            if (oLocBurn == -2) oLocBurn = PropOffset("Engine.Actor.Location");
+            if (oLocBurn >= 0) {
+                for (const auto& h : humans) {
+                    if (h.pc == g_boss.bossPC) continue;
+                    uintptr_t hpawn = (oPcPawn >= 0) ? ReadU32Local(h.pc + oPcPawn) : 0;
+                    if (!hpawn || !IsLiveObject(hpawn) || hpawn == bossPawn) continue;
+                    float hl[3] = {};
+                    if (!ReadMem(hpawn + oLocBurn, hl, 12)) continue;
+                    float dx = hl[0] - fOrig[0], dy = hl[1] - fOrig[1], dz = hl[2] - fOrig[2];
+                    float dist = sqrtf(dx * dx + dy * dy + dz * dz);
+                    if (dist < 10.0f || dist > 1100.0f) continue;
+                    float dot = (dx * fDir[0] + dy * fDir[1] + dz * fDir[2]) / dist;
+                    if (dot < 0.88f) continue; // ~28 deg half-cone
+                    float mom[3] = { fDir[0] * 120.0f, fDir[1] * 120.0f, 40.0f };
+                    EngineTakeDamage(hpawn, g_boss.bossPC, bossPawn, 0, hl, mom, 15.0f, 0);
+                }
+            }
+        }
     }
 
     // If a Client is Bruticus (Boss Rotation), relay their authenticated grab state into Host state
@@ -2546,7 +2675,11 @@ void BossModeTick()
         pkt.version = 2;
         pkt.seq = ++g_boss.seq;
         pkt.phase = g_boss.phase;
-        pkt.flags = (uint8_t)((g_boss.rotationMode ? kVrBossRotation : 0) | (effGrabHash != 0 ? kVrBossGrabbing : 0));
+        pkt.flags = (uint8_t)((g_boss.rotationMode ? kVrBossRotation : 0) |
+                              (effGrabHash != 0 ? kVrBossGrabbing : 0) |
+                              (BodyIsBruticusFiringFlame() ? kVrBossFiringFlame : 0) |
+                              (VRBruticusShieldActive() ? kVrBossShieldActive : 0));
+        pkt.kickSeq = BodyBruticusKickSeq();
         pkt.timeLeftSec = (uint16_t)std::max(0, std::min(timeLeft, 3600));
         pkt.timeTotalSec = (uint16_t)g_boss.durationSec;
         pkt.bossHp = hp;
@@ -2718,5 +2851,20 @@ bool BossModeConsumeForceReleaseGrab()
 {
     if (!g_boss.forceReleaseGrab) return false;
     g_boss.forceReleaseGrab = false;
+    return true;
+}
+
+bool BossModeGetRemoteAttackState(bool& firingFlame, bool& shieldActive, uint8_t& kickSeq)
+{
+    VrNetBossPkt bp = {};
+    if (!NetGetBossState(bp) || bp.phase < kBossWaiting || bp.phase > kBossBruticusWin) {
+        firingFlame = false;
+        shieldActive = false;
+        kickSeq = 0;
+        return false;
+    }
+    firingFlame = (bp.flags & kVrBossFiringFlame) != 0;
+    shieldActive = (bp.flags & kVrBossShieldActive) != 0;
+    kickSeq = bp.kickSeq;
     return true;
 }
