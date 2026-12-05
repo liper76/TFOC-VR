@@ -251,6 +251,7 @@ static void LoadConfigInto(Config& cfg)
     cfg.twoHandRadius = IniFloat(ini, L"Input", L"TwoHandRadius", kDef.twoHandRadius);
     cfg.gunstock = (int)IniFloat(ini, L"Input", L"Gunstock", (float)kDef.gunstock);
     cfg.weaponSmoothing = IniFloat(ini, L"Input", L"WeaponSmoothing", kDef.weaponSmoothing);
+    cfg.autoAlignWeapons = (int)IniFloat(ini, L"VR", L"AutoAlignWeapons", (float)kDef.autoAlignWeapons);
     cfg.elbowInGun[0] = IniFloat(ini, L"Input", L"ElbowInGunForward", kDef.elbowInGun[0]);   // (temporary)
     cfg.elbowInGun[1] = IniFloat(ini, L"Input", L"ElbowInGunUp", kDef.elbowInGun[1]);
     cfg.elbowInGun[2] = IniFloat(ini, L"Input", L"ElbowInGunOut", kDef.elbowInGun[2]);
@@ -374,6 +375,7 @@ static void LoadConfigInto(Config& cfg)
     cfg.screenHeight = IniFloat(ini, L"VR", L"ScreenHeight", 0.0f);
     cfg.vrControllers = (int)IniFloat(ini, L"Input", L"VRControllers", (float)kDef.vrControllers);
     cfg.stickDeadzone = IniFloat(ini, L"Input", L"StickDeadzone", kDef.stickDeadzone);
+    cfg.stickOuterDeadzone = IniFloat(ini, L"Input", L"StickOuterDeadzone", kDef.stickOuterDeadzone);
     cfg.alwaysFocused = (int)IniFloat(ini, L"Input", L"AlwaysFocused", (float)kDef.alwaysFocused);
     cfg.blockMouseKeyboard = (int)IniFloat(ini, L"Input", L"BlockMouseKeyboard", (float)kDef.blockMouseKeyboard);
     cfg.buttonHints = (int)IniFloat(ini, L"HUD", L"ButtonHints", (float)kDef.buttonHints);

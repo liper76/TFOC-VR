@@ -15,6 +15,8 @@
 #include <math.h>
 #include <wctype.h>
 #include <atomic>
+#include <unordered_map>
+#include <wincodec.h>
 
 extern volatile long g_rtTrace;   // hud.cpp: debug "rttrace <n>"
 void GfxIconsCommand(const char* arg);
@@ -687,7 +689,7 @@ void __fastcall HookDisplay(void* view, void* edx)
         HudSetLayer(layer);
         g_origDisplay(view, edx);
     };
-    bool player = CameraInGameplay();
+    bool player = CameraInGameplay() && !CameraInCutscene();
     bool minimal = g_cfg.hudMinimal && player;
     bool eyes = g_cfg.hudMarkersInEyes && player;
     if (eyes) {
@@ -747,6 +749,7 @@ bool GfxMenuPointerHover()
 }
 
 void InstallValue2ASValueHook();
+void InstallGFxTranslateHook();
 
 void GfxInstall()
 {
@@ -754,6 +757,7 @@ void GfxInstall()
     if (done) return;
     done = true;
     InstallValue2ASValueHook();
+    InstallGFxTranslateHook();
     if (!g_cfg.vrHud) return;
     // push ebp; mov ebp, esp; sub esp, 0x1A8
     static const uint8_t sig[] = { 0x55, 0x8B, 0xEC, 0x81, 0xEC, 0xA8, 0x01, 0x00, 0x00 };
@@ -1248,6 +1252,56 @@ void InstallValue2ASValueHook()
     Log("gfx: universal GFxValue2ASValue VR prompt hook %s (RVA +0x%X)", ok ? "installed" : "SKIPPED", (unsigned)kRvaValue2ASValue);
 }
 
+static const uintptr_t kRvaGFxTranslate = 0x7F04F0u;
+static const uintptr_t kRvaGFxSetResult = 0xBD2D20u;
+typedef void(__fastcall* GFxTranslateFn)(void* translator, void* edx, void* pinfo);
+typedef void(__fastcall* GFxSetResultFn)(void* pinfo, void* edx, const wchar_t* presult, size_t len);
+static GFxTranslateFn g_origGFxTranslate = nullptr;
+static GFxSetResultFn g_gfxSetResult = nullptr;
+static bool g_gfxTranslateInstalled = false;
+
+static void __fastcall HookGFxTranslate(void* translator, void* edx, void* pinfo)
+{
+    if (pinfo && g_gfxSetResult) {
+        const wchar_t* key = *(const wchar_t* const*)pinfo;
+        if (key && key[0] == L'$') {
+            const wchar_t* lang = (const wchar_t*)((uintptr_t)GetModuleHandleW(nullptr) + 0x14D0650u);
+            bool isRu = lang && !_wcsicmp(lang, L"RUS");
+            const wchar_t* repl = nullptr;
+            if (!_wcsicmp(key, L"$UIText.Lobby.HostPrivateMatch") ||
+                !_wcsicmp(key, L"$UIText.Lobby.PrivateMatch") ||
+                !_wcsicmp(key, L"$UIText.Lobby.HostPrivateGame")) {
+                repl = isRu ? L"\x0421\x043E\x0437\x0434\x0430\x0442\x044C \x0441\x0435\x0440\x0432\x0435\x0440"
+                            : L"Create Server";
+            } else if (!_wcsicmp(key, L"$UIText.Lobby.PrivateDesc")) {
+                repl = isRu ? L"\x0421\x043E\x0437\x0434\x0430\x0439\x0442\x0435 \x0441\x0432\x043E\x0439 \x0441\x0435\x0440\x0432\x0435\x0440 \x0441 \x0432\x044B\x0431\x043E\x0440\x043E\x043C \x0440\x0435\x0436\x0438\x043C\x0430 \x0438 \x043A\x0430\x0440\x0442\x044B."
+                            : L"Create your own server with custom mode and map selection.";
+            }
+            if (repl) {
+                g_gfxSetResult(pinfo, nullptr, repl, wcslen(repl));
+                return;
+            }
+        }
+    }
+    g_origGFxTranslate(translator, edx, pinfo);
+}
+
+void InstallGFxTranslateHook()
+{
+    if (g_gfxTranslateInstalled) return;
+    uint8_t* base = (uint8_t*)GetModuleHandleW(nullptr);
+    uint8_t* fn = base + kRvaGFxTranslate;
+    uint8_t* setRes = base + kRvaGFxSetResult;
+    static const uint8_t setSig[] = { 0x55, 0x8B, 0xEC, 0x8B, 0x45, 0x08, 0x56, 0x8B, 0xF1 };
+    bool ok = fn[0] == 0x6A && fn[1] == 0xFF && fn[2] == 0x68 &&
+              !memcmp(setRes, setSig, sizeof setSig) &&
+              MH_CreateHook(fn, (void*)&HookGFxTranslate, (void**)&g_origGFxTranslate) == MH_OK &&
+              MH_EnableHook(fn) == MH_OK;
+    if (ok) g_gfxSetResult = (GFxSetResultFn)setRes;
+    g_gfxTranslateInstalled = ok;
+    Log("gfx: FGFxTranslator::Translate hook %s (RVA +0x%X)", ok ? "installed" : "SKIPPED", (unsigned)kRvaGFxTranslate);
+}
+
 bool __fastcall HookSetVariable(void* view, void* edx, const char* path, const GFxValue* v, int setType)
 {
     if (!g_value2ASInstalled && !g_inPromptHook && g_cfg.vrPrompts && v && path) {
@@ -1361,34 +1415,177 @@ bool __fastcall HookInvoke(void* view, void* edx, const char* method, GFxValue* 
 // Discovers UI_GFxButtonIcons_p.*, UI_GFxGamepadButtons_p.*, UI_GFxHud_p.MarkerAssassinate*, UI_GFxStore_p.categoryIconDPad*
 // in <= 0.8 ms time-slices, caches pointers + dimensions, and hot-swaps context-sensitive icons (<0.25 ms total)
 // whenever the player switches form/character (Robot / Vehicle / Turret / Bruticus / Grimlock / T-Rex / Sword Duel).
+// ---- Hardware controller PNG glyph loader (WIC, cached per controller + glyph stem; supports N*H x H anim strips) ----
+struct CachedGlyphPng {
+    int w = 0, h = 0, frameCount = 1;
+    std::vector<std::vector<uint32_t>> frames;
+    bool ok = false;
+};
+static std::unordered_map<std::string, CachedGlyphPng> g_glyphPngCache;
+static bool g_glyphComInit = false;
+
+static bool LoadPngFileRGBA(const wchar_t* path, int& outW, int& outH, std::vector<uint32_t>& outRGBA)
+{
+    if (!g_glyphComInit) {
+        HRESULT hr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+        if (SUCCEEDED(hr) || hr == RPC_E_CHANGED_MODE) g_glyphComInit = true;
+    }
+    IWICImagingFactory* fac = nullptr;
+    if (FAILED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&fac))) || !fac)
+        return false;
+    IWICBitmapDecoder* dec = nullptr;
+    IWICBitmapFrameDecode* frame = nullptr;
+    IWICFormatConverter* conv = nullptr;
+    bool ok = false;
+    if (SUCCEEDED(fac->CreateDecoderFromFilename(path, nullptr, GENERIC_READ, WICDecodeMetadataCacheOnLoad, &dec)) &&
+        SUCCEEDED(dec->GetFrame(0, &frame)) &&
+        SUCCEEDED(fac->CreateFormatConverter(&conv)) &&
+        SUCCEEDED(conv->Initialize(frame, GUID_WICPixelFormat32bppRGBA, WICBitmapDitherTypeNone, nullptr, 0.0, WICBitmapPaletteTypeCustom))) {
+        UINT w = 0, h = 0;
+        if (SUCCEEDED(conv->GetSize(&w, &h)) && w > 0 && h > 0 && w <= 2048 && h <= 512) {
+            outRGBA.resize((size_t)w * h);
+            if (SUCCEEDED(conv->CopyPixels(nullptr, w * 4, (UINT)(w * h * 4), (BYTE*)outRGBA.data()))) {
+                outW = (int)w;
+                outH = (int)h;
+                ok = true;
+            }
+        }
+    }
+    if (conv) conv->Release();
+    if (frame) frame->Release();
+    if (dec) dec->Release();
+    fac->Release();
+    return ok;
+}
+
+static const CachedGlyphPng* LoadGlyphPngCached(VRControllerKind ctrl, const char* name)
+{
+    if (!name || !*name) return nullptr;
+    const char* ctrlDir = VRControllerTypeName(ctrl);
+    std::string key = std::string(ctrlDir) + "/" + name;
+    auto it = g_glyphPngCache.find(key);
+    if (it != g_glyphPngCache.end()) return it->second.ok ? &it->second : nullptr;
+
+    CachedGlyphPng entry;
+    wchar_t modDir[MAX_PATH] = {};
+    HMODULE hm = nullptr;
+    GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                       (LPCWSTR)&LoadGlyphPngCached, &hm);
+    GetModuleFileNameW(hm, modDir, MAX_PATH);
+    if (wchar_t* sl = wcsrchr(modDir, L'\\')) *sl = 0;
+
+    wchar_t wCtrl[32] = {}, wName[64] = {};
+    MultiByteToWideChar(CP_UTF8, 0, ctrlDir, -1, wCtrl, 32);
+    MultiByteToWideChar(CP_UTF8, 0, name, -1, wName, 64);
+
+    int rawW = 0, rawH = 0;
+    std::vector<uint32_t> raw;
+    wchar_t path[MAX_PATH] = {};
+    _snwprintf_s(path, _TRUNCATE, L"%s\\vr_icons\\%s\\%s.png", modDir, wCtrl, wName);
+    bool loaded = LoadPngFileRGBA(path, rawW, rawH, raw);
+    if (!loaded) {
+        _snwprintf_s(path, _TRUNCATE, L"%s\\vr_icons\\common\\%s.png", modDir, wName);
+        loaded = LoadPngFileRGBA(path, rawW, rawH, raw);
+    }
+    if (loaded && rawW > 0 && rawH > 0) {
+        if (rawW > rawH && (rawW % rawH) == 0) {
+            entry.frameCount = rawW / rawH;
+            entry.w = rawH;
+            entry.h = rawH;
+            entry.frames.resize((size_t)entry.frameCount);
+            for (int f = 0; f < entry.frameCount; f++) {
+                auto& dst = entry.frames[(size_t)f];
+                dst.resize((size_t)rawH * rawH);
+                for (int y = 0; y < rawH; y++) {
+                    memcpy(&dst[(size_t)y * rawH], &raw[(size_t)y * rawW + (size_t)f * rawH], (size_t)rawH * 4);
+                }
+            }
+        } else {
+            entry.frameCount = 1;
+            entry.w = rawW;
+            entry.h = rawH;
+            entry.frames.push_back(std::move(raw));
+        }
+        entry.ok = true;
+    }
+    auto res = g_glyphPngCache.emplace(key, std::move(entry));
+    return res.first->second.ok ? &res.first->second : nullptr;
+}
+
+struct BakedSlotFrames {
+    std::vector<std::vector<uint32_t>> frames;
+};
+static std::unordered_map<std::string, BakedSlotFrames> g_bakedIconCache;
+
+static const BakedSlotFrames* GetBakedSlotFrames(int w, int h, VRBtnSlot slot, VRIconProfile prof, bool en, VRControllerKind ctrl)
+{
+    char keyBuf[96];
+    _snprintf_s(keyBuf, _TRUNCATE, "%d/%d/%d/%d/%d/%d", (int)ctrl, (int)prof, en ? 1 : 0, (int)slot, w, h);
+    auto it = g_bakedIconCache.find(keyBuf);
+    if (it != g_bakedIconCache.end()) return it->second.frames.empty() ? nullptr : &it->second;
+
+    const VRIconSpec sp = SpecForSlot(slot, prof, en);
+    const CachedGlyphPng* mainG = sp.glyphName ? LoadGlyphPngCached(ctrl, sp.glyphName) : nullptr;
+    const CachedGlyphPng* cornerG = sp.cornerGlyphName ? LoadGlyphPngCached(ctrl, sp.cornerGlyphName) : nullptr;
+    const int nFrames = (mainG && mainG->frameCount > 1) ? mainG->frameCount : 1;
+
+    BakedSlotFrames baked;
+    baked.frames.reserve((size_t)nFrames);
+    for (int f = 0; f < nFrames; f++) {
+        std::vector<uint32_t> out;
+        bool ok = false;
+        if (mainG && f < (int)mainG->frames.size()) {
+            ok = vricon::RenderHardwareBadgeRGBA(w, h, sp.kind, mainG->frames[(size_t)f].data(), mainG->w, mainG->h, out);
+        } else {
+            ok = vricon::RenderVRIconRGBA(w, h, sp.kind, sp.labelLarge, sp.labelSmall, out);
+        }
+        if (!ok) continue;
+        if (cornerG && !cornerG->frames.empty()) {
+            vricon::OverlayCornerGlyphRGBA(w, h, sp.kind, cornerG->frames[0].data(), cornerG->w, cornerG->h, out);
+        }
+        baked.frames.push_back(std::move(out));
+    }
+    auto res = g_bakedIconCache.emplace(keyBuf, std::move(baked));
+    return res.first->second.frames.empty() ? nullptr : &res.first->second;
+}
+
 struct CachedVRIconTex {
     uintptr_t tex;
     int w, h;
     VRBtnSlot slot;
     VRIconKind lastKind;
     int lastEn;
+    int lastCtrl;
+    int animFrames;
+    int lastAnimFrame;
     char path[128];
 };
 static CachedVRIconTex g_iconCache[96] = {};
 static int g_iconCacheN = 0;
 static int g_lastIconProfile = -1;
 static int g_lastIconEnglish = -1;
+static int g_lastIconCtrl = -1;
 static bool g_forceIconRefresh = false;
 
-static bool WriteCachedIcon(CachedVRIconTex& c, VRIconProfile prof, bool en, bool logIt)
+static bool WriteCachedIcon(CachedVRIconTex& c, VRIconProfile prof, bool en, VRControllerKind ctrl, bool logIt)
 {
     if (!c.tex || c.slot == kSlotNone) return false;
     const VRIconSpec sp = SpecForSlot(c.slot, prof, en);
-    if (!g_forceIconRefresh && c.lastKind == sp.kind && c.lastEn == (en ? 1 : 0)) return false;
-    std::vector<uint32_t> badge;
-    if (!vricon::RenderVRIconRGBA(c.w, c.h, sp.kind, sp.labelLarge, sp.labelSmall, badge)) return false;
-    bool wrote = GameTextureWriteRGBA(c.tex, badge.data(), c.w, c.h);
+    if (!g_forceIconRefresh && c.lastKind == sp.kind && c.lastEn == (en ? 1 : 0) && c.lastCtrl == (int)ctrl) return false;
+    const BakedSlotFrames* baked = GetBakedSlotFrames(c.w, c.h, c.slot, prof, en, ctrl);
+    if (!baked || baked->frames.empty()) return false;
+    bool wrote = GameTextureWriteRGBA(c.tex, baked->frames[0].data(), c.w, c.h);
     if (wrote) {
         c.lastKind = sp.kind;
         c.lastEn = en ? 1 : 0;
+        c.lastCtrl = (int)ctrl;
+        c.animFrames = (int)baked->frames.size();
+        c.lastAnimFrame = 0;
     }
     if (logIt)
-        Log("gfx: VR icon patched %s (%dx%d, kind=%d, prof=%d) -> %s", c.path, c.w, c.h, (int)sp.kind, (int)prof, wrote ? "ok" : "FAIL");
+        Log("gfx: VR icon patched %s (%dx%d, kind=%d, prof=%d, ctrl=%s, glyph=%s, frames=%d) -> %s",
+            c.path, c.w, c.h, (int)sp.kind, (int)prof, VRControllerTypeName(ctrl),
+            sp.glyphName ? sp.glyphName : "proc", c.animFrames, wrote ? "ok" : "FAIL");
     return wrote;
 }
 
@@ -1414,32 +1611,72 @@ static void PatchButtonIconTextures()
     }
 
     // Check if previously cached textures were invalidated by a map reload
-    if (g_iconCacheN > 0 && (!IsLiveObject(g_iconCache[0].tex) || ObjClass(g_iconCache[0].tex) != s_texClass)) {
-        g_iconCacheN = 0;
-        s_initialDone = false;
-        s_scanning = false;
-        g_lastIconProfile = -1;
+    if (g_iconCacheN > 0) {
+        bool anyDead = false;
+        for (int i = 0; i < g_iconCacheN; i++) {
+            if (!IsLiveObject(g_iconCache[i].tex) || ObjClass(g_iconCache[i].tex) != s_texClass) {
+                anyDead = true;
+                break;
+            }
+        }
+        if (anyDead) {
+            g_iconCacheN = 0;
+            s_initialDone = false;
+            s_scanning = false;
+            g_lastIconProfile = -1;
+        }
     }
+
+    // Never hot-swap or scan D3D9 UI textures while tearing down a level / without a live player & controller
+    if (!CameraInGameplay() || !CameraPlayerPawn() || !CameraPlayerController()) return;
 
     const VRIconProfile curProf = ActiveVRIconProfile();
     const bool curEn = g_cfg.english != 0;
+    const VRControllerKind curCtrl = VRControllerType();
 
-    // Fast dynamic hot-swap on form / character / language switch (zero GObjects scan, <0.25 ms!)
-    if (g_iconCacheN > 0 && (g_forceIconRefresh || (int)curProf != g_lastIconProfile || (curEn ? 1 : 0) != g_lastIconEnglish)) {
+    // Fast dynamic hot-swap on form / character / language / controller switch (zero GObjects scan, <0.25 ms!)
+    if (g_iconCacheN > 0 && (g_forceIconRefresh || (int)curProf != g_lastIconProfile ||
+                             (curEn ? 1 : 0) != g_lastIconEnglish || (int)curCtrl != g_lastIconCtrl)) {
         int swapped = 0;
         for (int i = 0; i < g_iconCacheN; i++) {
             if (!IsLiveObject(g_iconCache[i].tex) || ObjClass(g_iconCache[i].tex) != s_texClass) continue;
-            if (WriteCachedIcon(g_iconCache[i], curProf, curEn, false)) swapped++;
+            if (WriteCachedIcon(g_iconCache[i], curProf, curEn, curCtrl, false)) swapped++;
         }
         g_lastIconProfile = (int)curProf;
         g_lastIconEnglish = curEn ? 1 : 0;
+        g_lastIconCtrl = (int)curCtrl;
         g_forceIconRefresh = false;
         if (swapped > 0)
-            Log("gfx: VR icons hot-swapped %d/%d textures for profile=%d (%s)", swapped, g_iconCacheN, (int)curProf, curEn ? "EN" : "RU");
+            Log("gfx: VR icons hot-swapped %d/%d textures for profile=%d (%s, ctrl=%s)",
+                swapped, g_iconCacheN, (int)curProf, curEn ? "EN" : "RU", VRControllerTypeName(curCtrl));
+    }
+
+    // Lightweight live ~10.5 FPS animation ticker for pre-baked multi-frame VR gesture icons (<= 0.45 ms budget)
+    if (g_iconCacheN > 0) {
+        static LARGE_INTEGER s_animFreq;
+        if (!s_animFreq.QuadPart) QueryPerformanceFrequency(&s_animFreq);
+        LARGE_INTEGER at0, at1;
+        QueryPerformanceCounter(&at0);
+        const LONGLONG animBudget = (s_animFreq.QuadPart * 45) / 100000; // 0.45 ms
+        const int animTick = (int)(now / 95);
+        for (int i = 0; i < g_iconCacheN; i++) {
+            CachedVRIconTex& c = g_iconCache[i];
+            if (c.animFrames <= 1) continue;
+            const int f = animTick % c.animFrames;
+            if (f == c.lastAnimFrame) continue;
+            if (!IsLiveObject(c.tex) || ObjClass(c.tex) != s_texClass) continue;
+            const BakedSlotFrames* baked = GetBakedSlotFrames(c.w, c.h, c.slot, curProf, curEn, curCtrl);
+            if (baked && f < (int)baked->frames.size()) {
+                GameTextureWriteRGBA(c.tex, baked->frames[(size_t)f].data(), c.w, c.h);
+                c.lastAnimFrame = f;
+            }
+            QueryPerformanceCounter(&at1);
+            if (at1.QuadPart - at0.QuadPart >= animBudget) break;
+        }
     }
 
     if (!s_scanning) {
-        if (s_initialDone && g_iconCacheN >= 36 && IsLiveObject(g_iconCache[0].tex) && ObjClass(g_iconCache[0].tex) == s_texClass) return;
+        if (s_initialDone && g_iconCacheN >= 42 && IsLiveObject(g_iconCache[0].tex) && ObjClass(g_iconCache[0].tex) == s_texClass) return;
         const uint32_t diff = n > lastObjCount ? (n - lastObjCount) : (lastObjCount - n);
         if (s_initialDone) {
             if (diff <= 5000 || (now - lastScanAt < 15000)) return;
@@ -1483,13 +1720,13 @@ static void PatchButtonIconTextures()
             char nm[96] = {};
             if (!ObjName(o, nm, sizeof nm)) continue;
             if (!ContainsCstrCI(nm, "Gamepad") && !ContainsCstrCI(nm, "Xbox") && !ContainsCstrCI(nm, "Button") &&
-                !ContainsCstrCI(nm, "Assassinate") && !ContainsCstrCI(nm, "DPad"))
+                !ContainsCstrCI(nm, "Assassinate") && !ContainsCstrCI(nm, "DPad") && !ContainsCstrCI(nm, "Hud_GFX_I"))
                 continue;
             char path[256] = {};
             ObjPath(o, path, sizeof path);
             if (!ContainsCstrCI(path, "ButtonIcons") && !ContainsCstrCI(path, "GFxButton") &&
                 !ContainsCstrCI(path, "GFxGamepadButtons") && !ContainsCstrCI(path, "MarkerAssassinate") &&
-                !ContainsCstrCI(path, "categoryIconDPad") &&
+                !ContainsCstrCI(path, "categoryIconDPad") && !ContainsCstrCI(path, "UI_GFxHud_p.Hud_GFX_I") &&
                 !(ContainsCstrCI(path, "UI_") && (ContainsCstrCI(path, "Gamepad") || ContainsCstrCI(path, "Xbox360"))))
                 continue;
             VRBtnSlot slot = vrprompt::SlotForTexturePath(path);
@@ -1504,8 +1741,9 @@ static void PatchButtonIconTextures()
                 c.slot = slot;
                 c.lastKind = (VRIconKind)-1;
                 c.lastEn = -1;
+                c.lastCtrl = -1;
                 _snprintf_s(c.path, _TRUNCATE, "%s", path);
-                WriteCachedIcon(c, curProf, curEn, true);
+                WriteCachedIcon(c, curProf, curEn, curCtrl, true);
             }
         }
         s_cursor += got;
@@ -1516,35 +1754,27 @@ static void PatchButtonIconTextures()
     s_initialDone = true;
     g_lastIconProfile = (int)curProf;
     g_lastIconEnglish = curEn ? 1 : 0;
+    g_lastIconCtrl = (int)curCtrl;
 }
 
-// Debug helper: writes an uncompressed 32-bit BGRA BMP contact sheet of all 29 VR icons (64x64 RU + 32x32 compact).
+// Debug helper: writes an uncompressed 32-bit BGRA BMP contact sheet of all 20 VR button slots (64x64 + 32x32)
+// for the currently active VRControllerType() and VRIconProfile().
 static bool DumpVRIconContactSheet(const char* outPath)
 {
     if (!outPath || !*outPath) return false;
-    const int cols = 8;
-    const int rows = (kVRIcoCount + cols - 1) / cols;
+    static const VRBtnSlot kSlots[] = {
+        kSlotA, kSlotB, kSlotX, kSlotY,
+        kSlotLB, kSlotRB, kSlotLT, kSlotRT,
+        kSlotL3, kSlotR3, kSlotLS, kSlotRS,
+        kSlotDUp, kSlotDDown, kSlotDLeft, kSlotDRight,
+        kSlotStart, kSlotBack, kSlotAssassinate, kSlotStoreDPad
+    };
+    const int count = (int)(sizeof kSlots / sizeof kSlots[0]);
+    const int cols = 5;
+    const int rows = (count + cols - 1) / cols;
     const int cellW = 112, cellH = 84;
     const int W = cols * cellW + 16, H = rows * cellH + 16;
     std::vector<uint32_t> img((size_t)W * H, 0xFF141A24u); // dark slate BGRA
-
-    static const wchar_t* const kNamesRu[kVRIcoCount] = {
-        L"\x041F\x0420\x042B\x0416. A", L"\x0412\x0417\x041C\x0410\x0425", L"\x041C\x0415\x0427",
-        L"\x0423\x0414\x0410\x0420", L"\x0413\x0420\x0418\x041F / X", L"\x0414\x0423\x0413\x0410 B/Y",
-        L"\x0414\x041E\x0411\x0418\x0422\x042C Y", L"\x0413\x0420\x0423\x0414\x042C/L3", L"\x0420\x042B\x0412\x041E\x041A R3",
-        L"\x041F\x0418\x041D\x041E\x041A R3", L"\x041F\x0420\x0418\x0426\x0415\x041B", L"\x0411\x0423\x0421\x0422 LT",
-        L"\x0429\x0418\x0422 LT", L"\x0412\x0418\x041D\x0422 LT", L"\x041E\x0413\x041E\x041D\x042C RT",
-        L"\x0425\x0412\x0410\x0422 RT", L"\x0423\x041C\x0415\x041D\x0418\x0415 B", L"\x0412\x041E\x041B\x041D\x0410 B",
-        L"\x0423\x0412\x041E\x0420. B", L"\x041F\x041E\x042F\x0421 L", L"\x041F\x041E\x042F\x0421 R",
-        L"\x0427\x0410\x0421\x042B", L"\x0425\x041E\x0414\x042C\x0411\x0410", L"\x041F\x041E\x0412\x041E\x0420.",
-        L"\x041B\x0415\x0412\x041E L", L"\x041F\x0420\x0410\x0412\x041E L", L"\x041C\x0415\x041D\x042E",
-        L"\x0424\x041E\x041A\x0423\x0421", L"\x041B\x0410\x0417\x0415\x0420"
-    };
-    static const wchar_t* const kSmall[kVRIcoCount] = {
-        L"A", nullptr, nullptr, nullptr, L"X", L"Y", L"Y", L"L3", L"R3", L"R3",
-        L"LT", L"LT", L"LT", L"LT", L"RT", L"RT", L"B", L"B", L"B", nullptr,
-        nullptr, nullptr, L"L", L"R", L"L", L"L", nullptr, nullptr, nullptr
-    };
 
     auto blit = [&](const std::vector<uint32_t>& src, int sw, int sh, int ox, int oy) {
         for (int y = 0; y < sh; y++) {
@@ -1562,14 +1792,20 @@ static bool DumpVRIconContactSheet(const char* outPath)
         }
     };
 
-    std::vector<uint32_t> ico64, ico32;
-    for (int i = 0; i < kVRIcoCount; i++) {
+    const VRIconProfile prof = ActiveVRIconProfile();
+    const bool en = g_cfg.english != 0;
+    const VRControllerKind ctrl = VRControllerType();
+    for (int i = 0; i < count; i++) {
         int col = i % cols, row = i / cols;
         int bx = 8 + col * cellW, by = 8 + row * cellH;
-        vricon::RenderVRIconRGBA(64, 64, (VRIconKind)i, kNamesRu[i], kSmall[i], ico64);
-        vricon::RenderVRIconRGBA(32, 32, (VRIconKind)i, kNamesRu[i], kSmall[i], ico32);
-        blit(ico64, 64, 64, bx + 4, by + 10);
-        blit(ico32, 32, 32, bx + 74, by + 26);
+        if (const BakedSlotFrames* b64 = GetBakedSlotFrames(64, 64, kSlots[i], prof, en, ctrl)) {
+            int f = std::min(3, (int)b64->frames.size() - 1);
+            blit(b64->frames[(size_t)f], 64, 64, bx + 4, by + 10);
+        }
+        if (const BakedSlotFrames* b32 = GetBakedSlotFrames(32, 32, kSlots[i], prof, en, ctrl)) {
+            int f = std::min(3, (int)b32->frames.size() - 1);
+            blit(b32->frames[(size_t)f], 32, 32, bx + 74, by + 26);
+        }
     }
 
     FILE* f = fopen(outPath, "wb");
@@ -1590,6 +1826,108 @@ static bool DumpVRIconContactSheet(const char* outPath)
     fwrite(img.data(), 1, pixelBytes, f);
     fclose(f);
     return true;
+}
+
+// Diagnostic helper: dumps all UI_GFxHud_p.Hud_GFX_I*, TargetIcon, and UI_HudMarkers_p.* Texture2Ds to a contact sheet BMP.
+static bool DumpHudGfxTextures(const char* outPath)
+{
+    if (!outPath || !*outPath) return false;
+    uintptr_t texClass = FindObject("Engine.Texture2D");
+    if (!texClass) return false;
+    struct Item { std::string name; int w, h; std::vector<uint32_t> px; };
+    std::vector<Item> items;
+    const uint32_t n = ObjCount();
+    for (uint32_t i = 0; i < n; i++) {
+        uintptr_t o = 0; uint16_t cid = 0;
+        if (!ObjRun(i, 1, &o, &cid) || !o || ClassById(cid) != texClass) continue;
+        char path[256] = {};
+        ObjPath(o, path, sizeof path);
+        if (!ContainsCstrCI(path, "UI_GFxHud_p.Hud_GFX_I") &&
+            !ContainsCstrCI(path, "UI_GFxHud_p.TargetIcon") &&
+            !ContainsCstrCI(path, "UI_HudMarkers_p."))
+            continue;
+        Item it;
+        if (!GameTexturePixels(o, it.px, it.w, it.h) || it.w <= 0 || it.h <= 0) continue;
+        const char* dot = strrchr(path, '.');
+        it.name = dot ? (dot + 1) : path;
+        Log("gfx: huddump [%u] %s (%dx%d)", (unsigned)items.size(), path, it.w, it.h);
+        items.push_back(std::move(it));
+    }
+    if (items.empty()) return false;
+    const int cols = 12, cellW = 84, cellH = 88;
+    const int rows = ((int)items.size() + cols - 1) / cols;
+    const int W = cols * cellW + 16, H = rows * cellH + 16;
+    BITMAPINFO bi = {};
+    bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    bi.bmiHeader.biWidth = W;
+    bi.bmiHeader.biHeight = -H;
+    bi.bmiHeader.biPlanes = 1;
+    bi.bmiHeader.biBitCount = 32;
+    bi.bmiHeader.biCompression = BI_RGB;
+    void* bits = nullptr;
+    HDC hdc = CreateCompatibleDC(nullptr);
+    HBITMAP hbm = CreateDIBSection(hdc, &bi, DIB_RGB_COLORS, &bits, nullptr, 0);
+    if (!hbm || !bits) { if (hdc) DeleteDC(hdc); return false; }
+    HGDIOBJ oldB = SelectObject(hdc, hbm);
+    uint32_t* img = (uint32_t*)bits;
+    for (int i = 0; i < W * H; i++) img[i] = 0xFF1A2230u;
+    for (size_t idx = 0; idx < items.size(); idx++) {
+        const Item& it = items[idx];
+        int col = (int)idx % cols, row = (int)idx / cols;
+        int bx = 8 + col * cellW, by = 8 + row * cellH;
+        const int tw = 64, th = 64;
+        for (int y = 0; y < th; y++) {
+            int sy = (y * it.h) / th;
+            for (int x = 0; x < tw; x++) {
+                int sx = (x * it.w) / tw;
+                uint32_t c = it.px[(size_t)sy * it.w + sx];
+                uint32_t sr = c & 255, sg = (c >> 8) & 255, sb = (c >> 16) & 255, sa = (c >> 24) & 255;
+                if (!sa) continue;
+                uint32_t& dst = img[(size_t)(by + y) * W + (bx + 10 + x)];
+                uint32_t db = dst & 255, dg = (dst >> 8) & 255, dr = (dst >> 16) & 255;
+                uint32_t r = (dr * (255 - sa) + sr * sa) / 255;
+                uint32_t g = (dg * (255 - sa) + sg * sa) / 255;
+                uint32_t b = (db * (255 - sa) + sb * sa) / 255;
+                dst = b | (g << 8) | (r << 16) | 0xFF000000u;
+            }
+        }
+    }
+    SetBkMode(hdc, TRANSPARENT);
+    SetTextColor(hdc, RGB(220, 230, 245));
+    HFONT fnt = CreateFontA(-10, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET, 0, 0, ANTIALIASED_QUALITY, 0, "Segoe UI");
+    HGDIOBJ oldF = fnt ? SelectObject(hdc, fnt) : nullptr;
+    for (size_t idx = 0; idx < items.size(); idx++) {
+        int col = (int)idx % cols, row = (int)idx / cols;
+        int bx = 8 + col * cellW, by = 8 + row * cellH;
+        RECT rc = { bx, by + 66, bx + cellW, by + cellH };
+        DrawTextA(hdc, items[idx].name.c_str(), -1, &rc, DT_CENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+    }
+    if (oldF) SelectObject(hdc, oldF);
+    if (fnt) DeleteObject(fnt);
+    GdiFlush();
+    FILE* f = fopen(outPath, "wb");
+    bool ok = false;
+    if (f) {
+        const uint32_t pixelBytes = (uint32_t)(W * H * 4);
+        uint8_t hdr[54] = {};
+        hdr[0] = 'B'; hdr[1] = 'M';
+        *(uint32_t*)(hdr + 2) = 54 + pixelBytes;
+        *(uint32_t*)(hdr + 10) = 54;
+        *(uint32_t*)(hdr + 14) = 40;
+        *(int32_t*)(hdr + 18) = W;
+        *(int32_t*)(hdr + 22) = -H;
+        *(uint16_t*)(hdr + 26) = 1;
+        *(uint16_t*)(hdr + 28) = 32;
+        *(uint32_t*)(hdr + 34) = pixelBytes;
+        fwrite(hdr, 1, 54, f);
+        fwrite(img, 1, pixelBytes, f);
+        fclose(f);
+        ok = true;
+    }
+    SelectObject(hdc, oldB);
+    DeleteObject(hbm);
+    DeleteDC(hdc);
+    return ok;
 }
 
 static void RunVRPromptSelfTest()
@@ -1621,16 +1959,33 @@ void GfxIconsCommand(const char* arg)
 {
     while (arg && *arg == ' ') arg++;
     if (!arg || !*arg) {
-        Log("gfx: gfxicons cached=%d profile=%d hook2AS=%d trace=%ld", g_iconCacheN, (int)ActiveVRIconProfile(),
-            g_value2ASInstalled ? 1 : 0, g_promptTrace);
+        Log("gfx: gfxicons cached=%d profile=%d ctrl=%s hook2AS=%d trace=%ld", g_iconCacheN, (int)ActiveVRIconProfile(),
+            VRControllerTypeName(VRControllerType()), g_value2ASInstalled ? 1 : 0, g_promptTrace);
         return;
     }
     if (!strncmp(arg, "dump ", 5)) {
         bool ok = DumpVRIconContactSheet(arg + 5);
-        Log("gfx: gfxicons dump '%s' -> %s", arg + 5, ok ? "ok" : "FAIL");
+        Log("gfx: gfxicons dump '%s' (ctrl=%s) -> %s", arg + 5, VRControllerTypeName(VRControllerType()), ok ? "ok" : "FAIL");
+    } else if (!strncmp(arg, "huddump ", 8)) {
+        bool ok = DumpHudGfxTextures(arg + 8);
+        Log("gfx: gfxicons huddump '%s' -> %s", arg + 8, ok ? "ok" : "FAIL");
+    } else if (!strncmp(arg, "ctrl ", 5)) {
+        const char* c = arg + 5;
+        while (*c == ' ') c++;
+        if (!_stricmp(c, "auto"))       VRSetDebugControllerType(-1);
+        else if (!_stricmp(c, "quest")) VRSetDebugControllerType(kVRCtrlQuest);
+        else if (!_stricmp(c, "index")) VRSetDebugControllerType(kVRCtrlIndex);
+        else if (!_stricmp(c, "vive"))  VRSetDebugControllerType(kVRCtrlVive);
+        else if (!_stricmp(c, "pico"))  VRSetDebugControllerType(kVRCtrlPico);
+        else if (!_stricmp(c, "wmr"))   VRSetDebugControllerType(kVRCtrlWmr);
+        g_glyphPngCache.clear();
+        g_bakedIconCache.clear();
+        g_forceIconRefresh = true;
     } else if (!strncmp(arg, "test", 4)) {
         RunVRPromptSelfTest();
     } else if (!strncmp(arg, "refresh", 7)) {
+        g_glyphPngCache.clear();
+        g_bakedIconCache.clear();
         g_forceIconRefresh = true;
         Log("gfx: gfxicons refresh queued");
     } else if (!strncmp(arg, "trace", 5)) {
@@ -1643,6 +1998,7 @@ void GfxIconsCommand(const char* arg)
 void EnsurePromptHooks()
 {
     if (!g_value2ASInstalled) InstallValue2ASValueHook();
+    if (!g_gfxTranslateInstalled) InstallGFxTranslateHook();
     if (g_promptHooksInstalled) return;
     void* view = ViewOf(HudPlayer());
     if (!view) return;
@@ -1718,9 +2074,11 @@ void GfxQueueCauseEvent(const char* evName)
 // game thread, each camera update / viewport draw: the queued gfx commands and VR laser pointer
 void GfxTick()
 {
+    if (EngineInServerTravel()) return;
     static uint32_t s_lastAuxSeq = 0;
     if (s_lastAuxSeq != g_gfxFrameSeq) {
         s_lastAuxSeq = g_gfxFrameSeq;
+        BodyTickGameThread();
         BodyTickNativeAnims();
         if (g_cfg.vrHud) HoldHudPostProcessOff();
         EnsurePromptHooks();
@@ -1728,9 +2086,11 @@ void GfxTick()
     }
     static uintptr_t s_lastPc = 0;
     uintptr_t curPcNow = CameraPlayerController();
-    if (curPcNow && curPcNow != s_lastPc) {
+    if (curPcNow != s_lastPc) {
         s_lastPc = curPcNow;
         memset(g_drawn, 0, sizeof g_drawn);
+        g_clipsView = nullptr;
+        g_hitView = nullptr;
         g_menuMouse = {};
         g_loggedCursorHide = false;
     }
@@ -1769,7 +2129,7 @@ void GfxTick()
         if (pc) {
             for (const auto& ev : causeEvents) EngineCauseEvent(pc, ev.c_str());
             for (const auto& cc : consoleCmds) EngineConsoleCommand(pc, cc.c_str());
-            if (!serverTravelUrl.empty()) EngineServerTravel(pc, serverTravelUrl.c_str());
+            if (!serverTravelUrl.empty()) EngineServerTravel(pc, serverTravelUrl.c_str(), true);
             if (!travelUrl.empty()) EngineClientTravel(pc, travelUrl.c_str());
             if (!switchUrl.empty()) EngineSwitchLevel(pc, switchUrl.c_str());
         } else {

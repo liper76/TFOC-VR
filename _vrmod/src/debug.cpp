@@ -33,6 +33,7 @@
 #include <mutex>
 #include <algorithm>
 #include <unordered_map>
+#include <unordered_set>
 #include <intrin.h>
 #include <tlhelp32.h>
 #include "MinHook.h"
@@ -885,7 +886,7 @@ static void Tech(bool fill)
         float cur, req;
         memcpy(&cur, &cb, 4); memcpy(&req, &rb, 4);
         Log("tech: [%u] %08X %s (%s): resource %.2f, needs %.2f", i, (unsigned)a, cn, an, cur, req);
-        if (fill && a && (i == kBaseEquipmentIndex || i == kBaseEquipmentIndex + 1) && cur < std::max(req, 1.0f)) {
+        if (fill && a && (i == 0 || i == kBaseEquipmentIndex || i == kBaseEquipmentIndex + 1) && cur < std::max(req, 1.0f)) {
             float f = std::max(req, 1.0f);
             SIZE_T put = 0;
             bool ok = WriteProcessMemory(GetCurrentProcess(), (LPVOID)(a + resource), &f, 4, &put) && put == 4;
@@ -1670,8 +1671,106 @@ static void RunLine(const char* line)
             uintptr_t cObj = FindObject(clsN);
             EngineDumpClassProps(cObj, np >= 2 ? filt : "");
         }
+    } else if (!strncmp(line, "gcrefs ", 7)) {
+        char pfx[64] = "";
+        if (sscanf_s(line + 7, "%63s", pfx, 64u) == 1 && *pfx) {
+            const size_t pfxLen = strlen(pfx);
+            const uint32_t total = ObjCount();
+            std::unordered_set<uintptr_t> targets;
+            targets.reserve(4096);
+            int rooted = 0;
+            uintptr_t objs[256];
+            uint16_t cids[256];
+            for (uint32_t i = 0; i < total; ) {
+                uint32_t got = ObjRun(i, 256, objs, cids);
+                if (!got) { i += 256; continue; }
+                for (uint32_t k = 0; k < got; ++k) {
+                    uintptr_t o = objs[k];
+                    if (!o || !IsLiveObject(o)) continue;
+                    char path[192] = "";
+                    if (!ObjPath(o, path, sizeof path) || _strnicmp(path, pfx, pfxLen) != 0) continue;
+                    targets.insert(o);
+                    char clsN[64] = "";
+                    ObjName(ObjClass(o), clsN, sizeof clsN);
+                    uint32_t f1 = 0, f2 = 0;
+                    ReadMem(o + 8, &f1, 4);
+                    ReadMem(o + 12, &f2, 4);
+                    if (!strcmp(clsN, "World") || !strcmp(clsN, "Level") || !strcmp(clsN, "Package")) {
+                        Log("gcrefs: KEY %s (%s) %08X flags=%08X:%08X", path, clsN, (unsigned)o, f1, f2);
+                    }
+                    if (f1 & 0x4000u) {
+                        if (rooted < 30) Log("gcrefs: ROOTED %s (%s) %08X flags=%08X:%08X", path, clsN, (unsigned)o, f1, f2);
+                        ++rooted;
+                    }
+                }
+                i += got;
+            }
+            int direct = 0, tarray = 0;
+            std::vector<uint8_t> buf;
+            for (uint32_t i = 0; i < total; ) {
+                uint32_t got = ObjRun(i, 256, objs, cids);
+                if (!got) { i += 256; continue; }
+                for (uint32_t k = 0; k < got; ++k) {
+                    uintptr_t o = objs[k];
+                    if (!o || !IsLiveObject(o) || targets.count(o)) continue;
+                    char hPath[160] = "", hCls[64] = "";
+                    if (!ObjPath(o, hPath, sizeof hPath) || _strnicmp(hPath, "Transient.", 10) != 0) continue;
+                    uintptr_t cls = ObjClass(o);
+                    uint32_t propSize = 0x400;
+                    if (cls) {
+                        uint32_t ps = 0;
+                        if (ReadMem(cls + 0x34, &ps, 4)) {
+                            ps &= 0xFFFFu;
+                            if (ps >= 0x30 && ps <= 0x4000) propSize = ps;
+                        }
+                    }
+                    buf.resize(propSize);
+                    if (!ReadMem(o, buf.data(), propSize)) continue;
+                    ObjName(cls, hCls, sizeof hCls);
+                    for (uint32_t off = 0x28; off + 4 <= propSize; off += 4) {
+                        uint32_t val = 0;
+                        memcpy(&val, &buf[off], 4);
+                        if (val >= 0x10000 && (val & 3) == 0 && targets.count(val)) {
+                            if (direct < 200) {
+                                char tPath[160] = "";
+                                ObjPath(val, tPath, sizeof tPath);
+                                Log("gcrefs: DIRECT %s (%s) +%X -> %s", hPath, hCls, off, tPath);
+                            }
+                            ++direct;
+                        }
+                        if (off + 12 <= propSize) {
+                            uint32_t data = 0, num = 0, mx = 0;
+                            memcpy(&data, &buf[off], 4);
+                            memcpy(&num, &buf[off + 4], 4);
+                            memcpy(&mx, &buf[off + 8], 4);
+                            if (data >= 0x10000 && (data & 3) == 0 && num > 0 && num <= 2048 && mx >= num && mx <= 8192) {
+                                std::vector<uint32_t> elems(num);
+                                if (ReadMem(data, elems.data(), num * 4)) {
+                                    for (uint32_t ei = 0; ei < num; ++ei) {
+                                        if (elems[ei] >= 0x10000 && (elems[ei] & 3) == 0 && targets.count(elems[ei])) {
+                                            if (tarray < 200) {
+                                                char tPath[160] = "";
+                                                ObjPath(elems[ei], tPath, sizeof tPath);
+                                                Log("gcrefs: TARRAY %s (%s) +%X[%u] -> %s", hPath, hCls, off, ei, tPath);
+                                            }
+                                            ++tarray;
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                i += got;
+            }
+            Log("gcrefs: prefix \"%s\" summary: targets=%zu rooted=%d direct=%d tarray=%d", pfx, targets.size(), rooted, direct, tarray);
+        }
     } else if (sscanf_s(line, "eyes %f %f", &v, &ms) == 2) {   // first-person eye height / forward (Unreal units)
         CameraSetEyes(v, ms);
+        ms = 0;
+    } else if (sscanf_s(line, "trexjaw %f", &v) == 1) {
+        BodyDebugForceTRexJawCam(v != 0.0f);
         ms = 0;
     } else if (sscanf_s(line, "wait %f", &ms) == 1) {
         Sleep((DWORD)ms);
@@ -1697,7 +1796,9 @@ static DWORD WINAPI GodThread(LPVOID)
 
 static DWORD WINAPI DebugThread(LPVOID)
 {
-    std::wstring path = ModDir() + L"tfocvr_cmd.txt";
+    wchar_t cmdEnv[MAX_PATH] = {};
+    DWORD nCmd = GetEnvironmentVariableW(L"TFOCVR_CMD_FILE", cmdEnv, MAX_PATH);
+    std::wstring path = ModDir() + ((nCmd > 0 && nCmd < MAX_PATH && cmdEnv[0]) ? std::wstring(cmdEnv) : L"tfocvr_cmd.txt");
     for (;;) {
         Sleep(200);
         FILE* f = _wfopen(path.c_str(), L"r");

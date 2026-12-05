@@ -107,9 +107,9 @@ float ReadF(uintptr_t a, bool* ok)
 // Fast O(4) check on the pawn's own abilities: avoids scanning 70k UObjects on chapters without Metroplex.
 uintptr_t FindAbility(uintptr_t pawn, float& current, float& required)
 {
-    if (!ResolveBase()) return 0;
+    if (!ResolveBase() || !pawn || !IsLiveObject(pawn)) return 0;
     uintptr_t m = ReadU32(pawn + g.manager);
-    if (!m || ReadU32(m + g.managerOwner) != pawn) return 0;
+    if (!m || !IsLiveObject(m) || ReadU32(m + g.managerOwner) != pawn) return 0;
     uintptr_t data = ReadU32(m + g.abilities);
     unsigned count = ReadU32(m + g.abilities + 4), capacity = ReadU32(m + g.abilities + 8);
     if (!data || count > capacity || capacity > 64) return 0;

@@ -5,6 +5,7 @@
 //   busy-waits for that render thread without pumping messages; synchronous cross-thread window calls would block
 //   forever, so they are made asynchronous when they come from a thread that does not own the window.
 #include "common.h"
+#include "serverbrowser.h"
 #include "MinHook.h"
 #include <algorithm>
 
@@ -46,6 +47,7 @@ static bool ShouldMuteDesktopMouse() { return g_cfg.vrEnabled && (VRIsRunning() 
 
 static LRESULT CALLBACK GameWndProc(HWND h, UINT msg, WPARAM w, LPARAM l)
 {
+    if (ServerBrowserIsOpen() && ServerBrowserHandleWndMsg(h, msg, w, l)) return 0;
     switch (msg) {
     case WM_ACTIVATEAPP: if (g_cfg.alwaysFocused && !w) return 0; break;
     case WM_ACTIVATE: if (g_cfg.alwaysFocused && LOWORD(w) == WA_INACTIVE) return 0; break;
@@ -60,8 +62,15 @@ static LRESULT CALLBACK GameWndProc(HWND h, UINT msg, WPARAM w, LPARAM l)
             return r;
         }
         break;
+    case WM_SIZE:
+        if ((w == SIZE_MINIMIZED || LOWORD(l) == 0 || HIWORD(l) == 0) && (VRIsRunning() || ForceSize())) {
+            Log("focus: swallowed WM_SIZE(w=%u, %ux%u) to prevent D3D9 viewport destroy",
+                (unsigned)w, (unsigned)LOWORD(l), (unsigned)HIWORD(l));
+            return 0;
+        }
+        break;
     case WM_WINDOWPOSCHANGING:
-        if (ForceSize()) {
+        if (ForceSize() && !IsIconic(h)) {
             WINDOWPOS* wp = (WINDOWPOS*)l;
             if (!(wp->flags & SWP_NOSIZE)) {
                 SIZE s = WindowSizeFor(h);

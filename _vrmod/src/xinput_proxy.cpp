@@ -2,6 +2,8 @@
 // into user 0, which is reported connected from the very start: the game picks pad or keyboard prompts early and
 // looks for a newly connected pad only now and then.
 #include "common.h"
+#include "bossmode.h"
+#include "serverbrowser.h"
 #include <mutex>
 #include <math.h>
 
@@ -89,11 +91,38 @@ static DWORD Merged(PFN_GetState fn, DWORD user, XINPUT_STATE* st)
     DWORD r = fn ? fn(user, st) : ERROR_DEVICE_NOT_CONNECTED;
     if (user != 0 || !st) return r;
     static DWORD packet;
-    if (r != ERROR_SUCCESS) { ZeroMemory(st, sizeof *st); r = ERROR_SUCCESS; }
+    const bool realOk = (r == ERROR_SUCCESS);
+    if (!realOk) { ZeroMemory(st, sizeof *st); r = ERROR_SUCCESS; }
     XINPUT_GAMEPAD v;
-    if (VRGetPad(v)) MergePad(st->Gamepad, v);
+    if (VRGetPad(v)) {
+        if (realOk) {
+            static bool loggedReal;
+            if (!loggedReal) {
+                loggedReal = true;
+                Log("xinput: real or emulated gamepad 0 also connected - merging with VR controllers");
+            }
+            if (g_cfg.logFps && (abs(st->Gamepad.sThumbLX) > abs(v.sThumbLX) || abs(st->Gamepad.sThumbLY) > abs(v.sThumbLY))) {
+                static DWORD lastWarn;
+                DWORD now = GetTickCount();
+                if (now - lastWarn >= 2000) {
+                    lastWarn = now;
+                    Log("xinput: gamepad 0 L-stick (%d,%d) overrides VR (%d,%d)",
+                        st->Gamepad.sThumbLX, st->Gamepad.sThumbLY, v.sThumbLX, v.sThumbLY);
+                }
+            }
+        }
+        MergePad(st->Gamepad, v);
+    }
     if (DebugGetPad(v)) MergePad(st->Gamepad, v);
+    if (ServerBrowserIsOpen() && ServerBrowserHandleGamepad(st->Gamepad)) {
+        st->Gamepad = {};
+        return r;
+    }
     RouteTurning(st->Gamepad);
+    if (BossModeLocalIsGrabbedHunter(nullptr)) {
+        st->Gamepad.sThumbLX = 0;
+        st->Gamepad.sThumbLY = 0;
+    }
     // The store is a PC menu here (mouse-click hint buttons, mouse and keys blocked in VR; of the pad it takes only
     // the d-pad / stick and A = next page): the buttons press its own functions (gfx.cpp). The item list: A = buy /
     // equip the item, X = its upgrades, Y / the bumpers (the grips) = next page, B = close. The upgrades (the stick

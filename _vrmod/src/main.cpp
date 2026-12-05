@@ -66,6 +66,7 @@ void SingleThreadPatch()
     static bool done;
     if (done) return;
     done = true;
+    NetEarlyPatches();
     if (!g_cfg.vrEnabled || !g_cfg.singleThreadRender) { Log("render: the engine's render thread is kept"); return; }
     uint8_t* p = (uint8_t*)GetModuleHandleW(nullptr) + kStartRenderThreadRva;
     if (p[0] != 0x89 || p[1] != 0x2D || p[6] != 0xE8) {
@@ -93,6 +94,7 @@ static DWORD WINAPI InitThread(LPVOID)
     if (!g_engineUp) Log("init: no Direct3DCreate9 after 30 s - patching the code anyway");
     CameraStart();
     DebugInstallExitGuards();
+    EngineInstallTravelGuards();
     BodyStart();
     InputBlockInstall();
     NetStart();
@@ -114,17 +116,45 @@ static void KeepHeadsetLog()
     if (rt && strncmp(rt + 12, "MockXR", 6)) CopyFileW(log.c_str(), (ModDir() + L"tfocvr_headset.log").c_str(), FALSE);
 }
 
+static void BypassSingleInstanceForTest()
+{
+    wchar_t env[8] = {};
+    if (GetEnvironmentVariableW(L"TFOCVR_ALLOW_MULTI", env, 8) == 0 || env[0] != L'1') return;
+    uint8_t* base = (uint8_t*)GetModuleHandleW(nullptr);
+    if (!base) return;
+    auto nt = (IMAGE_NT_HEADERS*)(base + ((IMAGE_DOS_HEADER*)base)->e_lfanew);
+    if (nt->FileHeader.TimeDateStamp != 1347326875u) return;
+    uint8_t* p = base + 0x00363E2Au;
+    static const uint8_t expect[7] = { 0x3D, 0xB7, 0x00, 0x00, 0x00, 0x74, 0x22 };
+    if (memcmp(p, expect, sizeof(expect)) != 0) {
+        Log("main: multi-instance patch skipped (unexpected bytes at +0x363E2A)");
+        return;
+    }
+    DWORD old = 0;
+    if (!VirtualProtect(p + 5, 2, PAGE_EXECUTE_READWRITE, &old)) return;
+    p[5] = 0x90;
+    p[6] = 0x90;
+    VirtualProtect(p + 5, 2, old, &old);
+    FlushInstructionCache(GetCurrentProcess(), p + 5, 2);
+    Log("main: multi-instance check bypassed (TFOCVR_ALLOW_MULTI=1)");
+}
+
 BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, LPVOID)
 {
     if (reason == DLL_PROCESS_ATTACH) {
         g_self = inst;
         DisableThreadLibraryCalls(inst);
-        KeepHeadsetLog();
+        wchar_t logEnv[MAX_PATH] = {};
+        DWORD nLog = GetEnvironmentVariableW(L"TFOCVR_LOG_FILE", logEnv, MAX_PATH);
+        const bool customLog = (nLog > 0 && nLog < MAX_PATH && logEnv[0]);
+        if (!customLog) KeepHeadsetLog();
         // Deny writers so a second game instance cannot clobber this log; it gets its own file instead.
-        g_log = _wfsopen((ModDir() + L"tfocvr.log").c_str(), L"w", _SH_DENYWR);
-        if (!g_log) g_log = _wfsopen((ModDir() + L"tfocvr_2.log").c_str(), L"w", _SH_DENYWR);
+        std::wstring logName = customLog ? std::wstring(logEnv) : L"tfocvr.log";
+        g_log = _wfsopen((ModDir() + logName).c_str(), L"w", _SH_DENYWR);
+        if (!g_log && !customLog) g_log = _wfsopen((ModDir() + L"tfocvr_2.log").c_str(), L"w", _SH_DENYWR);
         Log("TFOC VR mod loaded (build %s %s)", __DATE__, __TIME__);
         LogModule();
+        BypassSingleInstanceForTest();
         LoadConfig();
         {
             wchar_t flatEnv[16] = {};
@@ -141,9 +171,16 @@ BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, LPVOID)
             g_cfg.vrEnabled, g_cfg.vrMode, g_cfg.cameraMode, g_cfg.aimMode, g_cfg.stereoPerFrame, g_cfg.singleThreadRender,
             g_cfg.renderWidth, g_cfg.renderHeight, g_cfg.renderScale, g_cfg.maxRenderSize, g_cfg.worldScale, g_cfg.eyeHeight,
             g_cfg.eyeForward, g_cfg.vrControllers);
-        if (!g_cfg.vrEnabled) g_cfg.renderWidth = g_cfg.renderHeight = 0;
+        if (!g_cfg.vrEnabled) {
+            g_cfg.renderWidth = g_cfg.renderHeight = 0;
+            wchar_t multiEnv[8] = {};
+            if (GetEnvironmentVariableW(L"TFOCVR_ALLOW_MULTI", multiEnv, 8) > 0 && multiEnv[0] == L'1') {
+                g_cfg.alwaysFocused = 1;
+            }
+        }
         VRRenderSizeStart();      // (before the game reads its resolution)
         RegistryInstallHooks();   // initialises MinHook
+        NetInstallEarlyHooks();   // hooks ws2_32!WSAStartup before FEngineLoop::PreInit calls InitBdNet
         D3D9ModesInstall();
         DebugStart();
         FocusStart();

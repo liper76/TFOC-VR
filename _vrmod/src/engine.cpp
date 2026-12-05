@@ -4,6 +4,7 @@
 // Logs both and dumps them:
 //   tfocvr_names.txt, tfocvr_objects.txt (next to the log). Creating BinariesVR\tfocvr_dump.txt asks for a new dump.
 #include "common.h"
+#include "MinHook.h"
 #include <stdio.h>
 #include <vector>
 #include <map>
@@ -11,6 +12,7 @@
 #include <string>
 #include <unordered_map>
 #include <mutex>
+#include <atomic>
 #include <math.h>
 
 static uintptr_t g_imgLo, g_imgHi;          // the exe image
@@ -172,23 +174,41 @@ static bool NameStr(uint32_t idx, char* out, int n)
     return true;
 }
 
+static bool TryNamesAt(uintptr_t a)
+{
+    TArr t;
+    if (!ReadArr(a, t) || t.num < 1000 || t.num > 4000000) return false;
+    uintptr_t e0 = U32(t.data), e1 = U32(t.data + 4);
+    if (!e0 || !e1) return false;
+    for (uint32_t off = 0; off <= 0x20; off += 4)
+        for (int w = 0; w < 2; w++) {
+            char s0[16], s1[64];
+            if (!ReadNameAt(e0 + off, w != 0, s0, sizeof s0) || strcmp(s0, "None")) continue;
+            if (!ReadNameAt(e1 + off, w != 0, s1, sizeof s1)) continue;
+            AcquireSRWLockExclusive(&g_nameLock);
+            g_names = t; g_nameOff = off; g_nameWide = w != 0;
+            ReleaseSRWLockExclusive(&g_nameLock);
+            Log("engine: GNames at exe+%X (data %08X, %u names), string at entry+%X, %s; name 1 = %s",
+                (unsigned)(a - g_imgLo), (unsigned)t.data, t.num, off, w ? "wide" : "ansi", s1);
+            return true;
+        }
+    return false;
+}
+
 static bool FindNames()
 {
-    for (uintptr_t a = g_dataLo; a + 12 <= g_dataHi; a += 4) {
-        TArr t;
-        if (!ReadArr(a, t) || t.num < 1000 || t.num > 4000000) continue;
-        uintptr_t e0 = U32(t.data), e1 = U32(t.data + 4);
-        if (!e0 || !e1) continue;
-        for (uint32_t off = 0; off <= 0x20; off += 4)
-            for (int w = 0; w < 2; w++) {
-                char s0[16], s1[64];
-                if (!ReadNameAt(e0 + off, w != 0, s0, sizeof s0) || strcmp(s0, "None")) continue;
-                if (!ReadNameAt(e1 + off, w != 0, s1, sizeof s1)) continue;
-                g_names = t; g_nameOff = off; g_nameWide = w != 0;
-                Log("engine: GNames at exe+%X (data %08X, %u names), string at entry+%X, %s; name 1 = %s",
-                    (unsigned)(a - g_imgLo), (unsigned)t.data, t.num, off, w ? "wide" : "ansi", s1);
-                return true;
-            }
+    static const uintptr_t kKnownNamesRva = 0x15B1D20u;
+    if (g_imgLo + kKnownNamesRva + 12 <= g_dataHi && TryNamesAt(g_imgLo + kKnownNamesRva)) return true;
+
+    const size_t dataBytes = (g_dataHi > g_dataLo) ? (size_t)(g_dataHi - g_dataLo) : 0;
+    const size_t dwords = dataBytes / 4;
+    if (dwords < 3) return false;
+    std::vector<uint32_t> buf(dwords);
+    if (!Rd(g_dataLo, buf.data(), dwords * 4)) return false;
+    for (size_t i = 0; i + 2 < dwords; i++) {
+        uint32_t data = buf[i], num = buf[i + 1], max = buf[i + 2];
+        if (data < 0x10000u || num < 1000u || num > 4000000u || max < num || max > num * 4u + 4096u) continue;
+        if (TryNamesAt(g_dataLo + i * 4)) return true;
     }
     return false;
 }
@@ -222,24 +242,46 @@ static bool IsObj(uintptr_t o)
     return ok && vt >= g_imgLo && vt < g_imgHi;
 }
 
+static bool TryObjectsAt(uintptr_t a, uintptr_t namesAddr)
+{
+    TArr t;
+    if (a == namesAddr || !ReadArr(a, t) || t.num < 256 || t.num > 4000000) return false;
+    const uint32_t probeCount = std::min<uint32_t>(t.num, 1024u);
+    std::vector<uint32_t> ptrs(probeCount);
+    if (!Rd(t.data, ptrs.data(), probeCount * 4)) return false;
+    int seen = 0;
+    bool good = true;
+    for (uint32_t i = 0; i < probeCount && seen < 256 && good; i++) {
+        uintptr_t o = ptrs[i];
+        if (!o) continue;
+        seen++;
+        good = IsObj(o) && (U32(o + kOffIndex) & kIndexMask) == ((i + 1) & kIndexMask);
+    }
+    if (!good || seen < 64) return false;
+    AcquireSRWLockExclusive(&g_objsLock);
+    g_objs = t;
+    ReleaseSRWLockExclusive(&g_objsLock);
+    Log("engine: GObjects at exe+%X (data %08X, %u objects), index+1 in the low 18 bits of +%X",
+        (unsigned)(a - g_imgLo), (unsigned)t.data, t.num, kOffIndex);
+    return true;
+}
+
 static bool FindObjects()
 {
-    for (uintptr_t a = g_dataLo; a + 12 <= g_dataHi; a += 4) {
-        TArr t;
-        if (!ReadArr(a, t) || t.num < 5000 || t.num > 4000000 || a == g_names.addr) continue;
-        int seen = 0;
-        bool good = true;
-        for (uint32_t i = 0; i < t.num && seen < 256 && good; i++) {
-            uintptr_t o = U32(t.data + i * 4);
-            if (!o) continue;
-            seen++;
-            good = IsObj(o) && (U32(o + kOffIndex) & kIndexMask) == ((i + 1) & kIndexMask);
-        }
-        if (!good || seen < 64) continue;
-        g_objs = t;
-        Log("engine: GObjects at exe+%X (data %08X, %u objects), index+1 in the low 18 bits of +%X",
-            (unsigned)(a - g_imgLo), (unsigned)t.data, t.num, kOffIndex);
-        return true;
+    const uintptr_t namesAddr = NamesSnapshot().addr;
+    static const uintptr_t kKnownObjectsRva = 0x15B1D5Cu;
+    if (g_imgLo + kKnownObjectsRva + 12 <= g_dataHi && TryObjectsAt(g_imgLo + kKnownObjectsRva, namesAddr)) return true;
+    if (namesAddr && namesAddr + 0x3Cu + 12 <= g_dataHi && TryObjectsAt(namesAddr + 0x3Cu, namesAddr)) return true;
+
+    const size_t dataBytes = (g_dataHi > g_dataLo) ? (size_t)(g_dataHi - g_dataLo) : 0;
+    const size_t dwords = dataBytes / 4;
+    if (dwords < 3) return false;
+    std::vector<uint32_t> buf(dwords);
+    if (!Rd(g_dataLo, buf.data(), dwords * 4)) return false;
+    for (size_t i = 0; i + 2 < dwords; i++) {
+        uint32_t data = buf[i], num = buf[i + 1], max = buf[i + 2];
+        if (data < 0x10000u || num < 256u || num > 4000000u || max < num || max > num * 4u + 4096u) continue;
+        if (TryObjectsAt(g_dataLo + i * 4, namesAddr)) return true;
     }
     return false;
 }
@@ -294,6 +336,13 @@ bool IsLiveObject(uintptr_t o)
     MaybeRefreshObjs();
     TArr t = ObjArraySnapshot();
     return idx <= t.num && U32(t.data + (idx - 1) * 4) == o;
+}
+
+bool SameLiveObject(uintptr_t o, uintptr_t cls, uint32_t name04, uint32_t idx18)
+{
+    if (!o || !cls || !IsLiveObject(o) || ObjClass(o) != cls) return false;
+    bool ok0 = false, ok1 = false;
+    return ReadU32(o + 0x04, &ok0) == name04 && ok0 && ReadU32(o + 0x18, &ok1) == idx18 && ok1;
 }
 
 // A run of GObjects at once (one read for the pointers): each object and its class id (0xFFFF for none). For scans
@@ -519,7 +568,9 @@ static uintptr_t ClassParent(uintptr_t c)
     {
         std::lock_guard<std::mutex> lock(g_parentMutex);
         auto it = g_parentOf.find(c);
-        if (it != g_parentOf.end() && it->second.first == name) return it->second.second;
+        if (it != g_parentOf.end() && it->second.first == name &&
+            (!it->second.second || IsLiveObject(it->second.second)))
+            return it->second.second;
     }
     char n[256], d[300];
     if (!ObjName(c, n, sizeof n)) return 0;
@@ -566,8 +617,16 @@ int PropOffset(const char* path, uint32_t* boolMask)
         }
     }
     uintptr_t p = FindObject(path);
-    int off = p ? (int)(U32(p + 0x30) >> 20) : -1;
-    uint32_t mask = p ? U32(p + 0x40) : 0;
+    if (!p) return -1;   // don't cache missing before TransGame / packages finish loading
+    int off = (int)(U32(p + 0x30) >> 20);
+    uint32_t mask = U32(p + 0x40);
+    // Reject unlinked properties (BoolProperty with mask==0, or direct UClass property at offset 0): don't cache!
+    if (boolMask && mask == 0) return -1;
+    if (off == 0) {
+        uintptr_t outer = ObjOuter(p);
+        uintptr_t metaCls = FindObject("Class");
+        if (outer && metaCls && ObjClass(outer) == metaCls) return -1;
+    }
     {
         std::lock_guard<std::mutex> lock(g_propMutex);
         g_propCache[path] = { off, mask, curCount };
@@ -602,6 +661,14 @@ bool EngineProcessEvent(uintptr_t obj, uintptr_t func, void* parms)
     if (!g_imgLo || !obj || !func || !IsObj(obj) || !IsObj(func)) return false;
     auto fn = (ProcessEventFn)(g_imgLo + kRvaProcessEvent);
     fn((void*)obj, (void*)func, parms, nullptr);
+    return true;
+}
+
+bool EngineProcessEventResult(uintptr_t obj, uintptr_t func, void* parms, void* result)
+{
+    if (!g_imgLo || !obj || !func || !IsObj(obj) || !IsObj(func)) return false;
+    auto fn = (ProcessEventFn)(g_imgLo + kRvaProcessEvent);
+    fn((void*)obj, (void*)func, parms, result);
     return true;
 }
 
@@ -835,13 +902,25 @@ bool EngineTriggerMeleeReaction(uintptr_t victimPawn, uintptr_t attackerPawn, ui
 
     uintptr_t mm = U32(form + oMeleeMgr);
     if (!mm || !IsLiveObject(mm)) return false;
-    if (oMeleeSet >= 0) {
-        uintptr_t mset = U32(mm + oMeleeSet);
-        if (!mset || !IsLiveObject(mset)) return false;
-    }
+    uintptr_t mset = (oMeleeSet >= 0) ? U32(mm + oMeleeSet) : 0;
+    if (oMeleeSet >= 0 && (!mset || !IsLiveObject(mset))) return false;
     uintptr_t mmVfs = mm + 0x10;
-    uintptr_t vt = U32(mmVfs);
-    if (vt < g_imgLo || vt >= g_imgHi) return false;
+    uintptr_t vtBefore = U32(mmVfs);
+    if (vtBefore < g_imgLo || vtBefore >= g_imgHi) return false;
+
+    // Temporarily clear stale attacker CurrentAttackType (+0x95) so TnMeleeSet::FindReaction never rejects VR punches
+    uintptr_t atkForm = (oCurForm >= 0) ? U32(attackerPawn + oCurForm) : 0;
+    if (!atkForm || !IsLiveObject(atkForm)) atkForm = (oRobotForm >= 0) ? U32(attackerPawn + oRobotForm) : 0;
+    uintptr_t atkMm = (atkForm && IsLiveObject(atkForm)) ? U32(atkForm + oMeleeMgr) : 0;
+    uint8_t savedAtkType = 0;
+    bool clearedAtkType = false;
+    if (atkMm && IsLiveObject(atkMm)) {
+        savedAtkType = *(volatile uint8_t*)(atkMm + 0x95);
+        if (savedAtkType != 0) {
+            *(volatile uint8_t*)(atkMm + 0x95) = 0;
+            clearedAtkType = true;
+        }
+    }
 
     bool ok = SehCallPlayMeleeReaction(
         g_imgLo + kRvaPlayMeleeReaction,
@@ -850,16 +929,24 @@ bool EngineTriggerMeleeReaction(uintptr_t victimPawn, uintptr_t attackerPawn, ui
         (void*)(attackerPawn + 0x10),
         0u);
 
+    if (clearedAtkType) *(volatile uint8_t*)(atkMm + 0x95) = savedAtkType;
+
+    uintptr_t vtAfter = U32(mmVfs);
+    const uintptr_t kReactingVt = g_imgLo + 0x11C7980u;   // VA 0x015C7980 (State Reacting)
+    bool reacted = ok && (vtAfter == kReactingVt || vtAfter != vtBefore);
+
     static int s_reactLogs = 0;
     if (s_reactLogs < 12) {
         s_reactLogs++;
         char cn[64] = "?", dtn[64] = "?";
         ObjName(ObjClass(victimPawn), cn, sizeof cn);
         ObjName(damageTypeClass, dtn, sizeof dtn);
-        Log("engine: PlayMeleeReaction #%d -> %s %08X (mm=%08X dt=%s ok=%d)",
-            s_reactLogs, cn, (unsigned)victimPawn, (unsigned)mm, dtn, ok ? 1 : 0);
+        uint32_t nReact = (mset && IsLiveObject(mset)) ? U32(mset + 0x68) : 0;
+        Log("engine: PlayMeleeReaction #%d -> %s %08X (mm=%08X dt=%s nReact=%u atkType=%u vt=%08X->%08X reacted=%d)",
+            s_reactLogs, cn, (unsigned)victimPawn, (unsigned)mm, dtn, nReact, (unsigned)savedAtkType,
+            (unsigned)vtBefore, (unsigned)vtAfter, reacted ? 1 : 0);
     }
-    return ok;
+    return reacted;
 }
 
 // Direct native AActor::TakeDamage via VfTranslatedScriptObject (UObject+0x10) vtable slot +0x14C.
@@ -988,9 +1075,9 @@ bool EngineSwitchLevel(uintptr_t pc, const char* url)
         }
     }
     if (!fnSwitch || parmsSz < 12 || parmsSz > 64 || oUrl < 0) return false;
-    wchar_t wbuf[256] = {};
+    wchar_t wbuf[1024] = {};
     int n = 0;
-    for (; url[n] && n < 254; n++) wbuf[n] = (wchar_t)(unsigned char)url[n];
+    for (; url[n] && n < 1022; n++) wbuf[n] = (wchar_t)(unsigned char)url[n];
     wbuf[n] = 0;
     struct FStr { wchar_t* data; int32_t num; int32_t max; };
     FStr fs = { wbuf, n + 1, n + 1 };
@@ -1027,9 +1114,9 @@ bool EngineClientTravel(uintptr_t pc, const char* url)
         }
     }
     if (!fnTravel || parmsSz < 12 || parmsSz > 256 || oUrl < 0) return false;
-    wchar_t wbuf[260] = {};
+    wchar_t wbuf[1024] = {};
     int n = 0;
-    for (; url[n] && n < 258; n++) wbuf[n] = (wchar_t)(unsigned char)url[n];
+    for (; url[n] && n < 1022; n++) wbuf[n] = (wchar_t)(unsigned char)url[n];
     wbuf[n] = 0;
     struct FStr { wchar_t* data; int32_t num; int32_t max; };
     FStr fs = { wbuf, n + 1, n + 1 };
@@ -1040,8 +1127,12 @@ bool EngineClientTravel(uintptr_t pc, const char* url)
     return EngineProcessEvent(pc, fnTravel, buf);
 }
 
+static std::atomic<bool> g_inServerTravel{ false };
+bool EngineInServerTravel() { return g_inServerTravel.load(std::memory_order_relaxed); }
+
 bool EngineServerTravel(uintptr_t pc, const char* url, bool bAbsolute, bool bSkipGameNotify)
 {
+    EngineInstallTravelGuards();
     if (!pc || !url || !*url || !IsObj(pc) || !ObjCount()) return false;
     EngineDisableNetDownloads();
     static bool initWi = false;
@@ -1077,12 +1168,17 @@ bool EngineServerTravel(uintptr_t pc, const char* url, bool bAbsolute, bool bSki
     // GameInfo+0x1D0 & 0x2000000). Offline, Demonware's disconnect sets it a few seconds into every listen
     // match, so a host's in-place map/mode switch (and boss mode's next-round travel) silently did nothing.
     // The host travelling on purpose is no network error: clear it first.
+    // Also clear GameInfo.bUseSeamlessTravel so ProcessServerTravel uses the clean asynchronous non-seamless
+    // UE3 path instead of calling SeamlessTravel synchronously and then writing NextURL through freed GameInfo (+69609F UAF).
+    static int oSwitchCd = -2;
     {
-        static int oGame = -2, oNetErr = -1;
-        static uint32_t mNetErr = 0;
+        static int oGame = -2, oNetErr = -1, oSeamless = -1;
+        static uint32_t mNetErr = 0, mSeamless = 0;
         if (oGame == -2) {
             oGame = PropOffset("Engine.WorldInfo.Game");
             oNetErr = PropOffset("Engine.GameInfo.bHasNetworkError", &mNetErr);
+            oSeamless = PropOffset("Engine.GameInfo.bUseSeamlessTravel", &mSeamless);
+            oSwitchCd = PropOffset("Engine.WorldInfo.NextSwitchCountdown");
         }
         uintptr_t game = (oGame >= 0) ? U32(wi + oGame) : 0;
         uint32_t v = 0;
@@ -1091,16 +1187,23 @@ bool EngineServerTravel(uintptr_t pc, const char* url, bool bAbsolute, bool bSki
             Log("engine: ServerTravel: cleared GameInfo.bHasNetworkError on %08X (offline Demonware sets it; "
                 "it makes ServerTravel do nothing)", (unsigned)game);
         }
+        uint32_t sv = 0;
+        if (game && IsObj(game) && oSeamless >= 0 && mSeamless && Rd(game + oSeamless, &sv, 4) && (sv & mSeamless)) {
+            *(volatile uint32_t*)(game + oSeamless) = sv & ~mSeamless;
+            Log("engine: ServerTravel: cleared GameInfo.bUseSeamlessTravel on %08X (prevents SeamlessTravel UAF at +69609F)",
+                (unsigned)game);
+        }
     }
 
-    wchar_t wbuf[512] = {};
+    wchar_t wbuf[1024] = {};
     int n = 0;
-    for (; url[n] && n < 510; n++) wbuf[n] = (wchar_t)(unsigned char)url[n];
+    for (; url[n] && n < 1022; n++) wbuf[n] = (wchar_t)(unsigned char)url[n];
     wbuf[n] = 0;
     struct FStr { wchar_t* data; int32_t num; int32_t max; };
     FStr fs = { wbuf, n + 1, n + 1 };
 
     bool ok = false;
+    g_inServerTravel.store(true, std::memory_order_relaxed);
     if (fnTravel && parmsSz >= 12 && parmsSz <= 256 && oUrl >= 0) {
         alignas(16) uint8_t buf[256] = {};
         memcpy(buf + oUrl, &fs, sizeof fs);
@@ -1133,6 +1236,14 @@ bool EngineServerTravel(uintptr_t pc, const char* url, bool bAbsolute, bool bSki
             }
         }
     }
+    g_inServerTravel.store(false, std::memory_order_relaxed);
+    if (ok && oSwitchCd >= 0 && IsObj(wi)) {
+        float cd = 0.0f;
+        if (Rd(wi + oSwitchCd, &cd, 4) && cd > 0.75f && cd < 30.0f) {
+            *(volatile float*)(wi + oSwitchCd) = 0.5f;
+            Log("engine: ServerTravel: clamped NextSwitchCountdown %.2f -> 0.50", cd);
+        }
+    }
     Log("engine: ServerTravel(\"%s\") on WorldInfo %08X (ok=%d)", url, (unsigned)wi, ok ? 1 : 0);
     return ok;
 }
@@ -1140,9 +1251,9 @@ bool EngineServerTravel(uintptr_t pc, const char* url, bool bAbsolute, bool bSki
 // obj.fn(cmd): a function whose parameter at +oStr is one FString (the string lives on our stack for the call)
 static bool CallWithCommand(uintptr_t obj, uintptr_t fn, int oStr, const char* cmd)
 {
-    wchar_t wbuf[256] = {};
+    wchar_t wbuf[1024] = {};
     int n = 0;
-    for (; cmd[n] && n < 254; n++) wbuf[n] = (wchar_t)(unsigned char)cmd[n];
+    for (; cmd[n] && n < 1022; n++) wbuf[n] = (wchar_t)(unsigned char)cmd[n];
     wbuf[n] = 0;
     struct FStr { wchar_t* data; int32_t num; int32_t max; };
     FStr fs = { wbuf, n + 1, n + 1 };
@@ -2222,13 +2333,13 @@ static DWORD WINAPI ScanThread(LPVOID)
     DWORD t0 = GetTickCount();
     while (!FindNames()) {
         if (GetTickCount() - t0 > 120000) { Log("engine: GNames not found in 120 s"); return 0; }
-        Sleep(500);
+        Sleep(50);
     }
     while (!FindObjects()) {
         if (GetTickCount() - t0 > 180000) { Log("engine: GObjects not found in 180 s"); return 0; }
-        Sleep(1000);
+        Sleep(100);
     }
-    while (!FindClassTable() && GetTickCount() - t0 < 240000) Sleep(2000);
+    while (!FindClassTable() && GetTickCount() - t0 < 240000) Sleep(100);
     // Warm up the incremental FName & GObjects index on the background thread so game-thread FindObject() takes < 0.3 ms.
     SyncNameIndex();
     SyncObjIndex();
@@ -2265,6 +2376,264 @@ void EngineScanStart()
     CloseHandle(CreateThread(nullptr, 0, ScanThread, nullptr, 0, nullptr));
 }
 
+static void (__fastcall* g_origFn872AA0)(void* self, void*) = nullptr;
+static uint32_t (__fastcall* g_origFn7560B0)(void* self, void*) = nullptr;
+static void (__fastcall* g_origFn620930)(void* comp, void*, uint32_t bWillReattach) = nullptr;
+static void (__fastcall* g_origFn851CF0)(void* self, void*, void* a1, void* a2) = nullptr;
+
+static bool InExeImg(uintptr_t p)
+{
+    uintptr_t lo = g_imgLo, hi = g_imgHi;
+    if (!lo || hi <= lo) {
+        uint8_t* base = (uint8_t*)GetModuleHandleW(nullptr);
+        if (!base) return false;
+        auto nt = (IMAGE_NT_HEADERS*)(base + ((IMAGE_DOS_HEADER*)base)->e_lfanew);
+        lo = (uintptr_t)base;
+        hi = lo + nt->OptionalHeader.SizeOfImage;
+    }
+    return p >= lo && p < hi;
+}
+
+static void __fastcall HookFn620930(void* comp, void*, uint32_t bWillReattach)
+{
+    if (!comp || (uintptr_t)comp < 0x10000) return;
+    uintptr_t target = U32((uintptr_t)comp + 0x30);
+    uintptr_t vt0 = target >= 0x10000 ? U32(target) : 0;
+    uintptr_t vt10 = target >= 0x10000 ? U32(target + 0x10) : 0;
+    if (!target || !InExeImg(vt0) || !InExeImg(vt10) || !IsObj(target)) {
+        static DWORD s_lastLog = 0;
+        DWORD now = GetTickCount();
+        if (now - s_lastLog > 500) {
+            s_lastLog = now;
+            Log("engine: guarded freed/stale detach target %08X (vt0=%08X vt10=%08X) at +0x620930",
+                (unsigned)target, (unsigned)vt0, (unsigned)vt10);
+        }
+        return;
+    }
+    g_origFn620930(comp, nullptr, bWillReattach);
+}
+
+static void __fastcall HookFn851CF0(void* self, void*, void* a1, void* a2)
+{
+    if (!self || (uintptr_t)self < 0x10010) return;
+    uintptr_t obj = (uintptr_t)self - 0x10u;
+    uintptr_t vt = U32(obj);
+    if (!InExeImg(vt) || !IsObj(obj)) {
+        static DWORD s_lastLog = 0;
+        DWORD now = GetTickCount();
+        if (now - s_lastLog > 500) {
+            s_lastLog = now;
+            Log("engine: guarded freed object %08X (vt=%08X) at +0x851CF0", (unsigned)obj, (unsigned)vt);
+        }
+        return;
+    }
+    g_origFn851CF0(self, nullptr, a1, a2);
+}
+static void __fastcall HookFn872AA0(void* self, void*)
+{
+    if (!self || (uintptr_t)self < 0x10000) return;
+    uintptr_t wi = U32((uintptr_t)self + 0x94);
+    if (wi >= 0x10000) {
+        uint8_t nm = 0;
+        if (Rd(wi + 0x3E4, &nm, 1) && nm != 0 && nm != 3) {
+            uintptr_t game = U32(wi + 0x40C);
+            if (!game || game < 0x10000) {
+                static DWORD s_lastLog = 0;
+                DWORD now = GetTickCount();
+                if (now - s_lastLog > 1000) {
+                    s_lastLog = now;
+                    Log("engine: guarded NULL WorldInfo->Game at +0x872AA0 during travel (actor=%08X wi=%08X nm=%u)",
+                        (unsigned)(uintptr_t)self, (unsigned)wi, (unsigned)nm);
+                }
+                return;
+            }
+        }
+    }
+    g_origFn872AA0(self, nullptr);
+}
+
+static uint32_t __fastcall HookFn7560B0(void* self, void*)
+{
+    if ((uintptr_t)self < 0x10000) return 0;
+    return g_origFn7560B0(self, nullptr);
+}
+
+static void PruneStaleWorldDelegates()
+{
+    uint8_t* base = (uint8_t*)GetModuleHandleW(nullptr);
+    if (!base) return;
+    uintptr_t gworld = U32((uintptr_t)(base + 0x15FDBD0u));
+    if (!gworld || !IsObj(gworld)) return;
+
+    char wpath[256] = "";
+    if (!ObjPath(gworld, wpath, sizeof wpath) || !wpath[0]) return;
+    const char* dot = strchr(wpath, '.');
+    std::string pkg = dot ? std::string(wpath, (size_t)(dot - wpath)) : std::string(wpath);
+    if (pkg.empty() || !_stricmp(pkg.c_str(), "Transient")) return;
+    const std::string pkgDot = pkg + ".";
+
+    static uintptr_t advCls = 0;
+    static int arrOffs[7] = { -2, -1, -1, -1, -1, -1, -1 };
+    static int delOffs[7] = { -1, -1, -1, -1, -1, -1, -1 };
+    if (arrOffs[0] == -2) {
+        advCls = FindObject("Demonware.DemonwareSessionAdvertiser");
+        if (!advCls) advCls = FindObject("TransGame.TransformersSessionAdvertiser");
+        static const char* kArrProps[7] = {
+            "CreateOnlineGameCompleteDelegates",
+            "UpdateOnlineGameCompleteDelegates",
+            "DestroyOnlineGameCompleteDelegates",
+            "RegisterPlayerCompleteDelegates",
+            "UnregisterPlayerCompleteDelegates",
+            "StartOnlineGameCompleteDelegates",
+            "EndOnlineGameCompleteDelegates",
+        };
+        static const char* kDelProps[7] = {
+            "__OnCreateOnlineGameComplete__Delegate",
+            "__OnDestroyOnlineGameComplete__Delegate",
+            "__OnUpdateOnlineGameComplete__Delegate",
+            "__OnRegisterPlayerComplete__Delegate",
+            "__OnUnregisterPlayerComplete__Delegate",
+            "__OnStartOnlineGameComplete__Delegate",
+            "__OnEndOnlineGameComplete__Delegate",
+        };
+        auto resolveAdvProp = [](const char* prop) -> int {
+            std::string p1 = std::string("Demonware.DemonwareSessionAdvertiser.") + prop;
+            int off = PropOffset(p1.c_str());
+            if (off < 0) {
+                std::string p2 = std::string("TransGame.TransformersSessionAdvertiser.") + prop;
+                off = PropOffset(p2.c_str());
+            }
+            return off;
+        };
+        for (int i = 0; i < 7; ++i) arrOffs[i] = resolveAdvProp(kArrProps[i]);
+        for (int i = 0; i < 7; ++i) delOffs[i] = resolveAdvProp(kDelProps[i]);
+        if (arrOffs[0] == -2) arrOffs[0] = -1;
+    }
+    if (!advCls) return;
+
+    int pruned = 0;
+    const uint32_t total = ObjCount();
+    uintptr_t objs[256];
+    uint16_t cids[256];
+    for (uint32_t baseIdx = 0; baseIdx < total; ) {
+        uint32_t got = ObjRun(baseIdx, 256, objs, cids);
+        if (!got) { baseIdx += 256; continue; }
+        for (uint32_t k = 0; k < got; ++k) {
+            uintptr_t o = objs[k];
+            if (!o || !IsObj(o) || !IsA(o, advCls)) continue;
+            char nm[96] = "";
+            if (!ObjName(o, nm, sizeof nm) || !strncmp(nm, "Default__", 9)) continue;
+
+            for (int off : arrOffs) {
+                if (off < 0) continue;
+                struct { uintptr_t data; int32_t num; int32_t max; } a = {};
+                if (!Rd(o + off, &a, sizeof a)) continue;
+                if (a.data < 0x10000 || a.num <= 0 || a.num > 256 || a.max < a.num) continue;
+                for (int32_t i = 0; i < a.num; ++i) {
+                    uintptr_t target = U32(a.data + (uintptr_t)i * 16u);
+                    if (!target || !IsObj(target)) continue;
+                    char tpath[256] = "";
+                    if (!ObjPath(target, tpath, sizeof tpath)) continue;
+                    if (_strnicmp(tpath, pkgDot.c_str(), pkgDot.size()) != 0) continue;
+                    if (i + 1 < a.num) {
+                        memmove((void*)(a.data + (uintptr_t)i * 16u),
+                                (void*)(a.data + (uintptr_t)(i + 1) * 16u),
+                                (size_t)(a.num - 1 - i) * 16u);
+                    }
+                    memset((void*)(a.data + (uintptr_t)(a.num - 1) * 16u), 0, 16u);
+                    --a.num;
+                    *(volatile int32_t*)(o + off + 4) = a.num;
+                    ++pruned;
+                    --i;
+                }
+            }
+
+            for (int off : delOffs) {
+                if (off < 0) continue;
+                uintptr_t target = U32(o + off);
+                if (!target || !IsObj(target)) continue;
+                char tpath[256] = "";
+                if (!ObjPath(target, tpath, sizeof tpath)) continue;
+                if (_strnicmp(tpath, pkgDot.c_str(), pkgDot.size()) != 0) continue;
+                memset((void*)(o + off), 0, 16u);
+                ++pruned;
+            }
+        }
+        baseIdx += got;
+    }
+    if (pruned > 0) {
+        Log("engine: pruned %d stale DemonwareSessionAdvertiser delegate(s) for outgoing \"%s\"", pruned, pkg.c_str());
+    }
+}
+
+typedef void(__fastcall* UnloadOldWorldFn)(void* self, void* edx, void* a1, void* a2, void* a3);
+static UnloadOldWorldFn g_origUnloadOldWorld = nullptr;
+static void __fastcall HookUnloadOldWorld(void* self, void* edx, void* a1, void* a2, void* a3)
+{
+    PruneStaleWorldDelegates();
+    {
+        std::lock_guard<std::mutex> lock(g_parentMutex);
+        g_parentOf.clear();
+    }
+    g_origUnloadOldWorld(self, edx, a1, a2, a3);
+}
+
+void EngineInstallTravelGuards()
+{
+    static bool s_done = false;
+    if (s_done) return;
+    uint8_t* base = (uint8_t*)GetModuleHandleW(nullptr);
+    if (!base) return;
+    auto nt = (IMAGE_NT_HEADERS*)(base + ((IMAGE_DOS_HEADER*)base)->e_lfanew);
+    if (nt->FileHeader.TimeDateStamp != 1347326875u) return;
+    s_done = true;
+
+    constexpr uint32_t kRvaActorCheck872AA0 = 0x872AA0u;
+    constexpr uint32_t kRvaRoleCheck7560B0 = 0x7560B0u;
+    constexpr uint32_t kRvaUnloadOldWorld = 0x952920u;
+    constexpr uint32_t kRvaCompDetach620930 = 0x620930u;
+    constexpr uint32_t kRvaDetachNotify851CF0 = 0x851CF0u;
+    static const uint8_t kSig1[9] = { 0x56, 0x8B, 0xF1, 0x8B, 0x86, 0x94, 0x00, 0x00, 0x00 };
+    static const uint8_t kSig2[8] = { 0x8B, 0x81, 0x94, 0x00, 0x00, 0x00, 0x85, 0xC0 };
+    static const uint8_t kSig4[12] = { 0x8B, 0x49, 0x30, 0x8B, 0x41, 0x10, 0x8B, 0x50, 0x60, 0x83, 0xC1, 0x10 };
+    static const uint8_t kSig5[10] = { 0x56, 0x57, 0x8B, 0x7C, 0x24, 0x0C, 0x8B, 0xF1, 0x85, 0xFF };
+
+    uint8_t got1[9] = {}, got2[8] = {}, got3[9] = {}, got4[12] = {}, got5[10] = {};
+    bool ok1 = false, ok2 = false, ok3 = false, ok4 = false, ok5 = false;
+    if (Rd((uintptr_t)(base + kRvaActorCheck872AA0), got1, sizeof got1) && !memcmp(got1, kSig1, sizeof kSig1)) {
+        MH_STATUS s = MH_CreateHook(base + kRvaActorCheck872AA0, (void*)HookFn872AA0, (void**)&g_origFn872AA0);
+        if (s == MH_OK) s = MH_EnableHook(base + kRvaActorCheck872AA0);
+        ok1 = (s == MH_OK);
+    }
+    if (Rd((uintptr_t)(base + kRvaRoleCheck7560B0), got2, sizeof got2) && !memcmp(got2, kSig2, sizeof kSig2)) {
+        MH_STATUS s = MH_CreateHook(base + kRvaRoleCheck7560B0, (void*)HookFn7560B0, (void**)&g_origFn7560B0);
+        if (s == MH_OK) s = MH_EnableHook(base + kRvaRoleCheck7560B0);
+        ok2 = (s == MH_OK);
+    }
+    uint32_t seh3 = 0;
+    if (Rd((uintptr_t)(base + kRvaUnloadOldWorld), got3, sizeof got3) &&
+        got3[0] == 0x6A && got3[1] == 0xFF && got3[2] == 0x68 && got3[7] == 0x64 && got3[8] == 0xA1) {
+        memcpy(&seh3, got3 + 3, 4);
+        if (seh3 == (uint32_t)(uintptr_t)(base + 0xD978E8u)) {
+            MH_STATUS s = MH_CreateHook(base + kRvaUnloadOldWorld, (void*)HookUnloadOldWorld, (void**)&g_origUnloadOldWorld);
+            if (s == MH_OK) s = MH_EnableHook(base + kRvaUnloadOldWorld);
+            ok3 = (s == MH_OK);
+        }
+    }
+    if (Rd((uintptr_t)(base + kRvaCompDetach620930), got4, sizeof got4) && !memcmp(got4, kSig4, sizeof kSig4)) {
+        MH_STATUS s = MH_CreateHook(base + kRvaCompDetach620930, (void*)HookFn620930, (void**)&g_origFn620930);
+        if (s == MH_OK) s = MH_EnableHook(base + kRvaCompDetach620930);
+        ok4 = (s == MH_OK);
+    }
+    if (Rd((uintptr_t)(base + kRvaDetachNotify851CF0), got5, sizeof got5) && !memcmp(got5, kSig5, sizeof kSig5)) {
+        MH_STATUS s = MH_CreateHook(base + kRvaDetachNotify851CF0, (void*)HookFn851CF0, (void**)&g_origFn851CF0);
+        if (s == MH_OK) s = MH_EnableHook(base + kRvaDetachNotify851CF0);
+        ok5 = (s == MH_OK);
+    }
+    Log("engine: ServerTravel/Checkpoint crash guards (+0x872AA0=%s, +0x7560B0=%s, +0x952920=%s, +0x620930=%s, +0x851CF0=%s)",
+        ok1 ? "ok" : "skip", ok2 ? "ok" : "skip", ok3 ? "ok" : "skip", ok4 ? "ok" : "skip", ok5 ? "ok" : "skip");
+}
+
 int EngineWorldNetMode(uintptr_t actor)
 {
     if (!actor || !IsObj(actor) || !ObjCount()) return 0;
@@ -2279,7 +2648,7 @@ int EngineWorldNetMode(uintptr_t actor)
     return nm <= 3 ? (int)nm : 0;
 }
 
-static int EngineActorRole(uintptr_t actor)
+int EngineActorRole(uintptr_t actor)
 {
     if (!actor || !IsObj(actor) || !ObjCount()) return 3;
     static int oRole = -2;
@@ -2287,6 +2656,17 @@ static int EngineActorRole(uintptr_t actor)
     if (oRole < 0) return 3;
     uint8_t role = 3;
     if (!Rd(actor + oRole, &role, 1)) return 3;
+    return (int)role;
+}
+
+int EngineActorRemoteRole(uintptr_t actor)
+{
+    if (!actor || !IsObj(actor) || !ObjCount()) return 0;
+    static int oRemRole = -2;
+    if (oRemRole == -2) oRemRole = PropOffset("Engine.Actor.RemoteRole");
+    if (oRemRole < 0) return 0;
+    uint8_t role = 0;
+    if (!Rd(actor + oRemRole, &role, 1)) return 0;
     return (int)role;
 }
 
@@ -2298,6 +2678,80 @@ bool EngineIsMultiplayer(uintptr_t actor)
 bool EngineIsNetworkClient(uintptr_t actor)
 {
     return EngineWorldNetMode(actor) == 3 || EngineActorRole(actor) < 3;
+}
+
+bool EngineIsPvpFreeForAll(uintptr_t actor)
+{
+    if (!actor || !IsObj(actor) || !ObjCount()) return false;
+    static int oWi = -2, oGame = -2, oGri = -2, oGameCls = -2;
+    if (oWi == -2) {
+        oWi = PropOffset("Engine.Actor.WorldInfo");
+        oGame = PropOffset("Engine.WorldInfo.Game");
+        oGri = PropOffset("Engine.WorldInfo.GRI");
+        oGameCls = PropOffset("Engine.GameReplicationInfo.GameClass");
+    }
+    uintptr_t wi = (oWi >= 0) ? U32(actor + oWi) : 0;
+    if (!wi || !IsObj(wi)) return false;
+    auto hasFfaName = [](uintptr_t cls) -> bool {
+        char cn[128] = "";
+        return cls && IsObj(cls) && ObjName(cls, cn, sizeof cn) && (SubCI(cn, "FreeForAll") || SubCI(cn, "DeathMatch"));
+    };
+    uintptr_t g = (oGame >= 0) ? U32(wi + oGame) : 0;
+    if (g && IsObj(g) && hasFfaName(ObjClass(g))) return true;
+    uintptr_t gri = (oGri >= 0) ? U32(wi + oGri) : 0;
+    uintptr_t gc = (gri && IsObj(gri) && oGameCls >= 0) ? U32(gri + oGameCls) : 0;
+    return hasFfaName(gc);
+}
+
+bool EngineReadPawnHealth(uintptr_t pawn, float& outHp, float* outShield)
+{
+    outHp = 0.0f;
+    if (outShield) *outShield = -1.0f;
+    if (!pawn || !IsObj(pawn) || !ObjCount()) return false;
+    static int oHp = -2, oShComp = -2, oCurSh = -2;
+    static bool hpIsFloat = false;
+    if (oHp == -2) {
+        uintptr_t p = FindObject("Engine.Pawn.health");
+        if (!p) p = FindObject("Engine.Pawn.Health");
+        oHp = p ? (int)(U32(p + 0x30) >> 20) : -1;
+        if (p) {
+            char tc[64] = "";
+            ObjName(ObjClass(p), tc, sizeof tc);
+            hpIsFloat = !strcmp(tc, "FloatProperty");
+        }
+        oShComp = PropOffset("TransGame.TnPlayerPawn._ShieldHealth");
+        oCurSh = PropOffset("TransGame.TnShieldHealth.CurrentShieldHealth");
+    }
+    if (oHp < 0) return false;
+    auto decodeVal = [](uint32_t raw, bool isFlt) -> float {
+        if (isFlt) {
+            float fv = 0.0f;
+            memcpy(&fv, &raw, 4);
+            if (isfinite(fv) && fabsf(fv) <= 100000.0f) return fv;
+        }
+        int32_t iv = 0;
+        memcpy(&iv, &raw, 4);
+        if (iv >= -10000 && iv <= 100000) return (float)iv;
+        float fv = 0.0f;
+        memcpy(&fv, &raw, 4);
+        return isfinite(fv) ? fv : 0.0f;
+    };
+    uint32_t rawHp = 0;
+    if (!Rd(pawn + oHp, &rawHp, 4)) return false;
+    outHp = decodeVal(rawHp, hpIsFloat);
+
+    if (outShield && oShComp >= 0 && oCurSh >= 0) {
+        uintptr_t sc = U32(pawn + oShComp);
+        if (sc && IsObj(sc)) {
+            uint32_t rawSh = 0;
+            if (Rd(sc + oCurSh, &rawSh, 4)) {
+                float sv = 0.0f;
+                memcpy(&sv, &rawSh, 4);
+                if (isfinite(sv) && fabsf(sv) <= 100000.0f) *outShield = sv;
+            }
+        }
+    }
+    return true;
 }
 
 bool EnginePawnIsRemoteHuman(uintptr_t pawn, uintptr_t localPawn)
@@ -2962,4 +3416,215 @@ bool EngineTriggerDestructibleGrab(uintptr_t pedestalActor, uintptr_t pawn, uint
     Log("engine: pure VR canister grab trigger on %08X (called=%d origTrig=%08X '%s' recent %u->%u) -> spawned %s %08X",
         (unsigned)pedestalActor, called ? 1 : 0, origTrig, origNm, prevRecentN, newRecentN, cn, (unsigned)outSpawned);
     return called;
+}
+
+void EngineDestroyActor(uintptr_t actor)
+{
+    if (!actor || !IsObj(actor) || !ObjCount() || EngineInServerTravel()) return;
+    static uintptr_t fnDestroy = 0;
+    static uint16_t szDestroy = 0;
+    static bool tried = false;
+    if (!tried) {
+        tried = true;
+        uintptr_t fnCls = FindObject("Function", FindObject("Class"));
+        fnDestroy = FindObject("Engine.Actor.DestroyActor", fnCls);
+        if (!fnDestroy) fnDestroy = FindObject("Engine.Actor.DestroyActor");
+        if (!fnDestroy) fnDestroy = FindObject("Engine.Actor.Destroy", fnCls);
+        if (!fnDestroy) fnDestroy = FindObject("Engine.Actor.Destroy");
+        if (fnDestroy) szDestroy = EngineFuncParmsSize(fnDestroy);
+    }
+    if (!fnDestroy || szDestroy > 32) return;
+    __try {
+        alignas(16) uint8_t buf[32] = {};
+        EngineProcessEvent(actor, fnDestroy, buf);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {}
+}
+
+uintptr_t EngineSpawnSkeletalMeshActor(uintptr_t contextActor, uintptr_t skelMesh, const float loc[3],
+                                       const int rot[3], float drawScale, uintptr_t& outSkelComp)
+{
+    outSkelComp = 0;
+    if (!contextActor || !skelMesh || !loc || !IsObj(contextActor) || !IsObj(skelMesh) ||
+        !ObjCount() || EngineInServerTravel() || !g_imgLo) {
+        return 0;
+    }
+
+    static const uintptr_t kRvaActorSpawn = 0x14A8F0;
+    typedef uintptr_t(__thiscall* ActorSpawnFn)(
+        void* contextActor,
+        uintptr_t spawnClass,
+        uintptr_t spawnOwner,
+        const uint32_t* spawnTag,
+        const float* spawnLocation,
+        const int* spawnRotation,
+        uintptr_t actorTemplate,
+        uint32_t bNoCollisionFail,
+        const void* extraEmptyArr);
+
+    static bool init = false, fnOk = false;
+    static ActorSpawnFn fnSpawnNative = nullptr;
+    static uintptr_t clsSmc = 0, spawnCls = 0, spawnCdo = 0, cdoSmc = 0;
+    static char spawnClsNm[64] = "";
+    static int oSmc = -2, oSkelMeshProp = -2, oComps = -2, oHidden = -2, oColAct = -2, oBlkAct = -2, oColWld = -2;
+    static int oPhys = -2, oScale = -2, oCompHid = -2, oUpdNotRen = -2, oStatic = -2, oNoDel = -2;
+    static uint32_t mHidden = 0, mColAct = 0, mBlkAct = 0, mColWld = 0, mCompHid = 0, mUpdNotRen = 0;
+    static uint32_t mStatic = 0, mNoDel = 0;
+
+    if (!init) {
+        init = true;
+        uintptr_t pAddr = g_imgLo + kRvaActorSpawn;
+        uint8_t pb[8] = {};
+        if (Rd(pAddr, pb, sizeof(pb)) &&
+            pb[0] == 0x8B && pb[1] == 0x41 && pb[2] == 0x08 && pb[3] == 0x25 &&
+            pb[4] == 0x00 && pb[5] == 0x02 && pb[6] == 0x00 && pb[7] == 0x00) {
+            fnSpawnNative = (ActorSpawnFn)pAddr;
+            fnOk = true;
+        }
+        uintptr_t clsCls = FindObject("Class");
+        clsSmc = FindObject("Engine.SkeletalMeshComponent", clsCls);
+        oSmc = PropOffset("Engine.SkeletalMeshActor.SkeletalMeshComponent");
+        oSkelMeshProp = PropOffset("Engine.SkeletalMeshComponent.SkeletalMesh");
+        oComps = PropOffset("Engine.Actor.Components");
+        oHidden = PropOffset("Engine.Actor.bHidden", &mHidden);
+        oColAct = PropOffset("Engine.Actor.bCollideActors", &mColAct);
+        oBlkAct = PropOffset("Engine.Actor.bBlockActors", &mBlkAct);
+        oColWld = PropOffset("Engine.Actor.bCollideWorld", &mColWld);
+        oPhys = PropOffset("Engine.Actor.Physics");
+        oScale = PropOffset("Engine.Actor.DrawScale");
+        oStatic = PropOffset("Engine.Actor.bStatic", &mStatic);
+        oNoDel = PropOffset("Engine.Actor.bNoDelete", &mNoDel);
+        oCompHid = PropOffset("Engine.PrimitiveComponent.HiddenGame", &mCompHid);
+        oUpdNotRen = PropOffset("Engine.SkeletalMeshComponent.bUpdateSkelWhenNotRendered", &mUpdNotRen);
+
+        static const char* const kCandidates[3][3] = {
+            { "Engine.SkeletalMeshActorSpawnable", "Engine.Default__SkeletalMeshActorSpawnable", "Engine.Default__SkeletalMeshActorSpawnable.SkeletalMeshComponent0" },
+            { "Engine.SkeletalMeshActorMAT",       "Engine.Default__SkeletalMeshActorMAT",       "Engine.Default__SkeletalMeshActorMAT.SkeletalMeshComponent0" },
+            { "Engine.SkeletalMeshActor",          "Engine.Default__SkeletalMeshActor",          "Engine.Default__SkeletalMeshActor.SkeletalMeshComponent0" },
+        };
+        for (int i = 0; i < 3; ++i) {
+            uintptr_t c = clsCls ? FindObject(kCandidates[i][0], clsCls) : FindObject(kCandidates[i][0]);
+            if (c && IsObj(c)) {
+                spawnCls = c;
+                spawnCdo = FindObject(kCandidates[i][1]);
+                cdoSmc = (spawnCdo && oSmc >= 0) ? U32(spawnCdo + oSmc) : 0;
+                if (!cdoSmc || !IsObj(cdoSmc)) cdoSmc = FindObject(kCandidates[i][2]);
+                snprintf(spawnClsNm, sizeof(spawnClsNm), "%s", kCandidates[i][0]);
+                break;
+            }
+        }
+        Log("engine: spawn skel init native=+0x%X(%d) cls=%s(%08X cdo=%08X cdoSmc=%08X) oSmc=%d oMesh=%d",
+            (unsigned)kRvaActorSpawn, fnOk ? 1 : 0, spawnClsNm,
+            (unsigned)spawnCls, (unsigned)spawnCdo, (unsigned)cdoSmc, oSmc, oSkelMeshProp);
+    }
+
+    if (!fnOk || !fnSpawnNative || !spawnCls || !IsObj(spawnCls) || oSkelMeshProp < 0) return 0;
+
+    bool restoredStatic = false, restoredNoDel = false;
+    uint32_t origStaticWord = 0, origNoDelWord = 0;
+    if (spawnCdo && IsObj(spawnCdo)) {
+        if (oStatic >= 0 && mStatic && Rd(spawnCdo + oStatic, &origStaticWord, 4) && (origStaticWord & mStatic)) {
+            *(volatile uint32_t*)(spawnCdo + oStatic) = origStaticWord & ~mStatic;
+            restoredStatic = true;
+        }
+        if (oNoDel >= 0 && mNoDel && Rd(spawnCdo + oNoDel, &origNoDelWord, 4) && (origNoDelWord & mNoDel)) {
+            *(volatile uint32_t*)(spawnCdo + oNoDel) = origNoDelWord & ~mNoDel;
+            restoredNoDel = true;
+        }
+    }
+
+    bool restoredCdoMesh = false, restoredCdoHid = false, restoredCdoUpd = false;
+    uint32_t origCdoMesh = 0, origCdoHidWord = 0, origCdoUpdWord = 0;
+    if (cdoSmc && IsObj(cdoSmc)) {
+        if (Rd(cdoSmc + oSkelMeshProp, &origCdoMesh, 4)) {
+            *(volatile uint32_t*)(cdoSmc + oSkelMeshProp) = (uint32_t)skelMesh;
+            restoredCdoMesh = true;
+        }
+        if (oCompHid >= 0 && mCompHid && Rd(cdoSmc + oCompHid, &origCdoHidWord, 4) && (origCdoHidWord & mCompHid)) {
+            *(volatile uint32_t*)(cdoSmc + oCompHid) = origCdoHidWord & ~mCompHid;
+            restoredCdoHid = true;
+        }
+        if (oUpdNotRen >= 0 && mUpdNotRen && Rd(cdoSmc + oUpdNotRen, &origCdoUpdWord, 4) && !(origCdoUpdWord & mUpdNotRen)) {
+            *(volatile uint32_t*)(cdoSmc + oUpdNotRen) = origCdoUpdWord | mUpdNotRen;
+            restoredCdoUpd = true;
+        }
+    }
+
+    uintptr_t spawned = 0;
+    __try {
+        uint32_t zeroTag = 0;
+        uint32_t emptyArr[4] = {};
+        int zeroRot[3] = {};
+        spawned = fnSpawnNative((void*)contextActor, spawnCls, 0, &zeroTag, loc,
+                                rot ? rot : zeroRot, 0, 1u, emptyArr);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        spawned = 0;
+    }
+
+    if (restoredCdoUpd && cdoSmc && IsObj(cdoSmc)) {
+        *(volatile uint32_t*)(cdoSmc + oUpdNotRen) = (*(volatile uint32_t*)(cdoSmc + oUpdNotRen) & ~mUpdNotRen) | (origCdoUpdWord & mUpdNotRen);
+    }
+    if (restoredCdoHid && cdoSmc && IsObj(cdoSmc)) {
+        *(volatile uint32_t*)(cdoSmc + oCompHid) = (*(volatile uint32_t*)(cdoSmc + oCompHid) & ~mCompHid) | (origCdoHidWord & mCompHid);
+    }
+    if (restoredCdoMesh && cdoSmc && IsObj(cdoSmc)) {
+        *(volatile uint32_t*)(cdoSmc + oSkelMeshProp) = origCdoMesh;
+    }
+    if (restoredNoDel && spawnCdo && IsObj(spawnCdo)) {
+        *(volatile uint32_t*)(spawnCdo + oNoDel) = (*(volatile uint32_t*)(spawnCdo + oNoDel) & ~mNoDel) | (origNoDelWord & mNoDel);
+    }
+    if (restoredStatic && spawnCdo && IsObj(spawnCdo)) {
+        *(volatile uint32_t*)(spawnCdo + oStatic) = (*(volatile uint32_t*)(spawnCdo + oStatic) & ~mStatic) | (origStaticWord & mStatic);
+    }
+
+    if (!spawned || !IsObj(spawned)) {
+        Log("engine: spawn armor chunk failed (cls=%s ret=0)", spawnClsNm);
+        return 0;
+    }
+
+    auto clearBit = [](uintptr_t obj, int off, uint32_t mask) {
+        if (off >= 0 && mask) {
+            uint32_t v = 0;
+            if (Rd(obj + off, &v, 4) && (v & mask)) *(volatile uint32_t*)(obj + off) = v & ~mask;
+        }
+    };
+    auto setBit = [](uintptr_t obj, int off, uint32_t mask) {
+        if (off >= 0 && mask) {
+            uint32_t v = 0;
+            if (Rd(obj + off, &v, 4) && !(v & mask)) *(volatile uint32_t*)(obj + off) = v | mask;
+        }
+    };
+
+    clearBit(spawned, oStatic, mStatic);
+    clearBit(spawned, oNoDel, mNoDel);
+    clearBit(spawned, oHidden, mHidden);
+    clearBit(spawned, oColAct, mColAct);
+    clearBit(spawned, oBlkAct, mBlkAct);
+    clearBit(spawned, oColWld, mColWld);
+    if (oPhys >= 0) *(volatile uint8_t*)(spawned + oPhys) = 0;   // PHYS_None (ballistic move handled in pull.cpp)
+    if (oScale >= 0 && isfinite(drawScale) && drawScale > 0.05f) {
+        *(volatile float*)(spawned + oScale) = drawScale;
+    }
+
+    uintptr_t smc = (oSmc >= 0) ? U32(spawned + oSmc) : 0;
+    if ((!smc || !IsObj(smc)) && oComps >= 0) {
+        uint32_t ar[2] = {};
+        if (Rd(spawned + oComps, ar, 8) && ar[0] >= 0x10000 && ar[1] > 0 && ar[1] <= 32) {
+            for (uint32_t i = 0; i < ar[1]; ++i) {
+                uintptr_t c = U32(ar[0] + i * 4);
+                if (c && IsObj(c) && (!clsSmc || IsA(c, clsSmc))) { smc = c; break; }
+            }
+        }
+    }
+    outSkelComp = smc;
+    if (smc && IsObj(smc)) {
+        clearBit(smc, oCompHid, mCompHid);
+        setBit(smc, oUpdNotRen, mUpdNotRen);
+        *(volatile uint32_t*)(smc + 0x38) |= 0x04u; // bNeedsUpdateTransform
+        static int oNeedRe = -2; static uint32_t mNeedRe = 0;
+        if (oNeedRe == -2) oNeedRe = PropOffset("Engine.ActorComponent.bNeedsReattach", &mNeedRe);
+        if (oNeedRe >= 0 && mNeedRe) setBit(smc, oNeedRe, mNeedRe);
+    }
+    Log("engine: spawned armor chunk %08X (cls=%s smc=%08X mesh=%08X scale=%.2f) at %.0f %.0f %.0f",
+        (unsigned)spawned, spawnClsNm, (unsigned)smc, (unsigned)skelMesh, drawScale, loc[0], loc[1], loc[2]);
+    return spawned;
 }

@@ -20,9 +20,18 @@ static std::mutex g_flushMu;
 
 // The game's D3D9 device is kept for D3D9Flush: an event query issued makes dgVoodoo hand the draws so far to D3D11
 // (it holds the last one back until the next draw otherwise) - hud.cpp around the HUD movie.
+static bool Enabled() { return g_cfg.renderWidth > 0 && g_cfg.renderHeight > 0; }
+static HWND g_d3d9Wnd = nullptr;
+
 static HRESULT STDMETHODCALLTYPE HookCreateDevice(IDirect3D9* d, UINT adapter, D3DDEVTYPE type, HWND wnd, DWORD flags,
                                                   D3DPRESENT_PARAMETERS* pp, IDirect3DDevice9** out)
 {
+    if (wnd) g_d3d9Wnd = wnd;
+    else if (pp && pp->hDeviceWindow) g_d3d9Wnd = pp->hDeviceWindow;
+    if (Enabled() && pp && !pp->Windowed) {
+        pp->Windowed = TRUE;
+        pp->FullScreen_RefreshRateInHz = 0;
+    }
     HRESULT hr = g_origCreateDevice(d, adapter, type, wnd, flags, pp, out);
     if (SUCCEEDED(hr) && out && *out) {
         std::lock_guard<std::mutex> lk(g_flushMu);
@@ -30,6 +39,7 @@ static HRESULT STDMETHODCALLTYPE HookCreateDevice(IDirect3D9* d, UINT adapter, D
         if (g_flushQuery) { g_flushQuery->Release(); g_flushQuery = nullptr; }
         g_dev->CreateQuery(D3DQUERYTYPE_EVENT, &g_flushQuery);
         Log("d3d9: device %p, flush query %p", g_dev, g_flushQuery);
+        HudEnsureResetHook(*out);
     }
     return hr;
 }
@@ -51,8 +61,6 @@ void D3D9Flush()
     std::lock_guard<std::mutex> lk(g_flushMu);
     if (g_flushQuery) g_flushQuery->Issue(D3DISSUE_END);
 }
-
-static bool Enabled() { return g_cfg.renderWidth > 0 && g_cfg.renderHeight > 0; }
 
 static UINT STDMETHODCALLTYPE HookModeCount(IDirect3D9* d, UINT adapter, D3DFORMAT fmt)
 {
@@ -107,12 +115,18 @@ static UpdateViewportRHIFn g_origUpdateViewportRHI;
 
 static void __fastcall HookUpdateViewportRHI(void* self, void* edx, int destroyed, unsigned w, unsigned h, int fullscreen)
 {
-    if (!destroyed && Enabled() && w > 64 && h > 64 && (w != (unsigned)g_cfg.renderWidth || h != (unsigned)g_cfg.renderHeight)) {
-        Log("d3d9: viewport resize %ux%u%s -> kept at %dx%d", w, h, fullscreen ? " fullscreen" : "", g_cfg.renderWidth,
-            g_cfg.renderHeight);
-        w = g_cfg.renderWidth;
-        h = g_cfg.renderHeight;
-        fullscreen = 0;
+    if (destroyed && w == 0 && h == 0 && Enabled() && g_d3d9Wnd && IsIconic(g_d3d9Wnd)) {
+        Log("d3d9: skipped viewport destroy while minimized");
+        return;
+    }
+    if (!destroyed && Enabled() && w > 64 && h > 64) {
+        if (w != (unsigned)g_cfg.renderWidth || h != (unsigned)g_cfg.renderHeight || fullscreen) {
+            Log("d3d9: viewport resize %ux%u%s -> kept at %dx%d", w, h, fullscreen ? " fullscreen" : "", g_cfg.renderWidth,
+                g_cfg.renderHeight);
+            w = g_cfg.renderWidth;
+            h = g_cfg.renderHeight;
+            fullscreen = 0;
+        }
     }
     g_origUpdateViewportRHI(self, edx, destroyed, w, h, fullscreen);
 }
@@ -173,6 +187,17 @@ static void DxtBlock(const uint8_t* b, int fmt, uint32_t out[16])
     }
 }
 
+static IDirect3DTexture9* SafeQueryTex9(uintptr_t d3d)
+{
+    IDirect3DTexture9* t = nullptr;
+    __try {
+        if (FAILED(((IUnknown*)d3d)->QueryInterface(__uuidof(IDirect3DTexture9), (void**)&t))) return nullptr;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return nullptr;
+    }
+    return t;
+}
+
 static IDirect3DTexture9* GameD3D9Texture(uintptr_t tex2d)
 {
     static int ro = -2;
@@ -180,7 +205,7 @@ static IDirect3DTexture9* GameD3D9Texture(uintptr_t tex2d)
         if (!ObjCount()) return nullptr;
         ro = PropOffset("Engine.Texture.Resource");
     }
-    if (ro <= 0 || !g_dev || !tex2d) return nullptr;
+    if (ro <= 0 || !g_dev || !tex2d || !IsLiveObject(tex2d)) return nullptr;
     static uintptr_t lo, hi;
     if (!lo) {
         HMODULE m = nullptr;
@@ -197,9 +222,7 @@ static IDirect3DTexture9* GameD3D9Texture(uintptr_t tex2d)
     uintptr_t vt = ok && d3d ? ReadU32(d3d, &ok) : 0;
     uintptr_t qi = ok && vt >= lo && vt < hi ? ReadU32(vt, &ok) : 0;   // (IUnknown::QueryInterface, in the module too)
     if (!ok || qi < lo || qi >= hi) return nullptr;
-    IDirect3DTexture9* t = nullptr;
-    if (FAILED(((IUnknown*)d3d)->QueryInterface(__uuidof(IDirect3DTexture9), (void**)&t))) return nullptr;
-    return t;
+    return SafeQueryTex9(d3d);
 }
 
 static int DxtFormatCode(D3DFORMAT f)
@@ -400,6 +423,42 @@ static bool WriteTextureAllMips(IDirect3DTexture9* dst, int fmt, int levels, con
     return true;
 }
 
+static bool SafeTexDescAndLevels(IDirect3DTexture9* t, D3DSURFACE_DESC& d, int& levels)
+{
+    __try {
+        if (FAILED(t->GetLevelDesc(0, &d))) return false;
+        levels = (int)t->GetLevelCount();
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+static bool SafeCreateAndUpdateSysTex(IDirect3DTexture9* t, const D3DSURFACE_DESC& d, int fmt, int levels,
+                                      const uint32_t* rgba, int w, int h)
+{
+    IDirect3DTexture9* sys = nullptr;
+    bool ok = false;
+    __try {
+        if (SUCCEEDED(g_dev->CreateTexture(d.Width, d.Height, (UINT)levels, 0, d.Format, D3DPOOL_SYSTEMMEM, &sys, nullptr)) && sys) {
+            if (WriteTextureAllMips(sys, fmt, levels, rgba, w, h) && SUCCEEDED(g_dev->UpdateTexture(sys, t)))
+                ok = true;
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        ok = false;
+    }
+    if (sys) {
+        __try { sys->Release(); } __except (EXCEPTION_EXECUTE_HANDLER) {}
+    }
+    return ok;
+}
+
+static void SafeReleaseTex9(IDirect3DTexture9* t)
+{
+    if (!t) return;
+    __try { t->Release(); } __except (EXCEPTION_EXECUTE_HANDLER) {}
+}
+
 bool GameTextureWriteRGBA(uintptr_t tex2d, const uint32_t* rgba, int w, int h)
 {
     if (!rgba || w <= 0 || h <= 0) return false;
@@ -407,22 +466,21 @@ bool GameTextureWriteRGBA(uintptr_t tex2d, const uint32_t* rgba, int w, int h)
     if (!t) return false;
     D3DSURFACE_DESC d = {};
     bool done = false;
-    if (SUCCEEDED(t->GetLevelDesc(0, &d)) && (int)d.Width == w && (int)d.Height == h) {
+    int levels = 0;
+    if (SafeTexDescAndLevels(t, d, levels) && (int)d.Width == w && (int)d.Height == h) {
         const int fmt = DxtFormatCode(d.Format);
-        const int levels = (int)t->GetLevelCount();
         if (fmt && levels > 0) {
             if (d.Pool == D3DPOOL_MANAGED || d.Pool == D3DPOOL_SYSTEMMEM) {
-                done = WriteTextureAllMips(t, fmt, levels, rgba, w, h);
-            } else {
-                IDirect3DTexture9* sys = nullptr;
-                if (SUCCEEDED(g_dev->CreateTexture(d.Width, d.Height, (UINT)levels, 0, d.Format, D3DPOOL_SYSTEMMEM, &sys, nullptr)) && sys) {
-                    if (WriteTextureAllMips(sys, fmt, levels, rgba, w, h) && SUCCEEDED(g_dev->UpdateTexture(sys, t)))
-                        done = true;
-                    sys->Release();
+                __try {
+                    done = WriteTextureAllMips(t, fmt, levels, rgba, w, h);
+                } __except (EXCEPTION_EXECUTE_HANDLER) {
+                    done = false;
                 }
+            } else {
+                done = SafeCreateAndUpdateSysTex(t, d, fmt, levels, rgba, w, h);
             }
         }
     }
-    t->Release();
+    SafeReleaseTex9(t);
     return done;
 }

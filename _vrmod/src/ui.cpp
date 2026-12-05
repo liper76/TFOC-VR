@@ -22,6 +22,7 @@ struct MovieEntry {
 std::mutex g_mutex;
 std::vector<uintptr_t> g_movies;        // live validated movie players (for UIMoviePlayers)
 std::vector<MovieEntry> g_movieEntries; // game-thread-only tracked movie players with class verification
+std::vector<MovieEntry> g_notedEntries; // directly-noted players (e.g. PauseMenu_GFX on open) kept across sweeps
 std::atomic<bool> g_capturesInput{ false };
 std::unordered_map<uintptr_t, bool> g_isMovieClass;
 DWORD g_scanAt;
@@ -253,7 +254,48 @@ void UIScanStep()
         g_movieEntries.push_back({ m, c });
         live.push_back(m);
     }
+    for (size_t ni = 0; ni < g_notedEntries.size(); ) {
+        const MovieEntry& ne = g_notedEntries[ni];
+        if (!IsLiveObject(ne.ptr) || ObjClass(ne.ptr) != ne.cls) {
+            g_notedEntries.erase(g_notedEntries.begin() + ni);
+            continue;
+        }
+        bool dup = false;
+        for (const auto& ge : g_movieEntries) if (ge.ptr == ne.ptr) { dup = true; break; }
+        if (!dup) {
+            g_movieEntries.push_back(ne);
+            live.push_back(ne.ptr);
+        }
+        ++ni;
+    }
     {
+        std::lock_guard<std::mutex> lock(g_mutex);
+        g_movies = std::move(live);
+    }
+    RefreshLiveCaptureState();
+}
+
+void UINoteMoviePlayer(uintptr_t m)
+{
+    if (!m || !IsLiveObject(m)) return;
+    if (g_flags.load(std::memory_order_relaxed) <= 0) {
+        int f = PropOffset("GFxUI.GFxMoviePlayer.bMovieIsOpen");
+        if (f > 0) g_flags.store(f, std::memory_order_relaxed);
+    }
+    uintptr_t c = ObjClass(m);
+    if (!c) return;
+    auto addUnique = [&](std::vector<MovieEntry>& vec) {
+        for (auto& e : vec) {
+            if (e.ptr == m) { e.cls = c; return; }
+        }
+        vec.push_back({ m, c });
+    };
+    addUnique(g_notedEntries);
+    addUnique(g_movieEntries);
+    {
+        std::vector<uintptr_t> live;
+        live.reserve(g_movieEntries.size());
+        for (const auto& e : g_movieEntries) live.push_back(e.ptr);
         std::lock_guard<std::mutex> lock(g_mutex);
         g_movies = std::move(live);
     }

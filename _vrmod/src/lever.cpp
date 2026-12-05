@@ -41,6 +41,7 @@ const float kPathAngle[] = { -24.3f, -21.7f, -13.9f, -1.2f, 28.7f, 52.0f, 63.6f 
 const float kPathRadius[] = { 178.5f, 179.0f, 179.2f, 178.8f, 176.8f, 172.8f, 171.0f };
 const int kPathN = sizeof kPathT / sizeof kPathT[0];
 const float kBarHalf = 70.0f;    // world units: the hand takes the crossbar within this of its middle (inside the uprights)
+std::atomic<DWORD> g_leverEngagedUntil{ 0 };
 
 uintptr_t ArrayItem(uintptr_t owner, int offset, int index, int limit)
 {
@@ -114,9 +115,7 @@ bool ReadFloats(uintptr_t source, float* out, int count)
 
 static bool SameUObj(uintptr_t obj, uintptr_t cls, uint32_t n0, uint32_t n1)
 {
-    if (!obj || !cls || !IsLiveObject(obj) || ObjClass(obj) != cls) return false;
-    bool ok0 = false, ok1 = false;
-    return ReadU32(obj + 0x2C, &ok0) == n0 && ok0 && ReadU32(obj + 0x30, &ok1) == n1 && ok1;
+    return SameLiveObject(obj, cls, n0, n1);
 }
 
 struct LeverConditions {
@@ -166,8 +165,8 @@ void SetLeverConditions(uintptr_t actor)
             const unsigned idx = g_useConditions.count++;
             g_useConditions.changed[idx] = condition;
             g_useConditions.changedCls[idx] = cls;
-            g_useConditions.changedN0[idx] = ReadU32(condition + 0x2C);
-            g_useConditions.changedN1[idx] = ReadU32(condition + 0x30);
+            g_useConditions.changedN0[idx] = ReadU32(condition + 0x04);
+            g_useConditions.changedN1[idx] = ReadU32(condition + 0x18);
         }
     }
     Log("lever: physical grip relaxed %u actor-owned native reach conditions", g_useConditions.count);
@@ -388,6 +387,11 @@ struct Hold {
     DWORD slid;        // when the pivot last slid with the hand (0: its way logged since)
     float speed;       // the travel's speed (per second; kHeavyEase)
     double at;         // when the travel was last moved (seconds)
+    uintptr_t pull;      // active TnInteractivePull object (distinguishes offer pre-attach from active pull)
+    DWORD activeSince;   // GetTickCount() when native pull attached
+    float lastSetTravel; // last _PercentComplete we wrote (-1 if none) for native rollback detection
+    float prevProgress;  // previous frame's native progress
+    DWORD rollbackUntil; // while now < rollbackUntil, yield completely to native red-beam fail/rollback
 };
 Hold g_hold = { 0, -1 };
 std::atomic<bool> g_push;
@@ -452,8 +456,8 @@ void SetLeverCollider(uintptr_t actor)
     if (!actor || aOff < 0 || !aMask) return;
     g_block.actor = actor;
     g_block.actorCls = ObjClass(actor);
-    g_block.actorN0 = ReadU32(actor + 0x2C);
-    g_block.actorN1 = ReadU32(actor + 0x30);
+    g_block.actorN0 = ReadU32(actor + 0x04);
+    g_block.actorN1 = ReadU32(actor + 0x18);
     uint32_t aw = ReadU32(actor + aOff);
     g_block.actorBit = aw & aMask;
     if (g_block.actorBit) {
@@ -464,8 +468,8 @@ void SetLeverCollider(uintptr_t actor)
     if (cc && ObjOuter(cc) == actor && cOff >= 0 && cMask) {
         g_block.comp = cc;
         g_block.compCls = ObjClass(cc);
-        g_block.compN0 = ReadU32(cc + 0x2C);
-        g_block.compN1 = ReadU32(cc + 0x30);
+        g_block.compN0 = ReadU32(cc + 0x04);
+        g_block.compN1 = ReadU32(cc + 0x18);
         uint32_t cw = ReadU32(cc + cOff);
         g_block.compBit = cw & cMask;
         if (g_block.compBit) {
@@ -620,7 +624,7 @@ void SpotHold(uintptr_t lever, uintptr_t pawn, const float p[3])
         SpotRestore();
         float xy[2];
         if (!ReadFloats(lever + loc, xy, 2)) return;
-        g_spot = { lever, ObjClass(lever), ReadU32(lever + 0x2C), ReadU32(lever + 0x30), xy[0], xy[1], (int)ReadU32(lever + rot + 4) };
+        g_spot = { lever, ObjClass(lever), ReadU32(lever + 0x04), ReadU32(lever + 0x18), xy[0], xy[1], (int)ReadU32(lever + rot + 4) };
     }
     if (ReadU32(lever + users + 4)) return;   // (the game has it: its walk's target stays)
     float at[3];
@@ -756,11 +760,13 @@ static void PreserveLeversAfterUse(DWORD now)
                     if (cc && IsLiveObject(cc) && ObjOuter(cc) == w.actor) *(volatile uint32_t*)(cc + cBlkOff) |= cBlkMask;
                 }
                 if (hgOff >= 0 && hgMask && compsOff > 0) {
+                    static uintptr_t primCls = 0;
+                    if (!primCls) primCls = FindObject("PrimitiveComponent", FindObject("Class"));
                     uintptr_t data = ReadU32(w.actor + compsOff);
                     uint32_t num = ReadU32(w.actor + compsOff + 4);
                     for (uint32_t i = 0; data && i < num && i < 32; ++i) {
                         uintptr_t c = ReadU32(data + i * 4);
-                        if (!c || !IsLiveObject(c)) continue;
+                        if (!c || !IsLiveObject(c) || (primCls && !IsA(c, primCls))) continue;
                         uint32_t hgv = ReadU32(c + hgOff);
                         if (hgv & hgMask) {
                             *(volatile uint32_t*)(c + hgOff) = hgv & ~hgMask;
@@ -778,6 +784,7 @@ static void PreserveLeversAfterUse(DWORD now)
 void Off()
 {
     g_hold.hand = -1;
+    g_hold.pull = 0;
     g_push = false;
     g_heldProgress = -1.0f;
     g_strain = 0.0f;
@@ -792,10 +799,220 @@ void Off()
 // [VR] LeverGrabStart (user, 2026-11-16: "no button to start the lever - walk up in the game and pull it with the
 // hand"): the nearest lever the player could take (near, not pulled to its end) - its crossbar goes to vr.cpp, which
 // takes it with a squeeze at the crossbar (or reached out to it) and holds the game's X until the pull starts
+static bool LeverDisabled(uintptr_t actor)
+{
+    static uint32_t s_disMask = 0;
+    static int s_disOff = -2;
+    if (s_disOff == -2) s_disOff = PropOffset("TransGame.TnInteractBase._Disabled", &s_disMask);
+    return s_disOff >= 0 && s_disMask && actor && (ReadU32(actor + s_disOff) & s_disMask) != 0;
+}
+
+// Find an AnimNodeSlot by NodeName under SkeletalMeshComponent.Animations (recursive AnimNodeBlendBase.Children walk)
+static uintptr_t FindLeverSlotNode(uintptr_t skelComp, uint32_t wantNameFn)
+{
+    static int oAnims = -2, oNodeName = -1, oChildren = -1, oAbcAnim = -1, abcSz = 0;
+    static uintptr_t clsSlot = 0, clsBlend = 0;
+    if (oAnims == -2) {
+        oAnims    = PropOffset("Engine.SkeletalMeshComponent.Animations");
+        oNodeName = PropOffset("Engine.AnimNode.NodeName");
+        oChildren = PropOffset("Engine.AnimNodeBlendBase.Children");
+        oAbcAnim  = PropOffset("Engine.AnimNodeBlendBase.AnimBlendChild.Anim");
+        uintptr_t st = FindObject("Engine.AnimNodeBlendBase.AnimBlendChild");
+        abcSz     = st ? (int)(ReadU32(st + 0x34) & 0xFFFF) : 0;
+        clsSlot   = FindObject("Engine.AnimNodeSlot");
+        clsBlend  = FindObject("Engine.AnimNodeBlendBase");
+    }
+    if (!skelComp || !IsLiveObject(skelComp) || oAnims < 0 || oNodeName < 0 || !clsSlot) return 0;
+    uintptr_t root = ReadU32(skelComp + oAnims);
+    if (!root || !IsLiveObject(root)) return 0;
+    uintptr_t stack[64];
+    int sp = 0;
+    stack[sp++] = root;
+    char wantStr[64] = "";
+    if (wantNameFn) FNameStr(wantNameFn, wantStr, sizeof wantStr);
+    uintptr_t firstSlot = 0;
+    while (sp > 0) {
+        uintptr_t node = stack[--sp];
+        if (!node || !IsLiveObject(node)) continue;
+        if (IsA(node, clsSlot)) {
+            if (!firstSlot) firstSlot = node;
+            uint32_t nn = ReadU32(node + oNodeName);
+            if (!wantNameFn || nn == wantNameFn) return node;
+            char ns[64] = "";
+            if (wantStr[0] && FNameStr(nn, ns, sizeof ns) && !_stricmp(ns, wantStr)) return node;
+        }
+        if (clsBlend && IsA(node, clsBlend) && oChildren > 0 && oAbcAnim >= 0 && abcSz >= 12 && abcSz <= 64) {
+            uintptr_t cData = ReadU32(node + oChildren);
+            uint32_t cNum = ReadU32(node + oChildren + 4);
+            for (uint32_t i = 0; cData >= 0x10000 && i < cNum && i < 16 && sp < 64; ++i) {
+                uintptr_t ch = ReadU32(cData + i * abcSz + oAbcAnim);
+                if (ch && IsLiveObject(ch)) stack[sp++] = ch;
+            }
+        }
+    }
+    return firstSlot;
+}
+
+struct LeverTouchDistSave {
+    uintptr_t actor, cls;
+    uint32_t n0, n1;
+    float origDist;
+} g_touchDistSave;
+
+static void RestoreLeverTouchDist()
+{
+    static int oTd = -2;
+    if (oTd == -2) oTd = PropOffset("TransGame.TnInteractBase.TouchDistance");
+    if (g_touchDistSave.actor && oTd >= 0 &&
+        SameUObj(g_touchDistSave.actor, g_touchDistSave.cls, g_touchDistSave.n0, g_touchDistSave.n1) &&
+        ActorAlive(g_touchDistSave.actor)) {
+        WriteProcessMemory(GetCurrentProcess(), (void*)(g_touchDistSave.actor + oTd), &g_touchDistSave.origDist, 4, nullptr);
+    }
+    g_touchDistSave = {};
+}
+
+// Keep lever handle visibly extended while the player stands near an uncompleted lever (fixes handle retracting
+// inside console after sharp release/cancel while standing in front of it).
+static void EnsureLeverExtended(Lever& lever, const Bar& bar, const float pawnPos[3],
+                                uint32_t userCount, bool engaged, DWORD now)
+{
+    static uintptr_t s_actor = 0;
+    static DWORD s_lastEngagedAt = 0, s_lastRetryAt = 0, s_clearedTouchAt = 0;
+    if (lever.actor != s_actor) {
+        RestoreLeverTouchDist();
+        s_actor = lever.actor;
+        s_lastEngagedAt = 0;
+        s_lastRetryAt = 0;
+        s_clearedTouchAt = 0;
+    }
+    if (userCount > 0 || engaged) {
+        s_lastEngagedAt = now;
+        s_clearedTouchAt = 0;
+        return;
+    }
+    if (LeverDone(lever.actor) || LeverDisabled(lever.actor)) return;
+    if (s_lastEngagedAt && (now - s_lastEngagedAt) < 180u) return;
+
+    float restBar[3] = {};
+    BarAt(bar, 0.0f, 0.0f, restBar);
+    float rx = bar.bar[0] - restBar[0], ry = bar.bar[1] - restBar[1], rz = bar.bar[2] - restBar[2];
+    if (rx * rx + ry * ry + rz * rz <= 25.0f * 25.0f) {
+        s_clearedTouchAt = 0;
+        return; // already visibly extended
+    }
+
+    if (s_lastRetryAt && (now - s_lastRetryAt) < 500u) return;
+    s_lastRetryAt = now;
+
+    static int oInterActs = -2, oSeqActs = -1, oHadTouch = -1, oTouchDist = -1;
+    static int oTrigEvt = -1, oAnimName = -1, oSlotName = -1, oPlayRate = -1, oBlendTime = -1, oLooping = -1;
+    static uint32_t mHadTouch = 0, mLooping = 0;
+    if (oInterActs == -2) {
+        oInterActs = PropOffset("TransGame.TnInteractBase.InteractActions");
+        oSeqActs   = PropOffset("TransGame.TnInteractActionSequence.Actions");
+        oHadTouch  = PropOffset("TransGame.TnInteractActionHandleTouching.HadTouchingUser", &mHadTouch);
+        oTouchDist = PropOffset("TransGame.TnInteractBase.TouchDistance");
+        oTrigEvt   = PropOffset("TransGame.TnInteractAction.TriggerEventType");
+        oAnimName  = PropOffset("TransGame.TnInteractActionPlayAnimationOnInteract.AnimName");
+        oSlotName  = PropOffset("TransGame.TnInteractActionPlayAnimationOnInteract.SlotNodeName");
+        oPlayRate  = PropOffset("TransGame.TnInteractActionPlayAnimationOnInteract.PlayRate");
+        oBlendTime = PropOffset("TransGame.TnInteractActionPlayAnimationOnInteract.BlendTime");
+        oLooping   = PropOffset("TransGame.TnInteractActionPlayAnimationOnInteract.Looping", &mLooping);
+    }
+    if (oInterActs < 0) return;
+
+    // Ensure TouchDistance covers where the player is standing so UE3's native HandleTouching fires Touch cleanly
+    if (oTouchDist >= 0) {
+        float lp[3] = {};
+        if (ActorPos(lever.actor, lp)) {
+            float d = sqrtf((lp[0] - pawnPos[0]) * (lp[0] - pawnPos[0]) + (lp[1] - pawnPos[1]) * (lp[1] - pawnPos[1]));
+            float curTd = 0.0f;
+            if (ReadFloats(lever.actor + oTouchDist, &curTd, 1) && curTd < d + 60.0f) {
+                if (g_touchDistSave.actor != lever.actor) {
+                    RestoreLeverTouchDist();
+                    g_touchDistSave = { lever.actor, ObjClass(lever.actor), ReadU32(lever.actor + 0x04), ReadU32(lever.actor + 0x18), curTd };
+                }
+                float newTd = d + 60.0f;
+                WriteProcessMemory(GetCurrentProcess(), (void*)(lever.actor + oTouchDist), &newTd, 4, nullptr);
+            }
+        }
+    }
+
+    uintptr_t touchAnimAct = 0;
+    bool clearedAny = false;
+    uintptr_t stack[64];
+    int sp = 0;
+    auto pushArr = [&](uintptr_t owner, int off) {
+        if (!owner || off < 0) return;
+        uintptr_t data = ReadU32(owner + off);
+        uint32_t num = ReadU32(owner + off + 4);
+        for (uint32_t i = 0; data >= 0x10000 && i < num && i < 32 && sp < 64; ++i) {
+            uintptr_t it = ReadU32(data + i * 4);
+            if (it && IsLiveObject(it)) stack[sp++] = it;
+        }
+    };
+    pushArr(lever.actor, oInterActs);
+    while (sp > 0) {
+        uintptr_t act = stack[--sp];
+        uintptr_t cls = ObjClass(act);
+        if (Named(cls, "TnInteractActionSequence") && oSeqActs >= 0) {
+            pushArr(act, oSeqActs);
+            continue;
+        }
+        if (Named(cls, "TnInteractActionHandleTouching") && oHadTouch >= 0 && mHadTouch) {
+            uint32_t w = ReadU32(act + oHadTouch);
+            if (w & mHadTouch) {
+                uint32_t nw = w & ~mHadTouch;
+                if (WriteProcessMemory(GetCurrentProcess(), (void*)(act + oHadTouch), &nw, 4, nullptr)) {
+                    clearedAny = true;
+                }
+            }
+        }
+        if (!touchAnimAct && Named(cls, "TnInteractActionPlayAnimationOnInteract") && oTrigEvt >= 0 && oAnimName >= 0) {
+            uintptr_t ev = ReadU32(act + oTrigEvt);
+            char evNm[64] = "";
+            if (ev && IsLiveObject(ev) && ObjName(ev, evNm, sizeof evNm) &&
+                strstr(evNm, "Touch") && !strstr(evNm, "Untouch")) {
+                touchAnimAct = act;
+            }
+        }
+    }
+    if (clearedAny) {
+        if (!s_clearedTouchAt) s_clearedTouchAt = now;
+        Log("lever: re-armed HandleTouching on %08X (handle retracted %.0f uu) so console extends natively",
+            (unsigned)lever.actor, sqrtf(rx * rx + ry * ry + rz * rz));
+        return;
+    }
+    // Secondary fallback: if still retracted >= 350 ms after clearing HadTouchingUser, play the Touch extend anim directly
+    if (touchAnimAct && lever.component && (!s_clearedTouchAt || (now - s_clearedTouchAt) >= 350u)) {
+        uint32_t animFn = ReadU32(touchAnimAct + oAnimName);
+        uint32_t slotFn = (oSlotName >= 0) ? ReadU32(touchAnimAct + oSlotName) : 0;
+        float rate = 1.0f, blend = 0.15f;
+        if (oPlayRate >= 0) ReadFloats(touchAnimAct + oPlayRate, &rate, 1);
+        if (oBlendTime >= 0) ReadFloats(touchAnimAct + oBlendTime, &blend, 1);
+        bool loop = (oLooping >= 0 && mLooping) && ((ReadU32(touchAnimAct + oLooping) & mLooping) != 0);
+        uintptr_t slot = FindLeverSlotNode(lever.component, slotFn);
+        if (slot && animFn) {
+            EnginePlaySlotAnim(slot, animFn, rate > 0.05f ? rate : 1.0f, blend >= 0.0f ? blend : 0.15f, 0.0f, loop, true, true);
+            Log("lever: played Touch extend anim on %08X slot %08X", (unsigned)lever.actor, (unsigned)slot);
+        }
+    }
+}
+
 void Offer(Lever& lever, uintptr_t pawn, uintptr_t candidate, const float p[3], DWORD now)
 {
     Bar bar = {};
     if (!ReadBar(lever, bar)) return;
+    // If the lever is enabled (e.g. showing native "Press X" prompt) while its visual handle bone is still
+    // retracted deep inside the console (e.g. L05_Soundwave left Megatron lever), project grab height up to
+    // comfortable console-top reach so VR Grip can grab it & send native X to pop the handle out cleanly!
+    float hrOffer[3], haxOffer[3][3], wsOffer = CameraWorldScale();
+    if (CameraHeadPose(hrOffer, haxOffer)) {
+        float eyeZ = p[2] + hrOffer[2];
+        if (bar.bar[2] < eyeZ - 0.65f * wsOffer) {
+            bar.bar[2] = eyeZ - 0.32f * wsOffer;
+        }
+    }
     float ends[2][3], local[2][3];
     for (int e = 0; e < 2; e++)
         for (int i = 0; i < 3; i++) ends[e][i] = bar.bar[i] + (e ? kBarHalf : -kBarHalf) * bar.side[i];
@@ -809,7 +1026,10 @@ void Offer(Lever& lever, uintptr_t pawn, uintptr_t candidate, const float p[3], 
         Log("lever: Users.Num -> %u on %08X", userCount, (unsigned)lever.actor);
     }
     int state = ActionState(lever.actor, pawn);
-    VRSetLever(lever.actor, local[0], local[1], true, (userCount > 0 || ((state & 2) && !(state & 24))) ? 1 : 0);
+    const bool engaged = (userCount > 0 || ((state & 2) && !(state & 24)));
+    if (engaged) g_leverEngagedUntil.store(now + 350u, std::memory_order_relaxed);
+    EnsureLeverExtended(lever, bar, p, userCount, engaged, now);
+    VRSetLever(lever.actor, local[0], local[1], true, engaged ? 1 : 0);
     static uintptr_t stateOf;
     static int stateWas;
     if (stateOf != lever.actor || stateWas != state) {
@@ -847,7 +1067,15 @@ bool LeverHandPose(int hand, float world[3], float axes[3][3])
     return true;
 }
 
-bool LeverInteractionActive() { return g_current.load() != 0; }
+static std::atomic<float> g_nativeProgress{ -1.0f };
+
+bool LeverInteractionActive()
+{
+    if (g_current.load() != 0) return true;
+    DWORD until = g_leverEngagedUntil.load(std::memory_order_relaxed);
+    return until != 0 && (int)(until - GetTickCount()) > 0;
+}
+float LeverNativeProgress() { return g_nativeProgress.load(std::memory_order_relaxed); }
 bool LeverNearPlayer()
 {
     if (g_current.load() != 0) return true;
@@ -908,7 +1136,7 @@ void LeverUpdate(uintptr_t pawn)
             break;
         }
         float d = dx * dx + dy * dy;
-        if (!g_cfg.leverGrabStart || LeverDone(lever.actor)) continue;
+        if (!g_cfg.leverGrabStart || LeverDone(lever.actor) || LeverDisabled(lever.actor)) continue;
         if (lever.actor == request && ActorAlive(lever.actor)) requested = &lever;
         if (!offer || lever.actor == candidate || (offer->actor != candidate && d < offerD)) {
             offer = &lever;
@@ -952,6 +1180,8 @@ void LeverUpdate(uintptr_t pawn)
         bool known = ReadBar(lever, bar);
         float progress = 0.0f;
         bool progressOk = ReadProgress(pull, progress);
+        if (progressOk) g_nativeProgress.store(progress, std::memory_order_relaxed);
+        g_leverEngagedUntil.store(now + 350u, std::memory_order_relaxed);
         float ws = CameraWorldScale();
 
         int hand;
@@ -964,6 +1194,11 @@ void LeverUpdate(uintptr_t pawn)
         float curBarCenter[3] = { bar.bar[0], bar.bar[1], bar.bar[2] };
         if (known && g_hold.lever == lever.actor && g_hold.hand >= 0)
             BarAt(bar, g_hold.travel, 0.0f, curBarCenter);
+        else if (known) {
+            float hrAct[3], haxAct[3][3];
+            if (CameraHeadPose(hrAct, haxAct) && curBarCenter[2] < (p[2] + hrAct[2]) - 0.65f * ws)
+                curBarCenter[2] = (p[2] + hrAct[2]) - 0.32f * ws;
+        }
         float ends[2][3], local[2][3];
         for (int e = 0; e < 2; e++)
             for (int i = 0; i < 3; i++) ends[e][i] = known ? curBarCenter[i] + (e ? kBarHalf : -kBarHalf) * bar.side[i] : p[i];
@@ -993,14 +1228,19 @@ void LeverUpdate(uintptr_t pawn)
         if (!held || !known || !handOk || !progressOk) {
             if (g_hold.hand >= 0) Log("lever: let go at %.2f", progress);
             g_hold.hand = -1;
+            g_hold.pull = 0;
+            g_hold.finishing = false;
+            g_hold.lastSetTravel = -1.0f;
             g_heldProgress = -1.0f;
             g_strain = 0.0f;
-            g_push = held;
+            g_push = false;
             return;
         }
-        if (g_hold.lever != lever.actor || g_hold.hand != hand) {
+        if (g_hold.lever != lever.actor || g_hold.hand != hand || g_hold.pull != pull) {
             g_hold.lever = lever.actor;
             g_hold.hand = hand;
+            g_hold.pull = pull;
+            g_hold.activeSince = now;
             float s = 0.0f;
             for (int i = 0; i < 3; i++) s += (p[i] + rel[i] - bar.bar[i]) * bar.side[i];
             g_hold.along = s < -kBarHalf ? -kBarHalf : s > kBarHalf ? kBarHalf : s;
@@ -1009,11 +1249,35 @@ void LeverUpdate(uintptr_t pawn)
             g_hold.slid = 0;
             g_hold.speed = 0.0f;
             g_hold.at = Seconds();
+            g_hold.lastSetTravel = -1.0f;
+            g_hold.prevProgress = pull ? progress : 0.0f;
+            g_hold.rollbackUntil = 0;
             Log("lever: taken by the %s hand %.2f m along the crossbar at %.2f (%.0f deg, hinge-pivot)",
                 hand ? "right" : "left", g_hold.along / ws, g_hold.travel, PathAngle(g_hold.travel));
-        } else if (g_hold.travel < progress) {
-            g_hold.travel = progress;
         }
+        const bool inStartup = (now - g_hold.activeSince) < 220u;
+        // Detect native red-beam fail / rollback on TnInteractivePull (e.g. L05_Soundwave Megatron arm assembly)
+        if (pull && progressOk && inStartup) {
+            if (progress < g_hold.travel - 0.02f) {
+                g_hold.travel = progress;
+                g_hold.lastSetTravel = -1.0f;
+            }
+        } else if (pull && progressOk &&
+            ((g_hold.lastSetTravel >= 0.0f && progress < g_hold.lastSetTravel - 0.035f) ||
+             (progress < g_hold.prevProgress - 0.025f))) {
+            g_hold.rollbackUntil = now + 900u;
+            g_hold.travel = progress;
+            g_hold.finishing = false;
+            g_hold.lastSetTravel = -1.0f;
+            g_push = false;
+            Log("lever: native rollback detected (%.2f -> %.2f) - yielding to game fail/reset", g_hold.prevProgress, progress);
+        } else if (pull && progressOk && g_hold.rollbackUntil && (int)(now - g_hold.rollbackUntil) < 0 &&
+                   progress < g_hold.prevProgress - 0.005f) {
+            g_hold.rollbackUntil = now + 400u;
+            g_hold.travel = progress;
+            g_push = false;
+        }
+        g_hold.prevProgress = pull ? progress : g_hold.prevProgress;
         // Compute crossbar angle directly about the real world hinge C_Robo04_XT!
         float d[3], angle = 0.0f, across = 0.0f, want = g_hold.travel;
         for (int i = 0; i < 3; i++) d[i] = (p[i] + rel[i]) - bar.hinge[i];
@@ -1032,16 +1296,34 @@ void LeverUpdate(uintptr_t pawn)
         g_hold.speed += (aim - g_hold.speed) * (1.0f - expf(-dt / fmaxf(kHeavyEase, 0.06f)));
         float travel = g_hold.travel + g_hold.speed * dt;
         travel = travel < 0.0f ? 0.0f : travel > 1.0f ? 1.0f : travel;
-        if (pull && !g_hold.finishing && travel >= 0.96f) {
-            g_hold.finishing = true;
-            Log("lever: at the end (%.2f, the hand at %.2f) - the game finishes it", travel, want);
-        }
-        g_push = true;
-        if (g_hold.finishing) {
-            g_hold.travel = fmaxf(progress, travel);
+        const bool inRollback = g_hold.rollbackUntil && (int)(g_hold.rollbackUntil - now) > 0;
+        if (inRollback) {
+            g_hold.travel = pull ? progress : travel;
+            g_hold.finishing = false;
+            g_hold.lastSetTravel = -1.0f;
+            g_push = false;
         } else {
-            g_hold.travel = travel;
-            SetTravel(pull, travel);
+            if (pull && !g_hold.finishing && travel >= 0.96f) {
+                g_hold.finishing = true;
+                Log("lever: at the end (%.2f, the hand at %.2f) - the game finishes it", travel, want);
+            }
+            // Only inject pull stick when the player's hand is actually pulling forward (neutral during timing pauses!)
+            g_push = (g_hold.speed > 0.04f) || g_hold.finishing;
+            if (g_hold.finishing) {
+                g_hold.travel = fmaxf(progress, travel);
+                g_hold.lastSetTravel = -1.0f;
+            } else {
+                // Hold the lever rock-solid at the player's hand position while gripping (even when the hand pauses!),
+                // and reset _ReleaseTimer so UE3's ~0.5 s ReleaseDelay never fires IPE_Release during a stationary hold.
+                g_hold.travel = travel;
+                SetTravel(pull, travel);
+                g_hold.lastSetTravel = travel;
+                static const int relTimerOff = PropOffset("TransGame.TnInteractivePull._ReleaseTimer");
+                if (pull && relTimerOff >= 0) {
+                    float z = 0.0f;
+                    WriteProcessMemory(GetCurrentProcess(), (void*)(pull + relTimerOff), &z, sizeof z, nullptr);
+                }
+            }
         }
         g_heldProgress = g_hold.travel;
         g_strain = g_hold.finishing ? 0.0f : want - g_hold.travel;
@@ -1070,6 +1352,7 @@ void LeverUpdate(uintptr_t pawn)
             if (g_hold.lever != offer->actor || g_hold.hand != hand) {
                 g_hold.lever = offer->actor;
                 g_hold.hand = hand;
+                g_hold.pull = 0;
                 float s = 0.0f;
                 for (int i = 0; i < 3; i++) s += (p[i] + rel[i] - bar.bar[i]) * bar.side[i];
                 g_hold.along = s < -kBarHalf ? -kBarHalf : s > kBarHalf ? kBarHalf : s;

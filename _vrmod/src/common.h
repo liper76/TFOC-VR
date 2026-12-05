@@ -138,6 +138,7 @@ struct Config {
     float twoHandRadius = 0.15f;    // how close the left hand must be to that point
     int   gunstock = 2;             // held two-handed, a virtual stock: 0 none, 1 at the shoulder, 2 about the front hand
     float weaponSmoothing = 3.0f;   // the gun's turn filtered: 0 off .. 10 most (fast flicks less)
+    int   autoAlignWeapons = 1;     // 1 = auto-align held weapons & bullet origin from native muzzle sockets (TWFC-style)
     float recoilScale = 1.0f;       // physical VR weapon recoil strength (0 = off, 1 = default; damped by two-handed hold)
     int   stickCrouch = 1;          // Boneworks/Bonelab right-stick up/down smooth virtual crouch (1 = on, 0 = weapon flick)
     int   physLocomotion = 1;       // Boneworks/Bonelab physical robot locomotion (telescopic capsule, leg-tuck jump, weight/momentum)
@@ -228,6 +229,7 @@ struct Config {
     float screenHeight = 0.0f;      // metres above floor/eye origin offset
     int   vrControllers = 1;        // feed VR controllers into XInput
     float stickDeadzone = 0.15f;
+    float stickOuterDeadzone = 0.85f; // radial outer threshold where stick reaches 100% (circular gates / worn sticks)
     int   alwaysFocused = 1;        // game keeps input/rendering when its window is not in front
     int   blockMouseKeyboard = 1;   // headset on: the game gets no mouse/keyboard
     int   buttonHints = 1;          // UI hints show pad glyphs (camera.cpp ReadBoolHook)
@@ -258,10 +260,12 @@ std::wstring ModDir();            // folder of this DLL (BinariesVR\), with a tr
 
 // engine.cpp: finds the engine's global tables (the exe is ASLR-relocated, so nothing is at a fixed address)
 void EngineScanStart();
+void EngineInstallTravelGuards();
 uint32_t ObjCount();
 uintptr_t ObjAt(uint32_t index);
 uintptr_t ObjClass(uintptr_t obj);
 bool IsLiveObject(uintptr_t obj);
+bool SameLiveObject(uintptr_t obj, uintptr_t cls, uint32_t name04, uint32_t idx18);
 uintptr_t ObjOuter(uintptr_t obj);
 uintptr_t ObjArchetype(uintptr_t obj);
 uint32_t ObjRun(uint32_t first, uint32_t count, uintptr_t* objs, uint16_t* classIds);   // a run of GObjects + class ids
@@ -276,6 +280,7 @@ int PropOffset(const char* path, uint32_t* boolMask = nullptr);   // "Engine.Cam
 uint32_t ReadU32(uintptr_t addr, bool* ok = nullptr);             // safe read (false / 0 for a bad pointer)
 bool FNameStr(uint32_t fname, char* out, int n);                   // an FName value (index << 14 | number) as text
 bool EngineProcessEvent(uintptr_t obj, uintptr_t func, void* parms);
+bool EngineProcessEventResult(uintptr_t obj, uintptr_t func, void* parms, void* result);
 uint16_t EngineFuncParmsSize(uintptr_t func);
 int EngineFuncParamOffset(uintptr_t func, const char* paramName, uint32_t* boolMask = nullptr);
 int EngineFindPropOnClass(uintptr_t cls, const char* nameSubstr, const char* typeSubstr = nullptr,
@@ -292,6 +297,7 @@ bool EngineSetCurrentWeapon(uintptr_t invManager, uintptr_t desiredWeapon);
 bool EngineSwitchLevel(uintptr_t pc, const char* url);
 bool EngineClientTravel(uintptr_t pc, const char* url);
 bool EngineServerTravel(uintptr_t pc, const char* url, bool bAbsolute = false, bool bSkipGameNotify = false);
+bool EngineInServerTravel();
 bool EngineConsoleCommand(uintptr_t pc, const char* cmd);
 bool EngineCauseEvent(uintptr_t pc, const char* evName);
 bool EngineCheckpoint(const char* arg);
@@ -323,14 +329,25 @@ int  EngineSkelBoneParent(uintptr_t skelComp, int idx);   // -1: none / unreadab
 bool EngineSkelBoneComp(uintptr_t skelComp, int idx, float outComp[3]);
 bool EngineCompLocalToWorld(uintptr_t primComp, float outL2W[16]);
 int  EngineWorldNetMode(uintptr_t actor);
+int  EngineActorRole(uintptr_t actor);
+int  EngineActorRemoteRole(uintptr_t actor);
 bool EngineIsMultiplayer(uintptr_t actor);
 bool EngineIsNetworkClient(uintptr_t actor);
+bool EngineIsPvpFreeForAll(uintptr_t actor);
+bool EngineReadPawnHealth(uintptr_t pawn, float& outHp, float* outShield = nullptr);
 bool EnginePawnIsRemoteHuman(uintptr_t pawn, uintptr_t localPawn);
 uint32_t EnginePawnPlayerNameHash(uintptr_t pawn);
 bool EngineDisableNetDownloads();
+uintptr_t EngineSpawnSkeletalMeshActor(uintptr_t contextActor, uintptr_t skelMesh, const float loc[3],
+                                       const int rot[3], float drawScale, uintptr_t& outSkelComp);
+void EngineDestroyActor(uintptr_t actor);
 
 // net.cpp: Multiplayer & Escalation session manager (IpDrv.TcpNetDriver + Steam Spacewar sidecar)
 void NetStart();
+void NetEarlyPatches();
+void NetInstallEarlyHooks();
+void NetNoteVoluntaryLeave();
+void NetProtectLobbyEntry(uint32_t durationMs = 25000);
 void NetShutdown();
 bool NetSetTcpDriver(bool enable);
 void NetHandleCommand(const char* args);
@@ -398,6 +415,8 @@ bool GameTextureWriteRGBA(uintptr_t texture2D, const uint32_t* rgba, int w, int 
 // camera.cpp: the head pose applied to the game's final view
 void CameraStart();
 bool CameraInGameplay();                 // a level's camera was updated just now (not the menus' theater screen)
+bool CameraCutsceneAllowsQTE();          // true only during QTE / look-around / giant scenes (never *_VIG_m)
+bool CameraPhysLandRecent(DWORD maxAgeMs = 1200u); // true right after a landing spring impact
 float CameraDrawRollDegrees();            // roll of the eye currently being drawn
 bool UIMenuCapturesInput();
 std::vector<uintptr_t> UIMoviePlayers();   // ui.cpp: the live GFxMoviePlayer objects
@@ -411,6 +430,7 @@ void GfxQueueCauseEvent(const char* evName);
 void GfxTick();
 void GfxInstall();                         // gfx.cpp: the HUD movie drawn in layers (markers, panel, crosshair)              // ui.cpp: a Scaleform menu over gameplay takes the pad (the store...)
 void UIScanStep();                       // ui.cpp: game thread, each camera update
+void UINoteMoviePlayer(uintptr_t m);     // ui.cpp: instant game-thread registration when a menu opens
 void CameraSetTurnInput(float x);        // the right stick's x (-1..1): turns the VR body in first person
 bool CameraOwnsTurning();                // first person: the game must not turn with the right stick
 float CameraMoveYawDelta();              // radians to turn the left stick by (MoveByHead=0: walk where the controller aims)
@@ -442,12 +462,14 @@ bool CameraEyeForward(float* yawUU, float* fwd);   // first person: the eyes' fo
 bool CameraHeadYaw(float* uu);            // first person: the head's world yaw (Unreal rotator units) this frame
 float CameraHeadDrop();                  // first person: how far (Unreal units) the head is below its start height
 bool CameraAimRotation(int& pitch, int& yaw);   // the controller aim (first person)
+bool CameraVehicleShotRotation(int& pitch, int& yaw);   // vehicle/T-Rex independent right-controller shot rotation
 bool CameraReticlePoint(float local[3]);          // vehicle / turret: where the shots go, headset LOCAL space (m)
 float CameraAimHitMeters();                     // how far the controller's ray hits something (metres; 0 = unknown)
 bool CameraGameZoom(float& magnification);                // the game zooms (the sniper's LT): how much (its FOVs' tangent ratio)
 
 // body.cpp
-void BodyStart();                        // keeps the own body solid in first person
+void BodyStart();                        // starts/initializes body state (ticked on game thread via BodyTickGameThread)
+void BodyTickGameThread();               // game-thread 100ms update for DisablePawnTransparency & character detection
 void BodyDebugSkel();
 void BodyDebugGunSkel(uintptr_t weapon);
 void BodyDebugComposeLog();
@@ -470,6 +492,9 @@ void BodyTriggerKickNotify(bool impact);
 void BodyRefreshDrawnPose(uintptr_t pawn);
 void BodyDebugPlayAnim(const char* name);
 void BodyTickNativeAnims();
+DWORD BodyGrimSlamImpactMs();
+bool BodyTRexExecutionJawCam(float eyeW[3], float headRotW[9]);
+void BodyDebugForceTRexJawCam(bool on);
 void VRDebugKick();
 void VRDebugMeleeCd(int hand, int durationMs);
 void VRDebugSettings(int open);
@@ -484,6 +509,12 @@ struct WeaponCollider {
 };
 bool BodyWeaponCollider(WeaponCollider& out);
 bool BodyGrimSwordBlade(float dir[3], float* lenUU);   // Grimlock's sword blade axis in the calibrated right controller frame
+void BodyRegisterArmorChunk(uintptr_t actor, uintptr_t skelComp, int plateIdx, int tier, uint32_t propId);
+void BodyClearArmorChunks(bool destroyActors);
+bool BodyIsArmorChunkActor(uintptr_t actor);
+uint32_t BodyArmorChunkPropId(uintptr_t actor);
+uintptr_t BodyFindArmorChunkByPropId(uint32_t propId);
+bool BodyGetBruticusPlateWorldPos(int plateIdx, int tier, float outWorldPos[3], uintptr_t& outSkelMesh);
 
 // registry.cpp: the game reads Fullscreen:0 (windowed); its writes of ScreenResolution are dropped
 void RegistryInstallHooks();
@@ -519,6 +550,7 @@ bool EngineTriggerDestructibleGrab(uintptr_t pedestalActor, uintptr_t pawn, uint
 
 // weapons.cpp: the player's weapons for the VR weapon wheel
 struct WeaponList {
+    bool known = false;                // InvManager resolved for this pawn (distinguishes 0 weapons from unknown)
     int count = 0;
     int current = -1;                  // the one in hand, or -1
     wchar_t name[8][40] = {};
@@ -527,7 +559,8 @@ struct WeaponList {
 void WeaponsUpdate(uintptr_t pawn);    // game thread, first person
 int  BodyGunSide();                    // body.cpp: the hand the game holds the gun in (0 left, 1 right; 1 when unknown)
 bool VRHandsSwapped();                 // vr.cpp: the controllers' roles are swapped (index 1 = the left controller, the gun hand)
-bool BodyRightHandFree();              // body.cpp: no gun in the right hand (none given yet)
+bool BodyRightHandFree();
+bool BodyWeaponMuzzleOffset(float outRightUpFwdM[3]);              // body.cpp: no gun in the right hand (none given yet)
 bool BodyExecutionAnimActive(uintptr_t pawn); // body.cpp: true while Grimlock/robot plays a native Grapple_Execution/Assassinate custom anim
 void BodyTriggerSwordHitStop(float durationSec, float drag01 = 0.18f); // body.cpp: brief blade-bite hit-stop on Grimlock sword hit
 float CameraHealthFraction();          // camera.cpp: player health / max health (0..1, 1.0 when unknown/full)
@@ -552,6 +585,7 @@ bool WeaponsAnimActive();   // weapons.cpp: true during active shot/reload windo
 bool WeaponsReloading();    // weapons.cpp: true while active WeaponReloaded timer is running on held weapon
 float BodyGunMorph();       // body.cpp: 1.0 while weapon mesh/unequip anim active in right hand, 0.0 when empty
 bool CameraGrappleActive();                           // camera.cpp: true while grapple hook/tether is active
+bool CameraGrappleAirborne();                         // camera.cpp: true during airborne ledge/swing grapple flight
 int WeaponsVehicleFormName(char* out, int n);   // weapons.cpp: the vehicle form's name ("" robot); changes with it
 // camera.cpp: the vehicle view (the seat, or the chase camera when that is in view) set by hand - vr.cpp's seat
 // adjustment. v = forward, up, right (uu from the vehicle's origin, along the body's yaw).
@@ -562,6 +596,7 @@ bool CameraVehicleViewReset();          // this form's own seat and chase camera
 enum { kTechGeneric, kTechDrone, kTechMine, kTechBarrier, kTechSentry, kTechDesignator, kTechKinds };   // a T.E.C.H. item's look (the designator: vr.cpp's own)
 int WeaponsEquipmentKind(int slot);       // slot 0 offensive / 1 defensive: its item's kind (kTech...)
 unsigned WeaponsEquipmentSlots();         // bit 0 offensive, bit 1 defensive
+bool WeaponsMainAbilityReady();           // true when primary character ability (RB) has enough resource / is off cooldown
 bool WeaponsEquipmentIcon(int slot, unsigned& version, std::vector<uint32_t>& rgba, int& size);   // a new icon: copied
 void WeaponsFakeEquipmentIcon(int slot, const char* name);   // debug: the pocket shows this AbilityIcon ("-": its own)
 void WeaponsFakeEquipment(unsigned slots, int kind0 = -1, int kind1 = -1);   // debug: these slots (bit 0 / 1) taken as full
@@ -642,15 +677,18 @@ float CameraCutsceneGlideBodyWeight();  // 0 while outside head, smoothly ramps 
 bool CameraSpecialMove();               // a special move (a stealth kill) plays: the eyes on the animated head, the arms the game's
 bool BodyBoneYawDelta(bool puppet, float* d);
 bool CameraCinematic();
-void CameraAskSceneSkip();              // the scene skip asked: the playing scenes made skippable (ForceSkipScenes)
+void CameraAskSceneSkip();
+bool CameraCutsceneSkipBlocked();              // the scene skip asked: the playing scenes made skippable (ForceSkipScenes)
 bool CameraCutsceneStatus(char* pkgOut, int n, int& modeOut);   // mode: 0=Auto, 1=Force 1P, 2=Force 3P
 int  CameraCycleCutsceneMode();                                 // cycles current/last cutscene package override & saves to ini
 void PullUpdate(uintptr_t pawn);       // game thread, each camera update (0: no first-person pawn)
+void PullApplyRemoteProps();           // pull.cpp: apply replicated MP VR pickup / PhysX prop states
 bool PullGrab(int hand);               // VR input: a new squeeze of the hand's grip - true when it pulls something
 bool PullHoldingProp(int hand);        // true while hand is physically holding a map prop / debris / NPC
 uintptr_t PullHeldActor(int hand);       // currently held prop actor for hand (0 if none)
 bool PullCanGrabProp(int hand);        // true when free hand is right next to a physically grabbable map prop
 bool PullWantInteract();
+bool PullActive();
 bool PullHeldHandPose(int hand, float outSurfNWorld[3], float outCurl[4], float& outPalmPadUU);
 enum VRGrabHintKind {
     kHintNone = 0,
@@ -671,6 +709,7 @@ void VRSetGrabHint(int hand, const VRGrabHint& h);
 void PlantResetSites(bool forceIfActive = false);
 bool PullMeleeCooldown(int hand, float& progress01, bool& earlySwing);
 void PullBodyShoveProps(uintptr_t pawn, const float pawnLoc[3], const float pawnVel[3], float radiusUU, float massScale);
+void PullLaunchArmorChunk(uintptr_t actor, uintptr_t bossPawn, const float pos[3], const float vel[3], const float angVel[3]);
 // Boneworks / Bonelab physical locomotion cross-module bridges (vr.cpp <-> camera.cpp <-> body.cpp)
 float VRBonelabSprint01();
 float VRGripValue(int hand);
@@ -684,6 +723,9 @@ float CameraLandDipUU();
 float CameraCylCenterDeltaUU();
 bool  CameraClimbHandActive(int hand);
 bool  CameraIsClimbing();
+bool  CameraTightWallActive();
+void  CameraSyncRemotePawnState(uintptr_t remotePawn, bool wantTightCol, bool climbing, bool inVehicle, const float remoteLoc[3]);
+void  CameraPruneRemotePawnStates();
 void  CameraDebugPhysLoc(const char* arg);
 bool WorldWallSweep(uintptr_t source, const float a[3], const float b[3], float halfExtent,
                     float hitPos[3], float hitNormal[3], float* hitTime, uintptr_t* actor = nullptr);
@@ -716,6 +758,7 @@ void GfxBeginFrame();
 void CameraQueuePanoCap(const char* prefix, bool hasPos, float x, float y, float z, float yawDeg);
 bool CameraLiveMenuRoomActive();
 void VRStartPanoCap(const char* prefix);
+void HudEnsureResetHook(void* dev9);
 bool VRPanoCapHideOverlay();
 bool CameraStoreScreen(float w[3]);    // camera.cpp: where the store's screen stands in that world (Unreal units)
 bool StoreInUseAt(float loc[3], int& yaw);   // pull.cpp: the store in use - its place (Unreal units) and its turn (65536 = 360 deg)
@@ -736,10 +779,12 @@ bool LeverInteractionActive();
 bool LeverNearPlayer();        // lever.cpp: true whenever a usable lever is within hand-reach of the player (blocks climb hijack)
 bool LeverWantsPush();
 float LeverHeldProgress();             // lever.cpp: the held lever's travel (0..1), -1 when none is held
+float LeverNativeProgress();           // lever.cpp: raw native pull progress (0..1), -1 when inactive
 float LeverHeldStrain();               // lever.cpp: the held lever's way behind the hand (travel, + the hand ahead)
 void VRSetTurret(bool on, float seatYaw, float seatPitch, int tp, int ty);   // vr.cpp: on a turret (seat: headset local yaw + = left, pitch; radians; the turret's aim UU)
 void VRTurretAddBodyYawTurn(float turnUU);                                   // vr.cpp: rotate mounted turret aim along with right-stick turn
 bool VRFloorCalibration(float& standingEyeM, float& stageBiasM);             // vr.cpp: real standing eye height above physical floor & STAGE->LOCAL vertical bias (m)
+void CameraSnapFloorScale();                                                 // camera.cpp: snap floor probe & world scale immediately on calibration/character change
 float VRCrouchStickAxis();                                                   // vr.cpp: Boneworks/Bonelab right-stick vertical crouch input (-1 down .. +1 up)
 bool VRTurretGripAim(int& pitch, int& yaw);   // vr.cpp: the aim the held turret handles give (UU), false while none is held   // vr.cpp: the held lever (headset local space, metres)
 bool PlantWantInteract();              // a det-pack was put on its spot: hold the interact button (X)               // a pulled pickup arrived: hold the interact button (X)
@@ -758,6 +803,19 @@ void VRSound(int kind);     // sound.cpp: one of the mod's short sounds (played 
 bool VRNativeScope();
 void VRDebugScopeAnyWeapon(bool on);
 bool VRScopeHidesGun();   // the lens shows and ScopeHideGun: the gun's model is shrunk away (body.cpp)   // debug: the sniper's LT lens with any gun       // ... with Scope=0: the game's scope picture drawn on the weapon-directed layer
+
+// Active OpenXR controller hardware family (detected via xrGetCurrentInteractionProfile + systemName).
+enum VRControllerKind {
+    kVRCtrlQuest = 0, // Meta/Oculus Quest & Touch (A/B right, X/Y left, sticks)
+    kVRCtrlIndex,     // Valve Index Knuckles (A/B on BOTH hands, squeeze, sticks)
+    kVRCtrlVive,      // HTC Vive Wands (trackpads, menu, grip)
+    kVRCtrlPico,      // Pico Neo / Pico 4 (Touch-like layout, circle Menu button)
+    kVRCtrlWmr,       // Windows Mixed Reality (thumbstick + trackpad + menu)
+    kVRCtrlCount
+};
+VRControllerKind VRControllerType();
+const char*      VRControllerTypeName(VRControllerKind k);
+void             VRSetDebugControllerType(int k); // <0 = auto (OpenXR), 0..kVRCtrlCount-1 = forced override
 
 // Lightweight QPC per-phase frame-time profiler (zero cost when inactive; toggled via debug `perflog <sec> [csv]`)
 enum PerfPhase {

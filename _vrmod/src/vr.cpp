@@ -8,6 +8,8 @@
 #include "common.h"
 #include "menuroom.h"
 #include "net.h"
+#include "serverbrowser.h"
+#include "bossmode.h"
 #include <d3d11.h>
 #include <dxgi1_2.h>
 #include <d3dcompiler.h>
@@ -368,6 +370,32 @@ static bool InitInput()
         { xr.gripPose[0], "/user/hand/left/input/grip/pose" }, { xr.gripPose[1], "/user/hand/right/input/grip/pose" },
         { xr.haptic, "/user/hand/left/output/haptic" }, { xr.haptic, "/user/hand/right/output/haptic" },
     });
+    SuggestBindings("/interaction_profiles/htc/vive_controller", {
+        { xr.stick[0], "/user/hand/left/input/trackpad" }, { xr.stick[1], "/user/hand/right/input/trackpad" },
+        { xr.trigger[0], "/user/hand/left/input/trigger/value" }, { xr.trigger[1], "/user/hand/right/input/trigger/value" },
+        { xr.grip[0], "/user/hand/left/input/squeeze/click" }, { xr.grip[1], "/user/hand/right/input/squeeze/click" },
+        { xr.btn[kA], "/user/hand/right/input/trackpad/click" }, { xr.btn[kB], "/user/hand/right/input/menu/click" },
+        { xr.btn[kX], "/user/hand/left/input/trackpad/click" }, { xr.btn[kY], "/user/hand/left/input/menu/click" },
+        { xr.btn[kLClick], "/user/hand/left/input/trackpad/click" }, { xr.btn[kRClick], "/user/hand/right/input/trackpad/click" },
+        { xr.btn[kMenu], "/user/hand/left/input/menu/click" },
+        { xr.thumbTouch[0], "/user/hand/left/input/trackpad/touch" }, { xr.thumbTouch[1], "/user/hand/right/input/trackpad/touch" },
+        { xr.aimPose[0], "/user/hand/left/input/aim/pose" }, { xr.aimPose[1], "/user/hand/right/input/aim/pose" },
+        { xr.gripPose[0], "/user/hand/left/input/grip/pose" }, { xr.gripPose[1], "/user/hand/right/input/grip/pose" },
+        { xr.haptic, "/user/hand/left/output/haptic" }, { xr.haptic, "/user/hand/right/output/haptic" },
+    });
+    SuggestBindings("/interaction_profiles/microsoft/motion_controller", {
+        { xr.stick[0], "/user/hand/left/input/thumbstick" }, { xr.stick[1], "/user/hand/right/input/thumbstick" },
+        { xr.trigger[0], "/user/hand/left/input/trigger/value" }, { xr.trigger[1], "/user/hand/right/input/trigger/value" },
+        { xr.grip[0], "/user/hand/left/input/squeeze/click" }, { xr.grip[1], "/user/hand/right/input/squeeze/click" },
+        { xr.btn[kA], "/user/hand/right/input/trackpad/click" }, { xr.btn[kB], "/user/hand/right/input/menu/click" },
+        { xr.btn[kX], "/user/hand/left/input/trackpad/click" }, { xr.btn[kY], "/user/hand/left/input/menu/click" },
+        { xr.btn[kLClick], "/user/hand/left/input/thumbstick/click" }, { xr.btn[kRClick], "/user/hand/right/input/thumbstick/click" },
+        { xr.btn[kMenu], "/user/hand/left/input/menu/click" },
+        { xr.thumbTouch[0], "/user/hand/left/input/trackpad/touch" }, { xr.thumbTouch[1], "/user/hand/right/input/trackpad/touch" },
+        { xr.aimPose[0], "/user/hand/left/input/aim/pose" }, { xr.aimPose[1], "/user/hand/right/input/aim/pose" },
+        { xr.gripPose[0], "/user/hand/left/input/grip/pose" }, { xr.gripPose[1], "/user/hand/right/input/grip/pose" },
+        { xr.haptic, "/user/hand/left/output/haptic" }, { xr.haptic, "/user/hand/right/output/haptic" },
+    });
 
     XrSessionActionSetsAttachInfo at = { XR_TYPE_SESSION_ACTION_SETS_ATTACH_INFO };
     at.countActionSets = 1;
@@ -407,12 +435,92 @@ static void SafeHeadsetName(char* name)
     if (!*name) strcpy_s(name, XR_MAX_SYSTEM_NAME_SIZE, "headset");
 }
 
+static char g_vrSystemName[XR_MAX_SYSTEM_NAME_SIZE] = "";
+static volatile long g_vrCtrlKind = kVRCtrlQuest;
+static volatile long g_vrDebugCtrlKind = -1;
+
+const char* VRControllerTypeName(VRControllerKind k)
+{
+    switch (k) {
+    case kVRCtrlQuest: return "quest";
+    case kVRCtrlIndex: return "index";
+    case kVRCtrlVive:  return "vive";
+    case kVRCtrlPico:  return "pico";
+    case kVRCtrlWmr:   return "wmr";
+    default:           return "quest";
+    }
+}
+
+VRControllerKind VRControllerType()
+{
+    long dbg = g_vrDebugCtrlKind;
+    if (dbg >= 0 && dbg < kVRCtrlCount) return (VRControllerKind)dbg;
+    long cur = g_vrCtrlKind;
+    if (cur >= 0 && cur < kVRCtrlCount) return (VRControllerKind)cur;
+    return kVRCtrlQuest;
+}
+
+void VRSetDebugControllerType(int k)
+{
+    if (k < 0 || k >= kVRCtrlCount) {
+        g_vrDebugCtrlKind = -1;
+        Log("vr: controller type override cleared (auto=%s)", VRControllerTypeName((VRControllerKind)g_vrCtrlKind));
+    } else {
+        g_vrDebugCtrlKind = k;
+        Log("vr: controller type override = %s", VRControllerTypeName((VRControllerKind)k));
+    }
+}
+
+static void UpdateControllerKind()
+{
+    if (!xr.instance || !xr.session) return;
+    char prof[256] = "";
+    for (int h = 1; h >= 0; h--) {
+        if (xr.hand[h] == XR_NULL_PATH) continue;
+        XrInteractionProfileState st = { XR_TYPE_INTERACTION_PROFILE_STATE };
+        if (XR_SUCCEEDED(xrGetCurrentInteractionProfile(xr.session, xr.hand[h], &st)) &&
+            st.interactionProfile != XR_NULL_PATH) {
+            uint32_t outLen = 0;
+            if (XR_SUCCEEDED(xrPathToString(xr.instance, st.interactionProfile, sizeof(prof), &outLen, prof)) && prof[0])
+                break;
+        }
+    }
+    auto containsCI = [](const char* hay, const char* needle) -> bool {
+        if (!hay || !needle || !*needle) return false;
+        size_t nlen = strlen(needle);
+        for (const char* p = hay; *p; p++) {
+            if (_strnicmp(p, needle, nlen) == 0) return true;
+        }
+        return false;
+    };
+    VRControllerKind detected = kVRCtrlQuest;
+    if (containsCI(prof, "index"))          detected = kVRCtrlIndex;
+    else if (containsCI(prof, "vive"))      detected = kVRCtrlVive;
+    else if (containsCI(prof, "pico") || containsCI(prof, "bytedance")) detected = kVRCtrlPico;
+    else if (containsCI(prof, "microsoft") || containsCI(prof, "hp/mixed_reality")) detected = kVRCtrlWmr;
+    else if (containsCI(g_vrSystemName, "pico")) detected = kVRCtrlPico;
+    else if (containsCI(g_vrSystemName, "index")) detected = kVRCtrlIndex;
+    else if (containsCI(g_vrSystemName, "vive"))  detected = kVRCtrlVive;
+    else if (containsCI(g_vrSystemName, "mixed reality") || containsCI(g_vrSystemName, "wmr") || containsCI(g_vrSystemName, "reverb"))
+        detected = kVRCtrlWmr;
+
+    if (g_vrCtrlKind != (long)detected || prof[0]) {
+        g_vrCtrlKind = (long)detected;
+        Log("vr: controller profile '%s' (system='%s') -> %s",
+            prof[0] ? prof : "<none>", g_vrSystemName[0] ? g_vrSystemName : "<unknown>",
+            VRControllerTypeName(detected));
+    }
+}
+
 // The session's headset: its name and the recommended eye size (the larger eye's).
 static bool QueryHeadset(char* name, int rec[2])
 {
     XrSystemProperties sp = { XR_TYPE_SYSTEM_PROPERTIES };
     name[0] = 0;
-    if (XR_SUCCEEDED(xrGetSystemProperties(xr.instance, xr.system, &sp))) strcpy_s(name, XR_MAX_SYSTEM_NAME_SIZE, sp.systemName);
+    if (XR_SUCCEEDED(xrGetSystemProperties(xr.instance, xr.system, &sp))) {
+        strcpy_s(name, XR_MAX_SYSTEM_NAME_SIZE, sp.systemName);
+        strcpy_s(g_vrSystemName, XR_MAX_SYSTEM_NAME_SIZE, sp.systemName);
+    }
     SafeHeadsetName(name);
     XrViewConfigurationView v[2] = { { XR_TYPE_VIEW_CONFIGURATION_VIEW }, { XR_TYPE_VIEW_CONFIGURATION_VIEW } };
     uint32_t n = 0;
@@ -933,6 +1041,9 @@ static void PollEvents()
                 bi.primaryViewConfigurationType = XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO;
                 xr.running = XR_SUCCEEDED(xrBeginSession(xr.session, &bi));
                 Log("vr: session %s", xr.running ? "running" : "begin FAILED");
+                if (xr.running) UpdateControllerKind();
+            } else if (s->state == XR_SESSION_STATE_FOCUSED) {
+                UpdateControllerKind();
             } else if (s->state == XR_SESSION_STATE_STOPPING) {
                 xrEndSession(xr.session);
                 xr.running = false;
@@ -941,6 +1052,8 @@ static void PollEvents()
                 xr.failed = true;   // keep the game running flat
                 MenuRoomShutdown();
             }
+        } else if (ev.type == XR_TYPE_EVENT_DATA_INTERACTION_PROFILE_CHANGED) {
+            UpdateControllerKind();
         } else if (ev.type == XR_TYPE_EVENT_DATA_INSTANCE_LOSS_PENDING) {
             xr.running = false;
             xr.failed = true;
@@ -1008,6 +1121,7 @@ static struct PadLogic {
     int defPulse = 0;        // thrown: the game's defensive equipment (d-pad right) for a few updates
     bool grip1Was = false;   // the right grip squeezed
     bool use[2] = {};        // a grip squeeze that is the game's use button (X) while held
+    bool pullLatched[2] = {}; // grip pull started on this hold: block climbing until grip released
     bool menuCombo = false;  // the menu button opened / closed the settings menu: no Start / Back until let go
     bool afterMenu = false;  // the settings menu closed: A and the right trigger stay out of the game until let go
     WORD logged = 0;         // buttons last logged
@@ -1106,6 +1220,27 @@ static SHORT AxisToShort(float v)
     if (a < kStickDeadzone) return 0;
     a = std::min((a - kStickDeadzone) / (1.0f - kStickDeadzone), 1.0f);
     return (SHORT)((v < 0 ? -a : a) * 32767.0f);
+}
+
+// Radial inner deadzone + outer saturation + anti-deadzone for TFOC's UHmPlayerInput 0.25 radial deadzone:
+// eliminates diagonal dead-stops on circular VR thumbsticks (ported from TWFC-VR Issue #6 + TFOC compensation).
+static void StickToShorts(XrVector2f s, SHORT& outX, SHORT& outY, bool antiDeadzone, bool menuSquare)
+{
+    float dz = std::min(std::max(g_cfg.stickDeadzone, 0.0f), 0.70f);
+    float outer = std::min(std::max(g_cfg.stickOuterDeadzone, dz + 0.10f), 1.0f);
+    float r = sqrtf(s.x * s.x + s.y * s.y);
+    if (r <= dz || r < 1e-5f) { outX = 0; outY = 0; return; }
+    float t = std::min((r - dz) / (outer - dz), 1.0f);
+    float outMag = antiDeadzone ? (0.26f + 0.74f * t) : t;
+    float ux = s.x / r, uy = s.y / r;
+    if (menuSquare && t > 0.55f) {
+        float m = std::max(fabsf(ux), fabsf(uy));
+        if (m > 1e-4f) { ux /= m; uy /= m; }
+    }
+    int ix = (int)lroundf(ux * outMag * 32767.0f);
+    int iy = (int)lroundf(uy * outMag * 32767.0f);
+    outX = (SHORT)std::min(std::max(ix, -32767), 32767);
+    outY = (SHORT)std::min(std::max(iy, -32767), 32767);
 }
 
 bool VRTwoHanded();   // defined below
@@ -1359,6 +1494,7 @@ static void WheelTrack();
 static void WheelStepWeapon(int dir);
 static bool MeleePunch();
 static bool DuelSwordSwing();
+static bool CutsceneHandSwing();
 static bool BruticusMeleePunch(int& outHand, float outDirWorld[3]);
 static bool BruticusShieldGuard(DWORD now);
 void PullBruticusSwing(int hand, const float dirWorld[3]);   // pull.cpp
@@ -1478,7 +1614,7 @@ static void ApplyPhysicsStep()
     }
     if (offWI < 0 || offTiming < 0) return;
     uintptr_t wi = ReadU32(pawn + offWI);
-    if (!wi) return;
+    if (!wi || !IsLiveObject(wi)) return;
     bool ok;
     uint32_t flags = ReadU32(wi + offTiming, &ok);
     uint32_t stepBits = ReadU32(wi + offTiming + 4);
@@ -1652,6 +1788,7 @@ static std::wstring WeaponSection(const char* cls)
 }
 
 // the weapon in hand changed (or its section was saved): its own grip read again
+static std::atomic<int> g_wgVerAtomic{ -1 };
 static void GripRefresh()
 {
     char cls[128] = "";
@@ -1659,29 +1796,34 @@ static void GripRefresh()
     std::lock_guard<std::mutex> lock(g_wgMutex);
     if (v == g_wg.version) return;
     g_wg.version = v;
+    g_wgVerAtomic.store(v, std::memory_order_release);
     strcpy_s(g_wg.cls, cls);
     g_wg.grip = g_wg.fore = g_wg.scopeSet = g_wg.aimSet = g_wg.aimOffSet = false;
     g_wg.aimTurn[0] = g_wg.aimTurn[1] = g_wg.aimTurn[2] = 0;
     g_wg.aimOffset[0] = g_wg.aimOffset[1] = g_wg.aimOffset[2] = 0;
     if (!cls[0]) return;
     std::wstring sec = WeaponSection(cls);
+    const bool hasAutoAlignTag = GetPrivateProfileIntW(sec.c_str(), L"AutoAlign", 0, (ModDir() + L"tfocvr.ini").c_str()) != 0;
+    const bool loadGripAndAim = !g_cfg.autoAlignWeapons || hasAutoAlignTag;
     float g[7], f[3], s[4], at[3] = {}, ao[3];
-    int nAt = ReadIniFloats(sec.c_str(), L"AimTurn", at, 3);
-    if (nAt >= 2 && isfinite(at[0]) && isfinite(at[1])) {
-        g_wg.aimTurn[0] = remainderf(at[0], 360.0f);
-        g_wg.aimTurn[1] = remainderf(at[1], 360.0f);
-        g_wg.aimTurn[2] = (nAt >= 3 && isfinite(at[2])) ? remainderf(at[2], 360.0f) : 0.0f;
-        g_wg.aimSet = (fabsf(g_wg.aimTurn[0]) + fabsf(g_wg.aimTurn[1]) + fabsf(g_wg.aimTurn[2])) > 0.01f;
-    }
-    if (ReadIniFloats(sec.c_str(), L"AimOffset", ao, 3) == 3 && isfinite(ao[0]) && isfinite(ao[1]) && isfinite(ao[2])) {
-        for (int k = 0; k < 3; k++) g_wg.aimOffset[k] = fminf(fmaxf(ao[k], -0.50f), 0.50f);
-        g_wg.aimOffSet = (fabsf(g_wg.aimOffset[0]) + fabsf(g_wg.aimOffset[1]) + fabsf(g_wg.aimOffset[2])) > 0.001f;
+    if (loadGripAndAim) {
+        int nAt = ReadIniFloats(sec.c_str(), L"AimTurn", at, 3);
+        if (nAt >= 2 && isfinite(at[0]) && isfinite(at[1])) {
+            g_wg.aimTurn[0] = remainderf(at[0], 360.0f);
+            g_wg.aimTurn[1] = remainderf(at[1], 360.0f);
+            g_wg.aimTurn[2] = (nAt >= 3 && isfinite(at[2])) ? remainderf(at[2], 360.0f) : 0.0f;
+            g_wg.aimSet = (fabsf(g_wg.aimTurn[0]) + fabsf(g_wg.aimTurn[1]) + fabsf(g_wg.aimTurn[2])) > 0.01f;
+        }
+        if (ReadIniFloats(sec.c_str(), L"AimOffset", ao, 3) == 3 && isfinite(ao[0]) && isfinite(ao[1]) && isfinite(ao[2])) {
+            for (int k = 0; k < 3; k++) g_wg.aimOffset[k] = fminf(fmaxf(ao[k], -0.50f), 0.50f);
+            g_wg.aimOffSet = (fabsf(g_wg.aimOffset[0]) + fabsf(g_wg.aimOffset[1]) + fabsf(g_wg.aimOffset[2])) > 0.001f;
+        }
     }
     if (ReadIniFloats(sec.c_str(), L"Scope", s, 4) == 4 && s[3] > 0.005f) {
         memcpy(g_wg.scope, s, sizeof s);
         g_wg.scopeSet = true;
     }
-    if (ReadIniFloats(sec.c_str(), L"GunGrip", g, 7) == 7 && g[0] * g[0] + g[1] * g[1] + g[2] * g[2] + g[3] * g[3] > 0.5f) {
+    if (loadGripAndAim && ReadIniFloats(sec.c_str(), L"GunGrip", g, 7) == 7 && g[0] * g[0] + g[1] * g[1] + g[2] * g[2] + g[3] * g[3] > 0.5f) {
         memcpy(g_wg.gunGrip, g, sizeof g);
         g_wg.grip = true;
     }
@@ -1813,10 +1955,17 @@ static bool AimOffsetFor(float o[3])
 // LocateEyes: the gun hand's aim shifted to calibrated bullet origin and turned to where it shoots
 static VRHandPose ShotPose(const VRHandPose& aim)
 {
-    float t[3], off[3];
+    float t[3] = {}, off[3] = {};
     if (!aim.valid || !(g_calib.active || GunInRightHand())) return aim;
     const bool hasTurn = AimTurnFor(t);
-    const bool hasOff = AimOffsetFor(off);
+    bool hasOff = AimOffsetFor(off);
+    float autoOff[3] = {};
+    if (g_cfg.autoAlignWeapons && BodyWeaponMuzzleOffset(autoOff)) {
+        off[0] += autoOff[0];
+        off[1] += autoOff[1];
+        off[2] += autoOff[2];
+        hasOff = true;
+    }
     if (!hasTurn && !hasOff) return aim;
     VRHandPose s = aim;
     if (hasOff) {
@@ -2185,6 +2334,7 @@ static void GripCalibSave()
     }
     std::wstring sec = cls[0] ? WeaponSection(cls) : L"VR";
     WriteIniFloats(sec.c_str(), L"GunGrip", g, 7);
+    if (g_cfg.autoAlignWeapons) WritePrivateProfileStringW(sec.c_str(), L"AutoAlign", L"1", (ModDir() + L"tfocvr.ini").c_str());
     if (fs) WriteIniFloats(sec.c_str(), L"Foregrip", f, 3);
     const bool aimSet = cls[0] && (fabsf(at[0]) + fabsf(at[1]) + fabsf(at[2])) > 0.05f;   // (the aim: per weapon only)
     const bool aimOffSet = cls[0] && (fabsf(ao[0]) + fabsf(ao[1]) + fabsf(ao[2])) > 0.002f;
@@ -2452,6 +2602,7 @@ static void TPoseCapture()
     g_cfg.shoulderWidth = shW;
     g_cfg.shoulderDrop = shDrop;
     g_tpose.active = false;
+    CameraSnapFloorScale();
     VRHaptic(0, 0.85f, 0.14f);
     VRHaptic(1, 0.85f, 0.14f);
     Log("vr: T-Pose body calibration SAVED: span=%.2f m -> ArmLength=%.2f m, ShoulderWidth=%.2f m, ShoulderDrop=%.2f m, PlayerHeight=%.2f m",
@@ -2490,6 +2641,8 @@ static bool LeftAtForegrip()
 static struct GunPose {
     XrTime t = 0;
     bool filtered = false, damped = false;
+    int lastWgVer = -1;
+    bool wasCalib = false;
     XrQuaternionf smooth = { 0, 0, 0, 1 };
     XrVector3f rear = {};
     DWORD logAt = 0;
@@ -2513,6 +2666,14 @@ static void GunPoseApply(VRHandPose& aim, VRHandPose& grip, const VRHandPose& le
     bool gun = TwoHandGun();
     if (!gun) g_twoHand = false;
     if (!aim.valid || !grip.valid || !gun) { g_gp.filtered = g_gp.damped = false; g_gp.t = t; return; }
+    const int curWgVer = g_wgVerAtomic.load(std::memory_order_acquire);
+    if (curWgVer != g_gp.lastWgVer || g_calib.active != g_gp.wasCalib) {
+        g_gp.lastWgVer = curWgVer;
+        g_gp.wasCalib = g_calib.active;
+        g_gp.filtered = false;
+        g_gp.damped = false;
+        g_gp.recPitch = g_gp.recPitchVel = g_gp.recBack = g_gp.recBackVel = g_gp.recYaw = g_gp.recYawVel = 0.0f;
+    }
     float dt = g_gp.t && t > g_gp.t ? (float)((t - g_gp.t) * 1e-9) : 0.0f;
     g_gp.t = t;
     if (dt > 0.1f) dt = 0.1f;
@@ -2865,7 +3026,7 @@ static bool DesignatorShown() { return g_cfg.designator && DesignatorKnown() && 
 
 bool VRDesignatorTip(float local[3])
 {
-    if (!g_desigHeld) return false;
+    if (!g_desigHeld && !DesignatorOn()) return false;
     std::lock_guard<std::mutex> lock(g_desigTipMutex);
     if (GetTickCount() - g_desigTipAt > 200) return false;
     local[0] = g_desigTip.x; local[1] = g_desigTip.y; local[2] = g_desigTip.z;
@@ -3017,17 +3178,30 @@ static void UpdateInput()
     {
         static DWORD skipAt;
         static bool skipDone;
-        bool face = GetBool(xr.btn[kA]) || GetBool(xr.btn[kB]) || GetBool(xr.btn[kX]) || GetBool(xr.btn[kY]);
-        if (!movie || !face) { skipAt = 0; skipDone = false; }
-        else {
-            if (!skipAt) skipAt = now;
-            if (!skipDone && now - skipAt >= (DWORD)(std::max(g_cfg.skipHold, 0.0f) * 1000.0f)) {
-                skipDone = true;
-                MovieSkip();
-                VRHaptic(0, 0.5f, 0.08f);
-                VRHaptic(1, 0.5f, 0.08f);
+        static bool waitRelease = false;
+        static bool wasMovie = false;
+        const bool face = GetBool(xr.btn[kB]) || GetBool(xr.btn[kY]);
+        if (!movie) {
+            skipAt = 0;
+            skipDone = false;
+            waitRelease = false;
+        } else {
+            if (!wasMovie && face) waitRelease = true;
+            if (waitRelease && !face) waitRelease = false;
+            if (waitRelease || !face) {
+                skipAt = 0;
+                skipDone = false;
+            } else {
+                if (!skipAt) skipAt = now;
+                if (!skipDone && now - skipAt >= (DWORD)(std::max(g_cfg.skipHold, 0.0f) * 1000.0f)) {
+                    skipDone = true;
+                    MovieSkip();
+                    VRHaptic(0, 0.5f, 0.08f);
+                    VRHaptic(1, 0.5f, 0.08f);
+                }
             }
         }
+        wasMovie = movie;
     }
     ApplyHandSwap(g_cfg.swapHands && gameplay && WeaponsRobotForm() && BodyGunSide() == 0);
     static DWORD cfgAt;   // tfocvr.ini edited (the settings menu, or by hand): applied live
@@ -3098,6 +3272,7 @@ static void UpdateInput()
         g_in.gripWas = GetFloat(xr.grip[0]) > 0.6f;
         g_in.grip1Was = GetFloat(xr.grip[1]) > 0.6f;
         g_in.use[0] = g_in.use[1] = false;
+        g_in.pullLatched[0] = g_in.pullLatched[1] = false;
         g_crouchStickAxis = 0.0f;
         g_climbGrip[0] = g_climbGrip[1] = false;
         g_bonelabSprint01 = 0.0f;
@@ -3112,8 +3287,18 @@ static void UpdateInput()
     UpdateTransformHaptics(gameplay, now);
     XINPUT_GAMEPAD p = {};
     XrVector2f ls = GetStick(xr.stick[0]), rs = GetStick(xr.stick[1]);
-    p.sThumbLX = AxisToShort(ls.x); p.sThumbLY = AxisToShort(ls.y);
-    p.sThumbRX = AxisToShort(rs.x); p.sThumbRY = AxisToShort(rs.y);
+    const bool stickMenu = !gameplay || UIMenuCapturesInput() || StoreInUse();
+    StickToShorts(ls, p.sThumbLX, p.sThumbLY, !stickMenu, stickMenu);
+    StickToShorts(rs, p.sThumbRX, p.sThumbRY, false, stickMenu);
+    if (g_cfg.logFps) {
+        float r = sqrtf(ls.x * ls.x + ls.y * ls.y);
+        static DWORD lastStickLog;
+        if (r > 0.05f && now - lastStickLog >= 250) {
+            lastStickLog = now;
+            Log("vr: L-stick raw (%.3f, %.3f) r=%.3f -> out (%d, %d) [dz=%.2f outer=%.2f]",
+                ls.x, ls.y, r, (int)p.sThumbLX, (int)p.sThumbLY, g_cfg.stickDeadzone, g_cfg.stickOuterDeadzone);
+        }
+    }
     p.bLeftTrigger = (BYTE)(std::min(GetFloat(xr.trigger[0]), 1.0f) * 255.0f);
     p.bRightTrigger = (BYTE)(std::min(GetFloat(xr.trigger[1]), 1.0f) * 255.0f);
     const bool hoveringVrBtn = gameMenu && g_menuVrBtnHover.load();
@@ -3161,25 +3346,40 @@ static void UpdateInput()
         if (!gL) g_in.menuGripLock[0] = false;
         if (!gR) g_in.menuGripLock[1] = false;
         bool menuUp = UIMenuCapturesInput() || StoreInUse();
-        if (b) p.wButtons |= XINPUT_GAMEPAD_B;
+        if (b && (menuUp || !CameraCutsceneSkipBlocked())) p.wButtons |= XINPUT_GAMEPAD_B;
         if (y) p.wButtons |= XINPUT_GAMEPAD_Y;
         // Only pass grips as LB/RB inside an actual menu (and only on a fresh squeeze, NEVER a grip carried over from gameplay!)
         if (menuUp && gL && !g_in.menuGripLock[0]) p.wButtons |= XINPUT_GAMEPAD_LEFT_SHOULDER;
         if (menuUp && gR && !g_in.menuGripLock[1]) p.wButtons |= XINPUT_GAMEPAD_RIGHT_SHOULDER;
         if (lClick) p.wButtons |= XINPUT_GAMEPAD_LEFT_THUMB;
-        if (rClick) p.wButtons |= XINPUT_GAMEPAD_RIGHT_THUMB;
-        // a scene's "press RS" prompt (Megatron's end...): the gun hand's swing, as in gameplay. Not over a menu or
-        // the store (their RS is no melee).
-        if ( g_cfg.meleeGesture && !menuUp && now - g_in.meleeAt > 600 ) {
-            int smashH = -1;
-            float smashDir[3] = {};
-            if (BodyIsBruticus() && BruticusMeleePunch(smashH, smashDir)) {
+        static int s_cutXformPulse = 0;
+        if (!movie && !menuUp && CameraInCutscene() && TransformGesture(gL && !g_in.menuGripLock[0], gR && !g_in.menuGripLock[1]))
+            s_cutXformPulse = 8;
+        if (s_cutXformPulse > 0) { p.wButtons |= XINPUT_GAMEPAD_LEFT_THUMB; s_cutXformPulse--; }
+        if (rClick) p.wButtons |= (XINPUT_GAMEPAD_RIGHT_THUMB | XINPUT_GAMEPAD_B);
+        if (!movie && !menuUp && CameraCutsceneAllowsQTE()) {
+            if (gR && !g_in.menuGripLock[1] && !g_in.grip1Was && now - g_in.meleeAt > 280) {
                 g_in.meleeAt = g_in.punchAt = now;
-                g_in.bruticusMeleePulse = 8;
-                PullBruticusSwing(smashH, smashDir);
-            } else if (!BodyIsBruticus() && MeleePunch()) {
-                g_in.meleeAt = g_in.punchAt = now;
+                g_in.bruticusMeleePulse = 10;
                 g_in.scenePunch = 10;
+                VRHaptic(1, 0.50f, 0.05f);
+                Log("vr: cutscene QTE R-Grip (!gameplay) -> B");
+            }
+            // a scene's "press RS/B" prompt (Megatron's end, Shockwave bite...): hand swing or R-Grip -> B + RS.
+            if (g_cfg.meleeGesture && now - g_in.meleeAt > 350) {
+                int smashH = -1;
+                float smashDir[3] = {};
+                if (BodyIsBruticus() && BruticusMeleePunch(smashH, smashDir)) {
+                    g_in.meleeAt = g_in.punchAt = now;
+                    g_in.bruticusMeleePulse = 8;
+                    PullBruticusSwing(smashH, smashDir);
+                } else if (!BodyIsBruticus() && CutsceneHandSwing()) {
+                    g_in.meleeAt = g_in.punchAt = now;
+                    g_in.scenePunch = 10;
+                    g_in.bruticusMeleePulse = 10;
+                    VRHaptic(1, 0.55f, 0.055f);
+                    Log("vr: cutscene QTE hand swing (!gameplay) -> B");
+                }
             }
         }
         if (g_in.scenePunch > 0) { p.wButtons |= XINPUT_GAMEPAD_RIGHT_THUMB; g_in.scenePunch--; }
@@ -3192,6 +3392,7 @@ static void UpdateInput()
         g_in.gripWas = GetFloat(xr.grip[0]) > 0.6f;
         g_in.grip1Was = GetFloat(xr.grip[1]) > 0.6f;
         g_in.use[0] = g_in.use[1] = false;
+        g_in.pullLatched[0] = g_in.pullLatched[1] = false;
         g_crouchStickAxis = 0.0f;
         g_climbGrip[0] = g_climbGrip[1] = false;
         g_bonelabSprint01 = 0.0f;
@@ -3265,13 +3466,13 @@ static void UpdateInput()
         } else if (g_tpose.active) {
             // VRChat / Boneworks T-Pose auto-calibration: both triggers capture, B cancels
             const float lt = GetFloat(xr.trigger[0]), rt = GetFloat(xr.trigger[1]);
-            if (lt < 0.25f && rt < 0.25f) g_tpose.trigArm = true;
+            bool aBtn = GetBool(xr.btn[kA]);
+            if (lt < 0.25f && rt < 0.25f && !aBtn) g_tpose.trigArm = true;
             if (now - g_tpose.redrawAt >= 150) {
                 g_tpose.redrawAt = now;
                 TPoseMeasure(g_tpose.liveSpan, g_tpose.liveEyeH);
                 HintPanelRedraw();
             }
-            bool aBtn = GetBool(xr.btn[kA]);
             if (g_tpose.trigArm && ((lt > 0.72f && rt > 0.72f) || aBtn)) {
                 TPoseCapture();
             } else if (b && !g_tpose.bWas && !menuBtn) {
@@ -3290,28 +3491,44 @@ static void UpdateInput()
         } else if (calibHeld && GetFloat(xr.grip[0]) < 0.3f && GetFloat(xr.grip[1]) < 0.3f) {
             calibHeld = false;
         }
-        // In the game's cinematic mode (a Matinee scene) B or Y held [Input] SkipHold skips it: the game's B
-        // (SkipMatinee) for a moment, or with [Input] ForceSkipScenes the jump to its end (camera.cpp) - no wheel, no
-        // ability meanwhile
+        // In cutscenes (Matinee / scripted view-target scenes), a fresh hold of Y (or B when not in QTE)
+        // for [Input] SkipHold skips the scene cleanly without auto-skipping on carried-over button holds.
         bool cine = CameraCinematic();
-        if (cine && (b || y)) {
-            if (!g_in.skipAt) g_in.skipAt = now;
-            if (!g_in.skipSent && now - g_in.skipAt >= (DWORD)(std::max(g_cfg.skipHold, 0.0f) * 1000.0f)) {
-                g_in.skipSent = true;
-                g_in.skipPulse = g_cfg.forceSkipScenes ? 0 : 12;   // (ForceSkipScenes: the jump, no B)
-                CameraAskSceneSkip();
-                VRHaptic(0, 0.5f, 0.08f);
-                VRHaptic(1, 0.5f, 0.08f);
-                Log("vr: scene skip asked (%s)", g_cfg.forceSkipScenes ? "the jump to its end" : "the game's B");
+        const bool inCut = CameraInCutscene() && !LeverInteractionActive() && !PlantBusy();
+        const bool canSkipCut = (cine || inCut) && !CameraCutsceneSkipBlocked();
+        const bool qteCut = CameraCutsceneAllowsQTE();
+        {
+            static bool s_skipWaitRelease = false, s_wasSkipCut = false;
+            const bool skipKey = y || (b && !qteCut);
+            if (!canSkipCut) {
+                g_in.skipAt = 0;
+                g_in.skipSent = false;
+                s_skipWaitRelease = false;
+            } else {
+                if (!s_wasSkipCut && skipKey) s_skipWaitRelease = true;
+                if (s_skipWaitRelease && !b && !y) s_skipWaitRelease = false;
+                if (!s_skipWaitRelease && skipKey) {
+                    if (!g_in.skipAt) g_in.skipAt = now;
+                    if (!g_in.skipSent && now - g_in.skipAt >= (DWORD)(std::max(g_cfg.skipHold, 0.0f) * 1000.0f)) {
+                        g_in.skipSent = true;
+                        g_in.skipPulse = g_cfg.forceSkipScenes ? 0 : 12;   // (ForceSkipScenes: the jump, no B)
+                        CameraAskSceneSkip();
+                        VRHaptic(0, 0.5f, 0.08f);
+                        VRHaptic(1, 0.5f, 0.08f);
+                        Log("vr: scene skip asked (%s)", g_cfg.forceSkipScenes ? "the jump to its end" : "the game's B");
+                    }
+                    // Keep timing B so a short release can still activate the character ability.
+                    // A long hold is reserved for skip and never opens the weapon wheel.
+                    if (b && !g_in.bAt) g_in.bAt = now;
+                    if (g_in.skipSent) g_in.bHeld = true;
+                    g_in.yAt = now; g_in.yHeld = true;
+                    y = false;
+                } else if (!skipKey) {
+                    g_in.skipAt = 0;
+                    g_in.skipSent = false;
+                }
             }
-            // Keep timing B so a short release can still activate the character ability.
-            // A long hold is reserved for skip and never opens the weapon wheel.
-            if (b && !g_in.bAt) g_in.bAt = now;
-            if (g_in.skipSent) g_in.bHeld = true;
-            g_in.yAt = now; g_in.yHeld = true;
-            y = false;
-        } else if (!b && !y) {
-            g_in.skipAt = 0; g_in.skipSent = false;
+            s_wasSkipCut = canSkipCut;
         }
         if (g_in.skipPulse > 0) { p.wButtons |= XINPUT_GAMEPAD_B; g_in.skipPulse--; }
         const bool isBrut = BodyIsBruticus();
@@ -3349,7 +3566,13 @@ static void UpdateInput()
         //   Transform to/from T-Rex is on L3 + chest-spread TransformGesture (like every other Transformer).
         // - Vehicle form, mounted turret, or L09 Final Sword Duel: B directly drives RB (secondary weapon / Dodge).
         // - Normal robot on foot: short tap is ability (RB), held 0.35 s opens weapon selector.
-        if (isTRex && !cine) {
+        if (qteCut && !WheelIsOpen() && !SettingsIsOpen()) {
+            if (b) {
+                p.wButtons |= (XINPUT_GAMEPAD_B | XINPUT_GAMEPAD_RIGHT_THUMB);
+                if (!isDuel && !isGrim) p.wButtons |= XINPUT_GAMEPAD_RIGHT_SHOULDER;
+            }
+            g_in.bAt = 0; g_in.bHeld = false;
+        } else if (isTRex && !cine) {
             if (b) p.wButtons |= XINPUT_GAMEPAD_Y;
             g_in.bAt = 0; g_in.bHeld = false;
         } else if ((WeaponsVehicleForm() || mountedTurret || isDuel) && !cine) {
@@ -3362,24 +3585,36 @@ static void UpdateInput()
             g_in.bAt = 0; g_in.bHeld = false;
         } else if (b) {
             if (!g_in.bAt) g_in.bAt = now;
-            if (!cine && !g_in.bHeld && now - g_in.bAt > 350) { g_in.bHeld = true; WheelOpenHand(1); }
+            if (!canSkipCut && !g_in.bHeld && now - g_in.bAt > 350) { g_in.bHeld = true; WheelOpenHand(1); }
         } else if (g_in.bAt) {
             if (WheelIsOpen() && WheelHand() == 1) WheelCloseRight(true);
             else if (!g_in.bHeld) {
                 float grappleTarget[3]; uintptr_t grappleMove;
+                const bool artilReady = !isBrut && !isGrim && !cine && DesignatorKnown() && g_desigHas.load();
                 if (isGrim && !isTRex && !cine) {
                     g_in.grimExecPulse = 10;   // short B tap on Grimlock robot -> native Execution (Y)
+                } else if (artilReady && !DesignatorOn() && g_desigReady.load()) {
+                    g_in.abilityAt = now;      // Prioritize artillery / airstrike (e.g. L09 Jazz) over nearby grapple targets
+                } else if (artilReady && DesignatorOn() && !g_desigHeld) {
+                    g_in.yPulse = 8;           // Second B tap cancels artillery targeting cleanly
                 } else if (CameraGrappleTarget(grappleTarget, grappleMove)) g_in.yPulse = 8;
                 else if (isBrut && !cine && !WheelIsOpen()) {
                     // Bruticus 2-Step Holographic Ground-Slam:
-                    // Press #1 opens the 3D ground shockwave trajectory hologram; Press #2 (or RT) confirms & launches!
+                    // Press #1 opens the 3D ground shockwave trajectory hologram (only when ability is ready);
+                    // Press #2 (or RT) confirms & launches!
                     if (!g_brutSlamAimOn.load(std::memory_order_relaxed)) {
-                        g_brutSlamAimOn.store(true, std::memory_order_relaxed);
-                        g_brutSlamAimAt.store(now, std::memory_order_relaxed);
-                        VRHaptic(0, 0.40f, 0.045f);
-                        VRHaptic(1, 0.40f, 0.045f);
-                        VRSound(kSndReveal);
-                        Log("vr: Bruticus ground-slam holographic aim ON (press B again or RT to confirm, Y to cancel)");
+                        if (!WeaponsMainAbilityReady()) {
+                            VRHaptic(1, 0.18f, 0.03f);
+                            VRSound(kSndBack);
+                            Log("vr: Bruticus ground-slam on cooldown - ignoring B");
+                        } else {
+                            g_brutSlamAimOn.store(true, std::memory_order_relaxed);
+                            g_brutSlamAimAt.store(now, std::memory_order_relaxed);
+                            VRHaptic(0, 0.40f, 0.045f);
+                            VRHaptic(1, 0.40f, 0.045f);
+                            VRSound(kSndReveal);
+                            Log("vr: Bruticus ground-slam holographic aim ON (press B again or RT to confirm, Y to cancel)");
+                        }
                     } else {
                         g_brutSlamAimOn.store(false, std::memory_order_relaxed);
                         g_in.abilityAt = now;
@@ -3389,7 +3624,7 @@ static void UpdateInput()
                         Log("vr: Bruticus ground-slam CONFIRMED via B -> firing RB shockwave along previewed path");
                     }
                 }
-                else if (!isBrut && (cine || !g_cfg.designator || !DesignatorKnown() || !g_desigHas.load())) g_in.abilityAt = now;
+                else if (!isBrut) g_in.abilityAt = now;
             }
             g_in.bAt = 0;
             g_in.bHeld = false;
@@ -3398,13 +3633,13 @@ static void UpdateInput()
             if (!g_calib.active && !g_seatCal.active && !g_tpose.active) p.wButtons |= XINPUT_GAMEPAD_Y;
             g_in.grimExecPulse--;
         }
-        // Bruticus 2-Step Holographic Ground-Slam: RT fresh press confirms; Y or timeout (8 s) or leaving Bruticus cancels cleanly!
+        // Bruticus 2-Step Holographic Ground-Slam: RT fresh press confirms; Y, cooldown, or timeout (8 s) cancels cleanly!
         if (g_brutSlamAimOn.load(std::memory_order_relaxed)) {
             const DWORD aimAt = g_brutSlamAimAt.load(std::memory_order_relaxed);
             const bool rtDown = p.bRightTrigger > 140;
             const bool rtEdge = rtDown && !g_in.brutSlamTrigWas;
             g_in.brutSlamTrigWas = rtDown;
-            if (!isBrut || cine || WheelIsOpen() || SettingsIsOpen() || UIMenuCapturesInput() || y || (now - aimAt > 8000)) {
+            if (!isBrut || cine || !WeaponsMainAbilityReady() || WheelIsOpen() || SettingsIsOpen() || UIMenuCapturesInput() || y || (now - aimAt > 8000)) {
                 g_brutSlamAimOn.store(false, std::memory_order_relaxed);
                 if (y) {
                     p.wButtons &= ~XINPUT_GAMEPAD_Y;
@@ -3429,14 +3664,17 @@ static void UpdateInput()
         }
         // Y: on Bruticus NEVER send vanilla game melee (B)! Y is strictly ground-slam cancel (above).
         // In L09 Final Sword Duel, Y sends native Execute QTE (XINPUT_GAMEPAD_Y).
-        // On Grimlock robot, holding Y opens the sword selector (since B is now instant Execution); in T-Rex Y is unused.
-        const bool wantLeftWheel = !isBrut && !isTRex && !isDuel && !mountedTurret &&
-                                   (g_cfg.leftWheel || (WeaponsVehicleForm() && !cine));
-        const DWORD yHoldMs = WeaponsVehicleForm() ? 250 : 350;
+        // On Grimlock robot, holding Y opens the sword selector (since B is now instant Execution); in T-Rex/Vehicle Y never opens the wheel.
+        const bool wantLeftWheel = !isBrut && !isTRex && !isDuel && !mountedTurret && !LeverInteractionActive() &&
+                                   !WeaponsVehicleForm() && g_cfg.leftWheel;
+        const DWORD yHoldMs = 350;
         if ((isBrut || isTRex) && !cine) {
             g_in.yAt = 0; g_in.yHeld = false;
         } else if (isDuel && !cine) {
             if (y) p.wButtons |= XINPUT_GAMEPAD_Y;
+            g_in.yAt = 0; g_in.yHeld = false;
+        } else if (LeverInteractionActive() && !cine) {
+            if (y) p.wButtons |= XINPUT_GAMEPAD_B;
             g_in.yAt = 0; g_in.yHeld = false;
         } else if (!wantLeftWheel) {
             if (y) p.wButtons |= XINPUT_GAMEPAD_B;
@@ -3475,6 +3713,7 @@ static void UpdateInput()
             }
             s_duelBlkWas = duelBlk;
         }
+        if (WheelIsOpen() && (WeaponsVehicleForm() || isTRex)) WheelCloseRight(false);
         WheelTrack();
         // Boneworks / Bonelab virtual crouch on right thumbstick up/down (on foot, outside wheel/turret/cutscenes):
         // Smooth analog crouch down to minimum floor clearance & rise up to max standing height; keeps horizontal turn clean.
@@ -3495,23 +3734,39 @@ static void UpdateInput()
                 s_crouchStickHeld = false;
                 g_crouchStickAxis = 0.0f;
             }
+        } else if (WeaponsVehicleForm() && WeaponsFlyingForm() && !calibHeld) {
+            // Flying vehicles (user, 2026-11-29): right stick up/down drives strictly vertical hover Ascend (A) /
+            // Descend (B) when not boosting (same native action as A / Y buttons).
+            g_crouchStickAxis = 0.0f;
+            g_in.stickDir = 0;
+            const bool boosting = WeaponsNitro() || p.bLeftTrigger > 64;
+            static bool s_flyVertHeld = false;
+            const float ax = fabsf(rs.x), ay = fabsf(rs.y);
+            const float dz = s_flyVertHeld ? 0.20f : 0.28f;
+            if (!boosting && !WheelIsOpen() && !CameraSceneOn() && ay > dz && ay > ax * 0.75f) {
+                s_flyVertHeld = true;
+                if (rs.y > 0.0f) p.wButtons |= XINPUT_GAMEPAD_A;   // Ascend (vertical up)
+                else             p.wButtons |= XINPUT_GAMEPAD_B;   // Descend (vertical down)
+                if (ay > 0.35f && ay > ax * 1.25f) p.sThumbRX = 0; // suppress stray yaw turn on pure up/down
+            } else {
+                s_flyVertHeld = false;
+            }
         } else {
             g_crouchStickAxis = 0.0f;
             int dir = calibHeld ? 0 : StickVertical(rs, g_in.stickDir);
             if (dir != g_in.stickDir) {
                 g_in.stickDir = dir;
                 if (dir && !WheelIsOpen()) {
-                    if (WeaponsVehicleForm()) g_in.weaponPulse = 6;
-                    else WheelStepWeapon(dir);
+                    if (!WeaponsVehicleForm()) WheelStepWeapon(dir);
                 }
             }
             if (g_in.stickDir) p.sThumbRX = 0;   // (held up or down: no turning meanwhile)
         }
         if (WeaponsWantPress()) g_in.weaponPulse = 6;   // (weapons.cpp: one press at a time towards the wheel's choice)
-        if (isGrim && !isTRex && !cine && !WeaponsVehicleForm()) {
+        if (isGrim && !isTRex && !canSkipCut && !qteCut && !WeaponsVehicleForm()) {
             p.bRightTrigger = 0;   // Grip drives pure VR grab & explosive canister detach (no flatscreen grab anim pulse)
-        } else if (VRRightEmpty() && !isDuel) {
-            p.bRightTrigger = 0;   // the gun put away: nothing to fire (never suppress triggers in Final Duel / The Choice!)
+        } else if (VRRightEmpty() && !isDuel && !canSkipCut) {
+            p.bRightTrigger = 0;   // the gun put away: nothing to fire (never suppress triggers in Final Duel / The Choice / cutscenes!)
             if (!isBrut && !isGrim && !isTRex && !WeaponsVehicleForm())
                 p.bLeftTrigger = 0;   // Empty hands: never trigger weapon-specific ADS reticle/scope!
         }
@@ -3639,15 +3894,16 @@ static void UpdateInput()
         // button then is no Start / Back.
         if (menuBtn && !g_in.menuCombo) {
             int lx = ls.x < -0.7f ? -1 : ls.x > 0.7f ? 1 : 0;
-            if (lx && lx != g_in.lxDir) {
+            if (!isBrut && lx && lx != g_in.lxDir) {
                 if (lx < 0) { g_in.equipPulse = 10; Log("vr: Menu + left stick left -> offensive equipment"); }
                 else { g_in.defPulse = 10; Log("vr: Menu + left stick right -> defensive equipment"); }
                 VRHaptic(0, 0.5f, 0.05f);
                 g_in.menuCombo = true;
             }
             g_in.lxDir = lx;
-            if (rClick && !g_in.rClickWas && !BodyNoVrMelee()) {
+            if (rClick && !g_in.rClickWas && (!BodyNoVrMelee() || CameraInCutscene())) {
                 g_in.meleePulse = 10;
+                g_in.bruticusMeleePulse = 10;
                 g_in.meleeAt = g_in.punchAt = now;
                 VRHaptic(1, 0.5f, 0.05f);
                 Log("vr: Menu + right stick click -> melee");
@@ -3685,6 +3941,10 @@ static void UpdateInput()
         // (a free hand pointing at a pickup pulls it instead: pull.cpp — enabled for Bruticus too!)
         bool pulled0 = !fuseGrip && gripDown && !g_in.gripWas && !twoHand && !bombL && !onTurret && !driving && !g_in.equipHeld && !g_desigHeld && !WheelIsOpen() && !g_brutShieldActive.load() && !PullHoldingProp(0) && !PullCanGrabProp(0) && PullGrab(0);
         bool pulled1 = !fuseGrip && grip1Down && !g_in.grip1Was && !bombR && !onTurret && !driving && !WheelIsOpen() && ((!isBrut && !isGrim) || VRRightEmpty()) && !PullHoldingProp(1) && !PullCanGrabProp(1) && PullGrab(1);
+        if (pulled0) g_in.pullLatched[0] = true;
+        if (!gripDown) g_in.pullLatched[0] = false;
+        if (pulled1) g_in.pullLatched[1] = true;
+        if (!grip1Down) g_in.pullLatched[1] = false;
         const bool hold0 = PullHoldingProp(0);
         const bool hold1 = PullHoldingProp(1);
         g_physGrip[0] = !CameraSceneOn() && WeaponsRobotForm() && gripDown && !twoHand && !bombL && !onTurret && !driving && !g_in.equipHeld && !g_desigHeld && !fuseGrip && !leverAhead && (!WheelIsOpen() || hold0) && !g_brutShieldActive.load() && !pulled0;
@@ -3693,8 +3953,9 @@ static void UpdateInput()
         bool prop1 = hold1 || PullCanGrabProp(1);
         const bool climbingNow = CameraIsClimbing();
         // Allow BOTH hands to climb ledges, crates, rails & walls on normal Cybertronians (never on Bruticus/Grimlock/T-Rex,
-        // and NEVER when standing next to an interactive lever so climbing can never hijack lever grabs!).
-        const bool blockClimbByInteract = leverAhead || LeverNearPlayer() || FuseNearby() || PlantBusy();
+        // and NEVER when standing next to an interactive lever or pulling/taking a weapon pickup!).
+        const bool blockClimbByInteract = leverAhead || LeverNearPlayer() || FuseNearby() || PlantBusy() ||
+                                          PullActive() || PullWantInteract() || g_in.pullLatched[0] || g_in.pullLatched[1];
         g_climbGrip[0] = g_cfg.physLocomotion && g_cfg.physClimb > 0 && !CameraSceneOn() && WeaponsRobotForm() &&
                          gripDown && !twoHand && !bombL && !onTurret && !driving && !g_in.equipHeld && !g_desigHeld &&
                          !fuseGrip && !blockClimbByInteract && !WheelIsOpen() && !g_brutShieldActive.load() && !pulled0 && !prop0 && !isBrut && !isGrim && !isTRex;
@@ -3702,6 +3963,7 @@ static void UpdateInput()
                          grip1Down && VRRightEmpty() && !bombR && !onTurret && !driving && !fuseGrip && !blockClimbByInteract && !WheelIsOpen() &&
                          !pulled1 && !prop1 && !isDuel && !isBrut && !isGrim && !isTRex;
         if (useOk && !climbingNow && gripDown && !g_in.gripWas && !twoHand && !bombL && !g_in.equipHeld && !g_desigHeld && !pulled0 && !prop0) { g_in.use[0] = true; VRHaptic(0, 0.2f, 0.02f); }
+        const bool grip1Fresh = grip1Down && !g_in.grip1Was;
         if ((isDuel || isTRex || (isGrim && !driving && !WeaponsVehicleForm() && !VRRightEmpty())) && !cine && !WheelIsOpen()) {
             // Final Sword Duel, T-Rex, & Grimlock (when sword drawn): Right Grip drives native XboxTypeS_B (Melee / Bite / Sword)!
             if (grip1Down) {
@@ -3798,6 +4060,17 @@ static void UpdateInput()
         if (g_desig.cancelAt && (DesignatorOn() || now - g_desig.cancelAt > 1500)) {
             if (DesignatorOn()) { g_in.yPulse = 8; Log("vr: the designator's call came on after it was let go: off (the game's B)"); }
             g_desig.cancelAt = 0;
+        } else if (!g_desigHeld && DesignatorOn() && !cine) {
+            const float rt = (float)p.bRightTrigger / 255.0f;
+            const bool down = g_desig.trigWas ? rt > 0.35f : rt > 0.6f;
+            if (down && !g_desig.trigWas) {
+                g_in.aPulse = 6;
+                g_desig.confirmedAt = now;
+                VRSound(kSndArm);
+                VRHaptic(1, 0.8f, 0.1f);
+                Log("vr: B-activated designator RT: strike confirmed (game A)");
+            }
+            g_desig.trigWas = down;
         }
         if (g_in.aPulse > 0 && g_in.aPulse < 5 && !DesignatorOn()) g_in.aPulse = 0;   // the strike called: A no longer held
         if (g_in.aPulse > 0) { p.wButtons |= XINPUT_GAMEPAD_A; g_in.aPulse--; }
@@ -3833,7 +4106,7 @@ static void UpdateInput()
         // Bruticus & Grimlock free-hand grip state for physical NPC / debris grab & throw (pull.cpp).
         g_in.wasGameplay = true;
         g_in.menuGripLock[0] = g_in.menuGripLock[1] = false;
-        g_brutGrip[0] = (isBrut || isGrim) && !isTRex && !driving && !WeaponsVehicleForm() && !CameraSceneOn() && gripDown && !g_brutShieldActive.load() && (!WheelIsOpen() || hold0) && !pulled0 && (!isGrim || p.bLeftTrigger < 60) && !CameraClimbHandActive(0);
+        g_brutGrip[0] = (isBrut || isGrim) && !isTRex && !driving && !WeaponsVehicleForm() && !CameraSceneOn() && gripDown && !g_in.equipHeld && !g_brutShieldActive.load() && (!WheelIsOpen() || hold0) && !pulled0 && (!isGrim || p.bLeftTrigger < 60) && !CameraClimbHandActive(0);
         g_brutGrip[1] = (isBrut || isGrim) && !isTRex && !driving && !WeaponsVehicleForm() && !CameraSceneOn() && grip1Down && VRRightEmpty() && (!WheelIsOpen() || hold1) && !pulled1 && !CameraClimbHandActive(1);
         if (isDuel && !cine && !CameraSceneOn() && !g_duelBlocking.load() && g_cfg.meleeGesture && !calibHeld) {
             // L09 Final Sword Duel (Optimus Energon Sword / Megatron Dark Star Saber): fast physical right-hand
@@ -3854,21 +4127,26 @@ static void UpdateInput()
             }
         }
         // Standard gameplay melee is now driven by real physical hand/weapon contact in pull.cpp (Boneworks model —
-        // no canned air-swing animations; scripted !gameplay prompts keep scenePunch, QTE R3 keeps native melee).
-        if (g_in.meleePulse > 0) { p.wButtons |= XINPUT_GAMEPAD_RIGHT_THUMB; g_in.meleePulse--; }
+        // no canned air-swing animations; scripted !gameplay prompts keep scenePunch, QTE R3/R-Grip/swing keeps native B).
+        if (g_in.meleePulse > 0) { p.wButtons |= (XINPUT_GAMEPAD_B | XINPUT_GAMEPAD_RIGHT_THUMB); g_in.meleePulse--; }
         if (g_in.bruticusMeleePulse > 0) { p.wButtons |= XINPUT_GAMEPAD_B; g_in.bruticusMeleePulse--; }
         // Heavy Stomp-Kick (Blade & Sorcery style) for Bruticus & Grimlock (4.0s SP / 6.5s MP Bruticus, 4.5s Grimlock).
-        // Outside combat, standing in cutscenes allows bare R3 for QTE melee break-free.
+        // Outside combat, standing in cutscenes allows bare R3, Right Grip, or fast hand swing for QTE melee / bite / break-free.
         static bool s_kickBtnWas;
         static DWORD s_kickDenySndAt;
         const bool stickMovingKick = (ls.x * ls.x + ls.y * ls.y) > (0.25f * 0.25f);
-        if (CameraInCutscene() && !menuBtn) {
+        if (CameraInCutscene() && !menuBtn && CameraCutsceneAllowsQTE()) {
             s_kickBtnWas = false;
-            if (rClick && !g_in.rClickWas && !BodyNoVrMelee() && now - g_in.meleeAt > 350) {
+            const bool qteSwing = g_cfg.meleeGesture && CutsceneHandSwing();
+            const bool qteRGrip = grip1Fresh && !WheelIsOpen() && !leverAhead && !fuseGrip;
+            const bool qteR3 = rClick && !g_in.rClickWas;
+            if ((qteR3 || qteRGrip || qteSwing) && now - g_in.meleeAt > 280) {
                 g_in.meleePulse = 10;
+                g_in.bruticusMeleePulse = 10;
                 g_in.meleeAt = g_in.punchAt = now;
-                VRHaptic(1, 0.45f, 0.045f);
-                Log("vr: cutscene QTE R3 -> native melee");
+                VRHaptic(1, 0.50f, 0.05f);
+                Log("vr: cutscene QTE %s -> native B/melee",
+                    qteR3 ? "R3" : qteRGrip ? "R-Grip" : "hand swing");
             }
             g_in.rClickWas = rClick;
         } else if ((isBrut || (isGrim && !isTRex)) && !driving && !WeaponsVehicleForm() && !CameraSceneOn() && !menuBtn && !WheelIsOpen()) {
@@ -3904,7 +4182,7 @@ static void UpdateInput()
                 VRHaptic(0, 0.25f, 0.03f);
                 VRSound(kSndMeleeReady);
             }
-            const DWORD impDelay = isBrut ? 580u : 450u;
+            const DWORD impDelay = isBrut ? 580u : BodyGrimSlamImpactMs();
             if (kAt && !g_kickImpSent.load() && now - kAt >= impDelay) {
                 g_kickImpSent = true;
                 PullKickImpulse();
@@ -3958,7 +4236,9 @@ static void UpdateInput()
         const bool adsHeld = (p.bLeftTrigger > 90) && !isBrut && !isDuel && !isGrim && !isTRex && !WeaponsVehicleForm() && !mountedTurret;
         const bool fireHeld = (p.bRightTrigger > 45) && !isBrut && !isDuel && !isGrim && !isTRex && !WeaponsVehicleForm() && !mountedTurret;
         g_adsHeld.store(adsHeld, std::memory_order_relaxed);
-        g_combatSlow.store(adsHeld || fireHeld, std::memory_order_relaxed);
+        // Vanilla TFOC slows movement during LT FineAim (0.5x) and HeavyMG/ChainBeam firing natively via
+        // ATnPawn::SpeedModifiers, and does NOT slow normal hip-fire shooting (RT). Never add an artificial 0.76x slowdown.
+        g_combatSlow.store(false, std::memory_order_relaxed);
         {
             static DWORD s_sprintTick = 0;
             static DWORD s_fwdFullSince = 0;
@@ -3979,7 +4259,7 @@ static void UpdateInput()
                                        !adsHeld && !fireHeld;
             if (canBonelabRun) {
                 const float mag = sqrtf(ls.x * ls.x + ls.y * ls.y);
-                const bool fwdFull = (ls.y >= 0.74f && mag >= 0.84f);
+                const bool fwdFull = (ls.y >= 0.58f && mag >= 0.80f);
                 // 1) Classic Bonelab double-flick forward -> instant sprint latch
                 if (s_flickStage == 0) {
                     if (ls.y > 0.78f) { s_flickStage = 1; s_flickAt = now; }
@@ -4022,14 +4302,16 @@ static void UpdateInput()
                 } else if (ls.y <= 0.40f) {
                     s_prevHandOk = false;
                 }
-                // Disengage cleanly when slowing down or reversing
-                if (ls.y < 0.42f || mag < 0.45f) s_runLatched = false;
-                const float target = s_runLatched ? 1.0f : 0.0f;
+                // Smooth diagonal sprint taper: keep sprint latched down to ls.y >= 0.15f (no cliff at 0.42f)
+                // and smoothly scale sprint target with forward stick component.
+                if (ls.y < 0.15f || mag < 0.45f) s_runLatched = false;
+                const float fwdFrac = std::max(0.0f, std::min(1.0f, (ls.y - 0.15f) / 0.55f));
+                const float target = s_runLatched ? fwdFrac : 0.0f;
                 const float rate = target > s_sprintVal ? (dtS / 0.34f) : (dtS / 0.16f);
                 if (s_sprintVal < target) s_sprintVal = std::min(target, s_sprintVal + rate);
                 else s_sprintVal = std::max(target, s_sprintVal - rate);
-                // In modes relying on native LB sprint (T-Rex, MP, or PhysLocomotion=0), drive LB from left-stick sprint
-                const bool needsNativeSprintLB = isTRex || !g_cfg.physLocomotion || !g_cfg.bonelabSprint || EngineIsMultiplayer(CameraPlayerPawn());
+                // In modes relying on native LB sprint (T-Rex, or PhysLocomotion/BonelabSprint disabled), drive LB from left-stick sprint
+                const bool needsNativeSprintLB = isTRex || !g_cfg.physLocomotion || !g_cfg.bonelabSprint;
                 if (needsNativeSprintLB && s_runLatched) {
                     if (g_cfg.dashAlongHead && WeaponsRobotForm()) g_sprintAt = now;
                     p.wButtons |= XINPUT_GAMEPAD_LEFT_SHOULDER;
@@ -4096,6 +4378,10 @@ static void UpdateInput()
     if (grappleHand >= 0 && pullY < 0.0f) {
         p.sThumbLX = 0;
         p.sThumbLY = AxisToShort(pullY);
+    }
+    if (gameplay && BossModeLocalIsGrabbedHunter(nullptr)) {
+        p.sThumbLX = 0;
+        p.sThumbLY = 0;
     }
     const bool suppressBrutWalkRumble = gameplay && BodyIsBruticus() && !CameraSceneOn() &&
                                         p.bRightTrigger < 40 && VRKickPhase() <= 0.01f &&
@@ -4265,9 +4551,10 @@ static bool LocateEyes(const int* eyes, int count, VREyeView* outs)
     VRHandPose shot = ShotPose(aim[1]);                        // (where it shoots: the gun's AimTurn)
     // the designator in the hand with its call on (designator.cpp): the game aims along it, from its tip - the marker
     // where it points, the beam out of it
-    if (g_desigHeld && DesignatorOn() && aim[0].valid) {
-        const XrVector3f f = QRot({ aim[0].qx, aim[0].qy, aim[0].qz, aim[0].qw }, { 0, 0, -1 });
-        shot = aim[0];
+    if (DesignatorOn() && (g_desigHeld ? aim[0].valid : aim[1].valid)) {
+        const VRHandPose& src = g_desigHeld ? aim[0] : shot;
+        const XrVector3f f = QRot({ src.qx, src.qy, src.qz, src.qw }, { 0, 0, -1 });
+        shot = src;
         shot.px += f.x * 0.06f; shot.py += f.y * 0.06f; shot.pz += f.z * 0.06f;
         std::lock_guard<std::mutex> lock(g_desigTipMutex);
         g_desigTip = { shot.px, shot.py, shot.pz };
@@ -4512,6 +4799,8 @@ static void MeasureSubtitles(ID3D11DeviceContext* imm, ID3D11ShaderResourceView*
 
 // the panel layer (or null: only subtitles this pair) and the subtitles' layer over it, scaled up about the bottom centre
 static XrRect2Di ComputeMenuCrop(UINT w, UINT h, float* outNormRect = nullptr, bool movie16x9 = false);
+static void BlitServerBrowserIntoTarget(ID3D11Device* dev, ID3D11DeviceContext* imm, ID3D11RenderTargetView* rtv,
+                                        UINT targetW, UINT targetH, const float* cropNorm, bool linearize);
 
 static bool CopyHud(ID3D11ShaderResourceView* srv, ID3D11ShaderResourceView* subs)
 {
@@ -4544,6 +4833,9 @@ static bool CopyHud(ID3D11ShaderResourceView* srv, ID3D11ShaderResourceView* sub
         if (drawBezel) ComputeMenuCrop(w, h, bezelRect, false);
         xr.blit.Draw(xr.device, imm, srv, g_hudChain.rtvs[idx], w, h, xr.linearize, true,
                      nullptr, false, false, nullptr, false, nullptr, drawBezel ? bezelRect : nullptr);
+        if (ServerBrowserIsOpen() && CameraLiveMenuRoomActive() && !CameraInGameplay() && !MovieAnyPlaying()) {
+            BlitServerBrowserIntoTarget(xr.device, imm, g_hudChain.rtvs[idx], w, h, drawBezel ? bezelRect : nullptr, xr.linearize);
+        }
     }
     if (subs) {
         // the viewport may reach past the image: D3D11 clips to it. Anchor: the bottom centre, at the HUD bars' top - the
@@ -4614,6 +4906,63 @@ struct MenuSurface {
     uint32_t texW = 0, texH = 0;
     XrSwapchain sc = XR_NULL_HANDLE;
 };
+
+static void ComputeServerBrowserRect(float targetW, float targetH, const float* cropNorm,
+                                     float& outPx0, float& outPy0, float& outPw, float& outPh,
+                                     float& outCropU0, float& outCropV0, float& outCropU1, float& outCropV1)
+{
+    const float cu0 = cropNorm ? cropNorm[0] : 0.0f;
+    const float cv0 = cropNorm ? cropNorm[1] : 0.0f;
+    const float cu1 = cropNorm ? cropNorm[2] : 1.0f;
+    const float cv1 = cropNorm ? cropNorm[3] : 1.0f;
+    const float cx0 = cu0 * targetW;
+    const float cy0 = cv0 * targetH;
+    const float cw  = std::max(1.0f, (cu1 - cu0) * targetW);
+    const float ch  = std::max(1.0f, (cv1 - cv0) * targetH);
+    const float sbAspect = (float)kServerBrowserW / (float)kServerBrowserH;
+    float pw = std::min(cw * 0.86f, ch * 0.82f * sbAspect);
+    float ph = pw / sbAspect;
+    outPx0 = cx0 + (cw - pw) * 0.5f;
+    outPy0 = cy0 + (ch - ph) * 0.5f;
+    outPw  = pw;
+    outPh  = ph;
+    outCropU0 = (outPx0 - cx0) / cw;
+    outCropV0 = (outPy0 - cy0) / ch;
+    outCropU1 = (outPx0 + pw - cx0) / cw;
+    outCropV1 = (outPy0 + ph - cy0) / ch;
+}
+
+static void BlitServerBrowserIntoTarget(ID3D11Device* dev, ID3D11DeviceContext* imm, ID3D11RenderTargetView* rtv,
+                                        UINT targetW, UINT targetH, const float* cropNorm, bool linearize)
+{
+    if (!dev || !imm || !rtv || !targetW || !targetH || !ServerBrowserIsOpen()) return;
+    static struct {
+        ID3D11Device* dev = nullptr;
+        Blitter blit;
+        ID3D11Texture2D* tex = nullptr;
+        ID3D11ShaderResourceView* srv = nullptr;
+        bool failed = false;
+    } s_sb;
+    if (s_sb.dev != dev) {
+        SafeRelease(s_sb.srv); SafeRelease(s_sb.tex);
+        s_sb.dev = dev; s_sb.failed = !s_sb.blit.Init(dev);
+        if (!s_sb.failed) {
+            D3D11_TEXTURE2D_DESC td = { (UINT)kServerBrowserW, (UINT)kServerBrowserH, 1, 1, DXGI_FORMAT_B8G8R8A8_UNORM, {1,0}, D3D11_USAGE_DEFAULT, D3D11_BIND_SHADER_RESOURCE, 0, 0 };
+            if (SUCCEEDED(dev->CreateTexture2D(&td, nullptr, &s_sb.tex)) && s_sb.tex)
+                dev->CreateShaderResourceView(s_sb.tex, nullptr, &s_sb.srv);
+        }
+    }
+    static std::vector<uint32_t> s_sbPx;
+    int sbW = 0, sbH = 0; bool sbChg = false;
+    if (!s_sb.failed && s_sb.tex && s_sb.srv && ServerBrowserRenderPixels(s_sbPx, sbW, sbH, sbChg) && !s_sbPx.empty()) {
+        if (sbChg) imm->UpdateSubresource(s_sb.tex, 0, nullptr, s_sbPx.data(), (UINT)sbW * 4, 0);
+        float px0 = 0, py0 = 0, pw = 0, ph = 0, cu0 = 0, cv0 = 0, cu1 = 1, cv1 = 1;
+        ComputeServerBrowserRect((float)targetW, (float)targetH, cropNorm, px0, py0, pw, ph, cu0, cv0, cu1, cv1);
+        ServerBrowserSetViewportNorm(cu0, cv0, cu1, cv1);
+        D3D11_VIEWPORT vp = { px0, py0, pw, ph, 0.0f, 1.0f };
+        s_sb.blit.Draw(dev, imm, s_sb.srv, rtv, targetW, targetH, linearize, true, &vp, true);
+    }
+}
 
 static XrRect2Di ComputeMenuCrop(UINT w, UINT h, float* outNormRect, bool movie16x9)
 {
@@ -4860,6 +5209,19 @@ static bool DuelSwordSwing()
     if (speed <= thresh || along < -0.55f) return false;
     VRHaptic(1, 0.60f, 0.055f);
     Log("vr: final duel sword slash (%.1f m/s)", speed);
+    return true;
+}
+
+static bool CutsceneHandSwing()
+{
+    if (MeleePunch() || DuelSwordSwing()) return true;
+    XrPosef hand, head;
+    float speed = 0.0f, along = 0.0f;
+    if (!LeftHandMotion(hand, head, speed, along)) return false;
+    const float thresh = std::max(g_cfg.meleeSpeed * 0.85f, 1.35f);
+    if (speed <= thresh || along < -0.45f) return false;
+    VRHaptic(0, 0.60f, 0.055f);
+    Log("vr: cutscene left hand swing (%.1f m/s)", speed);
     return true;
 }
 
@@ -5124,6 +5486,15 @@ static void WheelAdd(Wheel& w, int item, const wchar_t* label, uint8_t wt = 0)
 
 static void WheelOpen(int handIndex)
 {
+    if (WeaponsVehicleForm() || WeaponsTRexForm() || BodyNoVrMelee()) {
+        static DWORD s_toldAt;
+        if (GetTickCount() - s_toldAt > 3000) {
+            s_toldAt = GetTickCount();
+            Log("vr: weapon wheel not opened (vehicle %d, t-rex %d, unarmed character %d)",
+                (int)WeaponsVehicleForm(), (int)WeaponsTRexForm(), (int)BodyNoVrMelee());
+        }
+        return;
+    }
     XrTime t = g_lastDisplayTime.load();
     XrPosef hand, head;
     if (!LocateSpace(xr.gripSpace[handIndex], t, hand) || !LocateSpace(xr.viewSpace, t, head)) {
@@ -5159,7 +5530,10 @@ static void WheelOpen(int handIndex)
             if (w.current == 0) w.current = 1;
             else if (w.current == 1) w.current = 0;
         }
-        if (!wl.count) WheelAdd(w, kItemNext, Tr(kLabelNext, L"Next weapon"));   // inventory unknown: still "next weapon"
+        if (!wl.count) {
+            if (wl.known) { Log("vr: weapon wheel not opened (no robot weapons in the inventory)"); return; }
+            WheelAdd(w, kItemNext, Tr(kLabelNext, L"Next weapon"));   // inventory unknown: still "next weapon"
+        }
     }
     // the ring faces the head, upright
     w.center = hand.position;
@@ -5825,9 +6199,9 @@ static int GrapplePull(float& stickY)
     if (pull != pulling) Log("vr: grapple pull %s (%.2f m)", pull ? "started" : "released", distance);
     pulling = pull;
     if (pulling) stickY = -1.0f;
-    // A bounded light spring keeps subtle visual tension toward the hook while keeping real-hand tracking 1:1.
+    // A bounded spring keeps the virtual hand towards the hook under load.
     // Native gameplay still decides when the object yields and the move ends.
-    float desired = fminf(fmaxf(distance - 0.025f, 0.0f) * 0.32f, 0.10f);
+    float desired = fminf(fmaxf(distance - 0.025f, 0.0f) * 0.65f, 0.22f);
     float dt = fminf((now - lastTick) * 0.001f, 0.05f);
     stretch += (desired - stretch) * (1.0f - expf(-dt / 0.06f));
     lastTick = now;
@@ -5837,7 +6211,7 @@ static int GrapplePull(float& stickY)
         g_grappleFeedbackAt = now;
     }
     if (now - hapticTick >= 40 && stretch > 0.003f) {
-        float load = stretch / 0.10f;
+        float load = stretch / 0.22f;
         float native = std::max(g_rumble[0].load(), g_rumble[1].load());
         float pulse = 0.85f + 0.15f * sinf(now * 0.075f);
         VRHaptic(hand, fminf(1.0f, std::max(native, (0.12f + load * 0.65f) * pulse)), 0.055f);
@@ -6092,11 +6466,13 @@ static bool LeverPull(bool down0, bool down1, bool walk, float& stickY)
     bool on = g_leverSite.lever && g_leverSite.started && now - g_leverSite.tick < 600;
     XrVector3f at = { 0.5f * (g_leverSite.a.x + g_leverSite.b.x), 0.5f * (g_leverSite.a.y + g_leverSite.b.y),
                       0.5f * (g_leverSite.a.z + g_leverSite.b.z) };
+    static DWORD s_leverFinishAt = 0;
     if (!g_cfg.leverByHand || !on || !t) {
         if (g_lever.hand >= 0 || g_lever.onSince)
             Log("vr: the lever's pull over%s", g_lever.finishing ? " (pulled to its end)" : g_lever.cancelAt ? " (cancelled)" : "");
         g_lever.hand = -1;
         g_lever.finishing = false;
+        s_leverFinishAt = 0;
         g_lever.cancelPulse = 0;
         g_lever.cancelAt = 0;
         g_lever.onSince = 0;
@@ -6104,11 +6480,21 @@ static bool LeverPull(bool down0, bool down1, bool walk, float& stickY)
     }
     if (!g_lever.onSince) g_lever.onSince = now ? now : 1;
     (void)walk;
-    if (g_lever.hand >= 0 && !g_lever.finishing && LeverHeldProgress() >= 0.88f) g_lever.finishing = true;
+    if (g_lever.hand >= 0 && !g_lever.finishing && LeverHeldProgress() >= 0.97f && LeverWantsPush()) {
+        g_lever.finishing = true;
+        s_leverFinishAt = now ? now : 1;
+    }
+    // Abort hands-off finish immediately on native red-beam rollback or 1.2 s timeout so right lever never softlocks!
+    const float natProg = LeverNativeProgress();
+    if (g_lever.finishing && ((natProg >= 0.0f && natProg < 0.88f) || (g_lever.hand < 0 && s_leverFinishAt && now - s_leverFinishAt > 1200u))) {
+        g_lever.finishing = false;
+        s_leverFinishAt = 0;
+    }
     bool handStillOn = g_lever.hand >= 0 && (g_lever.hand ? down1 : down0);
     bool lost = g_lever.hand >= 0 && (g_lever.lever != g_leverSite.lever || !handStillOn);
     if (g_lever.hand >= 0 && lost) {
         if (g_lever.finishing) {
+            s_leverFinishAt = now ? now : 1;
             Log("vr: the lever let go at its end - the game finishes the pull");
         } else {
             Log("vr: the lever let go by the hand at %.2f - the game's B cancels its pull", g_lever.progress);
@@ -9215,7 +9601,7 @@ static int BuildWristDock(const XrPosef& head, XrTime time, XrCompositionLayerQu
         g_wrist.hover = -1;
         g_wrist.tileWasTouch = false;
     };
-    if (!g_cfg.wristMenu || BodyIsBruticus() || BodyIsGrimlock() || WeaponsSwordDuel() || !WeaponsRobotForm() || !CameraOwnsTurning() || CameraSceneOn() ||
+    if (!g_cfg.wristMenu || BodyIsBruticus() || BodyIsGrimlock() || BodyNoVrMelee() || WeaponsSwordDuel() || !WeaponsRobotForm() || !CameraOwnsTurning() || CameraSceneOn() ||
         CameraSpecialMove() || UIMenuCapturesInput() || StoreInUse() || SettingsIsOpen() || WheelIsOpen()) {
         if (WheelIsOpen() && PullHoldingProp(1)) {
             g_wrist.hover = -1;
@@ -9790,7 +10176,7 @@ static bool BuildPullMark(const XrPosef& head, XrCompositionLayerQuad& q)
 
 static bool MakeGrabHintChain(int kind)
 {
-    if (kind < 1 || kind > 4) return false;
+    if (kind < 1 || kind > 3) return false;
     Chain& c = g_grabHintChains[kind];
     if (c.sc) return true;
     const UINT S = 64;
@@ -9862,7 +10248,7 @@ static int BuildGrabHints(const XrPosef& head, XrCompositionLayerQuad (&out)[2])
         {
             std::lock_guard<std::mutex> lock(g_grabHintMutex);
             const auto& g = g_grabHints[h];
-            if (g.active && g.kind >= 1 && g.kind <= 4 && now - g.tick < 260u) {
+            if (g.active && g.kind >= 1 && g.kind <= 3 && now - g.tick < 260u) {
                 act = true;
                 kind = g.kind;
                 at = g.at;
@@ -10437,6 +10823,7 @@ static const SettingItem kSettings[] = {
     { 2, L"Input", L"SmoothTurnSpeed", L"\x0421\x043A\x043E\x0440\x043E\x0441\x0442\x044C \x043F\x043E\x0432\x043E\x0440\x043E\x0442\x0430", L"Smooth turn speed", 225, 15, 30, 360 },
     { 2, L"Input", L"SnapTurnDegrees", L"\x041F\x043E\x0432\x043E\x0440\x043E\x0442 \x0440\x044B\x0432\x043A\x0430\x043C\x0438, \x00B0 (0 \x043F\x043B\x0430\x0432\x043D\x043E)", L"Snap turn deg (0 smooth)", 0, 15, 0, 90 },
     { 2, L"Input", L"StickDeadzone", L"\x041C\x0451\x0440\x0442\x0432\x0430\x044F \x0437\x043E\x043D\x0430 \x0441\x0442\x0438\x043A\x043E\x0432", L"Stick dead zone", 0.15f, 0.05f, 0, 0.5f },
+    { 2, L"Input", L"StickOuterDeadzone", L"\x041F\x043E\x0440\x043E\x0433 100% \x0441\x0442\x0438\x043A\x0430 (\x0432\x043D\x0435\x0448\x043D. \x0437\x043E\x043D\x0430)", L"Stick full-speed threshold (outer)", 0.85f, 0.05f, 0.40f, 1.0f },
     { 2, L"Input", L"StickCrouch", L"\x041F\x0440\x0438\x0441\x0435\x0434\x0430\x043D\x0438\x0435 \x043F\x0440\x0430\x0432\x044B\x043C \x0441\x0442\x0438\x043A\x043E\x043C (Boneworks)", L"Right-stick crouch (Boneworks)", 1, 1, 0, 1 },
     { 2, nullptr, L"#", L"\x0424\x0438\x0437\x0438\x043A\x0430 \x0442\x0435\x043B\x0430", L"Body physics", 0, 0, 0, 0 },   // -- Физика тела
     { 2, L"Input", L"PhysLocomotion", L"\x0424\x0438\x0437\x0438\x043A\x0430 \x0442\x0435\x043B\x0430 (Bonelab)", L"Physical body locomotion (Bonelab)", 1, 1, 0, 1 },
@@ -10461,6 +10848,7 @@ static const SettingItem kSettings[] = {
     { 3, nullptr, L"@weaponreset", L"\x0421\x0431\x0440\x043E\x0441\x0438\x0442\x044C \x0445\x0432\x0430\x0442 \x044D\x0442\x043E\x0433\x043E \x043E\x0440\x0443\x0436\x0438\x044F", L"Reset this weapon's grip", 0, 0, 0, 0 },
     { 3, L"Input", L"TwoHanded", L"\x0414\x0432\x0443\x0440\x0443\x0447\x043D\x044B\x0439 \x0445\x0432\x0430\x0442", L"Two-handed hold", 1, 1, 0, 1 },
     { 3, L"Input", L"Gunstock", L"\x041F\x0440\x0438\x043A\x043B\x0430\x0434: 0 \x043D\x0435\x0442, 1 \x043F\x043B\x0435\x0447\x043E, 2 \x0446\x0435\x0432\x044C\x0451", L"Virtual stock: 0/1/2", 1, 1, 0, 2 },
+    { 3, L"VR", L"AutoAlignWeapons", L"\x0410\x0432\x0442\x043E\x0432\x044B\x0440\x0430\x0432\x043D\x0438\x0432\x0430\x043D\x0438\x0435 \x043E\x0440\x0443\x0436\x0438\x044F", L"Auto-align weapons", 1, 1, 0, 1 },
     { 3, L"Input", L"WeaponSmoothing", L"\x0421\x0433\x043B\x0430\x0436\x0438\x0432\x0430\x043D\x0438\x0435 \x043E\x0440\x0443\x0436\x0438\x044F", L"Weapon smoothing", 3.0f, 0.5f, 0.0f, 10.0f },
     { 3, L"VR", L"WeaponScale", L"\x0420\x0430\x0437\x043C\x0435\x0440 \x043E\x0440\x0443\x0436\x0438\x044F", L"Weapon size", 0.65f, 0.05f, 0.3f, 1.5f },
     { 3, nullptr, L"#", L"\x0421\x0442\x0440\x0435\x043B\x044C\x0431\x0430", L"Shooting", 0, 0, 0, 0 },   // -- Стрельба
@@ -10592,6 +10980,32 @@ static void MaybeAutoRefreshServers(DWORD now)
         (g_set.lastSrvRefreshAt == 0 || (int)(now - g_set.lastSrvRefreshAt) > 3000)) {
         g_set.lastSrvRefreshAt = now;
         NetUiRefreshServers();
+    }
+}
+
+static void SyncMyServerSelection()
+{
+    NetHostInfo hi = NetGetHostInfo();
+    if (!hi.active) return;
+    int mode = NetUiModeByTag(hi.modeTag.c_str());
+    if (mode < 0) return;
+    int map = -1;
+    const int mc = NetUiMapCount(mode);
+    for (int i = 0; i < mc; ++i) {
+        if (!_stricmp(NetMapPackage(mode, i).c_str(), hi.mapPkg.c_str())) { map = i; break; }
+    }
+    NetUiSelect(mode, map);
+}
+
+static void StepMyServerMode(int dir)
+{
+    NetHostInfo hi = NetGetHostInfo();
+    int cur = hi.active ? NetUiModeByTag(hi.modeTag.c_str()) : NetGetUiState().selMode;
+    const bool wantEsc = (cur >= 0) ? NetModeIsEsc(cur) : false;
+    for (int step = 0; step < 12; ++step) {
+        NetUiStepMode(dir >= 0 ? 1 : -1);
+        NetUiState ns = NetGetUiState();
+        if (NetModeIsListen(ns.selMode) && NetModeIsEsc(ns.selMode) == wantEsc) break;
     }
 }
 
@@ -10967,22 +11381,28 @@ static void SettingsUpdatePointerAndClick(DWORD now, bool ptrValid, float u, flo
                 m.netView = 1; m.sel = 0; m.first = 0; m.dirty = true;
                 if (allowHaptics) VRHaptic(1, 0.25f, 0.025f);
             } else if (srvHoverCtrl == 18 && isHosting) {
+                SyncMyServerSelection();
                 m.netView = 2; m.sel = 0; m.first = 0; m.dirty = true;
                 if (allowHaptics) VRHaptic(1, 0.25f, 0.025f);
             } else if (srvHoverCtrl == 11 || srvHoverCtrl == 12) {
-                NetUiStepMode(srvHoverCtrl == 12 ? 1 : -1); m.sel = 0; m.dirty = true;
+                StepMyServerMode(srvHoverCtrl == 12 ? 1 : -1); m.sel = 0; m.dirty = true;
+                NetUiState ns = NetGetUiState();
+                Log("vr: menu: my server step mode -> %d", ns.selMode);
                 if (allowHaptics) VRHaptic(1, 0.25f, 0.025f);
             } else if (srvHoverCtrl == 13 || srvHoverCtrl == 14) {
                 NetUiStepMap(srvHoverCtrl == 14 ? 1 : -1); m.sel = 1; m.dirty = true;
+                NetUiState ns = NetGetUiState();
+                Log("vr: menu: my server step map -> %d (mode=%d)", ns.selMap, ns.selMode);
                 if (allowHaptics) VRHaptic(1, 0.25f, 0.025f);
             } else if (srvHoverCtrl == 15) {
+                NetUiState ns = NetGetUiState();
+                Log("vr: menu: my server apply (mode=%d map=%d)", ns.selMode, ns.selMap);
                 NetUiUpdateServer();
                 m.sel = 2;
-                m.note = L"\x0421\x0435\x0440\x0432\x0435\x0440 \x043E\x0431\x043D\x043E\x0432\x043B\x0451\x043D (\x0440\x0435\x0436\x0438\x043C/\x043A\x0430\x0440\x0442\x0430 \x043F\x0440\x0438\x043C\x0435\x043D\x0435\x043D\x044B)";
-                m.noteEn = L"Server updated (mode & map applied)";
-                m.noteAt = now;
-                m.dirty = true;
                 if (allowHaptics) VRHaptic(1, 0.5f, 0.06f);
+                SettingsClose();
+                m.trigWas = clickDown;
+                return;
             } else if (srvHoverCtrl == 16) {
                 NetUiInvite(); m.sel = 3; m.dirty = true;
                 if (allowHaptics) VRHaptic(1, 0.35f, 0.04f);
@@ -11025,7 +11445,7 @@ static void SettingsUpdatePointerAndClick(DWORD now, bool ptrValid, float u, flo
             }
         } else if (mySrvMode && hover >= 0) {
             m.sel = hover;
-            if (hover == 0) NetUiStepMode(1);
+            if (hover == 0) StepMyServerMode(1);
             else if (hover == 1) NetUiStepMap(1);
             m.dirty = true;
         } else if (!srvMode && !mySrvMode && hover >= 0 && hover < tabN) {
@@ -11099,14 +11519,22 @@ static void SettingsUpdate(DWORD now)
                 SettingsClose(); m.aWas = a; return;
             }
         } else if (mySrvMode) {
-            if (m.sel == 0) NetUiStepMode(1);
-            else if (m.sel == 1) NetUiStepMap(1);
-            else if (m.sel == 2) {
+            if (m.sel == 0) {
+                StepMyServerMode(1);
+                NetUiState ns = NetGetUiState();
+                Log("vr: menu: my server step mode -> %d", ns.selMode);
+            } else if (m.sel == 1) {
+                NetUiStepMap(1);
+                NetUiState ns = NetGetUiState();
+                Log("vr: menu: my server step map -> %d (mode=%d)", ns.selMap, ns.selMode);
+            } else if (m.sel == 2) {
+                NetUiState ns = NetGetUiState();
+                Log("vr: menu: my server apply (mode=%d map=%d)", ns.selMode, ns.selMap);
                 NetUiUpdateServer();
-                m.note = L"\x0421\x0435\x0440\x0432\x0435\x0440 \x043E\x0431\x043D\x043E\x0432\x043B\x0451\x043D (\x0440\x0435\x0436\x0438\x043C/\x043A\x0430\x0440\x0442\x0430 \x043F\x0440\x0438\x043C\x0435\x043D\x0435\x043D\x044B)";
-                m.noteEn = L"Server updated (mode & map applied)";
-                m.noteAt = now;
                 VRHaptic(1, 0.5f, 0.06f);
+                SettingsClose();
+                m.aWas = a;
+                return;
             } else if (m.sel == 3) {
                 NetUiInvite();
             } else if (m.sel == 4) {
@@ -11121,8 +11549,9 @@ static void SettingsUpdate(DWORD now)
     if (!m.open) return;
     // Sticks: left up/down = pick, left left/right = change value/filter, right up/down = scroll, right left/right = switch tabs
     XrVector2f ls = GetStick(xr.stick[0]), rs = GetStick(xr.stick[1]);
-    int dir = ls.y > 0.6f ? 1 : ls.y < -0.6f ? 2 : ls.x > 0.6f ? 3 : ls.x < -0.6f ? 4 :
-              rs.y > 0.6f ? 5 : rs.y < -0.6f ? 6 : rs.x > 0.6f ? 7 : rs.x < -0.6f ? 8 : 0;
+    float th = 0.6f * std::min(std::max(g_cfg.stickOuterDeadzone, 0.4f), 1.0f);
+    int dir = ls.y > th ? 1 : ls.y < -th ? 2 : ls.x > th ? 3 : ls.x < -th ? 4 :
+              rs.y > th ? 5 : rs.y < -th ? 6 : rs.x > th ? 7 : rs.x < -th ? 8 : 0;
     if (!dir) { m.heldDir = 0; return; }
     if (dir == m.heldDir && now < m.repeatAt) return;
     m.repeatAt = now + (dir == m.heldDir ? 120 : 380);
@@ -11147,7 +11576,7 @@ static void SettingsUpdate(DWORD now)
         if (dir == 1) m.sel = (m.sel + 4) % 5;
         else if (dir == 2) m.sel = (m.sel + 1) % 5;
         else if (dir == 3 || dir == 4) {
-            if (m.sel == 0) NetUiStepMode(dir == 3 ? 1 : -1);
+            if (m.sel == 0) StepMyServerMode(dir == 3 ? 1 : -1);
             else if (m.sel == 1) NetUiStepMap(dir == 3 ? 1 : -1);
         }
     } else {
@@ -11225,7 +11654,7 @@ static bool RenderSettingsPixels(std::vector<uint32_t>& px, bool wantRgba)
         {
             std::wstring cs = ConfigCharacterSection();
             const wchar_t* t = Tr(L"\x041A\x0418\x0411\x0415\x0420\x0422\x0420\x041E\x041D  //  VR", L"CYBERTRON  //  VR");
-            if (cs.size() > 10) swprintf_s(setTitle, L"%ls  \x00B7  %ls", t, cs.c_str() + 10);
+            if (cs.size() > 10) _snwprintf_s(setTitle, _TRUNCATE, L"%ls  \x00B7  %ls", t, cs.c_str() + 10);
             else wcscpy_s(setTitle, t);
         }
         DrawTextW(dc, mode == 3 ? Tr(L"\x041A\x0410\x041B\x0418\x0411\x0420\x041E\x0412\x041A\x0410 \x0422\x0415\x041B\x0410 (T-\x041F\x041E\x0417\x0410)", L"BODY AUTO-CALIBRATION (T-POSE)")
@@ -11371,6 +11800,31 @@ static bool RenderSettingsPixels(std::vector<uint32_t>& px, bool wantRgba)
             };
             const bool isHosting = NetIsHostingServer();
             if (m.tab == kVRMenuNetTab && m.netView == 2 && !isHosting) m.netView = 0;
+            auto utf8ToWide = [](const std::string& src, const wchar_t* fallback) -> std::wstring {
+                if (src.empty()) return fallback ? std::wstring(fallback) : std::wstring();
+                int wn = MultiByteToWideChar(CP_UTF8, 0, src.c_str(), -1, nullptr, 0);
+                if (wn > 1) {
+                    std::wstring out((size_t)(wn - 1), L'\0');
+                    MultiByteToWideChar(CP_UTF8, 0, src.c_str(), -1, &out[0], wn);
+                    return out;
+                }
+                return std::wstring(src.begin(), src.end());
+            };
+            auto drawSteamPill = [&](int px0) {
+                drawChamfer(px0, kNetSubY + 2, 740, kNetSubY + kNetSubH - 2, 6, RGB(12, 26, 38), RGB(32, 92, 122), 1);
+                SelectObject(dc, tinyF);
+                SetTextColor(dc, netSt.bridgeOnline ? RGB(100, 240, 255) : RGB(255, 196, 105));
+                wchar_t sb[128];
+                if (netSt.bridgeOnline) {
+                    std::wstring wSteam = utf8ToWide(netSt.steamName, L"VR");
+                    _snwprintf_s(sb, _TRUNCATE, L"Steam 480 \x00B7 %ls \x00B7 %S (%d/%d)",
+                                 wSteam.c_str(), netSt.role.c_str(), netSt.members, netSt.maxMembers);
+                } else {
+                    wcsncpy_s(sb, Tr(L"LAN UDP 7777 (\x0431\x0435\x0437 Steam Bridge)", L"LAN UDP 7777 (offline Steam)"), _TRUNCATE);
+                }
+                RECT rs = { 370, kNetSubY + 2, 732, kNetSubY + kNetSubH - 2 };
+                DrawTextW(dc, sb, -1, &rs, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+            };
             if (m.tab == kVRMenuNetTab) {
                 if (isHosting) {
                     drawSubBtn(20, kNetSubY, 146, kNetSubY + kNetSubH,
@@ -11395,19 +11849,7 @@ static bool RenderSettingsPixels(std::vector<uint32_t>& px, bool wantRgba)
                                    netSt.busy ? Tr(L"\x041F\x041E\x0418\x0421\x041A...", L"SCANNING...") : Tr(L"\x041E\x0411\x041D\x041E\x0412\x0418\x0422\x042C", L"REFRESH"),
                                    false, m.srvHoverCtrl == 6, RGB(90, 240, 255), RGB(34, 165, 200), tinyF);
                     } else {
-                        drawChamfer(364, kNetSubY + 2, 740, kNetSubY + kNetSubH - 2, 6, RGB(12, 26, 38), RGB(32, 92, 122), 1);
-                        SelectObject(dc, tinyF);
-                        SetTextColor(dc, netSt.bridgeOnline ? RGB(100, 240, 255) : RGB(255, 196, 105));
-                        wchar_t sb[128];
-                        if (netSt.bridgeOnline) {
-                            swprintf_s(sb, L"Steam 480 \x00B7 %S \x00B7 %S (%d/%d)",
-                                       netSt.steamName.empty() ? "VR" : netSt.steamName.c_str(),
-                                       netSt.role.c_str(), netSt.members, netSt.maxMembers);
-                        } else {
-                            wcscpy_s(sb, Tr(L"LAN UDP 7777 (\x0431\x0435\x0437 Steam Bridge)", L"LAN UDP 7777 (offline Steam)"));
-                        }
-                        RECT rs = { 370, kNetSubY + 2, 732, kNetSubY + kNetSubH - 2 };
-                        DrawTextW(dc, sb, -1, &rs, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+                        drawSteamPill(364);
                     }
                 } else {
                     drawSubBtn(20, kNetSubY, 186, kNetSubY + kNetSubH,
@@ -11429,19 +11871,7 @@ static bool RenderSettingsPixels(std::vector<uint32_t>& px, bool wantRgba)
                                    netSt.busy ? Tr(L"\x041F\x041E\x0418\x0421\x041A...", L"SCANNING...") : Tr(L"\x041E\x0411\x041D\x041E\x0412\x0418\x0422\x042C", L"REFRESH"),
                                    false, m.srvHoverCtrl == 6, RGB(90, 240, 255), RGB(34, 165, 200), tinyF);
                     } else {
-                        drawChamfer(362, kNetSubY + 2, 740, kNetSubY + kNetSubH - 2, 6, RGB(12, 26, 38), RGB(32, 92, 122), 1);
-                        SelectObject(dc, tinyF);
-                        SetTextColor(dc, netSt.bridgeOnline ? RGB(100, 240, 255) : RGB(255, 196, 105));
-                        wchar_t sb[128];
-                        if (netSt.bridgeOnline) {
-                            swprintf_s(sb, L"Steam 480 \x00B7 %S \x00B7 %S (%d/%d)",
-                                       netSt.steamName.empty() ? "VR" : netSt.steamName.c_str(),
-                                       netSt.role.c_str(), netSt.members, netSt.maxMembers);
-                        } else {
-                            wcscpy_s(sb, Tr(L"LAN UDP 7777 (\x0431\x0435\x0437 Steam Bridge)", L"LAN UDP 7777 (offline Steam)"));
-                        }
-                        RECT rs = { 370, kNetSubY + 2, 732, kNetSubY + kNetSubH - 2 };
-                        DrawTextW(dc, sb, -1, &rs, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+                        drawSteamPill(362);
                     }
                 }
             }
@@ -11518,23 +11948,15 @@ static bool RenderSettingsPixels(std::vector<uint32_t>& px, bool wantRgba)
                         // Server / Host name
                         SelectObject(dc, smallF);
                         SetTextColor(dc, sel ? RGB(255, 248, 228) : RGB(215, 244, 255));
-                        std::wstring sName;
-                        {
-                            int wn = MultiByteToWideChar(CP_UTF8, 0, srv.name.c_str(), -1, nullptr, 0);
-                            if (wn > 1) {
-                                sName.resize((size_t)(wn - 1));
-                                MultiByteToWideChar(CP_UTF8, 0, srv.name.c_str(), -1, &sName[0], wn);
-                            } else {
-                                sName = L"Server";
-                            }
-                        }
+                        std::wstring sName = utf8ToWide(srv.name, L"Server");
                         if (srv.isLocalSelf) sName += Tr(L" (\x0412\x044B)", L" (You)");
                         RECT rnm = { 92, ry0 + 2, 272, ry1 - 2 };
                         DrawTextW(dc, sName.c_str(), -1, &rnm, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
 
                         // Mode & Map
                         std::wstring mmTxt = NetFormatServerModeMap(srv.mode, srv.map, srv.address, g_cfg.english != 0);
-                        SetTextColor(dc, srv.online ? RGB(155, 222, 245) : RGB(150, 172, 188));
+                        const bool noMap = !srv.map.empty() && srv.map != "?" && !NetHasMapPackage(srv.map.c_str());
+                        SetTextColor(dc, noMap ? RGB(255, 130, 95) : srv.online ? RGB(155, 222, 245) : RGB(150, 172, 188));
                         RECT rmm = { 278, ry0 + 2, 494, ry1 - 2 };
                         DrawTextW(dc, mmTxt.c_str(), -1, &rmm, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
 
@@ -11564,14 +11986,16 @@ static bool RenderSettingsPixels(std::vector<uint32_t>& px, bool wantRgba)
 
                         // Per-row Join button
                         const bool hotJoin = (hot && m.srvHoverJoin);
-                        const bool selfSteam = (srv.source == kSrvSteam && srv.isLocalSelf);
-                        COLORREF jFill = selfSteam ? RGB(26, 40, 52) : hotJoin ? RGB(255, 165, 52) : sel ? RGB(230, 128, 28) : RGB(24, 86, 114);
-                        COLORREF jBrd  = selfSteam ? RGB(64, 92, 112) : hotJoin ? RGB(255, 235, 165) : sel ? RGB(255, 200, 105) : RGB(64, 210, 250);
-                        drawChamfer(640, ry0 + 3, 728, ry1 - 3, 5, jFill, jBrd, hotJoin ? 2 : 1);
+                        const bool selfSteam = (srv.source == kSrvSteam && srv.isLocalSelf), dimBtn = selfSteam || noMap;
+                        COLORREF jFill = dimBtn ? RGB(26, 40, 52) : hotJoin ? RGB(255, 165, 52) : sel ? RGB(230, 128, 28) : RGB(24, 86, 114);
+                        COLORREF jBrd  = dimBtn ? RGB(64, 92, 112) : hotJoin ? RGB(255, 235, 165) : sel ? RGB(255, 200, 105) : RGB(64, 210, 250);
+                        drawChamfer(640, ry0 + 3, 728, ry1 - 3, 5, jFill, jBrd, hotJoin && !dimBtn ? 2 : 1);
                         SelectObject(dc, tinyF);
-                        SetTextColor(dc, selfSteam ? RGB(135, 160, 178) : (hotJoin || sel) ? RGB(18, 10, 4) : RGB(220, 250, 255));
+                        SetTextColor(dc, dimBtn ? RGB(135, 160, 178) : (hotJoin || sel) ? RGB(18, 10, 4) : RGB(220, 250, 255));
                         RECT rjn = { 640, ry0 + 3, 728, ry1 - 3 };
-                        DrawTextW(dc, selfSteam ? Tr(L"\x0425\x041E\x0421\x0422", L"HOST") : Tr(L"\x0412\x041E\x0419\x0422\x0418", L"JOIN"),
+                        DrawTextW(dc, noMap ? Tr(L"\x041D\x0415\x0422 \x041A\x0410\x0420\x0422\x042B", L"NO MAP")
+                                            : selfSteam ? Tr(L"\x0425\x041E\x0421\x0422", L"HOST")
+                                            : Tr(L"\x0412\x041E\x0419\x0422\x0418", L"JOIN"),
                                   -1, &rjn, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
                     }
                     if (srvN > kSrvVisRows) {
@@ -11591,16 +12015,16 @@ static bool RenderSettingsPixels(std::vector<uint32_t>& px, bool wantRgba)
                 if (focusIdx >= 0 && focusIdx < srvN) {
                     const NetServerEntry& fsrv = srvs[focusIdx];
                     if (fsrv.source == kSrvSteam) {
-                        swprintf_s(infoBuf, L"Steam %llu  \x00B7  %S  (%d/%d)",
-                                   (unsigned long long)fsrv.lobbyId, fsrv.map.c_str(), fsrv.players, fsrv.maxPlayers);
+                        _snwprintf_s(infoBuf, _TRUNCATE, L"Steam %llu  \x00B7  %S  (%d/%d)",
+                                     (unsigned long long)fsrv.lobbyId, fsrv.map.c_str(), fsrv.players, fsrv.maxPlayers);
                     } else {
-                        swprintf_s(infoBuf, L"IP: %S  \x00B7  %s",
-                                   fsrv.address.c_str(),
-                                   fsrv.online ? Tr(L"\x041E\x043D\x043B\x0430\x0439\x043D", L"Online") : Tr(L"\x041F\x0440\x044F\x043C\x043E\x0435 \x043F\x043E\x0434\x043A\x043B\x044E\x0447\x0435\x043D\x0438\x0435", L"Direct connect"));
+                        _snwprintf_s(infoBuf, _TRUNCATE, L"IP: %S  \x00B7  %ls",
+                                     fsrv.address.c_str(),
+                                     fsrv.online ? Tr(L"\x041E\x043D\x043B\x0430\x0439\x043D", L"Online") : Tr(L"\x041F\x0440\x044F\x043C\x043E\x0435 \x043F\x043E\x0434\x043A\x043B\x044E\x0447\x0435\x043D\x0438\x0435", L"Direct connect"));
                     }
                 } else {
-                    swprintf_s(infoBuf, L"Steam: %d  \x00B7  LAN: %d  \x00B7  IP: %d  (tfocvr_servers.txt)",
-                               netSt.countSteam, netSt.countLan, netSt.countSaved);
+                    _snwprintf_s(infoBuf, _TRUNCATE, L"Steam: %d  \x00B7  LAN: %d  \x00B7  IP: %d  (tfocvr_servers.txt)",
+                                 netSt.countSteam, netSt.countLan, netSt.countSaved);
                 }
                 RECT rinf = { 28, 448, 452, 480 };
                 DrawTextW(dc, infoBuf, -1, &rinf, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
@@ -11638,25 +12062,37 @@ static bool RenderSettingsPixels(std::vector<uint32_t>& px, bool wantRgba)
                 SetTextColor(dc, RGB(115, 248, 175));
                 wchar_t hdrTxt[160];
                 if (netSt.lobbyId) {
-                    swprintf_s(hdrTxt, L"STEAM LOBBY #%llu  \x00B7  %d / %d %ls",
-                               (unsigned long long)netSt.lobbyId, netSt.members, netSt.maxMembers,
-                               Tr(L"\x0438\x0433\x0440.", L"PLR"));
+                    _snwprintf_s(hdrTxt, _TRUNCATE, L"STEAM LOBBY #%llu  \x00B7  %d / %d %ls",
+                                 (unsigned long long)netSt.lobbyId, netSt.members, netSt.maxMembers,
+                                 Tr(L"\x0438\x0433\x0440.", L"PLR"));
                 } else {
-                    swprintf_s(hdrTxt, L"LAN LISTEN :7777  \x00B7  %d / %d %ls",
-                               netSt.members, netSt.maxMembers, Tr(L"\x0438\x0433\x0440.", L"PLR"));
+                    _snwprintf_s(hdrTxt, _TRUNCATE, L"LAN LISTEN :7777  \x00B7  %d / %d %ls",
+                                 netSt.members, netSt.maxMembers, Tr(L"\x0438\x0433\x0440.", L"PLR"));
                 }
                 RECT rsh = { 34, 154, W - 36, 184 };
                 DrawTextW(dc, hdrTxt, -1, &rsh, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
 
-                std::string curUrl = NetGetCurrentHostUrl();
-                std::wstring wUrl(curUrl.begin(), curUrl.end());
+                NetHostInfo hi = NetGetHostInfo();
+                std::wstring matchTxt = L"-";
+                if (hi.active) {
+                    matchTxt = NetFormatServerModeMap(hi.modeTag, hi.mapPkg, "", g_cfg.english != 0);
+                } else {
+                    std::string curUrl = NetGetCurrentHostUrl();
+                    if (!curUrl.empty()) {
+                        const size_t q = curUrl.find('?');
+                        std::string mapPkg = (q == std::string::npos) ? curUrl : curUrl.substr(0, q);
+                        std::wstring wPkg(mapPkg.begin(), mapPkg.end());
+                        matchTxt = NetModeLabel(netSt.selMode, g_cfg.english != 0) + L" \x00B7 "
+                                 + NetMapLabel(netSt.selMode, netSt.selMap, g_cfg.english != 0)
+                                 + L" (" + wPkg + L")";
+                    }
+                }
                 SelectObject(dc, smallF);
                 SetTextColor(dc, RGB(180, 232, 248));
-                wchar_t urlLine[256];
-                swprintf_s(urlLine, L"%ls: %ls", Tr(L"\x0422\x0435\x043A\x0443\x0449\x0438\x0439 \x043C\x0430\x0442\x0447", L"Active match"),
-                           wUrl.empty() ? L"-" : wUrl.c_str());
+                std::wstring urlLine = std::wstring(Tr(L"\x0422\x0435\x043A\x0443\x0449\x0438\x0439 \x043C\x0430\x0442\x0447", L"Active match"))
+                                     + L": " + matchTxt;
                 RECT rsu = { 34, 184, W - 36, 212 };
-                DrawTextW(dc, urlLine, -1, &rsu, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+                DrawTextW(dc, urlLine.c_str(), -1, &rsu, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
 
                 auto drawSelRow = [&](int ry, const wchar_t* lbl, const std::wstring& val, bool selRow, int leftCtrl, int rightCtrl) {
                     drawChamfer(20, ry, W - 26, ry + 46, 7, selRow ? RGB(34, 58, 76) : RGB(13, 26, 38),
@@ -11757,21 +12193,21 @@ static bool RenderSettingsPixels(std::vector<uint32_t>& px, bool wantRgba)
                         actTxt = g_cfg.english ? L"ENGLISH" : L"\x0420\x0423\x0421\x0421\x041A\x0418\x0419";
                     } else if (!wcscmp(it.key, L"@net_status")) {
                         if (netSt.bridgeOnline) {
-                            swprintf_s(dynTxt, L"480 %S %d/%d", netSt.role.c_str(), netSt.members, netSt.maxMembers);
+                            _snwprintf_s(dynTxt, _TRUNCATE, L"480 %S %d/%d", netSt.role.c_str(), netSt.members, netSt.maxMembers);
                         } else {
-                            wcscpy_s(dynTxt, Tr(L"LAN / \x041E\x0444\x0444\x043B\x0430\x0439\x043D", L"LAN / Offline"));
+                            wcsncpy_s(dynTxt, Tr(L"LAN / \x041E\x0444\x0444\x043B\x0430\x0439\x043D", L"LAN / Offline"), _TRUNCATE);
                         }
                         actTxt = dynTxt;
                     } else if (!wcscmp(it.key, L"@net_mode")) {
                         std::wstring ml = NetModeLabel(netSt.selMode, g_cfg.english != 0);
-                        swprintf_s(dynTxt, L"\x25C2 %ls \x25B8", ml.c_str());
+                        _snwprintf_s(dynTxt, _TRUNCATE, L"\x25C2 %ls \x25B8", ml.c_str());
                         actTxt = dynTxt;
                     } else if (!wcscmp(it.key, L"@net_map")) {
                         std::wstring mp = NetMapLabel(netSt.selMode, netSt.selMap, g_cfg.english != 0);
-                        swprintf_s(dynTxt, L"\x25C2 %ls \x25B8", mp.c_str());
+                        _snwprintf_s(dynTxt, _TRUNCATE, L"\x25C2 %ls \x25B8", mp.c_str());
                         actTxt = dynTxt;
                     } else if (!wcscmp(it.key, L"@net_direct")) {
-                        swprintf_s(dynTxt, L"%S", g_cfg.netDirectAddr[0] ? g_cfg.netDirectAddr : "127.0.0.1:7777");
+                        _snwprintf_s(dynTxt, _TRUNCATE, L"%S", g_cfg.netDirectAddr[0] ? g_cfg.netDirectAddr : "127.0.0.1:7777");
                         actTxt = dynTxt;
                     } else if (!wcscmp(it.key, L"@net_host")) {
                         actTxt = Tr(L"\x0417\x0410\x041F\x0423\x0421\x0422\x0418\x0422\x042C  \x25B8", L"START  \x25B8");
@@ -12018,18 +12454,25 @@ static bool RenderBossHudPixels(std::vector<uint32_t>& px, const VrNetBossPkt& b
     HGDIOBJ oldF = SelectObject(dc, hdrF);
     SetBkMode(dc, TRANSPARENT);
 
+    std::wstring wBossName = L"Bruticus";
+    if (b.bossName[0]) {
+        int wn = MultiByteToWideChar(CP_UTF8, 0, b.bossName, -1, nullptr, 0);
+        if (wn > 1) {
+            wBossName.resize((size_t)(wn - 1));
+            MultiByteToWideChar(CP_UTF8, 0, b.bossName, -1, &wBossName[0], wn);
+        } else {
+            wBossName.assign(b.bossName, b.bossName + strlen(b.bossName));
+        }
+    }
     wchar_t titleBuf[96];
-    swprintf_s(titleBuf, L"%ls  \x00B7  %S",
-               Tr(L"\x0411\x0420\x0423\x0422\x0418\x041A\x0423\x0421 \x0411\x041E\x0421\x0421", L"BRUTICUS BOSS"),
-               b.bossName[0] ? b.bossName : "Bruticus");
+    _snwprintf_s(titleBuf, _TRUNCATE, L"%ls  \x00B7  %ls",
+                 Tr(L"\x0411\x0420\x0423\x0422\x0418\x041A\x0423\x0421 \x0411\x041E\x0421\x0421", L"BRUTICUS BOSS"),
+                 wBossName.c_str());
     SetTextColor(dc, RGB(255, 192, 92));
     RECT rT = { 18, 7, 332, 33 };
     DrawTextW(dc, titleBuf, -1, &rT, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
 
-    uintptr_t localPawn = CameraFirstPersonPawn();
-    if (!localPawn) localPawn = CameraPlayerPawn();
-    uint32_t localHash = localPawn ? EnginePawnPlayerNameHash(localPawn) : 0;
-    const bool localIsBoss = NetIsBossModeHost() || (b.bossNameHash != 0 && b.bossNameHash == localHash);
+    const bool localIsBoss = BossModeLocalIsBoss();
     wchar_t roleBuf[64];
     if (localIsBoss) wcscpy_s(roleBuf, Tr(L"\x0412\x042B \x2014 \x0411\x0420\x0423\x0422\x0418\x041A\x0423\x0421", L"YOU ARE BRUTICUS"));
     else swprintf_s(roleBuf, L"%ls (%u/%u)", Tr(L"\x041E\x0425\x041E\x0422\x041D\x0418\x041A\x0418", L"HUNTERS"),
@@ -12048,7 +12491,7 @@ static bool RenderBossHudPixels(std::vector<uint32_t>& px, const VrNetBossPkt& b
     RECT rTm = { 520, 7, W - 18, 33 };
     DrawTextW(dc, tmBuf, -1, &rTm, DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
 
-    const int bx0 = 18, by0 = 38, bx1 = W - 18, by1 = 66;
+    const int bx0 = 18, by0 = 36, bx1 = W - 18, by1 = 58;
     drawChamfer(bx0, by0, bx1, by1, 5, RGB(12, 18, 26), RGB(62, 148, 192), 1);
     float hpFrac = b.bossHpMax > 1.0f ? std::min(1.0f, std::max(0.0f, b.bossHp / b.bossHpMax)) : 0.0f;
     float shFrac = b.bossShieldMax > 1.0f ? std::min(1.0f, std::max(0.0f, b.bossShield / b.bossShieldMax)) : 0.0f;
@@ -12061,7 +12504,7 @@ static bool RenderBossHudPixels(std::vector<uint32_t>& px, const VrNetBossPkt& b
     }
     int shW = (int)(bw * shFrac);
     if (shW > 1) {
-        RECT rSh = { bx0 + 2, by0 + 2, bx0 + 2 + shW, by0 + 6 };
+        RECT rSh = { bx0 + 2, by0 + 2, bx0 + 2 + shW, by0 + 5 };
         HBRUSH sb = CreateSolidBrush(RGB(72, 238, 255));
         FillRect(dc, &rSh, sb); DeleteObject(sb);
     }
@@ -12080,6 +12523,35 @@ static bool RenderBossHudPixels(std::vector<uint32_t>& px, const VrNetBossPkt& b
     SetTextColor(dc, RGB(255, 255, 255));
     RECT rHpTxt = { bx0, by0, bx1, by1 };
     DrawTextW(dc, hpTxt, -1, &rHpTxt, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+
+    // 7 destructible armor zones (L.Leg | L.Shld | L.Chest | Center Core | R.Chest | R.Shld | R.Leg)
+    {
+        static const int kHudOrder[7] = { 5, 4, 1, 0, 2, 3, 6 };
+        const uint8_t amask = (b.version >= 2) ? (b.armorIntactMask & 0x7Fu) : 0x7Fu;
+        const uint16_t astages = (b.version >= 2) ? (b.armorStageMask & 0x3FFFu) : 0;
+        const int gap = 5, segW = (bx1 - bx0 - gap * 6) / 7;
+        const int sy0 = 61, sy1 = 69;
+        for (int s = 0; s < 7; ++s) {
+            const int p = kHudOrder[s];
+            uint8_t st = (uint8_t)((astages >> (2 * p)) & 3u);
+            if (!(amask & (1u << p))) st = 3u;
+            int sx0 = bx0 + s * (segW + gap);
+            int sx1 = (s == 6) ? bx1 : (sx0 + segW);
+            COLORREF segBrd = (p == 0 && st == 3)
+                ? RGB(255, 72, 72)
+                : (st < 3 ? RGB(255, 224, 138) : RGB(84, 96, 114));
+            drawChamfer(sx0, sy0, sx1, sy1, 2, RGB(24, 32, 42), segBrd, 1);
+            if (st < 3) {
+                int innerMax = std::max(2, sx1 - sx0 - 4);
+                int fillW = std::max(2, (innerMax * (3 - (int)st)) / 3);
+                COLORREF fillCol = (st == 0) ? RGB(255, 178, 48)
+                                 : (st == 1 ? RGB(235, 132, 36) : RGB(210, 74, 34));
+                RECT rSeg = { sx0 + 2, sy0 + 2, sx0 + 2 + fillW, sy1 - 2 };
+                HBRUSH fb = CreateSolidBrush(fillCol);
+                FillRect(dc, &rSeg, fb); DeleteObject(fb);
+            }
+        }
+    }
 
     GdiFlush();
     const uint32_t* src = (const uint32_t*)bits;
@@ -12109,9 +12581,14 @@ static bool BuildBossHud(const XrPosef& head, XrCompositionLayerQuad& q)
     static std::vector<uint32_t> px;
     static DWORD lastUpload = 0;
     static uint32_t lastSeq = 0;
+    static uint8_t lastMask = 0xFFu;
+    static uint16_t lastStages = 0xFFFFu;
     DWORD now = GetTickCount();
-    if (px.empty() || b.seq != lastSeq || (now - lastUpload) > 250) {
+    if (px.empty() || b.seq != lastSeq || b.armorIntactMask != lastMask ||
+        b.armorStageMask != lastStages || (now - lastUpload) > 250) {
         lastSeq = b.seq;
+        lastMask = b.armorIntactMask;
+        lastStages = b.armorStageMask;
         lastUpload = now;
         bool rgba = xr.format == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB || xr.format == DXGI_FORMAT_R8G8B8A8_UNORM;
         if (!RenderBossHudPixels(px, b, rgba)) return false;
@@ -12436,11 +12913,11 @@ static int BuildMenuVRButton(const XrPosef& head, const MenuSurface& menuSurf, X
 {
     if (!menuSurf.valid || SettingsIsOpen() || MoviePlaying() || StoreInUse()) { g_menuVrBtnHover = false; return 0; }
     static Chain btnChain;
-    const UINT W = 740, H = 92;
+    const UINT W = 380, H = 86;
     static int s_lastHover = -1, s_lastLang = -1, s_prevSide = 0;
     static bool s_trigWas = false, s_aWas = false;
 
-    const float bw = std::min(std::max(menuSurf.width * 0.42f, 0.56f), 0.96f);
+    const float bw = std::min(std::max(menuSurf.width * 0.24f, 0.34f), 0.54f);
     const float bh = bw * ((float)H / (float)W);
     XrVector3f mUp  = QRot(menuSurf.screenPose.orientation, { 0, 1, 0 });
     XrVector3f mNrm = QRot(menuSurf.screenPose.orientation, { 0, 0, 1 });
@@ -12464,11 +12941,7 @@ static int BuildMenuVRButton(const XrPosef& head, const MenuSurface& menuSurf, X
     float hitU = 0.5f;
     int hitHand = g_menuHand.load();
     bool haveRay = BuildPanelLaserRay(head, btn, time, ray, true, &rawHit, &hitHand, &hitU);
-    int hoverSide = 0;
-    if (rawHit) {
-        if (hitU < 0.485f) hoverSide = 1;
-        else if (hitU > 0.515f) hoverSide = 2;
-    }
+    int hoverSide = rawHit ? 1 : 0;
     const bool hovered = (hoverSide != 0);
     g_menuVrBtnHover = hovered;
     if (hoverSide != 0 && hoverSide != s_prevSide) VRHaptic(hitHand, 0.25f, 0.025f);
@@ -12511,12 +12984,9 @@ static int BuildMenuVRButton(const XrPosef& head, const MenuSurface& menuSurf, X
             RECT rc = { x0 + 12, y0 + 2, x1 - 12, y1 - 2 };
             DrawTextW(dc, label, -1, &rc, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
         };
-        drawPill(4, 4, 358, (int)H - 4, hoverSide == 1,
+        drawPill(4, 4, (int)W - 4, (int)H - 4, hoverSide == 1,
                  Tr(L"\x041D\x0410\x0421\x0422\x0420\x041E\x0419\x041A\x0418 VR   [Y]", L"VR SETTINGS   [Y]"),
                  RGB(48, 205, 250), RGB(255, 175, 58));
-        drawPill(382, 4, (int)W - 4, (int)H - 4, hoverSide == 2,
-                 Tr(L"\x0421\x0415\x0420\x0412\x0415\x0420\x042B", L"SERVERS"),
-                 RGB(255, 165, 55), RGB(80, 240, 255));
         GdiFlush();
         std::vector<uint32_t> px((size_t)W * H, 0);
         const uint32_t* src = (const uint32_t*)bits;
@@ -12646,14 +13116,22 @@ static int BuildMenuPointerLayers(const XrPosef& head, const MenuSurface& surf, 
         float uFull = ((float)surf.crop.offset.x + u * (float)surf.crop.extent.width) / (float)surf.texW;
         float vFull = ((float)surf.crop.offset.y + v * (float)surf.crop.extent.height) / (float)surf.texH;
         g_menuRayOnPanel = true;
-        MenuPointer(uFull, vFull, s_armed[h] && down, TakeMenuWheelDelta(), true);
-        bool hov = GfxMenuPointerHover();
+        bool hov = false;
+        if (ServerBrowserIsOpen()) {
+            MenuPointer(-1.0f, -1.0f, false, 0.0f, false);
+            ServerBrowserPointer(u, v, s_armed[h] && down, TakeMenuWheelDelta(), true, false);
+            hov = ServerBrowserPointerHover();
+        } else {
+            MenuPointer(uFull, vFull, s_armed[h] && down, TakeMenuWheelDelta(), true);
+            hov = GfxMenuPointerHover();
+        }
         if (hov && !s_prevGfxHover) VRHaptic(h, 0.16f, 0.014f);
         s_prevGfxHover = hov;
     } else {
         s_armed[h] = false;
         s_prevGfxHover = false;
         g_menuRayOnPanel = false;
+        if (ServerBrowserIsOpen()) ServerBrowserPointer(-1.0f, -1.0f, false, 0.0f, false, false);
         MenuPointer(-1.0f, -1.0f, false, 0.0f, true);
     }
 
@@ -13015,7 +13493,8 @@ static void PresentFrame(ID3D11Texture2D* bb)
 
         const bool held = CameraHeldPair();
         const bool liveFrontEnd = !held && CameraLiveMenuRoomActive() && !CameraInGameplay();
-        if (!held) g_pausePanel.placed = false;
+        const bool mpPauseMenu = !held && !liveFrontEnd && UIMenuCapturesInput() && !StoreInUse() && !MovieAnyPlaying();
+        if (!held && !mpPauseMenu) g_pausePanel.placed = false;
         if (!liveFrontEnd) g_mainPanel.placed = false;
 
         MenuSurface menuSurf;
@@ -13025,7 +13504,7 @@ static void PresentFrame(ID3D11Texture2D* bb)
         if (held && BuildStoreScreen(menuSurf)) {
             isStore = true;
             isMenuScreen = true;
-        } else if (held && !StoreInUse() && !MovieAnyPlaying() && BuildPauseScreen(head, menuSurf)) {
+        } else if ((held || mpPauseMenu) && !StoreInUse() && !MovieAnyPlaying() && BuildPauseScreen(head, menuSurf)) {
             isMenuScreen = true;
         } else if (liveFrontEnd && g_hudHasImage &&
                    BuildMainMenuScreen(head, g_hudChain.sc, g_hudChain.width, g_hudChain.height, true, menuSurf)) {
@@ -13045,7 +13524,7 @@ static void PresentFrame(ID3D11Texture2D* bb)
 
         const bool showMenuControls = isMenuScreen && !MovieAnyPlaying();
         XrCompositionLayerQuad menuVrBtn[2];
-        if ((held && !isStore && !MovieAnyPlaying() && isMenuScreen) || (liveFrontEnd && isMenuScreen)) {
+        if (((held || mpPauseMenu) && !isStore && !MovieAnyPlaying() && isMenuScreen) || (liveFrontEnd && isMenuScreen)) {
             for (int i = 0, k = BuildMenuVRButton(head, menuSurf, fs.predictedDisplayTime, menuVrBtn); i < k; ++i)
                 pushLayer((const XrCompositionLayerBaseHeader*)&menuVrBtn[i]);
         } else {
@@ -13148,6 +13627,16 @@ static void PresentFrame(ID3D11Texture2D* bb)
     const bool allowLoadingVrMenu = !CameraInGameplay() && !MoviePlaying();
     const bool drawBezel = interactiveMainMenu;
     if (drawBezel) ComputeMenuCrop(tbd.Width, tbd.Height, bezelRect, false);
+    if (xr.device && bb && ServerBrowserIsOpen()) {
+        ID3D11DeviceContext* imm = nullptr;
+        ID3D11RenderTargetView* rtv = nullptr;
+        xr.device->GetImmediateContext(&imm);
+        D3D11_TEXTURE2D_DESC bd = {}; bb->GetDesc(&bd);
+        if (imm && SUCCEEDED(xr.device->CreateRenderTargetView(bb, nullptr, &rtv)) && rtv) {
+            BlitServerBrowserIntoTarget(xr.device, imm, rtv, bd.Width, bd.Height, drawBezel ? bezelRect : nullptr, false);
+        }
+        SafeRelease(rtv); SafeRelease(imm);
+    }
     bool ok = fs.shouldRender && !stereo && CopyToChain(g_theater, bb, nullptr, 0, drawBezel ? bezelRect : nullptr);
 
     const XrCompositionLayerBaseHeader* layers[10] = {};
@@ -13341,13 +13830,16 @@ static void FlatOverlayPresent(IDXGISwapChain* sc)
         if (NetGetBossState(bs)) {
             static std::vector<uint32_t> bpx;
             static uint32_t lastSeq = 0;
+            static uint8_t lastMask = 0xFFu;
+            static uint16_t lastStages = 0xFFFFu;
             static DWORD lastUp = 0;
             if (!fBossTex) {
                 D3D11_TEXTURE2D_DESC td = { kBossHudW, kBossHudH, 1, 1, DXGI_FORMAT_B8G8R8A8_UNORM, {1,0}, D3D11_USAGE_DEFAULT, D3D11_BIND_SHADER_RESOURCE, 0, 0 };
                 if (SUCCEEDED(dev->CreateTexture2D(&td, nullptr, &fBossTex)) && fBossTex) dev->CreateShaderResourceView(fBossTex, nullptr, &fBossSrv);
             }
-            if (fBossTex && fBossSrv && (bpx.empty() || bs.seq != lastSeq || now - lastUp > 250)) {
-                lastSeq = bs.seq; lastUp = now;
+            if (fBossTex && fBossSrv && (bpx.empty() || bs.seq != lastSeq || bs.armorIntactMask != lastMask ||
+                bs.armorStageMask != lastStages || now - lastUp > 250)) {
+                lastSeq = bs.seq; lastMask = bs.armorIntactMask; lastStages = bs.armorStageMask; lastUp = now;
                 if (RenderBossHudPixels(bpx, bs, false))
                     imm->UpdateSubresource(fBossTex, 0, nullptr, bpx.data(), kBossHudW * 4, 0);
             }
@@ -13357,6 +13849,11 @@ static void FlatOverlayPresent(IDXGISwapChain* sc)
                 D3D11_VIEWPORT vp = { ((float)bd.Width - hw) * 0.5f, 12.0f, hw, hh, 0.0f, 1.0f };
                 fBlit.Draw(dev, imm, fBossSrv, rtv, bd.Width, bd.Height, isLinear, true, &vp, true);
             }
+        }
+
+        // 1.5) Native-integrated Cybertronian Server Browser overlay (flatscreen PC mode)
+        if (ServerBrowserIsOpen()) {
+            BlitServerBrowserIntoTarget(dev, imm, rtv, bd.Width, bd.Height, nullptr, isLinear);
         }
 
         // 2) Flatscreen Server Browser / VR Settings overlay (F9)
@@ -13476,6 +13973,7 @@ static void VRFrame(IDXGISwapChain* sc)
     DXGI_SWAP_CHAIN_DESC desc = {};
     static bool wasMinimized;
     bool minimized = SUCCEEDED(sc->GetDesc(&desc)) && desc.OutputWindow && IsIconic(desc.OutputWindow);
+    if (!xr.running && minimized) return;
     if (minimized != wasMinimized) ClearStereoImages();
     wasMinimized = minimized;
     ID3D11Texture2D* bb = nullptr;
@@ -13567,7 +14065,9 @@ static PFN_ResizeBuffers g_origResizeBuffers;
 static HRESULT STDMETHODCALLTYPE HookResizeBuffers(IDXGISwapChain* sc, UINT count, UINT w, UINT h, DXGI_FORMAT fmt, UINT flags)
 {
     UINT fw = w, fh = h;
-    if (g_cfg.vrEnabled && g_cfg.renderWidth > 0 && g_cfg.renderHeight > 0) { fw = g_cfg.renderWidth; fh = g_cfg.renderHeight; }
+    DXGI_SWAP_CHAIN_DESC scd = {};
+    bool skipForce = !xr.running && (w == 0 || h == 0) && SUCCEEDED(sc->GetDesc(&scd)) && scd.OutputWindow && IsIconic(scd.OutputWindow);
+    if (!skipForce && g_cfg.vrEnabled && g_cfg.renderWidth > 0 && g_cfg.renderHeight > 0) { fw = g_cfg.renderWidth; fh = g_cfg.renderHeight; }
     HRESULT hr = g_origResizeBuffers(sc, count, fw, fh, fmt, flags);
     Log("vr: ResizeBuffers %ux%u%s -> %08X", w, h, fw != w || fh != h ? " (kept at the render size)" : "", (unsigned)hr);
     return hr;

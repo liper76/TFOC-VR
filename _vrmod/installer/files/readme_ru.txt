@@ -1,4 +1,4 @@
-TRANSFORMERS: FALL OF CYBERTRON — VR-МОД 0.2.0
+TRANSFORMERS: FALL OF CYBERTRON — VR-МОД 0.3.0
 =============================================
 
 (English: "VR mod - instructions.txt")

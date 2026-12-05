@@ -15,6 +15,8 @@
 // Hook: exe+0x28CEA0 FillCameraCache(const FTPOV& NewPOV), __thiscall with this = camera + 0x10, ret 4 - called at
 // the end of ACamera::UpdateCamera with the final view, which the engine then renders from (CameraCache.POV).
 #include "common.h"
+#include "net.h"
+#include "bossmode.h"
 #include "vrmath.h"
 #include <atomic>
 #include "MinHook.h"
@@ -91,17 +93,27 @@ static float ImmersiveDeadzoneScale(float rawDeg, float T)
     return fminf(fmaxf(eff / rawDeg, 0.0f), 1.0f);
 }
 
-static void ApplyHead(TPOV* pov, const VREyeView& eye, int yawOverride = -1)
+static inline Mat3 Mat3Tr(const Mat3& a)
+{
+    Mat3 r;
+    for (int i = 0; i < 3; ++i)
+        for (int j = 0; j < 3; ++j)
+            r.m[i][j] = a.m[j][i];
+    return r;
+}
+
+static void ApplyHead(TPOV* pov, const VREyeView& eye, int yawOverride = -1, bool monoWipe = false)
 {
     // KeepStickPitch=1 / ImmersiveHeadRot=1: keep the game camera's pitch (and roll in immersive mode) under the head's,
     // filtered by ImmersiveTiltAngle deadzone so minor cutscene camera sway stays level.
     const int baseYaw = yawOverride >= 0 ? (yawOverride & 0xFFFF) : pov->yaw;
     Mat3 bodyLevel = RotatorToMat(0, baseYaw, 0);
+    const float rawPitchDeg = (float)(short)(uint16_t)pov->pitch * (360.0f / 65536.0f);
     int usePitch = g_cfg.keepStickPitch ? pov->pitch : 0;
     int useRoll  = 0;
     if (g_cfg.immersiveHeadRot) {
         const float dpu = 360.0f / 65536.0f;
-        float pDeg = (float)(short)(uint16_t)pov->pitch * dpu;
+        float pDeg = rawPitchDeg;
         float rDeg = (float)(short)(uint16_t)pov->roll * dpu;
         float mag = sqrtf(pDeg * pDeg + rDeg * rDeg);
         float sc = ImmersiveDeadzoneScale(mag, fminf(fmaxf(g_cfg.immersiveTiltAngle, 0.0f), 75.0f));
@@ -111,11 +123,34 @@ static void ApplyHead(TPOV* pov, const VREyeView& eye, int yawOverride = -1)
     Mat3 body = RotatorToMat(usePitch, baseYaw, useRoll);
     Mat3 view = Mul(body, XrRotToUE(QuatToMat(eye.qx, eye.qy, eye.qz, eye.qw)));
     MatToRotator(view, pov->pitch, pov->yaw, pov->roll);
-    Vec3 headMid = XrToUE({ eye.headX, eye.headY, eye.headZ });
-    Vec3 off = XrToUE({ eye.px, eye.py, eye.pz });
-    Vec3 wHead = Mul(bodyLevel, Vec3{ headMid.x * kWorldScale, headMid.y * kWorldScale, headMid.z * kWorldScale });
-    Vec3 wEye = Mul(body, Vec3{ (off.x - headMid.x) * kWorldScale, (off.y - headMid.y) * kWorldScale, (off.z - headMid.z) * kWorldScale });
-    pov->x += wHead.x + wEye.x; pov->y += wHead.y + wEye.y; pov->z += wHead.z + wEye.z;
+    if (!monoWipe) {
+        // Use a sane bounded world scale in 3P cutscenes (never the giant gameplay floorScale 450..933 uu/m).
+        const float cutScale = fminf(g_cfg.worldScale > 10.0f ? g_cfg.worldScale : 200.0f, 260.0f);
+        Vec3 headMid = XrToUE({ eye.headX, eye.headY, eye.headZ });
+        Vec3 off = XrToUE({ eye.px, eye.py, eye.pz });
+        Vec3 wHead = Mul(bodyLevel, Vec3{ headMid.x * cutScale, headMid.y * cutScale, headMid.z * cutScale });
+        Vec3 wEye = Mul(body, Vec3{ (off.x - headMid.x) * cutScale, (off.y - headMid.y) * cutScale, (off.z - headMid.z) * cutScale });
+        pov->x += wHead.x + wEye.x; pov->y += wHead.y + wEye.y; pov->z += wHead.z + wEye.z;
+        // Raise sharp upward low-angle hero shots slightly when KeepStickPitch=0 so seated VR isn't at foot height.
+        if (!g_cfg.keepStickPitch && rawPitchDeg > 10.0f) {
+            float lift = fminf((rawPitchDeg - 10.0f) * 3.5f, 110.0f);
+            float cu[3] = { pov->x, pov->y, pov->z }, cp[3] = { pov->x, pov->y, pov->z + lift + 40.0f }, ct = 1.0f;
+            uintptr_t p = CameraPlayerPawn();
+            if (p && WorldWallHit(p, cu, cp, &ct) && ct > 0.02f) {
+                lift = fminf(lift, fmaxf((cp[2] - cu[2]) * ct - 40.0f, 0.0f));
+            }
+            pov->z += lift;
+        }
+        // Keep 3P cutscene eyes safely above any floor right beneath the camera.
+        if (uintptr_t p = CameraPlayerPawn()) {
+            float pa[3] = { pov->x, pov->y, pov->z + 30.0f }, pb[3] = { pov->x, pov->y, pov->z - 60.0f }, ft = 1.0f;
+            if (WorldWallHit(p, pa, pb, &ft) && ft > 0.02f) {
+                float floorZ = pa[2] + (pb[2] - pa[2]) * ft;
+                const float minFloor = fmaxf((g_cfg.nearClip > 0.0f ? g_cfg.nearClip : 30.0f) + 15.0f, 45.0f);
+                if (pov->z < floorZ + minFloor) pov->z = floorZ + minFloor;
+            }
+        }
+    }
     pov->fov = eye.renderFovDeg;
 }
 
@@ -149,7 +184,7 @@ static struct {
 
 static DWORD WINAPI ResolvePadFields(LPVOID)
 {
-    for (int tries = 0; tries < 180; tries++, Sleep(1000)) {
+    for (int tries = 0; tries < 900; tries++, Sleep(200)) {
         auto& p = g_pad;
         p.tnPlayerInput = FindObject("TransGame.TnPlayerInput");
         p.pcOwner = PropOffset("Engine.Camera.PCOwner");
@@ -158,8 +193,8 @@ static DWORD WINAPI ResolvePadFields(LPVOID)
         p.prefersPad = PropOffset("TransGame.TnPlayerInput.PrefersGamepad", &p.prefersMask);
         p.connected = PropOffset("Engine.PlayerController._IsControllerConnected", &p.connectedMask);
         p.controlMode = PropOffset("TransGame.TnPlayerInput.PrimaryControlMode");
-        if (!p.tnPlayerInput || p.pcOwner < 0 || p.playerInput < 0 || p.usingPad < 0 || p.prefersPad < 0 ||
-            p.connected < 0)
+        if (!p.tnPlayerInput || p.pcOwner <= 0 || p.playerInput <= 0 || p.usingPad <= 0 || !p.usingMask ||
+            p.prefersPad <= 0 || !p.prefersMask || p.connected <= 0 || !p.connectedMask || p.controlMode <= 0)
             continue;
         g_fp.pawn = PropOffset("Engine.Controller.Pawn");
         g_fp.viewTarget = PropOffset("Engine.Camera.ViewTarget");
@@ -259,6 +294,19 @@ static void HookPreferGamepadRead()
     Log("hints: ReadBoolValue (%08X) hooked, native %08X", (unsigned)f, (unsigned)fn);
 }
 
+static int CountXboxBindings(uintptr_t pi)
+{
+    uintptr_t data = ReadU32(pi + 0x6C);
+    int num = (int)ReadU32(pi + 0x70);
+    if (!data || num <= 0) return 0;
+    int count = 0;
+    for (int i = 0; i < num && i < 2000; i++) {
+        char name[32] = "";
+        if (FNameStr(ReadU32(data + i * 0x14), name, sizeof name) && !_strnicmp(name, "XboxTypeS", 9)) count++;
+    }
+    return count;
+}
+
 static void PreferGamepad(uintptr_t cam)
 {
     auto& p = g_pad;
@@ -271,24 +319,43 @@ static void PreferGamepad(uintptr_t cam)
     uint32_t* using_ = (uint32_t*)(pi + p.usingPad);
     uint32_t* prefers = (uint32_t*)(pi + p.prefersPad);
     uint32_t* connected = (uint32_t*)(pc + p.connected);
-    if ((*using_ & p.usingMask) && (*prefers & p.prefersMask) && (*connected & p.connectedMask)) return;
-    static uintptr_t logged;
-    if (logged != pi) {
-        logged = pi;
-        char path[256] = "";
-        ObjPath(pi, path, sizeof path);
-        Log("camera: gamepad prompts on for %s (were %s/%s/%s)", path, (*using_ & p.usingMask) ? "using" : "-",
-            (*prefers & p.prefersMask) ? "prefers" : "-", (*connected & p.connectedMask) ? "connected" : "-");
+    bool flagsOk = (*using_ & p.usingMask) && (*prefers & p.prefersMask) && (*connected & p.connectedMask);
+    DWORD now = GetTickCount();
+    static uintptr_t s_lastBindPi = 0;
+    static DWORD s_lastBindCheck = 0, s_lastRebuildAt = 0;
+    if (pi != s_lastBindPi) { s_lastBindPi = pi; s_lastBindCheck = 0; }
+    bool missingPadBinds = false;
+    if (!flagsOk || now - s_lastBindCheck >= 500u) {
+        s_lastBindCheck = now;
+        missingPadBinds = (CountXboxBindings(pi) < 6);
+        if (flagsOk && !missingPadBinds) return;
+    } else {
+        return;
     }
-    bool rebuild = !(*prefers & p.prefersMask);
+    if (!flagsOk) {
+        static uintptr_t logged;
+        if (logged != pi) {
+            logged = pi;
+            char path[256] = "";
+            ObjPath(pi, path, sizeof path);
+            Log("camera: gamepad prompts on for %s (were %s/%s/%s)", path, (*using_ & p.usingMask) ? "using" : "-",
+                (*prefers & p.prefersMask) ? "prefers" : "-", (*connected & p.connectedMask) ? "connected" : "-");
+        }
+    }
+    bool rebuild = p.prefersMask && !(*prefers & p.prefersMask);
     *using_ |= p.usingMask;
     *prefers |= p.prefersMask;
     *connected |= p.connectedMask;
-    if (rebuild && g_setControlMode && g_rebuildBindings && p.controlMode >= 0) {
+    if ((rebuild || (missingPadBinds && now - s_lastRebuildAt >= 1000u)) &&
+        g_setControlMode && g_rebuildBindings && p.controlMode > 0) {
+        s_lastRebuildAt = now;
         uint8_t mode = *(uint8_t*)(pi + p.controlMode);
-        g_setControlMode((void*)(pi + 0x10), nullptr, mode);
-        g_rebuildBindings((void*)(pi + 0x10), nullptr);
-        Log("camera: pad bindings built (control mode %u)", mode);
+        if (mode < 16) {
+            g_setControlMode((void*)(pi + 0x10), nullptr, mode);
+            g_rebuildBindings((void*)(pi + 0x10), nullptr);
+            Log("camera: pad bindings %s (control mode %u, xbox=%d)",
+                rebuild ? "built" : "rebuilt", mode, CountXboxBindings(pi));
+        }
     }
 }
 
@@ -368,7 +435,9 @@ static volatile LONG g_faceYaw = -1;   // debug `face`: the body turns to this y
 void CameraFaceYaw(int yaw) { g_faceYaw = yaw & 0xFFFF; }
 float CameraBodyYawDeg() { return g_bodyYaw * 360.0f / 65536.0f; }
 bool CameraSceneOn() { return g_scene; }
+static std::atomic<bool> g_cutAllowsQTE{ false };
 bool CameraInCutscene() { return g_scene || CameraCinematic() || CameraSpecialMove() || g_scripted3PCutscene; }
+bool CameraCutsceneAllowsQTE() { return CameraInCutscene() && !MovieAnyPlaying() && g_cutAllowsQTE.load(std::memory_order_relaxed); }
 bool CameraTurretGlideOutside() { return g_turretGlideOutside && GetTickCount() - g_fpTick < 250; }
 // A first-person scene: the game's own camera (HookSetFromPOV gives it to the PC, not the head's view - item 15)
 static TPOV g_sceneGamePov;
@@ -430,9 +499,15 @@ bool CameraCinematic()
 {
     static int off = -2;
     static uint32_t mask;
-    if (off == -2) {
+    static DWORD s_triedAt;
+    // (asked from the input loop at the title, before the engine's object scan: a failed lookup there stuck at -1 for
+    // the whole run - cinematic mode never seen, the special moves' arms (Grimlock's door) fought by the VR hands)
+    if (off < 0 && (off == -2 || GetTickCount() - s_triedAt > 1000)) {
+        s_triedAt = GetTickCount();
+        const bool first = off == -2;
         off = PropOffset("Engine.PlayerController.bCinematicMode", &mask);
-        Log("camera: PlayerController.bCinematicMode +%X/%X", off, mask);
+        if (off < 0 || !mask) off = -1;
+        if (first || off >= 0) Log("camera: PlayerController.bCinematicMode +%X/%X", off, mask);
     }
     uintptr_t pc = CameraPlayerController();
     if (off < 0 || !pc) return false;
@@ -590,6 +665,18 @@ static bool IsMovablePropActor(uintptr_t actor)
     return ok;
 }
 
+static bool IsPawnActor(uintptr_t actor)
+{
+    if (!actor || !IsLiveObject(actor)) return false;
+    uintptr_t cls = ObjClass(actor);
+    if (!cls) return false;
+    static uintptr_t s_pawnCls = 0;
+    if (!s_pawnCls && ObjCount() > 0) s_pawnCls = FindObject("Engine.Pawn");
+    if (s_pawnCls && IsA(actor, s_pawnCls)) return true;
+    char cn[96] = {};
+    return ObjName(cls, cn, sizeof cn) && strstr(cn, "Pawn") != nullptr;
+}
+
 static void ResetPhysHand(int h)
 {
     if (h < 0 || h > 1) return;
@@ -722,17 +809,27 @@ static struct PhysLocState {
 } g_pl;
 
 static std::atomic<bool> g_plClimbHand[2]{ false, false };
+static std::atomic<DWORD> g_plLastLandTick{ 0 };
 static bool g_anyGrappleActive = false;
+static bool g_grappleAirborne = false;
+bool CameraPhysLandRecent(DWORD maxAgeMs)
+{
+    DWORD t = g_plLastLandTick.load(std::memory_order_relaxed);
+    return t != 0 && (GetTickCount() - t) <= maxAgeMs;
+}
 bool CameraGrappleActive()
 {
     if (g_anyGrappleActive) return true;
     std::lock_guard<std::mutex> lock(g_grappleMutex);
     return g_grappleMove != 0 && (GetTickCount() - g_grappleTick < 400);
 }
+bool CameraGrappleAirborne() { return g_grappleAirborne; }
 float CameraLegTuck01() { return g_plLegTuck01.load(std::memory_order_relaxed); }
 float CameraLandDipUU() { return g_plLandDipUU.load(std::memory_order_relaxed); }
 float CameraCylCenterDeltaUU() { return g_plCylCenterDeltaUU.load(std::memory_order_relaxed); }
-bool  CameraIsClimbing() { return g_plClimbing.load(std::memory_order_relaxed); }
+static std::atomic<bool> g_tightWallActive{ false };
+bool CameraIsClimbing() { return g_plClimbing.load(std::memory_order_relaxed); }
+bool CameraTightWallActive() { return g_tightWallActive.load(std::memory_order_relaxed); }
 void  CameraKickThump(float strength)
 {
     g_pl.landVel += 340.0f * fminf(fmaxf(strength, 0.2f), 1.8f);
@@ -786,8 +883,8 @@ static Vec3 WallStop(uintptr_t pawn, int h, const Vec3& head, const Vec3& target
     const float halfExt = (gun ? 0.062f : 0.048f) * ws;
     const float kSkin = fmaxf(0.008f * ws, 1.2f);
     const bool isGiant = BodyIsBruticus() || BodyIsGrimlock();
-    const bool isGrimSword = gun && BodyIsGrimlock() && !WeaponsTRexForm() && !VRRightEmpty();
-    const bool isPhysicalSword = isGrimSword || (gun && WeaponsSwordDuel());
+    const bool isGrimSword = false;
+    const bool isPhysicalSword = gun && WeaponsSwordDuel();
     const uintptr_t held0 = PullHeldActor(0), held1 = PullHeldActor(1);
 
     // Reset collider cleanly on pawn change, stale gap, or large teleport/snap-turn
@@ -803,9 +900,9 @@ static Vec3 WallStop(uintptr_t pawn, int h, const Vec3& head, const Vec3& target
         float hp[3] = {}, hn[3] = {};
         if (!WorldHandSweep(pawn, a, b, ext, hp, hn, &hitT, &hitA)) return false;
         if (hitA && (hitA == held0 || hitA == held1)) return false;
-        // Let Bruticus/Grimlock bare hands reach into destructible walls, and let hands touch/push/grab movable props;
+        // Let Bruticus/Grimlock bare hands reach into destructible walls, and let hands touch/push/grab movable props or pawns;
         // physical swords still collide solidly with walls, floors, pillars, and destructible cover!
-        if ((!isPhysicalSword && isGiant && IsDestructibleWallActor(hitA)) || IsMovablePropActor(hitA)) return false;
+        if ((!isPhysicalSword && isGiant && IsDestructibleWallActor(hitA)) || IsMovablePropActor(hitA) || IsPawnActor(hitA)) return false;
         hitP = { hp[0], hp[1], hp[2] };
         hitN = { hn[0], hn[1], hn[2] };
         return true;
@@ -1750,7 +1847,10 @@ bool CameraEyeForward(float* yawUU, float* fwd)
     *fwd = g_baseFwd;
     return true;
 }
-uintptr_t CameraFirstPersonPawn() { return GetTickCount() - g_fpTick < 250 ? g_fpPawn : 0; }
+uintptr_t CameraFirstPersonPawn()
+{
+    return (g_fpPawn && GetTickCount() - g_fpTick < 250 && IsLiveObject(g_fpPawn)) ? g_fpPawn : 0;
+}
 
 // The pickup a squeeze of the grip would pull (pull.cpp): its place in the headset's LOCAL space for the dot (vr.cpp)
 // - the inverse of the eyes' world = base + body x (XrToUE(local) x scale).
@@ -1798,10 +1898,6 @@ bool CameraVRToWorld(const float local[3], float w[3], bool point)
 }
 
 
-static int s_climbHoverOn[2] = {};
-static Vec3 s_climbHoverW[2] = {};
-static DWORD s_climbHoverTick[2] = {};
-
 static void PullMarkToVR()
 {
     auto worldToLocalXR = [&](const float wPos[3], bool point, float outL[3]) {
@@ -1824,25 +1920,16 @@ static void PullMarkToVR()
         VRSetPullMark(true, local, r / kWorldScale);
     }
 
-    const DWORD now = GetTickCount();
     for (int h = 0; h < 2; ++h) {
         VRGrabHint hint = {};
         int kind = 0;
         float hw[3] = {}, hn[3] = {}, hrad = 0.0f;
-        if (PullHoverHintWorld(h, kind, hw, hn, hrad) && kind != kHintNone) {
+        if (PullHoverHintWorld(h, kind, hw, hn, hrad) && kind >= 1 && kind <= 3) {
             hint.active = true;
             hint.kind = kind;
             hint.radiusM = hrad / kWorldScale;
             worldToLocalXR(hw, true, hint.posLocal);
             worldToLocalXR(hn, false, hint.normLocal);
-        } else if (s_climbHoverOn[h] && now - s_climbHoverTick[h] < 250u && !PullHoldingProp(h)) {
-            float cw[3] = { s_climbHoverW[h].x, s_climbHoverW[h].y, s_climbHoverW[h].z };
-            float cn[3] = { 0.0f, 0.0f, 1.0f };
-            hint.active = true;
-            hint.kind = kHintClimb;
-            hint.radiusM = 0.08f;
-            worldToLocalXR(cw, true, hint.posLocal);
-            worldToLocalXR(cn, false, hint.normLocal);
         }
         VRSetGrabHint(h, hint);
     }
@@ -1898,6 +1985,12 @@ static volatile DWORD g_gameTid;
 static volatile DWORD g_shotAimTick;     // on foot: g_aimPov is the gun hand's aim (game thread)
 static TPOV g_vehicleShot;
 static bool g_vehicleShotValid;
+bool CameraVehicleShotRotation(int& pitch, int& yaw)
+{
+    if (!g_vehicleShotValid || GetTickCount() - g_shotAimTick >= 250) return false;
+    pitch = g_vehicleShot.pitch; yaw = g_vehicleShot.yaw;
+    return true;
+}
 int g_shotDbg;                           // debug "shotdbg <0|1>"
 int g_shotMove = -1;                     // debug "shotmove <0|1>" (-1: ShotFromHand)
 static int __fastcall HookLineCheck(void* world, void* edx, uint8_t* hit, void* source, void* unused, const float* end,
@@ -1997,7 +2090,7 @@ static int __fastcall HookLineCheck(void* world, void* edx, uint8_t* hit, void* 
 
 static void UpdatePlayerProjectileRoll(uintptr_t pawn)
 {
-    struct TrackedProj { uintptr_t actor; int rollUU; DWORD bornTick; };
+    struct TrackedProj { uintptr_t actor; uintptr_t cls; uint32_t name04; uint32_t idx18; int rollUU; DWORD bornTick; };
     static TrackedProj s_proj[24] = {};
     static uintptr_t s_lastPawn = 0;
     static DWORD s_scanUntil = 0;
@@ -2025,7 +2118,7 @@ static void UpdatePlayerProjectileRoll(uintptr_t pawn)
 
     for (int i = 0; i < 24; ++i) {
         if (!s_proj[i].actor) continue;
-        if (!IsLiveObject(s_proj[i].actor) || now - s_proj[i].bornTick > 8000u)
+        if (!SameLiveObject(s_proj[i].actor, s_proj[i].cls, s_proj[i].name04, s_proj[i].idx18) || now - s_proj[i].bornTick > 8000u)
             s_proj[i] = {};
     }
 
@@ -2043,11 +2136,27 @@ static void UpdatePlayerProjectileRoll(uintptr_t pawn)
     }
     if (!s_projCls || oInst < 0 || oRot < 0) return;
 
-    if (now < s_scanUntil && now - s_lastScanAt >= 60u) {
+    if (now < s_scanUntil && now - s_lastScanAt >= 20u) {
         s_lastScanAt = now;
         char wname[96] = {};
         WeaponsInHandName(wname, sizeof wname);
         if (!strstr(wname, "FlameThrower") && !strstr(wname, "Shotgun")) {
+            static int oWep = -2, oSimProjs = -2;
+            if (oWep == -2) {
+                oWep = PropOffset("Engine.Pawn.weapon");
+                oSimProjs = PropOffset("TransContent.TnWeaponSawblade._SimulationProjectiles");
+            }
+            uintptr_t simPtrs[8] = {};
+            int simN = 0;
+            uintptr_t curWep = (oWep > 0) ? ReadU32(pawn + oWep) : 0;
+            if (curWep && IsLiveObject(curWep) && oSimProjs > 0 && strstr(wname, "Sawblade")) {
+                uintptr_t sd = ReadU32(curWep + oSimProjs);
+                uint32_t sn = ReadU32(curWep + oSimProjs + 4);
+                for (uint32_t si = 0; sd >= 0x10000 && si < sn && simN < 8; ++si) {
+                    uintptr_t sp = ReadU32(sd + si * 4);
+                    if (sp) simPtrs[simN++] = sp;
+                }
+            }
             struct ScanCtx {
                 uintptr_t pawn, projCls;
                 int oInst, oHidden;
@@ -2056,17 +2165,20 @@ static void UpdatePlayerProjectileRoll(uintptr_t pawn)
                 int rollUU;
                 DWORD now;
                 bool skipGrenade;
+                uintptr_t* simPtrs;
+                int simN;
                 char* loggedCls;
                 DWORD* loggedAt;
                 uintptr_t* cidCls;
                 int8_t* cidIsProj;
             } ctx = { pawn, s_projCls, oInst, oHidden, mHidden, s_proj, g_aimPov.roll, now, GrenadeHeld(),
-                      s_loggedCls, &s_loggedAt, s_cidCls, s_cidIsProj };
+                      simPtrs, simN, s_loggedCls, &s_loggedAt, s_cidCls, s_cidIsProj };
 
             ForEachActor([](uintptr_t a, void* p) -> bool {
                 ScanCtx& c = *(ScanCtx*)p;
                 if (a < 0x10000 || (a & 3)) return true;
-                uint16_t cid = (uint16_t)(*(const uint32_t*)(a + 0x14) & 0x1FFFu);
+                for (int si = 0; si < c.simN; ++si) if (c.simPtrs[si] == a) return true;
+                uint16_t cid = (uint16_t)(ReadU32(a + 0x14) & 0x1FFFu);
                 uintptr_t cls = ClassByIdFast(cid);
                 if (!cls) return true;
                 if (c.cidCls[cid] != cls) {
@@ -2088,7 +2200,7 @@ static void UpdatePlayerProjectileRoll(uintptr_t pawn)
                     for (int i = 0; i < 24; ++i) if (c.proj[i].bornTick < oldest) { oldest = c.proj[i].bornTick; slot = i; }
                 }
                 if (slot >= 0) {
-                    c.proj[slot] = { a, c.rollUU, c.now };
+                    c.proj[slot] = { a, cls, ReadU32(a + 0x04), ReadU32(a + 0x18), c.rollUU, c.now };
                     char cn[64] = {};
                     ObjName(cls, cn, sizeof cn);
                     if (strcmp(c.loggedCls, cn) != 0 || c.now - *c.loggedAt > 3000u) {
@@ -2105,7 +2217,7 @@ static void UpdatePlayerProjectileRoll(uintptr_t pawn)
 
     for (int i = 0; i < 24; ++i) {
         TrackedProj& tp = s_proj[i];
-        if (!tp.actor || !IsLiveObject(tp.actor)) continue;
+        if (!tp.actor || !SameLiveObject(tp.actor, tp.cls, tp.name04, tp.idx18)) { tp = {}; continue; }
         if (oRotRate >= 0) {
             int rr[3] = {};
             if (ReadMem(tp.actor + oRotRate, rr, sizeof rr)) {
@@ -2610,17 +2722,256 @@ int CameraCycleCutsceneMode()
     return next;
 }
 
-// Returns: 0 = Auto (1st-person priority + auto-classifier), 1 = Force 1st-person, 2 = Force 3rd-person
-static int SceneCameraPolicy(uintptr_t viewTarget, uintptr_t pawn)
+static bool HasCI(const char* h, const char* n)
+{
+    if (!h || !n || !*n) return false;
+    size_t nl = strlen(n);
+    for (const char* p = h; *p; p++) if (_strnicmp(p, n, nl) == 0) return true;
+    return false;
+}
+
+static bool IsDuelFinisherOrStruggle(const char* vt, const char* pkg)
+{
+    if (HasCI(vt, "TransitionCam") || HasCI(pkg, "Bumblebee_VIG")) return false;
+    return HasCI(vt, "Struggle") || HasCI(vt, "OvMTD") || HasCI(vt, "MvOTD") ||
+           HasCI(vt, "Finisher") || HasCI(vt, "Execution") || HasCI(vt, "QTE");
+}
+
+enum CutsceneIntent {
+    kCutUnknown = 0,
+    kCutPersonal1P,     // LookAround, close dialogue, lever, turret, zipline -> 1P, comfortable free head
+    kCutAction1P,       // QTE / struggle / duel finisher / execution -> 1P, tight head/gaze follow + tilt + lockHead
+    kCutVignetteLos1P,  // Short single-camera gameplay insert with direct LOS from hero -> 1P, gentle align toward event
+    kCutShowcase3P,     // Multi-cut Matinee, hero hidden/absent, blocked LOS / other room, showcase/transform -> 3P from frame 0
+};
+
+static const char* CutsceneIntentName(CutsceneIntent i)
+{
+    switch (i) {
+    case kCutPersonal1P:    return "1P-PERSONAL";
+    case kCutAction1P:      return "1P-ACTION";
+    case kCutVignetteLos1P: return "1P-VIGNETTE-LOS";
+    case kCutShowcase3P:    return "3P-GAME-CAM";
+    default:                return "UNKNOWN";
+    }
+}
+
+struct MatineeCutInfo {
+    bool found;
+    float interpLen;
+    float curPos;
+    int cutCount;
+    int uniqueCams;
+    int remainingCuts;
+    int groupCount;
+    char seqName[64];
+    char pkgName[64];
+};
+
+static bool InspectActiveMatinee(uintptr_t viewTarget, MatineeCutInfo& out)
+{
+    out = {};
+    static bool s_inited = false;
+    static uintptr_t s_clsInterp = 0, s_clsDirGroup = 0, s_clsDirTrack = 0;
+    static int s_playOff = -1, s_loopOff = -1, s_posOff = -1, s_dataOff = -1;
+    static int s_lenOff = -1, s_groupsOff = -1, s_tracksOff = -1, s_cutTrackOff = -1;
+    static int s_cutSz = 0, s_cutTimeOff = -1, s_cutCamOff = -1;
+    static uint32_t s_playMask = 0, s_loopMask = 0;
+    if (!s_inited) {
+        s_inited = true;
+        uintptr_t clsClass = FindObject("Class");
+        s_clsInterp   = FindObject("SeqAct_Interp", clsClass);
+        s_clsDirGroup = FindObject("InterpGroupDirector", clsClass);
+        s_clsDirTrack = FindObject("InterpTrackDirector", clsClass);
+        s_playOff     = PropOffset("Engine.SeqAct_Interp.bIsPlaying", &s_playMask);
+        s_loopOff     = PropOffset("Engine.SeqAct_Interp.bLooping", &s_loopMask);
+        s_posOff      = PropOffset("Engine.SeqAct_Interp.Position");
+        s_dataOff     = PropOffset("Engine.SeqAct_Interp.InterpData");
+        s_lenOff      = PropOffset("Engine.InterpData.InterpLength");
+        s_groupsOff   = PropOffset("Engine.InterpData.InterpGroups");
+        s_tracksOff   = PropOffset("Engine.InterpGroup.InterpTracks");
+        s_cutTrackOff = PropOffset("Engine.InterpTrackDirector.CutTrack");
+        uintptr_t cutStruct = FindObject("Engine.InterpTrackDirector.DirectorTrackCut");
+        if (!cutStruct) cutStruct = FindObject("DirectorTrackCut");
+        s_cutSz = cutStruct ? (int)(ReadU32(cutStruct + 0x34) & 0xFFFF) : 0;
+        s_cutTimeOff = PropOffset("Engine.InterpTrackDirector.DirectorTrackCut.Time");
+        if (s_cutTimeOff < 0) s_cutTimeOff = PropOffset("Engine.DirectorTrackCut.Time");
+        s_cutCamOff = PropOffset("Engine.InterpTrackDirector.DirectorTrackCut.TargetCamGroup");
+        if (s_cutCamOff < 0) s_cutCamOff = PropOffset("Engine.InterpTrackDirector.DirectorTrackCut.TargetCamGroupName");
+        if (s_cutCamOff < 0) s_cutCamOff = PropOffset("Engine.DirectorTrackCut.TargetCamGroup");
+        if (s_cutCamOff < 0) s_cutCamOff = PropOffset("Engine.DirectorTrackCut.TargetCamGroupName");
+        Log("camera: matinee inspector offsets groups=+%X tracks=+%X cutTrack=+%X cutSz=%d time=+%X cam=+%X",
+            s_groupsOff, s_tracksOff, s_cutTrackOff, s_cutSz, s_cutTimeOff, s_cutCamOff);
+    }
+    if (!s_clsInterp || s_playOff < 0 || !s_playMask || s_dataOff < 0 || s_lenOff < 0 ||
+        s_groupsOff < 0 || s_tracksOff < 0 || s_cutTrackOff < 0) {
+        return false;
+    }
+
+    uintptr_t vtPkg = LiveObject(viewTarget) ? PackageOf(viewTarget) : 0;
+    static std::unordered_map<uintptr_t, bool> s_interpClsMap;
+    static uintptr_t s_cidCls[0x2000] = {};
+    static int8_t s_cidIsInterp[0x2000] = {};
+
+    const uint32_t totalObjs = ObjCount();
+    uintptr_t objs[256];
+    uint16_t cids[256];
+    int bestScore = -1;
+    MatineeCutInfo best = {};
+
+    for (uint32_t baseIdx = 0; baseIdx < totalObjs; baseIdx += 256) {
+        uint32_t take = std::min<uint32_t>(256, totalObjs - baseIdx);
+        uint32_t got = ObjRun(baseIdx, take, objs, cids);
+        for (uint32_t k = 0; k < got; ++k) {
+            uintptr_t o = objs[k];
+            if (!o) continue;
+            const uint16_t cid = cids[k];
+            uintptr_t c = (cid < 0x2000) ? ClassByIdFast(cid) : 0;
+            bool is = false;
+            if (cid < 0x2000 && c && s_cidCls[cid] == c) {
+                if (s_cidIsInterp[cid] == 0) continue;
+                is = true;
+            } else {
+                if (!IsLiveObject(o)) continue;
+                if (!c) c = ObjClass(o);
+                if (!c) continue;
+                auto it = s_interpClsMap.find(c);
+                if (it != s_interpClsMap.end()) is = it->second;
+                else {
+                    char cn[96] = "";
+                    is = (c == s_clsInterp) || (ObjName(c, cn, sizeof cn) && strstr(cn, "SeqAct_Interp") && IsA(o, s_clsInterp));
+                    s_interpClsMap[c] = is;
+                }
+                if (cid < 0x2000) { s_cidCls[cid] = c; s_cidIsInterp[cid] = is ? 1 : 0; }
+                if (!is) continue;
+            }
+            if (!IsLiveObject(o)) continue;
+            if ((ReadU32(o + s_playOff) & s_playMask) == 0) continue;
+            if (s_loopOff >= 0 && s_loopMask && (ReadU32(o + s_loopOff) & s_loopMask) != 0) continue;
+
+            uintptr_t data = ReadU32(o + s_dataOff);
+            if (!data || !IsLiveObject(data)) continue;
+            float len = 0.0f, curPos = 0.0f;
+            bool okLen = false;
+            uint32_t lb = ReadU32(data + s_lenOff, &okLen);
+            if (okLen) memcpy(&len, &lb, 4);
+            if (!okLen || !isfinite(len) || len <= 0.5f || len >= 7200.0f) continue;
+            if (s_posOff >= 0) {
+                bool okP = false;
+                uint32_t pb = ReadU32(o + s_posOff, &okP);
+                if (okP) memcpy(&curPos, &pb, 4);
+                if (!isfinite(curPos)) curPos = 0.0f;
+            }
+
+            uint32_t gArr[2] = {};
+            if (!ReadMem(data + s_groupsOff, gArr, 8) || gArr[0] < 0x10000 || gArr[1] == 0 || gArr[1] > 128) continue;
+            int cutCount = 0, uniqueCams = 0, remCuts = 0;
+            bool hasDirector = false;
+
+            for (uint32_t gi = 0; gi < gArr[1]; ++gi) {
+                uintptr_t grp = ReadU32(gArr[0] + gi * 4);
+                if (!grp || !IsLiveObject(grp)) continue;
+                bool isDirGrp = s_clsDirGroup && IsA(grp, s_clsDirGroup);
+                if (!isDirGrp) {
+                    char gcn[64] = "";
+                    if (ObjName(ObjClass(grp), gcn, sizeof gcn) && strstr(gcn, "InterpGroupDirector")) isDirGrp = true;
+                }
+                if (!isDirGrp) continue;
+                uint32_t tArr[2] = {};
+                if (!ReadMem(grp + s_tracksOff, tArr, 8) || tArr[0] < 0x10000 || tArr[1] == 0 || tArr[1] > 64) continue;
+                for (uint32_t ti = 0; ti < tArr[1]; ++ti) {
+                    uintptr_t tr = ReadU32(tArr[0] + ti * 4);
+                    if (!tr || !IsLiveObject(tr)) continue;
+                    bool isDirTr = s_clsDirTrack && IsA(tr, s_clsDirTrack);
+                    if (!isDirTr) {
+                        char tcn[64] = "";
+                        if (ObjName(ObjClass(tr), tcn, sizeof tcn) && strstr(tcn, "InterpTrackDirector")) isDirTr = true;
+                    }
+                    if (!isDirTr) continue;
+                    uint32_t cArr[2] = {};
+                    if (!ReadMem(tr + s_cutTrackOff, cArr, 8) || cArr[0] < 0x10000 || cArr[1] == 0 || cArr[1] > 128) continue;
+                    hasDirector = true;
+                    cutCount = (int)cArr[1];
+                    if (s_cutSz >= 12 && s_cutSz <= 64) {
+                        uint32_t seenCams[64] = {};
+                        int seenN = 0;
+                        int rem = 0;
+                        for (uint32_t ci = 0; ci < cArr[1]; ++ci) {
+                            uintptr_t elem = cArr[0] + ci * (uint32_t)s_cutSz;
+                            if (s_cutTimeOff >= 0 && s_cutTimeOff + 4 <= s_cutSz) {
+                                float ct = 0.0f;
+                                bool okT = false;
+                                uint32_t tb = ReadU32(elem + s_cutTimeOff, &okT);
+                                if (okT) { memcpy(&ct, &tb, 4); if (isfinite(ct) && ct >= curPos - 0.25f) rem++; }
+                            }
+                            if (s_cutCamOff >= 0 && s_cutCamOff + 4 <= s_cutSz) {
+                                uint32_t fnIdx = ReadU32(elem + s_cutCamOff);
+                                if (fnIdx != 0) {
+                                    bool dup = false;
+                                    for (int s = 0; s < seenN; ++s) if (seenCams[s] == fnIdx) { dup = true; break; }
+                                    if (!dup && seenN < 64) seenCams[seenN++] = fnIdx;
+                                }
+                            }
+                        }
+                        uniqueCams = (s_cutCamOff >= 0 && seenN > 0) ? seenN : cutCount;
+                        remCuts = (s_cutTimeOff >= 0) ? rem : cutCount;
+                    } else {
+                        uniqueCams = cutCount;
+                        remCuts = cutCount;
+                    }
+                    break;
+                }
+                if (hasDirector) break;
+            }
+            if (!hasDirector) continue;
+
+            const bool samePkg = vtPkg && (PackageOf(o) == vtPkg);
+            int score = (samePkg ? 10000 : 0) + cutCount * 100 + (int)fminf(len, 90.0f);
+            if (score > bestScore) {
+                bestScore = score;
+                best = {};
+                best.found = true;
+                best.interpLen = len;
+                best.curPos = curPos;
+                best.cutCount = cutCount;
+                best.uniqueCams = uniqueCams;
+                best.remainingCuts = remCuts;
+                best.groupCount = (int)gArr[1];
+                ObjName(o, best.seqName, sizeof best.seqName);
+                ObjName(PackageOf(o), best.pkgName, sizeof best.pkgName);
+            }
+        }
+    }
+    if (best.found) {
+        out = best;
+        return true;
+    }
+    return false;
+}
+
+static std::atomic<bool> g_cutSkipBlocked{ false };
+bool CameraCutsceneSkipBlocked() { return g_cutSkipBlocked.load(std::memory_order_relaxed); }
+
+static bool IsSoundwaveChar()
+{
+    char ch[48] = "";
+    BodyCharacterName(ch, sizeof ch);
+    return HasCI(ch, "Soundwave") && !HasCI(ch, "Megatron");
+}
+
+// Returns: 0 = Auto (Frame-0 classifier), 1 = Force 1st-person, 2 = Force 3rd-person
+static int SceneCameraPolicy(uintptr_t viewTarget, uintptr_t pawn, bool pawnShown)
 {
     static uintptr_t vtWas, pawnWas;
     static DWORD verWas;
+    static bool shownWas;
     static int policy;
     DWORD ver = g_cutOverrideVer;
-    if (viewTarget == vtWas && pawn == pawnWas && ver == verWas) return policy;
+    if (viewTarget == vtWas && pawn == pawnWas && ver == verWas && pawnShown == shownWas) return policy;
     vtWas = viewTarget;
     pawnWas = pawn;
     verWas = ver;
+    shownWas = pawnShown;
     char scene[96] = "", level[96] = "", vt[96] = "?";
     if (LiveObject(viewTarget)) { ObjName(PackageOf(viewTarget), scene, sizeof scene); ObjName(viewTarget, vt, sizeof vt); }
     if (LiveObject(pawn)) ObjName(PackageOf(pawn), level, sizeof level);
@@ -2629,26 +2980,12 @@ static int SceneCameraPolicy(uintptr_t viewTarget, uintptr_t pawn)
         strcpy_s(g_lastScenePkg, scene);
         ReleaseSRWLockExclusive(&g_cutOverrideLock);
     }
-    auto hasCI = [](const char* h, const char* n) {
-        if (!h || !n || !*n) return false;
-        size_t nl = strlen(n);
-        for (const char* p = h; *p; p++) {
-            size_t j = 0;
-            while (j < nl && p[j] && tolower((unsigned char)p[j]) == tolower((unsigned char)n[j])) j++;
-            if (j == nl) return true;
-        }
-        return false;
-    };
     AcquireSRWLockShared(&g_cutOverrideLock);
     const bool forceFP = ExactInList(g_cfg.cutsceneForceFirstPerson, scene) || NameInList(g_cfg.cutsceneForceFirstPerson, scene);
     const bool explicit3P = ExactInList(g_cfg.cutsceneGameCamera, scene);
     const bool levelListed3P = NameInList(g_cfg.cutsceneGameCamera, level);
     ReleaseSRWLockShared(&g_cutOverrideLock);
 
-    // Stage 7 strict 1st-person priority:
-    // - Explicit user VR menu override wins first (Force 1P or Force 3P).
-    // - Confirmed rapid-cut / wide multi-character cinematics (aerial flyovers + Megatron/Starscream multi-cut scenes)
-    //   use clean 3D 3rd-person, while true 1P TnLookAroundCameraActor vignettes & Combaticon dialogues stay 1st-person!
     static uintptr_t s_lookAroundCls = 0;
     static uint32_t s_lookAroundCnt = 0;
     const bool checkVt = LiveObject(viewTarget) && viewTarget != pawn;
@@ -2657,22 +2994,22 @@ static int SceneCameraPolicy(uintptr_t viewTarget, uintptr_t pawn)
         if (oc != s_lookAroundCnt) { s_lookAroundCnt = oc; s_lookAroundCls = FindObject("TransGame.TnLookAroundCameraActor"); }
     }
     const bool isLookAround = checkVt && s_lookAroundCls && IsA(viewTarget, s_lookAroundCls);
+    const bool isDuelFinisher = IsDuelFinisherOrStruggle(vt, scene);
 
-    const bool knownMultiCut = !isLookAround && (
-        hasCI(scene, "IntroCine") || hasCI(scene, "BridgeCollapse") || hasCI(scene, "SSAttacks") ||
-        hasCI(scene, "TansprtStop") || hasCI(scene, "TansprtTrnform") || hasCI(scene, "Ending") ||
-        hasCI(scene, "Outro") ||
-        hasCI(scene, "L05_Starscream_VIG") || hasCI(scene, "L06_Wastes_Intro_VIG") ||
-        hasCI(scene, "L06_Soundwave_Intro_VIG") || hasCI(scene, "L06_OPvMEG_VIG") ||
-        hasCI(scene, "L08a_SSIntro_DSN") || hasCI(scene, "L08a_GrimlockCell_VIG") ||
-        hasCI(scene, "L08a_SwoopCell_VIG") || hasCI(scene, "L08a_ResearchCenter_DSN"));
+    const bool isSoundwaveIntro = IsSoundwaveChar() && HasCI(scene, "L05_Soundwave_VIG") && (isLookAround || !pawnShown);
+    // Minimal non-Matinee / special showcase exceptions (regular multi-cut & distant cinematics are handled by Frame-0 classifier).
+    const bool knownShowcase = !isLookAround && !isDuelFinisher && (
+        HasCI(scene, "IntroCine") || HasCI(scene, "Ending") || HasCI(scene, "Outro") ||
+        HasCI(scene, "TansprtTrnform") || HasCI(scene, "TransExterior") || HasCI(scene, "BridgeCollapse") ||
+        HasCI(scene, "Bumblebee_VIG") || HasCI(scene, "Bruticus") || HasCI(vt, "TransitionCam"));
     const bool knownCloseFP =
-        isLookAround || hasCI(scene, "SwindleDoor") || hasCI(scene, "BrawlIntro") ||
-        hasCI(scene, "RoadC_Vig") || hasCI(scene, "Intro_VIG");
+        isLookAround || isDuelFinisher || HasCI(scene, "SwindleDoor") || HasCI(scene, "BrawlIntro") ||
+        HasCI(scene, "CableRoom") || HasCI(scene, "TowCable") || HasCI(scene, "Zipline");
 
     if (forceFP) policy = 1;
-    else if (explicit3P || knownMultiCut) policy = 2;
-    else if (!knownCloseFP && levelListed3P && (hasCI(scene, "CINE_") || hasCI(scene, "IntroCine"))) policy = 2;
+    else if (explicit3P || knownShowcase || isSoundwaveIntro) policy = 2;
+    else if (isLookAround || isDuelFinisher) policy = 1;
+    else if (!knownCloseFP && levelListed3P && (HasCI(scene, "CINE_") || HasCI(scene, "IntroCine"))) policy = 2;
     else policy = 0;
 
     static char logged[96];
@@ -2681,9 +3018,9 @@ static int SceneCameraPolicy(uintptr_t viewTarget, uintptr_t pawn)
         strcpy_s(logged, scene);
         policyLogged = policy;
         Log("camera: cutscene package %s (%s, lookAround=%d, level %s): %s", scene, vt, isLookAround ? 1 : 0, level,
-            policy == 1 ? "FORCED 1ST-PERSON (user override)" :
-            policy == 2 ? "3RD-PERSON (rapid-cut / wide cinematic)" :
-            "1ST-PERSON PRIORITY (auto rapid-cut detector active)");
+            policy == 1 ? (forceFP ? "FORCED 1ST-PERSON (user override)" : "1ST-PERSON (LookAround/QTE)") :
+            policy == 2 ? (explicit3P ? "FORCED 3RD-PERSON (user override)" : "3RD-PERSON (showcase exception)") :
+            "AUTO (Frame-0 Matinee + LOS classifier)");
     }
     return policy;
 }
@@ -2691,6 +3028,14 @@ static int SceneCameraPolicy(uintptr_t viewTarget, uintptr_t pawn)
 static struct {
     bool active;
     bool latchedThirdPerson;
+    CutsceneIntent intent;
+    bool classified;
+    int frames;
+    int noSubjectFrames;
+    bool matineeChecked;
+    MatineeCutInfo mat;
+    bool hasEventYaw;
+    float eventYaw;
     uintptr_t prevVt;
     uintptr_t startPawn;
     TPOV prevPov;
@@ -2700,11 +3045,14 @@ static struct {
     int totalCuts;
     DWORD wideSince;
     DWORD endedAt;
+    DWORD startAt;
     Vec3 prevPuppetHead;
     bool hasPrevPuppetHead;
+    Vec3 prevPuppetStep;
+    bool hasPrevPuppetStep;
 } g_cutClass;
 
-static bool UpdateCutsceneAutoThirdPerson(uintptr_t viewTarget, uintptr_t pawn, uintptr_t pc, const TPOV& rawPov, bool isEye0, DWORD tick)
+static bool UpdateCutsceneAutoThirdPerson(uintptr_t viewTarget, uintptr_t pawn, uintptr_t pc, const TPOV& rawPov, bool pawnShown, bool isEye0, DWORD tick)
 {
     const bool inScripted = pawn && viewTarget && viewTarget != pawn && viewTarget != pc;
     if (!inScripted) {
@@ -2724,9 +3072,11 @@ static bool UpdateCutsceneAutoThirdPerson(uintptr_t viewTarget, uintptr_t pawn, 
         g_cutClass.startPawn = pawn;
         g_cutClass.prevPov = rawPov;
         g_cutClass.havePrev = true;
-        return false;
+        g_cutClass.startAt = tick;
     }
-    if (!isEye0) return g_cutClass.latchedThirdPerson;
+    if (!isEye0) return g_cutClass.latchedThirdPerson || (g_cutClass.noSubjectFrames > 0 && !g_cutClass.classified);
+    g_cutClass.frames++;
+
     static uintptr_t s_lookAroundCls = 0;
     static uint32_t s_lookAroundCnt = 0;
     const bool checkVt = LiveObject(viewTarget) && viewTarget != pawn;
@@ -2735,74 +3085,131 @@ static bool UpdateCutsceneAutoThirdPerson(uintptr_t viewTarget, uintptr_t pawn, 
         if (oc != s_lookAroundCnt) { s_lookAroundCnt = oc; s_lookAroundCls = FindObject("TransGame.TnLookAroundCameraActor"); }
     }
     const bool isLookAround = checkVt && s_lookAroundCls && IsA(viewTarget, s_lookAroundCls);
-    if (!isLookAround && !g_cutClass.latchedThirdPerson) {
-        char pk[96] = "?", vn[64] = "?";
-        if (LiveObject(viewTarget)) { ObjName(PackageOf(viewTarget), pk, sizeof pk); ObjName(viewTarget, vn, sizeof vn); }
-        auto latch = [&](const char* reason) {
-            g_cutClass.latchedThirdPerson = true;
-            Log("camera: cutscene auto-classifier -> 3RD-PERSON (%s, vt=%s pkg=%s)", reason, vn, pk);
-        };
-        if (g_cutClass.startPawn && pawn != g_cutClass.startPawn) {
-            latch("pawn swapped mid-cutscene");
-        } else if (BodyPlayerPuppetCount() > 2) {
-            latch("multiple ambiguous player-matching puppets");
+    char pk[96] = "?", vn[64] = "?";
+    if (LiveObject(viewTarget)) { ObjName(PackageOf(viewTarget), pk, sizeof pk); ObjName(viewTarget, vn, sizeof vn); }
+    const bool isStruggleQte = IsDuelFinisherOrStruggle(vn, pk);
+    const bool fastRideFP = isStruggleQte || HasCI(pk, "CableRoom") || HasCI(pk, "TowCable") || HasCI(pk, "Zipline");
+
+    auto finishClassify = [&](CutsceneIntent intent, const char* reason, float camDist, bool losCam, bool losFocus) {
+        g_cutClass.intent = intent;
+        g_cutClass.latchedThirdPerson = (intent == kCutShowcase3P);
+        g_cutClass.classified = true;
+        Log("camera: cutscene classify -> %s (reason=%s, vt=%s pkg=%s, mat=%d len=%.1fs cuts=%d uniq=%d groups=%d, dist=%.0f losCam=%d losFocus=%d pawnShown=%d puppets=%d)",
+            CutsceneIntentName(intent), reason, vn, pk,
+            g_cutClass.mat.found ? 1 : 0, g_cutClass.mat.interpLen, g_cutClass.mat.cutCount,
+            g_cutClass.mat.uniqueCams, g_cutClass.mat.groupCount,
+            camDist, losCam ? 1 : 0, losFocus ? 1 : 0, pawnShown ? 1 : 0, BodyPlayerPuppetCount());
+    };
+
+    // Frame-0 (with up to 3-frame warm-up for Matinee bIsPlaying & BodyPuppetHead registration) classification:
+    const bool needReevalMatinee = (!g_cutClass.matineeChecked && !g_cutClass.mat.found && g_cutClass.frames <= 3 && !isLookAround && !isStruggleQte);
+    if (!g_cutClass.classified || needReevalMatinee) {
+        // Level 1: Unambiguous engine signals
+        if (IsSoundwaveChar() && HasCI(pk, "L05_Soundwave_VIG") && (isLookAround || !pawnShown)) {
+            finishClassify(kCutShowcase3P, "Soundwave intro 3P until transform", 0.0f, false, false);
+        } else if (isLookAround) {
+            finishClassify(kCutPersonal1P, "TnLookAroundCameraActor", 0.0f, true, true);
+        } else if (isStruggleQte) {
+            finishClassify(kCutAction1P, "QTE/struggle/finisher", 0.0f, true, true);
+        } else if (WeaponsTransforming()) {
+            finishClassify(kCutShowcase3P, "scripted transform showcase", 0.0f, false, false);
         } else {
-            float pLoc[3] = {}, at[3] = { rawPov.x, rawPov.y, rawPov.z }, ph[3] = {}, my = 0.0f;
-            float distToSubject = 1e9f;
-            if (ReadVec(pawn + g_fp.location, pLoc)) {
-                float dx = rawPov.x - pLoc[0], dy = rawPov.y - pLoc[1], dz = rawPov.z - pLoc[2];
-                distToSubject = sqrtf(dx * dx + dy * dy + dz * dz);
-            }
-            if (BodyPuppetHead(at, 4500.0f, ph, &my)) {
-                float pd = sqrtf((rawPov.x - ph[0]) * (rawPov.x - ph[0]) + (rawPov.y - ph[1]) * (rawPov.y - ph[1]) + (rawPov.z - ph[2]) * (rawPov.z - ph[2]));
-                if (pd < distToSubject) distToSubject = pd;
-                if (g_cutClass.hasPrevPuppetHead) {
-                    float jx = ph[0] - g_cutClass.prevPuppetHead.x, jy = ph[1] - g_cutClass.prevPuppetHead.y, jz = ph[2] - g_cutClass.prevPuppetHead.z;
-                    if (jx * jx + jy * jy + jz * jz > 200.0f * 200.0f) latch("puppet head jumped >200 uu in 1 frame");
+            // Level 2: Matinee Director-Track prediction (strict true-cinematic threshold; never 3P for short lever/door pans)
+            if (!g_cutClass.matineeChecked) {
+                if (InspectActiveMatinee(viewTarget, g_cutClass.mat) || g_cutClass.frames >= 3) {
+                    g_cutClass.matineeChecked = true;
                 }
-                g_cutClass.prevPuppetHead = { ph[0], ph[1], ph[2] };
-                g_cutClass.hasPrevPuppetHead = true;
             }
-            if (!g_cutClass.latchedThirdPerson) {
-                const float giantScale = fminf(fmaxf(kWorldScale / 200.0f, 1.0f), 2.5f);
-                const float wideLim = 1550.0f * giantScale;
-                if (distToSubject > wideLim) {
-                    if (!g_cutClass.wideSince) g_cutClass.wideSince = tick;
-                    if (tick - g_cutClass.wideSince > 500) latch("wide camera framing (scaled)");
+            const bool trueMultiCutCine = g_cutClass.mat.found && (!pawnShown || CameraCinematic()) &&
+                ((g_cutClass.mat.interpLen >= 12.0f && (g_cutClass.mat.cutCount >= 4 || g_cutClass.mat.uniqueCams >= 3)) ||
+                 (g_cutClass.mat.interpLen >= 15.0f && g_cutClass.mat.groupCount >= 5));
+            if (trueMultiCutCine) {
+                finishClassify(kCutShowcase3P, "full story matinee cinematic", 0.0f, false, false);
+            } else if (!g_cutClass.classified) {
+                // Level 3: Hero presence & framing (default 1P whenever hero is present; 3P only when hero is absent or high flyover)
+                const int pupCount = BodyPlayerPuppetCount();
+                if (pupCount > 2) {
+                    finishClassify(kCutShowcase3P, "multiple ambiguous player puppets", 0.0f, false, false);
                 } else {
-                    g_cutClass.wideSince = 0;
+                    float camPos[3] = { rawPov.x, rawPov.y, rawPov.z };
+                    float heroEye[3] = {};
+                    bool haveHero = false;
+                    float camDist = 1e9f;
+                    if (pawnShown && !WeaponsVehicleForm() && !WeaponsTRexForm() && SceneHeadWorld(heroEye)) {
+                        float dx = camPos[0] - heroEye[0], dy = camPos[1] - heroEye[1], dz = camPos[2] - heroEye[2];
+                        camDist = sqrtf(dx * dx + dy * dy + dz * dz);
+                        haveHero = true;
+                    }
+                    float ph[3] = {}, my = 0.0f;
+                    if (BodyPuppetHead(camPos, 4500.0f, ph, &my)) {
+                        float dx = camPos[0] - ph[0], dy = camPos[1] - ph[1], dz = camPos[2] - ph[2];
+                        float pd = sqrtf(dx * dx + dy * dy + dz * dz);
+                        if (!haveHero || pd < camDist) {
+                            memcpy(heroEye, ph, sizeof heroEye);
+                            camDist = pd;
+                            haveHero = true;
+                        }
+                    }
+                    if (!haveHero) {
+                        g_cutClass.noSubjectFrames++;
+                        if (g_cutClass.noSubjectFrames >= 3) {
+                            finishClassify(kCutShowcase3P, "hero absent from scene", 1e9f, false, false);
+                        } else {
+                            // Hold off 1P for up to 2 frames while BodyWantPuppet() registers a cinematic puppet
+                            g_cutClass.prevVt = viewTarget;
+                            g_cutClass.prevPov = rawPov;
+                            g_cutClass.havePrev = true;
+                            return true;
+                        }
+                    } else {
+                        g_cutClass.noSubjectFrames = 0;
+                        const float giantScale = fminf(fmaxf(kWorldScale / 200.0f, 1.0f), 2.5f);
+                        const float dz = camPos[2] - heroEye[2];
+                        const float camPitchDeg = (float)(short)(uint16_t)rawPov.pitch * (360.0f / 65536.0f);
+                        const bool skyFlyover = (!pawnShown && dz > 1400.0f * giantScale && camPitchDeg < -25.0f);
+                        if (skyFlyover) {
+                            finishClassify(kCutShowcase3P, "aerial flyover", camDist, false, false);
+                        } else if (camDist < 900.0f * giantScale && fabsf(dz) < 600.0f * giantScale) {
+                            finishClassify(kCutPersonal1P, "personal 1P framing", camDist, true, true);
+                        } else {
+                            Vec3 camFwd = RotatorToMat(rawPov.pitch, rawPov.yaw, 0).col(0);
+                            float rayEnd[3] = { camPos[0] + camFwd.x * 6000.0f, camPos[1] + camFwd.y * 6000.0f, camPos[2] + camFwd.z * 6000.0f };
+                            float tHit = 1.0f;
+                            bool hitW = WorldWallHit(pawn, camPos, rayEnd, &tHit);
+                            float focusDist = (hitW && tHit > 0.02f) ? fmaxf(tHit * 6000.0f - 40.0f, 120.0f) : 1800.0f;
+                            float focusPos[3] = { camPos[0] + camFwd.x * focusDist, camPos[1] + camFwd.y * focusDist, camPos[2] + camFwd.z * focusDist };
+                            float fdx = focusPos[0] - heroEye[0], fdy = focusPos[1] - heroEye[1];
+                            g_cutClass.eventYaw = fmodf(atan2f(fdy, fdx) / kUURotToRad + 65536.0f, 65536.0f);
+                            g_cutClass.hasEventYaw = true;
+                            finishClassify(kCutVignetteLos1P, "in-world 1P gameplay camera", camDist, true, true);
+                        }
+                    }
                 }
             }
         }
     }
-    if (g_cutClass.havePrev && !g_cutClass.latchedThirdPerson && !isLookAround) {
-        float dx = rawPov.x - g_cutClass.prevPov.x;
-        float dy = rawPov.y - g_cutClass.prevPov.y;
-        float dz = rawPov.z - g_cutClass.prevPov.z;
-        float jumpDist = sqrtf(dx * dx + dy * dy + dz * dz);
-        auto angDiffDeg = [](int a, int b) {
-            return fabsf((float)(short)(uint16_t)((a - b) & 0xFFFF)) * (360.0f / 65536.0f);
+
+    // Level 4: Minimal hard-break safety net only (pawn swap or massive puppet teleport in hidden-pawn cinematic)
+    if (!g_cutClass.latchedThirdPerson && !isLookAround && !isStruggleQte) {
+        auto latchRuntime = [&](const char* reason) {
+            g_cutClass.intent = kCutShowcase3P;
+            g_cutClass.latchedThirdPerson = true;
+            Log("camera: cutscene safety-net -> 3P-GAME-CAM (%s, vt=%s pkg=%s)", reason, vn, pk);
         };
-        float yawJump = angDiffDeg(rawPov.yaw, g_cutClass.prevPov.yaw);
-        float pitchJump = angDiffDeg(rawPov.pitch, g_cutClass.prevPov.pitch);
-        bool vtSwitch = (viewTarget != g_cutClass.prevVt);
-        bool hardCut = vtSwitch || jumpDist > 450.0f || yawJump > 55.0f || pitchJump > 45.0f;
-        DWORD lastCut = g_cutClass.cutCount > 0 ? g_cutClass.cutTicks[(g_cutClass.cutCount - 1) & 7] : 0;
-        if (hardCut && (!lastCut || tick - lastCut > 320)) {
-            g_cutClass.cutTicks[g_cutClass.cutCount & 7] = tick;
-            g_cutClass.cutCount++;
-            g_cutClass.totalCuts++;
-            int recentCuts = 0;
-            int nCheck = g_cutClass.cutCount < 8 ? g_cutClass.cutCount : 8;
-            for (int i = 0; i < nCheck; i++) {
-                if (tick - g_cutClass.cutTicks[i] <= 6000) recentCuts++;
-            }
-            if (recentCuts >= 3 || (vtSwitch && g_cutClass.totalCuts >= 2)) {
-                g_cutClass.latchedThirdPerson = true;
-                char pk[96] = "?", vn[64] = "?";
-                if (LiveObject(viewTarget)) { ObjName(PackageOf(viewTarget), pk, sizeof pk); ObjName(viewTarget, vn, sizeof vn); }
-                Log("camera: cutscene auto-classifier -> 3RD-PERSON (%d cuts in 6.0s, total %d; jump=%.0f uu, dYaw=%.0f deg, vt=%s pkg=%s)",
-                    recentCuts, g_cutClass.totalCuts, jumpDist, yawJump, vn, pk);
+        if (g_cutClass.startPawn && pawn != g_cutClass.startPawn) {
+            latchRuntime("pawn swapped mid-cutscene");
+        } else if (!pawnShown && CameraCinematic() && !fastRideFP) {
+            float at[3] = { rawPov.x, rawPov.y, rawPov.z }, ph[3] = {}, my = 0.0f;
+            if (BodyPuppetHead(at, 4500.0f, ph, &my)) {
+                if (g_cutClass.hasPrevPuppetHead) {
+                    float jx = ph[0] - g_cutClass.prevPuppetHead.x, jy = ph[1] - g_cutClass.prevPuppetHead.y, jz = ph[2] - g_cutClass.prevPuppetHead.z;
+                    float jLen = sqrtf(jx * jx + jy * jy + jz * jz);
+                    if ((tick - g_cutClass.startAt >= 400u) && jLen > 900.0f) {
+                        latchRuntime("puppet head teleported mid-cutscene");
+                    }
+                }
+                g_cutClass.prevPuppetHead = { ph[0], ph[1], ph[2] };
+                g_cutClass.hasPrevPuppetHead = true;
             }
         }
     }
@@ -3047,9 +3454,16 @@ static void UpdateImmersiveTilt(bool scene, bool vehicle, bool chase, uintptr_t 
             }
             ImmQuat qTilt = ImmQMul(qw, ImmQConj(s_twist));
             rawTiltDeg = 2.0f * acosf(fminf(fabsf(qTilt.w), 1.0f)) * 57.29578f;
-            const bool forceFull = (s_twistLock > 0.0f) || WeaponsTransforming() || g_special;
-            wUsed = forceFull ? 1.0f : ImmersiveDeadzoneScale(rawTiltDeg, tiltThresh);
-            target = ImmQSlerp(kIdent, qTilt, wUsed);
+            const bool actionScene = scene && (g_cutClass.intent == kCutAction1P);
+            const bool calmScene = scene && !actionScene;
+            const bool forceFull = (s_twistLock > 0.0f) || WeaponsTransforming() || g_special || actionScene;
+            if (calmScene && s_twistLock <= 0.0f) {
+                wUsed = 0.0f;
+                target = kIdent;
+            } else {
+                wUsed = forceFull ? 1.0f : ImmersiveDeadzoneScale(rawTiltDeg, tiltThresh);
+                target = ImmQSlerp(kIdent, qTilt, wUsed);
+            }
             have = true;
         }
     }
@@ -3302,6 +3716,44 @@ static void UpdateCutsceneExitGlide(uintptr_t pawn, const Vec3& targetBase, cons
     }
 }
 
+static std::atomic<uint32_t> g_floorSnapGen{ 0 };
+static std::atomic<bool> g_resetStickCrouchReq{ false };
+
+void CameraSnapFloorScale()
+{
+    g_floorSnapGen.fetch_add(1, std::memory_order_release);
+    g_resetStickCrouchReq.store(true, std::memory_order_release);
+}
+
+static float ReadLivePawnStandingCollHeight(uintptr_t pawn, bool brutEye)
+{
+    if (pawn && !brutEye && g_pl.pawn == pawn && g_pl.savedCylH > 20.0f) return g_pl.savedCylH;
+    if (brutEye && g_pl.pawn == pawn && g_pl.savedCylH >= 550.0f) return g_pl.savedCylH;
+    if (pawn) {
+        static int s_colOff = -2, s_cylOff = -2, s_hOff = -2;
+        if (s_colOff == -2) {
+            s_colOff = PropOffset("Engine.Actor.CollisionComponent");
+            s_cylOff = PropOffset("Engine.Pawn.CylinderComponent");
+            s_hOff = PropOffset("Engine.CylinderComponent.CollisionHeight");
+        }
+        if (s_hOff > 0) {
+            uintptr_t comp = (s_colOff > 0) ? ReadU32(pawn + s_colOff) : 0;
+            if (!comp && s_cylOff > 0) comp = ReadU32(pawn + s_cylOff);
+            if (comp && IsLiveObject(comp)) {
+                bool ok = false;
+                uint32_t u = ReadU32(comp + s_hOff, &ok);
+                float ch = 0.0f;
+                if (ok) {
+                    memcpy(&ch, &u, 4);
+                    if (isfinite(ch) && ch >= 20.0f && ch <= 2000.0f && (!brutEye || ch >= 550.0f))
+                        return ch;
+                }
+            }
+        }
+    }
+    return brutEye ? (EngineIsMultiplayer(pawn) ? 620.0f : 1000.0f) : 225.0f;
+}
+
 // The player's own pawn is the view target: draw from its eyes, aim with the right controller. false = not the
 // player's view (the caller applies the head only).
 static bool FirstPerson(uintptr_t cam, TPOV* pov, const VREyeView& eye)
@@ -3368,10 +3820,57 @@ static bool FirstPerson(uintptr_t cam, TPOV* pov, const VREyeView& eye)
             leverCamAt = tick;
         }
     } else if (!leverAct) leverFollow = false;
-    const bool autoCutThirdPerson = !fake && !leverOn && UpdateCutsceneAutoThirdPerson(viewTarget, pawn, pc, *pov, eye.eye == 0, tick);
-    if (leverFollow && autoCutThirdPerson) {
+    // When ALREADY mounted in 1P on a turret, clear lever/scene auto-3P immediately; also skip updating autoCut during lever/turret.
+    if (WeaponsMountedTurret(pawn) || WeaponsTurretMounting(pawn)) {
+        g_cutClass.latchedThirdPerson = false;
+        g_cutClass.wideSince = 0;
+    }
+    static uintptr_t s_lookAroundCls = 0;
+    static uint32_t s_lookAroundCnt = 0;
+    if (!s_lookAroundCls || !IsLiveObject(s_lookAroundCls)) {
+        uint32_t oc = ObjCount();
+        if (oc != s_lookAroundCnt) { s_lookAroundCnt = oc; s_lookAroundCls = FindObject("TransGame.TnLookAroundCameraActor"); }
+    }
+    const bool isLookAroundVt = s_lookAroundCls && LiveObject(viewTarget) && IsA(viewTarget, s_lookAroundCls);
+    const bool isLookAroundActive = isLookAroundVt &&
+        (fabsf(*(float*)(viewTarget + kLacLeft)) > 1.0f || fabsf(*(float*)(viewTarget + kLacRight)) > 1.0f ||
+         fabsf(*(float*)(viewTarget + kLacUp)) > 1.0f || fabsf(*(float*)(viewTarget + kLacDown)) > 1.0f);
+    // Update QTE eligibility & duel finisher 1P state for this frame's cutscene / view target.
+    static bool s_inDuelFinisherCam = false;
+    static int hidOff = -2;
+    static uint32_t hidMask;
+    if (hidOff == -2) { hidOff = PropOffset("Engine.Actor.bHidden", &hidMask); Log("camera: Actor.bHidden +%X mask %X", hidOff, hidMask); }
+    const bool pawnShown = pawn && hidOff > 0 && hidMask && !(ReadU32(pawn + hidOff) & hidMask);
+    bool isDuelFinisherCam = false;
+    {
+        char pkQ[96] = "", vtQ[96] = "";
+        if (LiveObject(viewTarget)) { ObjName(PackageOf(viewTarget), pkQ, sizeof pkQ); ObjName(viewTarget, vtQ, sizeof vtQ); }
+        isDuelFinisherCam = IsDuelFinisherOrStruggle(vtQ, pkQ);
+        s_inDuelFinisherCam = isDuelFinisherCam;
+        const bool isVig = HasCI(pkQ, "_VIG_") || HasCI(pkQ, "_VIG");
+        const bool isGrimCell = HasCI(pkQ, "GrimlockCell") || HasCI(pkQ, "Shockwave");
+        const bool isSwIntro = IsSoundwaveChar() && (viewTarget && viewTarget != pawn) && HasCI(pkQ, "L05_Soundwave_VIG") && (isLookAroundVt || !pawnShown);
+        g_cutSkipBlocked.store(isSwIntro, std::memory_order_relaxed);
+        const bool allow = !isSwIntro && (isDuelFinisherCam || isLookAroundVt || isGrimCell ||
+                           (HasCI(pkQ, "OptiMegs") && !HasCI(vtQ, "TransitionCam")) ||
+                           ((BodyIsGrimlock() || BodyIsBruticus()) && !isVig));
+        g_cutAllowsQTE.store(allow, std::memory_order_relaxed);
+    }
+    const bool turretMountCam = pawn && !fake && (WeaponsMountedTurret(pawn) || WeaponsTurretMounting(pawn));
+    if (turretMountCam) {
+        g_cutClass.latchedThirdPerson = false;
+        g_cutClass.wideSince = 0;
+    }
+    if (pawn && !fake && !turretMountCam && viewTarget && viewTarget != pawn && viewTarget != pc) {
+        BodyWantPuppet();
+    }
+    const bool autoCutThirdPerson = !fake && !leverOn && !turretMountCam &&
+                                    UpdateCutsceneAutoThirdPerson(viewTarget, pawn, pc, *pov, pawnShown, eye.eye == 0, tick);
+    const bool isAction1P = isDuelFinisherCam || (g_cutClass.intent == kCutAction1P);
+    if (leverFollow && !pawnShown && CameraCinematic() && g_cutClass.mat.found &&
+        g_cutClass.mat.interpLen >= 15.0f && (g_cutClass.mat.cutCount >= 4 || g_cutClass.mat.uniqueCams >= 3)) {
         leverFollow = false;
-        Log("camera: post-lever multi-cut cinematic detected -> releasing to 3rd-person camera");
+        Log("camera: post-lever full story cinematic detected -> releasing to 3rd-person camera");
     }
     bool leverView = leverOn || (!autoCutThirdPerson && pawn && !fake && leverCam && viewTarget == leverCam && (leverFollow || tick - leverCamAt < 2500));
     if (!leverView) leverCam = 0;
@@ -3389,41 +3888,34 @@ static bool FirstPerson(uintptr_t cam, TPOV* pov, const VREyeView& eye)
     // When UE3 blends back to gameplay after a bomb/cutscene (e.g. L04c post-bomb escape), ViewTarget briefly
     // becomes PlayerController (pc) for ~1.0 s while the player is ALREADY controlling their visible pawn!
     // Treat pcViewPlay directly as 1st-person gameplay so the player NEVER runs in 3rd-person for the first seconds!
-    static int hidOff = -2;
-    static uint32_t hidMask;
-    if (hidOff == -2) { hidOff = PropOffset("Engine.Actor.bHidden", &hidMask); Log("camera: Actor.bHidden +%X mask %X", hidOff, hidMask); }
-    const bool pawnShown = pawn && hidOff > 0 && hidMask && !(ReadU32(pawn + hidOff) & hidMask);
     const bool pcViewPlay = pawn && !fake && viewTarget == pc && pawnShown;
     static DWORD s_sceneGraceUntil = 0;
     static bool  s_sceneGracePuppet = false;
-    static uintptr_t s_lookAroundCls = 0;
-    static uint32_t s_lookAroundCnt = 0;
-    if (!s_lookAroundCls || !IsLiveObject(s_lookAroundCls)) {
-        uint32_t oc = ObjCount();
-        if (oc != s_lookAroundCnt) { s_lookAroundCnt = oc; s_lookAroundCls = FindObject("TransGame.TnLookAroundCameraActor"); }
-    }
-    const bool isLookAroundVt = s_lookAroundCls && LiveObject(viewTarget) && IsA(viewTarget, s_lookAroundCls);
-    if (pawn && !leverView && !pcViewPlay && (fake || ReadU32(cam + g_fp.viewTarget) != pawn)) {
+    if (pawn && !leverView && !pcViewPlay && !turretMountCam && (fake || ReadU32(cam + g_fp.viewTarget) != pawn)) {
         float dx = pov->x - loc[0], dy = pov->y - loc[1], dz = pov->z - loc[2];
         const float pawnCamDist = sqrtf(dx * dx + dy * dy + dz * dz);
         float head[3];
         // Tight proximity for regular CameraActor cutscenes (1300 enter / 1800 stay, scaled for giant characters like
-        // Grimlock/Bruticus so close-ups remain 1st-person!), while true TnLookAroundCameraActor vignettes use generous hysteresis.
+        // Grimlock/Bruticus so close-ups remain 1st-person!), while LookAround, Action-1P, and direct-LOS vignettes use generous bounds.
         const float giantScale = fminf(fmaxf(kWorldScale / 200.0f, 1.0f), 2.5f);
-        const float camLim = isLookAroundVt ? (g_scene ? 6500.0f : 4500.0f) : ((g_scene ? 1800.0f : 1300.0f) * giantScale);
-        bool nearCam = fake || pawnCamDist < camLim;
+        const float camLim = (isLookAroundActive || isAction1P) ? (g_scene ? 6500.0f : 4500.0f)
+                           : (g_cutClass.intent == kCutVignetteLos1P) ? (8000.0f * giantScale)
+                           : ((g_scene ? 1800.0f : 1300.0f) * giantScale);
+        bool nearCam = fake || turretMountCam || pawnCamDist < camLim;
         bool shown = pawnShown;
         g_scenePuppet = false;
-        int scenePol = fake ? 1 : SceneCameraPolicy(ReadU32(cam + g_fp.viewTarget), pawn);
-        bool sceneFp = g_cfg.cutsceneFirstPerson && (fake || scenePol == 1 || (scenePol == 0 && !autoCutThirdPerson));
-        bool okPawn = sceneFp && nearCam && shown && SceneHeadWorld(head) && !WeaponsVehicleForm() && !WeaponsTRexForm();
+        int scenePol = (fake || turretMountCam) ? 1 : SceneCameraPolicy(ReadU32(cam + g_fp.viewTarget), pawn, pawnShown);
+        bool sceneFp = g_cfg.cutsceneFirstPerson && (fake || turretMountCam || scenePol == 1 || (scenePol == 0 && !autoCutThirdPerson));
+        bool okPawn = sceneFp && nearCam && (shown || turretMountCam) && SceneHeadWorld(head) && (turretMountCam || (!WeaponsVehicleForm() && !WeaponsTRexForm()));
         bool okPuppet = false;
         float puppetCamDist = 1e9f;
         float puppetHead[3] = {}, puppetEye[3] = {}, puppetFace[3] = {}, my = 0.0f;
-        if (sceneFp && !fake) {
+        if (sceneFp && !fake && !turretMountCam) {
             BodyWantPuppet();
             float at[3] = { pov->x, pov->y, pov->z };
-            if (BodyPuppetHead(at, isLookAroundVt ? 6500.0f : camLim, puppetHead, &my, puppetEye, puppetFace)) {
+            const float maxZDiff = isDuelFinisherCam ? 1600.0f : 800.0f;
+            if (BodyPuppetHead(at, (isLookAroundActive || isDuelFinisherCam) ? 6500.0f : camLim, puppetHead, &my, puppetEye, puppetFace) &&
+                fabsf(puppetHead[2] - pov->z) <= maxZDiff) {
                 float pdx = pov->x - puppetHead[0], pdy = pov->y - puppetHead[1], pdz = pov->z - puppetHead[2];
                 puppetCamDist = sqrtf(pdx * pdx + pdy * pdy + pdz * pdz);
                 okPuppet = true;
@@ -3449,9 +3941,9 @@ static bool FirstPerson(uintptr_t cam, TPOV* pov, const VREyeView& eye)
             ok = true;
             g_scenePuppet = s_sceneGracePuppet;
         }
-        if (eye.eye == 0) g_sceneFrames = ok ? g_sceneFrames + 1 : 0;
+        if (eye.eye == 0) g_sceneFrames = (ok && (turretMountCam || g_scene)) ? std::max(g_sceneFrames + 1, 2) : ok ? g_sceneFrames + 1 : 0;
         bool was = g_scene;
-        g_scene = ok && (g_scene || g_sceneFrames >= 2);
+        g_scene = ok && (g_scene || turretMountCam || g_sceneFrames >= 2);
         if (g_scene && !was && (!leftAt || GetTickCount() - leftAt > 3000)) g_sceneAlign = true;
         if (!g_scene && was) leftAt = GetTickCount();
         if (g_scene != was)
@@ -3479,7 +3971,16 @@ static bool FirstPerson(uintptr_t cam, TPOV* pov, const VREyeView& eye)
         DWORD startTick;
     };
     static TurretGlide g_turGlide = {};
-    if (!pawn || (ReadU32(cam + g_fp.viewTarget) != pawn && !scene && !leverView && !pcViewPlay)) {
+    float trexExecEyeW[3] = {};
+    float trexExecRotW[9] = {};
+    const bool trexExecCam = !scene && WeaponsTRexForm() && BodyTRexExecutionJawCam(trexExecEyeW, trexExecRotW);
+    Mat3 trexJawRotW = {};
+    if (trexExecCam) {
+        for (int r = 0; r < 3; ++r)
+            for (int c = 0; c < 3; ++c)
+                trexJawRotW.m[r][c] = trexExecRotW[r * 3 + c];
+    }
+    if (!pawn || (ReadU32(cam + g_fp.viewTarget) != pawn && !scene && !leverView && !pcViewPlay && !trexExecCam && !turretMountCam)) {
         g_scripted3PCutscene = (pawn != 0 && viewTarget != 0 && viewTarget != pawn && viewTarget != pc && !leverView && !pcViewPlay);
         if (g_bodyInit) Log("camera: first person off (pawn %08X, view target %08X)", (unsigned)pawn, ReadU32(cam + g_fp.viewTarget));
         g_bodyInit = false;
@@ -3613,11 +4114,14 @@ static bool FirstPerson(uintptr_t cam, TPOV* pov, const VREyeView& eye)
         if (g_sceneAlign && eye.eye == 0) {
             int hp, hy, hr;
             MatToRotator(XrRotToUE(QuatToMat(eye.qx, eye.qy, eye.qz, eye.qw)), hp, hy, hr);
-            int ref = faceOk ? (int)faceYaw : (pelvisOk ? bodyHeading : pov->yaw);
+            int ref = (g_cutClass.intent == kCutVignetteLos1P && g_cutClass.hasEventYaw)
+                    ? ((int)g_cutClass.eventYaw & 0xFFFF)
+                    : (faceOk ? (int)faceYaw : (pelvisOk ? bodyHeading : pov->yaw));
             int curHeadWorld = ((int)g_bodyYaw + hy) & 0xFFFF;
             float alignSignedDeg = (float)(short)(uint16_t)((ref - curHeadWorld) & 0xFFFF) * 360.0f / 65536.0f;
             float alignErrDeg = fabsf(alignSignedDeg);
-            const float entryDeadzone = (g_cfg.cutsceneFollowBody && g_cfg.cutsceneFollowAngle > 0.5f)
+            const float entryDeadzone = isAction1P ? 10.0f :
+                                      (g_cfg.cutsceneFollowBody && g_cfg.cutsceneFollowAngle > 0.5f)
                                       ? fmaxf(g_cfg.cutsceneFollowAngle * 0.65f, 35.0f) : 45.0f;
             s_sceneBodyAnchor = bodyHeading;
             s_sceneAnchorValid = true;
@@ -3651,17 +4155,19 @@ static bool FirstPerson(uintptr_t cam, TPOV* pov, const VREyeView& eye)
             // - Past the threshold (sustained >= 0.45 s for torso, or >= 0.65 s and > max(limit+25, 85) deg for
             //   extreme face turns when bound/stationary), apply ONLY the minimal turn needed to bring the action
             //   back inside the comfort cone (leaving 45% of limitDeg as margin so back-and-forth never oscillates).
-            const float limitDeg = (g_cfg.cutsceneFollowBody && g_cfg.cutsceneFollowAngle > 0.5f)
+            const float limitDeg = isAction1P ? 8.0f :
+                                 (g_cfg.cutsceneFollowBody && g_cfg.cutsceneFollowAngle > 0.5f)
                                  ? fmaxf(g_cfg.cutsceneFollowAngle, 15.0f) : 0.0f;
             if (limitDeg > 0.5f) {
                 DWORD nowC = GetTickCount();
-                const float keepDeg = limitDeg * 0.45f;
-                const bool coolOk = (nowC - s_lastAutoTurnAt >= 1500);
+                const float keepDeg = isAction1P ? 2.0f : (limitDeg * 0.45f);
+                const bool coolOk = isAction1P || (nowC - s_lastAutoTurnAt >= 1500);
+                const DWORD holdReqMs = isAction1P ? 0u : 450u;
                 float bodyErrDeg = remainderf((float)bodyHeading - (float)s_sceneBodyAnchor, 65536.0f) * 360.0f / 65536.0f;
                 bool turned = false;
                 if (fabsf(bodyErrDeg) > limitDeg && coolOk) {
                     if (!s_turnHoldSince) s_turnHoldSince = nowC;
-                    if (nowC - s_turnHoldSince >= 450) {
+                    if (nowC - s_turnHoldSince >= holdReqMs) {
                         float minTurnDeg = bodyErrDeg - (bodyErrDeg > 0.0f ? keepDeg : -keepDeg);
                         s_sceneBodyAnchor = (s_sceneBodyAnchor + (int)(minTurnDeg * 65536.0f / 360.0f)) & 0xFFFF;
                         s_turnHoldSince = 0;
@@ -3717,15 +4223,17 @@ static bool FirstPerson(uintptr_t cam, TPOV* pov, const VREyeView& eye)
                 dg((float)s_sceneBodyAnchor), dg((float)bodyHeading), faceOk ? dg(faceYaw) : 0.0f,
                 dg((float)g_sceneYawOff), dg(sceneTurn), dg(target), dg(g_bodyYaw));
         }
-        if (g_cfg.cutsceneTurnTime <= 0.01f) {
+        const float effTurnTime = isAction1P ? 0.12f : g_cfg.cutsceneTurnTime;
+        if (effTurnTime <= 0.01f) {
             g_bodyYaw = target;
             g_turnDt = 0.0f;
         } else if (eye.eye == 0) {
             float diff = (float)(short)(uint16_t)(((int)target - (int)g_bodyYaw) & 0xFFFF);
-            float k = 1.0f - expf(-g_turnDt / (g_cfg.cutsceneTurnTime / 3.0f));
+            float k = 1.0f - expf(-g_turnDt / (effTurnTime / 3.0f));
             float step = diff * k;
-            // Cap angular speed to <= 65 deg/s for VR comfort (never whips the player's head!)
-            float maxStep = 65.0f * (65536.0f / 360.0f) * fminf(g_turnDt, 0.1f);
+            // Cap angular speed to <= 65 deg/s for normal cutscenes, tighter 240 deg/s for final duel QTE/finishers
+            float maxDegPerS = isAction1P ? 240.0f : 65.0f;
+            float maxStep = maxDegPerS * (65536.0f / 360.0f) * fminf(g_turnDt, 0.1f);
             if (step > maxStep) step = maxStep;
             if (step < -maxStep) step = -maxStep;
             g_bodyYaw = fabsf(diff) < 40.0f ? target : fmodf(g_bodyYaw + step + 65536.0f, 65536.0f);
@@ -3733,7 +4241,29 @@ static bool FirstPerson(uintptr_t cam, TPOV* pov, const VREyeView& eye)
         }
         }
     } else if (eye.eye == 0) {
+        static bool s_wasTrexExecCam = false;
         float turn = stickTurn();
+        if (trexExecCam) {
+            int jp = 0, jy = 0, jr = 0, hpE = 0, hyE = 0, hrE = 0;
+            MatToRotator(trexJawRotW, jp, jy, jr);
+            MatToRotator(XrRotToUE(QuatToMat(eye.qx, eye.qy, eye.qz, eye.qw)), hpE, hyE, hrE);
+            g_bodyYaw = fmodf((float)((jy - hyE) & 0xFFFF) + 65536.0f, 65536.0f);
+            turn = 0.0f;
+            static DWORD s_trexCamLogAt = 0;
+            if (!s_wasTrexExecCam || GetTickCount() - s_trexCamLogAt >= 2000u) {
+                s_trexCamLogAt = GetTickCount();
+                s_wasTrexExecCam = true;
+                Log("camera: T-Rex execution jaw cam ON (jaw p=%.1f y=%.1f r=%.1f deg, hmd y=%.1f deg, eye=%.0f,%.0f,%.0f)",
+                    (float)(short)(uint16_t)jp * 360.0f / 65536.0f,
+                    (float)(short)(uint16_t)jy * 360.0f / 65536.0f,
+                    (float)(short)(uint16_t)jr * 360.0f / 65536.0f,
+                    (float)(short)(uint16_t)hyE * 360.0f / 65536.0f,
+                    trexExecEyeW[0], trexExecEyeW[1], trexExecEyeW[2]);
+            }
+        } else if (s_wasTrexExecCam) {
+            s_wasTrexExecCam = false;
+            Log("camera: T-Rex execution jaw cam OFF");
+        }
         // The stick turns room-forward. Gaze and the boost arrow both steer toward a fixed world heading.
         LONG face = InterlockedExchange(&g_faceYaw, -1);
         if (face >= 0) { g_bodyYaw = (float)face; turn = 0.0f; Log("camera: body faces %.1f deg", face * 360.0f / 65536.0f); }
@@ -3743,8 +4273,6 @@ static bool FirstPerson(uintptr_t cam, TPOV* pov, const VREyeView& eye)
             bool haveTur = WeaponsTurretAim(pawn, tp, ty);
             if (!s_turMounted) {
                 s_turMounted = true;
-                g_turGlide.active = true;
-                g_turGlide.isExit = false;
                 Vec3 startEye = g_lastEyeMidValid ? g_lastEyeMidWorld : Vec3{ loc[0], loc[1], loc[2] + g_eyeUp };
                 float seatEyeA[3] = {};
                 Vec3 curAnchor = WeaponsTurretSeat(pawn, seatEyeA, tp, ty)
@@ -3752,19 +4280,27 @@ static bool FirstPerson(uintptr_t cam, TPOV* pov, const VREyeView& eye)
                     : Vec3{ loc[0], loc[1], loc[2] + g_eyeUp };
                 Vec3 relOff = CSub(startEye, curAnchor);
                 float relD = sqrtf(relOff.x * relOff.x + relOff.y * relOff.y + relOff.z * relOff.z);
-                if (relD > 1200.0f && relD > 1e-3f) relOff = CScl(relOff, 260.0f / relD);
-                g_turGlide.startRelOffset = relOff;
-                g_turGlide.startAnchor = curAnchor;
-                g_turGlide.startYaw = g_bodyYaw;
-                int hpT = 0, hyT = 0, hrT = 0;
-                MatToRotator(XrRotToUE(QuatToMat(eye.qx, eye.qy, eye.qz, eye.qw)), hpT, hyT, hrT);
-                g_turGlide.startHeadYaw = (float)hyT;
-                g_turGlide.t = 0.0f;
-                g_turGlide.dur = fminf(fmaxf(0.45f + sqrtf(fminf(relD, 1200.0f)) * 0.015f, 0.45f), 0.85f);
-                g_turGlide.stickOff = 0.0f;
-                g_turGlide.startTick = GetTickCount();
-                Log("camera: turret entry glide started (dur=%.2f s, dist=%.0f uu, ready=%d)",
-                    g_turGlide.dur, relD, WeaponsTurretReady(pawn) ? 1 : 0);
+                if (relD <= 180.0f) {
+                    // Already aligned in 1P during the mount scene -> no outside-body glide jump!
+                    g_turGlide.active = false;
+                    g_turretGlideOutside = false;
+                } else {
+                    g_turGlide.active = true;
+                    g_turGlide.isExit = false;
+                    if (relD > 1200.0f && relD > 1e-3f) relOff = CScl(relOff, 260.0f / relD);
+                    g_turGlide.startRelOffset = relOff;
+                    g_turGlide.startAnchor = curAnchor;
+                    g_turGlide.startYaw = g_bodyYaw;
+                    int hpT = 0, hyT = 0, hrT = 0;
+                    MatToRotator(XrRotToUE(QuatToMat(eye.qx, eye.qy, eye.qz, eye.qw)), hpT, hyT, hrT);
+                    g_turGlide.startHeadYaw = (float)hyT;
+                    g_turGlide.t = 0.0f;
+                    g_turGlide.dur = fminf(fmaxf(0.45f + sqrtf(fminf(relD, 1200.0f)) * 0.015f, 0.45f), 0.85f);
+                    g_turGlide.stickOff = 0.0f;
+                    g_turGlide.startTick = GetTickCount();
+                    Log("camera: turret entry glide started (dur=%.2f s, dist=%.0f uu, ready=%d)",
+                        g_turGlide.dur, relD, WeaponsTurretReady(pawn) ? 1 : 0);
+                }
             }
             if (turn != 0.0f) {
                 if (g_turGlide.active) g_turGlide.stickOff += turn;
@@ -3840,7 +4376,7 @@ static bool FirstPerson(uintptr_t cam, TPOV* pov, const VREyeView& eye)
     }
     static bool chaseBlocked;    // (ChaseAutoFirstPerson: the chase camera pulled in hard - the seat for now)
     static DWORD chaseTightSince, chaseClearSince;
-    bool chaseWanted = vehicle && (g_cfg.vehicleCamera == 1 || (trex && !g_cfg.trexFirstPerson));
+    bool chaseWanted = vehicle && !trexExecCam && (g_cfg.vehicleCamera == 1 || (trex && !g_cfg.trexFirstPerson));
     const bool brutEye = !vehicle && !scene && BodyIsBruticus();
     const bool grimEye = !vehicle && !scene && BodyIsGrimlock();
     const float effEyeUp = (brutEye && g_eyeUp < 300.0f) ? 520.0f
@@ -3856,31 +4392,40 @@ static bool FirstPerson(uintptr_t cam, TPOV* pov, const VREyeView& eye)
         static uintptr_t s_floorPawn = 0;
         static float s_floorDist = 0.0f;
         static DWORD s_floorProbeAt = 0;
+        static uint32_t s_seenSnapGen = 0;
+        static float s_lastCollH = 0.0f;
         static int s_physOff = -2;
         if (s_physOff == -2) s_physOff = PropOffset("Engine.Actor.physics");
-        float collH = brutEye ? (g_pawnCollHeight >= 550.0f ? g_pawnCollHeight : (EngineIsMultiplayer(pawn) ? 620.0f : 1000.0f))
-                              : (g_pawnCollHeight > 20.0f ? g_pawnCollHeight : 225.0f);
-        if (pawn != s_floorPawn || s_floorDist < 20.0f ||
-            (brutEye && s_floorDist < (EngineIsMultiplayer(pawn) ? 450.0f : 650.0f)) ||
-            (!brutEye && s_floorDist > 600.0f && collH < 500.0f)) {
+        const uint32_t curSnapGen = g_floorSnapGen.load(std::memory_order_acquire);
+        float collH = ReadLivePawnStandingCollHeight(pawn, brutEye);
+        const bool snapNow = (pawn != s_floorPawn) || (s_seenSnapGen != curSnapGen) ||
+                             (fabsf(collH - s_lastCollH) > 25.0f) || (s_floorDist < 20.0f) ||
+                             (brutEye && s_floorDist < (EngineIsMultiplayer(pawn) ? 450.0f : 650.0f)) ||
+                             (!brutEye && s_floorDist > 600.0f && collH < 500.0f);
+        if (snapNow) {
             s_floorPawn = pawn;
+            s_seenSnapGen = curSnapGen;
+            s_lastCollH = collH;
+            g_pawnCollHeight = collH;
             s_floorDist = collH;
             s_floorProbeAt = 0;
         }
         DWORD nowF = GetTickCount();
-        if (!vehicle && !scene && nowF - s_floorProbeAt >= 200) {
+        if (!vehicle && !scene && (snapNow || nowF - s_floorProbeAt >= 200)) {
             s_floorProbeAt = nowF;
             uint8_t phys = (s_physOff >= 0) ? (uint8_t)(ReadU32(pawn + s_physOff) & 0xFF) : 1;
             const float curCylDelta = g_plCylCenterDeltaUU.load(std::memory_order_relaxed);
             const float curLegTuck = g_plLegTuck01.load(std::memory_order_relaxed);
-            if (phys == 1 && fabsf(curCylDelta) < 1.0f && curLegTuck < 0.02f && g_pl.crouchDropUU < 10.0f) {
+            if (phys == 1 && curLegTuck < 0.05f) {
                 float pA[3] = { loc[0], loc[1], loc[2] };
-                float pB[3] = { loc[0], loc[1], loc[2] - collH * 1.45f };
+                float pB[3] = { loc[0], loc[1], loc[2] - collH * 1.45f - 80.0f };
                 float hitP[3] = {};
                 if (WorldLineHit(pawn, pA, pB, hitP, nullptr, 0x2286u)) {
-                    float d = loc[2] - hitP[2];
-                    if (d >= collH * 0.72f && d <= collH * 1.15f)
-                        s_floorDist += (d - s_floorDist) * 0.35f;
+                    float d = (loc[2] - hitP[2]) - curCylDelta;
+                    if (d >= collH * 0.65f && d <= collH * 1.25f) {
+                        if (snapNow) s_floorDist = d;
+                        else s_floorDist += (d - s_floorDist) * 0.50f;
+                    }
                 }
             }
         }
@@ -3892,7 +4437,7 @@ static bool FirstPerson(uintptr_t cam, TPOV* pov, const VREyeView& eye)
                    : (!vehicle && g_cfg.floorMatchScale) ? floorScale
                    : (!vehicle && BodyIsBruticus() && g_cfg.worldScale < 350.0f) ? g_cfg.worldScale * 3.3f
                    : g_cfg.worldScale;
-        if (g_curScale <= 0.0f) g_curScale = want;
+        if (g_curScale <= 0.0f || snapNow) g_curScale = want;
         g_curScale += (want - g_curScale) * (1.0f - expf(-(g_pairDraw ? dt : dt * 2.0f) / 0.25f));
         if (fabsf(want - g_curScale) < 0.5f) g_curScale = want;
         static float s_toldFloorScale = 0.0f;
@@ -3915,7 +4460,7 @@ static bool FirstPerson(uintptr_t cam, TPOV* pov, const VREyeView& eye)
     static float roofUp = -1.0f;
     if (eye.eye == 0) {
         float full = seatV[1], up = full;
-        if (vehicle && g_cfg.vehicleRoofClamp && full > 40.0f) {
+        if (vehicle && !flying && g_cfg.vehicleRoofClamp && full > 40.0f) {
             float ra[3] = { loc[0], loc[1], loc[2] + 10.0f }, rb[3] = { loc[0], loc[1], loc[2] + full + 30.0f }, rt = 1.0f;
             if (WorldWallHit(pawn, ra, rb, &rt)) up = fminf(full, fmaxf(10.0f + rt * (full + 20.0f) - 30.0f, 30.0f));
         }
@@ -3988,6 +4533,9 @@ static bool FirstPerson(uintptr_t cam, TPOV* pov, const VREyeView& eye)
                 if (fabsf(instVz) < 6.0f) g_pl.physHeadVelZ += (instVz - g_pl.physHeadVelZ) * fminf(pdtC / 0.06f, 1.0f);
             }
             g_pl.prevPhysHeadZ = physRelM;
+            if (g_resetStickCrouchReq.exchange(false, std::memory_order_acq_rel)) {
+                g_stickCrouchM = 0.0f;
+            }
             if (g_cfg.stickCrouch) {
                 const float axis = VRCrouchStickAxis();
                 // Snappy Bonelab-grade crouch/stand speed: full 72% travel in ~0.34 s
@@ -4044,8 +4592,7 @@ static bool FirstPerson(uintptr_t cam, TPOV* pov, const VREyeView& eye)
         g_baseInit = false;
         g_chaseValid = false;
     } else if (eye.eye == 0 || !g_baseInit) {
-        float height = chase ? chaseV[1] : vehicle ? vehEye
-                     : (effEyeUp + (!canCrouch && g_cfg.floorMatchScale ? floorStageBiasM * kWorldScale : 0.0f));
+        float height = chase ? chaseV[1] : vehicle ? vehEye : effEyeUp;
         float forward = chase ? chaseV[0] : vehicle ? seatV[0] : effEyeFwd;
         float side = chase ? chaseV[2] : vehicle ? seatV[2] : 0.0f;
         const bool turretNow = !vehicle && !scene && WeaponsTurretMounting(pawn);
@@ -4167,7 +4714,8 @@ static bool FirstPerson(uintptr_t cam, TPOV* pov, const VREyeView& eye)
             float sh[3];
             bool have = seatOn && BodyVehicleSeatShift(sh);
             if (have) g_seatShiftLast = Vec3{ sh[0], sh[1], sh[2] };
-            g_seatShiftW += ((have ? 1.0f : 0.0f) - g_seatShiftW) * (1.0f - expf(-pdt / 0.3f));
+            const float shiftTau = (have && flying) ? 0.05f : 0.25f;
+            g_seatShiftW += ((have ? 1.0f : 0.0f) - g_seatShiftW) * (1.0f - expf(-pdt / shiftTau));
             if (g_seatShiftW < 0.002f) g_seatShiftW = 0.0f;
             if (g_seatShiftW > 0.998f) g_seatShiftW = 1.0f;
             static bool toldSeat;
@@ -4210,7 +4758,7 @@ static bool FirstPerson(uintptr_t cam, TPOV* pov, const VREyeView& eye)
                 float sl = sqrtf(spWant.x * spWant.x + spWant.y * spWant.y + spWant.z * spWant.z);
                 if (immFollow && !g_special && sl > 220.0f) spWant = CScl(spWant, 220.0f / sl);
             }
-            float ks = 1.0f - expf(-pdt / (immFollow ? 0.045f : g_special ? 0.1f : 0.25f));
+            float ks = 1.0f - expf(-pdt / (immFollow ? 0.045f : (g_special && WeaponsSwordDuel()) ? 0.03f : g_special ? 0.1f : 0.25f));
             spOff = CAdd(spOff, CScl(CSub(spWant, spOff), ks));
             if (fabsf(spOff.x) + fabsf(spOff.y) + fabsf(spOff.z) < 0.3f && !followHead) spOff = { 0, 0, 0 };
             want = CAdd(want, spOff);
@@ -4348,16 +4896,6 @@ static bool FirstPerson(uintptr_t cam, TPOV* pov, const VREyeView& eye)
                 if (nowc - told > 5000) { told = nowc; Log("camera: the chase camera pulled in to %.0f%% (a wall or ceiling)", clear * 100.0f); }
             }
         }
-        if (scene) {
-            // Lying-down 1P cutscenes (e.g. L01 Bumblebee waking on the Ark bridge floor): keep the eyes just above
-            // the floor surface so the wide VR frustum near-plane never clips into under-floor void.
-            const float minFloor = fmaxf((g_cfg.nearClip > 0.0f ? g_cfg.nearClip : 30.0f) + 8.0f, 34.0f);
-            float pa[3] = { want.x, want.y, want.z + 30.0f }, pb[3] = { want.x, want.y, want.z - 40.0f }, ft = 1.0f;
-            if (WorldWallHit(pawn, pa, pb, &ft) && ft > 0.02f) {
-                float floorZ = pa[2] + (pb[2] - pa[2]) * ft;
-                if (want.z < floorZ + minFloor) want.z = floorZ + minFloor;
-            }
-        }
         if (chase && g_chaseValid && g_baseInit && !viewEdit) {
             float k = 1.0f - expf(-pdt / 0.15f);
             Vec3 piv = { loc[0], loc[1], loc[2] + vehEye };
@@ -4367,13 +4905,32 @@ static bool FirstPerson(uintptr_t cam, TPOV* pov, const VREyeView& eye)
         } else {
             g_base = want;
         }
+        {
+            float grabPos[3];
+            if (BossModeLocalIsGrabbedHunter(grabPos)) {
+                g_base = { grabPos[0], grabPos[1], grabPos[2] };
+            }
+        }
         g_chaseValid = chase;
         g_baseInit = true;
     } else {
         g_base = CAdd(g_base, CSub(Vec3{ loc[0], loc[1], loc[2] }, g_basePawn));
     }
+    if (scene) {
+        // Lying-down / knocked-down 1P cutscenes (e.g. L01 Bumblebee or L09 Optimus): always keep eyes above floor!
+        const float minFloor = fmaxf((g_cfg.nearClip > 0.0f ? g_cfg.nearClip : 30.0f) + 8.0f, 34.0f);
+        float pa[3] = { g_base.x, g_base.y, g_base.z + 30.0f }, pb[3] = { g_base.x, g_base.y, g_base.z - 40.0f }, ft = 1.0f;
+        if (WorldWallHit(pawn, pa, pb, &ft) && ft > 0.02f) {
+            float floorZ = pa[2] + (pb[2] - pa[2]) * ft;
+            if (g_base.z < floorZ + minFloor) g_base.z = floorZ + minFloor;
+        }
+    }
     g_basePawn = { loc[0], loc[1], loc[2] };
     base = g_base;
+    if (trexExecCam) {
+        base = { trexExecEyeW[0], trexExecEyeW[1], trexExecEyeW[2] };
+        g_base = base;
+    }
     if (viewEdit && eye.eye == 0) {   // (the adjustment's log: the eyes' base from the vehicle, in the body's axes)
         static DWORD told;
         DWORD n = GetTickCount();
@@ -4430,6 +4987,7 @@ static bool FirstPerson(uintptr_t cam, TPOV* pov, const VREyeView& eye)
         s_anyGrappleActive = moveActive && (isLedge || isEnv);
         // Mirror to file-scope flag read by UpdateTightWallCollision (prevents mid-grapple 28->175 uu hitbox inflation!)
         g_anyGrappleActive = s_anyGrappleActive;
+        g_grappleAirborne = moveActive && isLedge;
         bool hasInput = input > 0 && ReadU32(move + input) != 0;
         grapple = moveActive && isEnv && hasInput && target > 0 && ReadVec(move + target, world);
         // All grapples (both TnEnvironmentGrappleMove and TnLedgeGrappleMove, including fall recovery) stay 1st-person.
@@ -4546,7 +5104,7 @@ static bool FirstPerson(uintptr_t cam, TPOV* pov, const VREyeView& eye)
     }
     if (autoGrapple) return false;
 
-    if (scene || WeaponsMountedTurret(pawn)) {
+    if (scene || WeaponsMountedTurret(pawn) || trexExecCam) {
         g_cutGlide.active = false;
         g_cutGlide.bodyFadeStart = 0;
     } else if (!leverView) {
@@ -4581,13 +5139,17 @@ static bool FirstPerson(uintptr_t cam, TPOV* pov, const VREyeView& eye)
             Log("camera: the game %s (its FOV %.1f, normal %.1f: x%.2f)", zoomed ? "zooms" : "zooms out", fov, g_normalFov, g_gameZoom);
         }
     }
-    MatToRotator(Mul(body, XrRotToUE(QuatToMat(eye.qx, eye.qy, eye.qz, eye.qw))), pov->pitch, pov->yaw, pov->roll);
+    if (trexExecCam) {
+        MatToRotator(trexJawRotW, pov->pitch, pov->yaw, pov->roll);
+    } else {
+        MatToRotator(Mul(body, XrRotToUE(QuatToMat(eye.qx, eye.qy, eye.qz, eye.qw))), pov->pitch, pov->yaw, pov->roll);
+    }
     if (scene && eye.eye == 0) { g_sceneLookPawn = pawn; TPOV h = *pov; h.x = base.x; h.y = base.y; h.z = base.z; SceneLook(cam, gamePov, h); }
     else if (!scene) g_sceneLook.on = false;
     Vec3 off = XrToUE({ eye.px, eye.py, eye.pz });
     // A first-person scene with CutsceneLockHead: the eyes stay in the character's head however the player walks
     // round the room - only each eye's own offset from the middle of the head (half the IPD) is kept.
-    bool lockHead = scene && g_cfg.cutsceneLockHead;
+    bool lockHead = (scene && (g_cfg.cutsceneLockHead || isAction1P)) || trexExecCam;
     {
         static bool lockWas;
         if (lockHead != lockWas) { lockWas = lockHead; Log("camera: the head %s the character's head in the scene", lockHead ? "locked in" : "free in"); }
@@ -4601,7 +5163,7 @@ static bool FirstPerson(uintptr_t cam, TPOV* pov, const VREyeView& eye)
         static Vec3 s_clampedHeadOff = {};
         if (eye.eye == 0 || !g_pairDraw) {
             const float nearUU = fmaxf(g_cfg.nearClip, 15.0f);
-            const float headSkin = fminf(fmaxf(0.16f * kWorldScale, nearUU + 10.0f), fmaxf(0.22f * kWorldScale, nearUU + 16.0f));
+            const float headSkin = fminf(fmaxf(0.13f * kWorldScale, nearUU + 8.0f), fmaxf(0.20f * kWorldScale, nearUU + 14.0f));
             float targetX = base.x + headWorldOff.x;
             float targetY = base.y + headWorldOff.y;
             float targetZ = base.z + headWorldOff.z;
@@ -4674,16 +5236,26 @@ static bool FirstPerson(uintptr_t cam, TPOV* pov, const VREyeView& eye)
         g_lastHeadMidXr[2] = eye.headZ;
     }
     Vec3 eyeFromHead = CSub(off, headMid);
-    Vec3 eyeWorldOff = Mul(body, Vec3{ eyeFromHead.x * kWorldScale, eyeFromHead.y * kWorldScale, eyeFromHead.z * kWorldScale });
-    Vec3 w = lockHead ? eyeWorldOff : CAdd(headWorldOff, eyeWorldOff);
-    pov->x = base.x + w.x; pov->y = base.y + w.y; pov->z = base.z + w.z;
+    if (trexExecCam) {
+        Mat3 hmdRotUE = XrRotToUE(QuatToMat(eye.qx, eye.qy, eye.qz, eye.qw));
+        Vec3 localEye = Mul(Mat3Tr(hmdRotUE), eyeFromHead);
+        const float jawScale = fminf(kWorldScale, 150.0f);
+        Vec3 eyeWorldOff = Mul(trexJawRotW, Vec3{ localEye.x * jawScale, localEye.y * jawScale, localEye.z * jawScale });
+        pov->x = base.x + eyeWorldOff.x;
+        pov->y = base.y + eyeWorldOff.y;
+        pov->z = base.z + eyeWorldOff.z;
+    } else {
+        Vec3 eyeWorldOff = Mul(body, Vec3{ eyeFromHead.x * kWorldScale, eyeFromHead.y * kWorldScale, eyeFromHead.z * kWorldScale });
+        Vec3 w = lockHead ? eyeWorldOff : CAdd(headWorldOff, eyeWorldOff);
+        pov->x = base.x + w.x; pov->y = base.y + w.y; pov->z = base.z + w.z;
+    }
     pov->fov = eye.renderFovDeg;
     g_headPov = *pov;
     if (eye.eye == 0) {
         Vec3 liveMid = lockHead ? base : CAdd(base, headWorldOff);
         g_lastEyeMidWorld = liveMid;
         g_lastEyeMidValid = true;
-        Vec3 liveFwd = RotatorToMat(pov->pitch, pov->yaw, 0).col(0);
+        Vec3 liveFwd = trexExecCam ? trexJawRotW.col(0) : RotatorToMat(pov->pitch, pov->yaw, 0).col(0);
         g_liveEyeX.store(liveMid.x, std::memory_order_relaxed);
         g_liveEyeY.store(liveMid.y, std::memory_order_relaxed);
         g_liveEyeZ.store(liveMid.z, std::memory_order_relaxed);
@@ -4696,12 +5268,26 @@ static bool FirstPerson(uintptr_t cam, TPOV* pov, const VREyeView& eye)
         float effOffZ = canCrouch ? g_crouchRelM : (off.z + (!scene && !vehicle && g_cfg.floorMatchScale ? floorStageBiasM : 0.0f));
         g_headDrop = (scene || vehicle) ? 0.0f : -effOffZ * kWorldScale;
     }
+    // Reset head-bone eye offset calibration whenever the pawn or character changes (never leak Grimlock's g_headCal into others!).
+    {
+        static uintptr_t s_calPawn = 0;
+        static int s_calCharVer = -1;
+        char dummyCh[48] = "";
+        int cv = BodyCharacterName(dummyCh, sizeof dummyCh);
+        if (pawn != s_calPawn || cv != s_calCharVer) {
+            s_calPawn = pawn;
+            s_calCharVer = cv;
+            if (!WeaponsSwordDuel()) g_headCalValid = false;
+        }
+    }
     // calibrate the eyes against the head bone: standing up straight in ordinary play, the robot form
-    if (!scene && !vehicle && !g_special && !glideOn && g_immTiltDeg < 5.0f && eye.eye == 0 && pawnYawOk && fabsf(g_headDrop) < 10.0f && g_baseFwd == effEyeFwd && g_baseUp == effEyeUp &&
+    if (!scene && !vehicle && !g_special && !glideOn && g_immTiltDeg < 5.0f && eye.eye == 0 && pawnYawOk &&
+        fabsf(canCrouch ? g_crouchRelM : (g_headDrop / fmaxf(kWorldScale, 50.0f))) < 0.08f &&
+        g_baseFwd == effEyeFwd && g_baseUp == effEyeUp &&
         !LeverInteractionActive()) {   // (not at a lever: its animation bends the robot)
         float hw[3];
         if (BodyHeadWorld(hw)) {
-            Vec3 standBase = { base.x, base.y, base.z - (canCrouch ? g_crouchBaseShiftUU : 0.0f) };
+            Vec3 standBase = { base.x, base.y, base.z - (canCrouch ? g_crouchBaseShiftUU : 0.0f) - (canCrouch ? CameraCylCenterDeltaUU() : 0.0f) };
             Vec3 rel = Mul(RotatorToMat(0, (-HeadCalYaw(pawnYaw)) & 0xFFFF, 0), CSub(standBase, Vec3{ hw[0], hw[1], hw[2] }));
             if (!g_headCalValid) { g_headCal = rel; g_headCalValid = true; Log("camera: eyes from the head bone %.1f %.1f %.1f", rel.x, rel.y, rel.z); }
             else g_headCal = CAdd(g_headCal, CScl(CSub(rel, g_headCal), 0.02f));
@@ -4731,7 +5317,7 @@ static bool FirstPerson(uintptr_t cam, TPOV* pov, const VREyeView& eye)
         {
             g_head.rel = { base.x + headWorldOff.x - loc[0], base.y + headWorldOff.y - loc[1], base.z + headWorldOff.z - loc[2] };
             g_head.rot = Mul(body, XrRotToUE(QuatToMat(eye.qx, eye.qy, eye.qz, eye.qw)));
-            g_head.valid = !scene && !g_special && !assassinating && !glideOutside && !xformOutside;
+            g_head.valid = !scene && !g_special && !assassinating && !glideOutside && !xformOutside && !trexExecCam;
         }
         for (int h = 0; h < 2; h++) {
             const VRHandPose& g = eye.grip[h];
@@ -4770,10 +5356,18 @@ static bool FirstPerson(uintptr_t cam, TPOV* pov, const VREyeView& eye)
                 g_wallAimDeflected = false;
                 g_wallDeflectDelta = { { { 1, 0, 0 }, { 0, 1, 0 }, { 0, 0, 1 } } };
             }
+            const float hDistM = (eye.grip[0].valid && eye.grip[1].valid)
+                ? sqrtf((eye.grip[0].px - eye.grip[1].px) * (eye.grip[0].px - eye.grip[1].px) +
+                        (eye.grip[0].py - eye.grip[1].py) * (eye.grip[0].py - eye.grip[1].py) +
+                        (eye.grip[0].pz - eye.grip[1].pz) * (eye.grip[0].pz - eye.grip[1].pz))
+                : 9.0f;
+            const bool handsClose = (hDistM < 0.35f) && (VRTwoHanded() || h == 0 || VRRightEmpty());
             // While anchored on a climbable ledge/surface, plant the VRIK robot hand rigidly at the 3D world anchor!
             if (g_pl.hand[h].grabbed && g_cfg.physLocomotion && g_cfg.physClimb > 0 && !scene && !vehicle) {
                 g_hand[h].rel = { g_pl.hand[h].anchorW.x - loc[0], g_pl.hand[h].anchorW.y - loc[1], g_pl.hand[h].anchorW.z - loc[2] };
-            } else if ((g_cfg.handsStopAtWalls || g_cfg.handCollision) && !scene && !vehicle && !grapple && !WeaponsMountedTurret(pawn) && !LeverInteractionActive()) {
+            } else if ((g_cfg.handsStopAtWalls || g_cfg.handCollision) && !scene && !vehicle && !grapple &&
+                       !handsClose && !WeaponsMountedTurret(pawn) && !LeverInteractionActive() && !BodyNoVrMelee() &&
+                       !(h == 1 && BodyIsGrimlock() && !WeaponsTRexForm() && !VRRightEmpty())) {
                 Vec3 at = { loc[0] + g_hand[h].rel.x, loc[1] + g_hand[h].rel.y, loc[2] + g_hand[h].rel.z };
                 bool gun = h == 1 && !VRRightEmpty() && !BodyRightHandFree() && !BodyIsBruticus();   // (the aiming hand: pose 1, the gun's with SwapHands too)
                 float reach = (gun ? g_cfg.wallGunLength : g_cfg.wallHandLength) * cm;
@@ -4949,11 +5543,13 @@ static bool FirstPerson(uintptr_t cam, TPOV* pov, const VREyeView& eye)
             SetReticlePoint(origin, direction);
         }
         // running / dashing: the game turns the robot to the controller's rotation and runs that way - it goes where
-        // the head looks instead
+        // the head looks instead (keep weapon aim when actively holding trigger to shoot/charge!)
         bool sprint = VRSprinting();
         static bool sprintWas;
         if (sprint != sprintWas) { sprintWas = sprint; Log("camera: run / dash %s", sprint ? "- along the head" : "over"); }
-        if (sprint) aim.yaw = pov->yaw;
+        XINPUT_GAMEPAD pad = {};
+        const bool firing = VRGetPad(pad) && pad.bRightTrigger > 20;
+        if (sprint && !firing) aim.yaw = pov->yaw;
         g_aimPov = aim;
         g_aimPC = pc;
         g_aimValid = true;
@@ -5165,7 +5761,8 @@ static void SceneSkipStep()
 {
     if (!InterlockedExchange(&g_sceneSkipAsk, 0)) return;
     if (!g_cfg.forceSkipScenes) return;
-    if (!CameraCinematic()) return;
+    if (CameraCutsceneSkipBlocked()) { Log("camera: scene skip blocked (L05_Soundwave_VIG_m intro)"); return; }
+    if (!CameraCinematic() && !CameraInCutscene()) return;
     static DWORD s_lastSkipAt = 0;
     DWORD now = GetTickCount();
     if (s_lastSkipAt && now - s_lastSkipAt < 1200) {
@@ -5191,6 +5788,8 @@ static void SceneSkipStep()
     int playing = 0, jumped = 0;
     char name[128];
     static std::unordered_map<uintptr_t, bool> interpClass;   // (IsA scans the objects: once per class)
+    static uintptr_t s_interpCidCls[0x2000] = {};
+    static int8_t s_interpByCid[0x2000] = {};
     const uint32_t totalObjs = ObjCount();
     uintptr_t objs[256];
     uint16_t cids[256];
@@ -5199,20 +5798,32 @@ static void SceneSkipStep()
         uint32_t got = ObjRun(baseIdx, take, objs, cids);
         for (uint32_t k = 0; k < got; ++k) {
             uintptr_t o = objs[k];
-            if (!o || !IsLiveObject(o)) continue;
-            uintptr_t c = ClassByIdFast(cids[k]);
-            if (!c) c = ObjClass(o);
-            auto it = interpClass.find(c);
-            bool is;
-            if (it != interpClass.end()) is = it->second;
-            else {
-                // (a subclass is named so - IsA, slow, only for those)
-                char cn[128] = "";
-                is = c == cls || (c && ObjName(c, cn, sizeof cn) && strstr(cn, "SeqAct_Interp") && IsA(o, cls));
-                interpClass[c] = is;
+            if (!o) continue;
+            const uint16_t cid = cids[k];
+            uintptr_t c = (cid < 0x2000) ? ClassByIdFast(cid) : 0;
+            bool is = false;
+            if (cid < 0x2000 && c && s_interpCidCls[cid] == c) {
+                if (s_interpByCid[cid] == 0) continue;
+                is = true;
+            } else {
+                if (!IsLiveObject(o)) continue;
+                if (!c) c = ObjClass(o);
+                if (!c) continue;
+                auto it = interpClass.find(c);
+                if (it != interpClass.end()) is = it->second;
+                else {
+                    char cn[128] = "";
+                    is = c == cls || (ObjName(c, cn, sizeof cn) && strstr(cn, "SeqAct_Interp") && IsA(o, cls));
+                    interpClass[c] = is;
+                }
+                if (cid < 0x2000) {
+                    s_interpCidCls[cid] = c;
+                    s_interpByCid[cid] = is ? 1 : 0;
+                }
+                if (!is) continue;
             }
-            if (!is || !(ReadU32(o + playOff) & playMask)) continue;
-        playing++;
+            if (!IsLiveObject(o) || !(ReadU32(o + playOff) & playMask)) continue;
+            playing++;
         bool was = (ReadU32(o + skipOff) & skipMask) != 0;
         ObjName(o, name, sizeof name);
         // the jump: a playing scene that does not loop (a looping one is the level's ambience) goes to just before its
@@ -5345,6 +5956,312 @@ static void UpdateHealth(uintptr_t pawn)
 //   - Bonelab progressive sprint (GroundSpeed + velocity assist), character mass/inertia, charge-jump & landing knee-spring
 //   - Whole-body hand/weapon wall pushback & physical Havok body-shove on loose map props
 // Preserves 100% of native movement abilities (R3 Dash, Double Jump, Hover, Grapple, Dodge, Stampede, Cloak, Transform).
+static void SyncRemoteVRClients(uintptr_t localPawn)
+{
+    if (!localPawn || !g_fp.ready || EngineWorldNetMode(localPawn) != 2) return;
+    static int oWi = -2, oPawnList = -2, oNextPawn = -2, oGS = -2, oPhys = -2, oBase = -2, oDel = -2;
+    static uint32_t mDel = 0;
+    if (oWi == -2) {
+        oWi = PropOffset("Engine.Actor.WorldInfo");
+        oPawnList = PropOffset("Engine.WorldInfo.PawnList");
+        oNextPawn = PropOffset("Engine.Pawn.NextPawn");
+        oGS = PropOffset("Engine.Pawn.GroundSpeed");
+        oPhys = PropOffset("Engine.Actor.physics");
+        oBase = PropOffset("Engine.Actor.Base");
+        oDel = PropOffset("Engine.Actor.bDeleteMe", &mDel);
+    }
+    if (oWi < 0 || oPawnList < 0 || oNextPawn < 0) return;
+    uintptr_t wi = ReadU32(localPawn + oWi);
+    if (!wi || !IsLiveObject(wi)) return;
+
+    NetRemotePose rps[16] = {};
+    int nRps = NetGetRemotePoses(rps, 16);
+    if (nRps <= 0) return;
+
+    struct RemoteTrack { uintptr_t pawn; uint32_t n0, n1; float origGS; bool wasClimb; };
+    static RemoteTrack tracks[16] = {};
+    const DWORD now = GetTickCount();
+
+    int guard = 0;
+    for (uintptr_t p = ReadU32(wi + oPawnList); p && guard < 128; p = ReadU32(p + oNextPawn), ++guard) {
+        if (p == localPawn || !IsLiveObject(p)) continue;
+        if (oDel >= 0 && mDel && (ReadU32(p + oDel) & mDel)) continue;
+        uint32_t hash = EnginePawnPlayerNameHash(p);
+        if (!hash) continue;
+        const NetRemotePose* match = nullptr;
+        for (int i = 0; i < nRps; ++i) {
+            if (rps[i].curr.nameHash == hash) { match = &rps[i]; break; }
+        }
+        if (!match) continue;
+
+        uint32_t n0 = ReadU32(p + 0x04), n1 = ReadU32(p + 0x18);
+        RemoteTrack* tr = nullptr;
+        for (auto& e : tracks) {
+            if (e.pawn == p && e.n0 == n0 && e.n1 == n1) { tr = &e; break; }
+        }
+        if (!tr) {
+            for (auto& e : tracks) { if (!e.pawn) { tr = &e; break; } }
+            if (!tr) tr = &tracks[0];
+            tr->pawn = p; tr->n0 = n0; tr->n1 = n1;
+            tr->origGS = 0.0f;
+            if (oGS > 0) {
+                bool ok = false;
+                uint32_t u = ReadU32(p + oGS, &ok);
+                float f = 0.0f;
+                if (ok) { memcpy(&f, &u, 4); if (isfinite(f) && f > 100.0f && f < 3000.0f) tr->origGS = f; }
+            }
+            tr->wasClimb = false;
+        }
+        const DWORD age = now - match->currTick;
+        if (oGS > 0 && tr->origGS > 100.0f && age < 1000u) {
+            float wantGS = tr->origGS * 1.42f;
+            SIZE_T w = 0;
+            WriteProcessMemory(GetCurrentProcess(), (LPVOID)(p + oGS), &wantGS, 4, &w);
+        }
+        const bool climbing = ((match->curr.flags & kVrPoseClimbing) != 0) && age < 350u;
+        if (climbing) {
+            if (oPhys > 0) {
+                uint8_t fl = 4; SIZE_T w = 0;
+                WriteProcessMemory(GetCurrentProcess(), (LPVOID)(p + oPhys), &fl, 1, &w);
+            }
+            if (oBase > 0) {
+                uint32_t zb = 0; SIZE_T w = 0;
+                WriteProcessMemory(GetCurrentProcess(), (LPVOID)(p + oBase), &zb, 4, &w);
+            }
+            float curLoc[3] = {};
+            if (ReadVec(p + g_fp.location, curLoc)) {
+                float dx = match->curr.pawnLoc[0] - curLoc[0];
+                float dy = match->curr.pawnLoc[1] - curLoc[1];
+                float dz = match->curr.pawnLoc[2] - curLoc[2];
+                float d2 = dx * dx + dy * dy + dz * dz;
+                if (d2 > 64.0f && d2 < 450.0f * 450.0f) {
+                    ActorMoveChecked(p, match->curr.pawnLoc);
+                }
+            }
+            tr->wasClimb = true;
+        } else if (tr->wasClimb) {
+            if (oPhys > 0) {
+                uint8_t fl = 2; SIZE_T w = 0;
+                WriteProcessMemory(GetCurrentProcess(), (LPVOID)(p + oPhys), &fl, 1, &w);
+            }
+            tr->wasClimb = false;
+        }
+    }
+}
+
+namespace {
+struct RemoteCylOffsets {
+    bool init = false;
+    int colComp = -1, cylComp = -1, colCtrl = -1, ctrlCyl = -1;
+    int rad = -1, h = -1, crouchRad = -1;
+    int vel = -1, phys = -1, accel = -1;
+    int forceNet = -1, netDirty = -1;
+    uint32_t mForceNet = 0, mNetDirty = 0;
+
+    void Ensure() {
+        if (init || ObjCount() == 0) return;
+        init = true;
+        colComp   = PropOffset("Engine.Actor.CollisionComponent");
+        cylComp   = PropOffset("Engine.Pawn.CylinderComponent");
+        colCtrl   = PropOffset("TransGame.TnPawn._CollisionController");
+        ctrlCyl   = PropOffset("TransGame.TnPawnCollisionController._PawnCylinderComponent");
+        crouchRad = PropOffset("Engine.Pawn.CrouchRadius");
+        rad       = PropOffset("Engine.CylinderComponent.CollisionRadius");
+        h         = PropOffset("Engine.CylinderComponent.CollisionHeight");
+        vel       = PropOffset("Engine.Actor.Velocity");
+        phys      = PropOffset("Engine.Actor.physics");
+        accel     = PropOffset("Engine.Actor.Acceleration");
+        forceNet  = PropOffset("Engine.Actor.bForceNetUpdate", &mForceNet);
+        netDirty  = PropOffset("Engine.Actor.bNetDirty", &mNetDirty);
+    }
+} g_remCylO;
+
+inline bool SameLiveObjTfoc(uintptr_t obj, uintptr_t cls, uint32_t n0, uint32_t n1)
+{
+    if (!obj || !cls || !IsLiveObject(obj) || ObjClass(obj) != cls) return false;
+    bool ok0 = false, ok1 = false;
+    return ReadU32(obj + 0x04, &ok0) == n0 && ok0 && ReadU32(obj + 0x18, &ok1) == n1 && ok1;
+}
+
+inline float CylReadF(uintptr_t a, float fallback)
+{
+    bool ok = false;
+    uint32_t u = ReadU32(a, &ok);
+    float v = fallback;
+    if (ok) memcpy(&v, &u, 4);
+    return (ok && isfinite(v)) ? v : fallback;
+}
+
+inline void CylWriteF(uintptr_t a, float v)
+{
+    SIZE_T w = 0; WriteProcessMemory(GetCurrentProcess(), (LPVOID)a, &v, 4, &w);
+}
+
+inline void CylWriteVec(uintptr_t a, const Vec3& v)
+{
+    float f[3] = { v.x, v.y, v.z };
+    SIZE_T w = 0; WriteProcessMemory(GetCurrentProcess(), (LPVOID)a, f, 12, &w);
+}
+
+inline void SetActorBit(uintptr_t actor, int off, uint32_t mask)
+{
+    if (!actor || off < 0 || !mask) return;
+    bool ok = false;
+    uint32_t v = ReadU32(actor + off, &ok);
+    if (ok && !(v & mask)) {
+        v |= mask;
+        SIZE_T w = 0;
+        WriteProcessMemory(GetCurrentProcess(), (LPVOID)(actor + off), &v, 4, &w);
+    }
+}
+
+void ApplyRemoteCylSizeAll(uintptr_t targetPawn, uintptr_t comp, float r, float h)
+{
+    g_remCylO.Ensure();
+    bool didPawn = false;
+    if (targetPawn && IsLiveObject(targetPawn) && ObjClass(targetPawn)) {
+        didPawn = EngineSetPawnCollisionSize(targetPawn, r, h);
+    }
+    if (!didPawn && comp && IsLiveObject(comp)) EngineSetCylinderSize(comp, r, h);
+    if (targetPawn && IsLiveObject(targetPawn) && ObjClass(targetPawn)) {
+        uintptr_t c2 = (g_remCylO.cylComp > 0) ? ReadU32(targetPawn + g_remCylO.cylComp) : 0;
+        if (c2 && c2 != comp && IsLiveObject(c2)) EngineSetCylinderSize(c2, r, h);
+        if (g_remCylO.colCtrl > 0 && g_remCylO.ctrlCyl > 0) {
+            uintptr_t cc = ReadU32(targetPawn + g_remCylO.colCtrl);
+            uintptr_t c3 = (cc && IsLiveObject(cc)) ? ReadU32(cc + g_remCylO.ctrlCyl) : 0;
+            if (c3 && c3 != comp && c3 != c2 && IsLiveObject(c3)) EngineSetCylinderSize(c3, r, h);
+        }
+        if (g_remCylO.crouchRad > 0) CylWriteF(targetPawn + g_remCylO.crouchRad, r);
+    }
+}
+
+struct RemotePawnSync {
+    uintptr_t comp = 0, compCls = 0, pawnCls = 0;
+    uint32_t compN0 = 0, compN1 = 0, pawnN0 = 0, pawnN1 = 0;
+    float savedRadius = 0.0f, savedHeight = 0.0f;
+    bool tightApplied = false;
+    bool climbApplied = false;
+    DWORD lastSeenTick = 0;
+};
+std::unordered_map<uintptr_t, RemotePawnSync> g_remotePawnSync;
+
+void RestoreRemotePawnSync(uintptr_t remotePawn, RemotePawnSync& st)
+{
+    if (st.tightApplied && st.savedRadius > 0.0f && SameLiveObjTfoc(remotePawn, st.pawnCls, st.pawnN0, st.pawnN1)) {
+        if (SameLiveObjTfoc(st.comp, st.compCls, st.compN0, st.compN1)) {
+            ApplyRemoteCylSizeAll(remotePawn, st.comp, st.savedRadius, st.savedHeight > 10.0f ? st.savedHeight : st.savedRadius);
+        }
+    }
+    if (st.climbApplied && g_remCylO.phys > 0 && SameLiveObjTfoc(remotePawn, st.pawnCls, st.pawnN0, st.pawnN1)) {
+        uint8_t falling = 2;
+        SIZE_T w = 0;
+        WriteProcessMemory(GetCurrentProcess(), (LPVOID)(remotePawn + g_remCylO.phys), &falling, 1, &w);
+    }
+    st.tightApplied = false;
+    st.climbApplied = false;
+    st.comp = 0;
+    st.savedRadius = st.savedHeight = 0.0f;
+}
+}   // namespace
+
+void CameraSyncRemotePawnState(uintptr_t remotePawn, bool wantTightCol, bool climbing, bool inVehicle, const float remoteLoc[3])
+{
+    (void)remoteLoc;
+    g_remCylO.Ensure();
+    if (!g_remCylO.init || !remotePawn || !IsLiveObject(remotePawn)) return;
+    if (CameraFirstPersonPawn() == remotePawn || CameraPlayerPawn() == remotePawn) return;
+    if (g_remCylO.colComp < 0 || g_remCylO.rad < 0 || g_remCylO.h < 0) return;
+
+    const DWORD now = GetTickCount();
+    if (g_remotePawnSync.find(remotePawn) == g_remotePawnSync.end() && g_remotePawnSync.size() >= 32) return;
+    RemotePawnSync& st = g_remotePawnSync[remotePawn];
+    st.lastSeenTick = now;
+
+    uintptr_t curComp = ReadU32(remotePawn + g_remCylO.colComp);
+    if (!curComp && g_remCylO.cylComp > 0) curComp = ReadU32(remotePawn + g_remCylO.cylComp);
+
+    const uint32_t pN0 = ReadU32(remotePawn + 0x04), pN1 = ReadU32(remotePawn + 0x18);
+    const uintptr_t pCls = ObjClass(remotePawn);
+    if (st.pawnCls && !SameLiveObjTfoc(remotePawn, st.pawnCls, st.pawnN0, st.pawnN1)) {
+        st = RemotePawnSync{};
+        st.lastSeenTick = now;
+    }
+    st.pawnCls = pCls;
+    st.pawnN0 = pN0;
+    st.pawnN1 = pN1;
+
+    // 1) Mirror peer's 28 uu TightWallApproach collision cylinder for standard MP robots (never touch Bruticus boss >= 220 uu)
+    if (wantTightCol && !inVehicle && curComp && IsLiveObject(curComp)) {
+        if (!st.tightApplied || curComp != st.comp || !SameLiveObjTfoc(st.comp, st.compCls, st.compN0, st.compN1)) {
+            if (st.tightApplied) RestoreRemotePawnSync(remotePawn, st);
+            float r = CylReadF(curComp + g_remCylO.rad, 0.0f);
+            float h = CylReadF(curComp + g_remCylO.h, r);
+            if (r >= 8.0f && r < 220.0f && h >= 120.0f && h <= 2000.0f) {
+                st.comp = curComp;
+                st.compCls = ObjClass(curComp);
+                st.compN0 = ReadU32(curComp + 0x04);
+                st.compN1 = ReadU32(curComp + 0x18);
+                st.savedRadius = r;
+                st.savedHeight = h;
+                const float want = fminf(r, 28.0f);
+                if (r > want + 0.5f) {
+                    ApplyRemoteCylSizeAll(remotePawn, curComp, want, h);
+                    Log("physloc: remote %08X Boneworks hitbox ON (%.1f -> %.1f uu)", (unsigned)remotePawn, r, want);
+                }
+                st.tightApplied = true;
+            }
+        } else {
+            const float want = fminf(st.savedRadius, 28.0f);
+            float curR = CylReadF(curComp + g_remCylO.rad, 0.0f);
+            float curH = CylReadF(curComp + g_remCylO.h, st.savedHeight);
+            if (st.savedRadius > want + 0.5f && curR > want + 1.0f) {
+                ApplyRemoteCylSizeAll(remotePawn, curComp, want, curH > 10.0f ? curH : st.savedHeight);
+            }
+        }
+    } else if (st.tightApplied) {
+        Log("physloc: remote %08X Boneworks hitbox OFF (restored %.1f uu)", (unsigned)remotePawn, st.savedRadius);
+        bool keepClimb = st.climbApplied;
+        RestoreRemotePawnSync(remotePawn, st);
+        st.climbApplied = keepClimb;
+    }
+
+    // 2) Keep climbing SimulatedProxy pawns in PHYS_Flying with zero velocity so gravity never sags/jitters them
+    if (climbing && !inVehicle) {
+        if (g_remCylO.phys > 0) {
+            uint8_t curPhys = 0;
+            if (!ReadMem(remotePawn + g_remCylO.phys, &curPhys, 1) || curPhys != 4) {
+                uint8_t flying = 4;
+                SIZE_T w = 0;
+                WriteProcessMemory(GetCurrentProcess(), (LPVOID)(remotePawn + g_remCylO.phys), &flying, 1, &w);
+            }
+        }
+        if (g_remCylO.vel > 0) CylWriteVec(remotePawn + g_remCylO.vel, { 0.0f, 0.0f, 0.0f });
+        if (g_remCylO.accel > 0) CylWriteVec(remotePawn + g_remCylO.accel, { 0.0f, 0.0f, 0.0f });
+        st.climbApplied = true;
+    } else if (st.climbApplied) {
+        if (g_remCylO.phys > 0) {
+            uint8_t falling = 2;
+            SIZE_T w = 0;
+            WriteProcessMemory(GetCurrentProcess(), (LPVOID)(remotePawn + g_remCylO.phys), &falling, 1, &w);
+        }
+        st.climbApplied = false;
+    }
+}
+
+void CameraPruneRemotePawnStates()
+{
+    if (g_remotePawnSync.empty()) return;
+    const DWORD now = GetTickCount();
+    for (auto it = g_remotePawnSync.begin(); it != g_remotePawnSync.end(); ) {
+        if (now - it->second.lastSeenTick > 650u || !SameLiveObjTfoc(it->first, it->second.pawnCls, it->second.pawnN0, it->second.pawnN1)) {
+            RestoreRemotePawnSync(it->first, it->second);
+            it = g_remotePawnSync.erase(it);
+        } else {
+            ++it;
+        }
+    }
+}
+
 static void UpdateTightWallCollision(uintptr_t pawn)
 {
     static uintptr_t savedComp = 0, savedPawn = 0, savedCompCls = 0, savedPawnCls = 0;
@@ -5365,7 +6282,7 @@ static void UpdateTightWallCollision(uintptr_t pawn)
     // allow physical crouch cylinder height shrinking under bridges while keeping MP CollisionRadius=260 & GroundSpeed untouched!
     const bool mpHostBrutCrouch = pawn && mpNet && !EngineIsNetworkClient(pawn) && isBrut && !inVehOrXform &&
                                   !WeaponsMountedTurret(pawn) && !CameraSceneOn();
-    const bool wantTight = pawn && !mpNet && g_bodyInit && g_cfg.tightWallApproach && WeaponsRobotForm() &&
+    const bool wantTight = pawn && !(mpNet && isBrut) && g_bodyInit && g_cfg.tightWallApproach && WeaponsRobotForm() &&
                            !inVehOrXform && !CameraSceneOn() && (!CameraSpecialMove() || g_anyGrappleActive);
     const bool wantCapsTrack = wantTight || mpHostBrutCrouch;
     if (pawn && g_fp.ready) {
@@ -5424,19 +6341,19 @@ static void UpdateTightWallCollision(uintptr_t pawn)
         // UTnCylinderComponent::SetCylinderSize (+0x5CBC60 -> native Havok shape update +0x5C18D0!), updates
         // octree bounds, and refreshes Touching (checkpoints/triggers) — NEVER call InitComponentRBPhys(1)!
         bool didPawn = false;
-        if (targetPawn && ObjClass(targetPawn)) {
+        if (targetPawn && IsLiveObject(targetPawn) && ObjClass(targetPawn)) {
             didPawn = EngineSetPawnCollisionSize(targetPawn, r, h);
         }
-        if (!didPawn) setCylOne(comp, r, h, forceRebuildRB);
-        if (targetPawn && ObjClass(targetPawn)) {
+        if (!didPawn && comp && IsLiveObject(comp)) setCylOne(comp, r, h, forceRebuildRB);
+        if (targetPawn && IsLiveObject(targetPawn) && ObjClass(targetPawn)) {
             if (cylCompOff > 0) {
                 uintptr_t pc = ReadU32(targetPawn + cylCompOff);
-                if (pc && pc != comp) setCylOne(pc, r, h, forceRebuildRB);
+                if (pc && pc != comp && IsLiveObject(pc)) setCylOne(pc, r, h, forceRebuildRB);
             }
             if (colCtrlOff > 0 && ctrlCylOff > 0) {
                 uintptr_t cc = ReadU32(targetPawn + colCtrlOff);
-                uintptr_t pc2 = cc ? ReadU32(cc + ctrlCylOff) : 0;
-                if (pc2 && pc2 != comp) setCylOne(pc2, r, h, forceRebuildRB);
+                uintptr_t pc2 = (cc && IsLiveObject(cc)) ? ReadU32(cc + ctrlCylOff) : 0;
+                if (pc2 && pc2 != comp && IsLiveObject(pc2)) setCylOne(pc2, r, h, forceRebuildRB);
             }
             if (crouchRadOff > 0) writeF(targetPawn + crouchRadOff, r);
         }
@@ -5478,9 +6395,9 @@ static void UpdateTightWallCollision(uintptr_t pawn)
                 g_pl.curCylH = h;
                 const bool brutCyl = isBrut || r >= 350.0f;
                 const float want = !wantTight ? r
-                                 : brutCyl ? fminf(r, 130.0f)
-                                 : isGrim ? fminf(r, 68.0f)
-                                 : fminf(r, 40.0f);
+                                 : brutCyl ? fminf(r, 105.0f)
+                                 : isGrim ? fminf(r, 56.0f)
+                                 : fminf(r, mpNet ? 28.0f : 31.0f);
                 savedTarget = want;
                 g_pl.curCylR = want;
                 if (wantTight && r > want + 0.5f) {
@@ -5504,9 +6421,9 @@ static void UpdateTightWallCollision(uintptr_t pawn)
                 Log("camera: Bruticus standing cylinder height promoted %.1f -> %.1f uu", 225.0f, liveH);
             }
             const float want = !wantTight ? savedRadius
-                             : brutCyl ? fminf(savedRadius, 130.0f)
-                             : isGrim ? fminf(savedRadius, 68.0f)
-                             : fminf(savedRadius, 40.0f);
+                             : brutCyl ? fminf(savedRadius, 105.0f)
+                             : isGrim ? fminf(savedRadius, 56.0f)
+                             : fminf(savedRadius, mpNet ? 28.0f : 31.0f);
             g_pl.curCylR = want;
             g_pl.savedCylH = savedHeight;
             if (wantTight && savedRadius > want + 0.5f) {
@@ -5542,6 +6459,7 @@ static void UpdateTightWallCollision(uintptr_t pawn)
         g_pl.savedCylH = 0.0f;
         g_pl.lastRbComp = 0;
     }
+    g_tightWallActive.store(wantTight && savedComp != 0, std::memory_order_relaxed);
 
     // Keep standing height in g_pawnCollHeight so FloorMatchScale never drifts when crouching or tucking legs!
     if (isBrut) {
@@ -5565,9 +6483,11 @@ static void UpdateTightWallCollision(uintptr_t pawn)
     g_pl.lastQpc = qpcNow;
     g_pl.lastTick = now;
 
-    const bool canPhysLoc = pawn && !mpNet && g_bodyInit && g_cfg.physLocomotion && WeaponsRobotForm() && !WeaponsVehicleForm() && !WeaponsTransforming() &&
+    if (pawn) SyncRemoteVRClients(pawn);
+
+    const bool canPhysLoc = pawn && g_bodyInit && g_cfg.physLocomotion && WeaponsRobotForm() && !WeaponsVehicleForm() && !WeaponsTransforming() &&
                             !WeaponsTRexForm() && !CameraSceneOn() && !CameraSpecialMove() && !WeaponsMountedTurret(pawn) &&
-                            !LeverInteractionActive() && !g_grappleMove && !g_anyGrappleActive && g_fp.location > 0;
+                            !LeverInteractionActive() && !PlantBusy() && !g_grappleMove && !g_anyGrappleActive && g_fp.location > 0;
     const bool runCrouchOnly = !canPhysLoc && mpHostBrutCrouch && g_fp.location > 0;
 
     auto restorePawnMove = [&]() {
@@ -5638,6 +6558,11 @@ static void UpdateTightWallCollision(uintptr_t pawn)
         return;
     }
 
+    static int oBaseGS = -2;
+    if (oBaseGS == -2) {
+        oBaseGS = PropOffset("TransGame.TnPawn._BaseGroundSpeed");
+        if (oBaseGS < 0) oBaseGS = PropOffset("TransGame.TnPawn.BaseGroundSpeed");
+    }
     if (pawn != g_pl.pawn) {
         restorePawnMove();
         g_pl.pawn = pawn;
@@ -5645,7 +6570,10 @@ static void UpdateTightWallCollision(uintptr_t pawn)
         g_pl.pawnNameIdx = ReadU32(pawn + 0x04);
         g_pl.pawnNameNum = ReadU32(pawn + 0x18);
         if (canPhysLoc && !BodyPawnNativeCrouching(pawn)) {
-            g_pl.origGroundSpeed = (oGS > 0) ? readF(pawn + oGS, 0.0f) : 0.0f;
+            float baseGS = (oBaseGS > 0) ? readF(pawn + oBaseGS, 0.0f) : 0.0f;
+            float liveGS = (oGS > 0) ? readF(pawn + oGS, 0.0f) : 0.0f;
+            g_pl.origGroundSpeed = (baseGS >= 400.0f && baseGS <= 3000.0f) ? baseGS
+                                 : (!VRIsRightAimingADS() ? liveGS : 0.0f);
             g_pl.origAccelRate = (oAcc > 0) ? readF(pawn + oAcc, 0.0f) : 0.0f;
         } else {
             g_pl.origGroundSpeed = 0.0f;
@@ -5658,8 +6586,9 @@ static void UpdateTightWallCollision(uintptr_t pawn)
         g_pl.prevPhys = 1;
         Log("physloc: active on pawn %08X (GroundSpeed=%.0f AccelRate=%.0f JumpZ=%.0f cylH=%.1f mpBrutCrouch=%d)",
             (unsigned)pawn, g_pl.origGroundSpeed, g_pl.origAccelRate, g_pl.origJumpZ, savedHeight, runCrouchOnly ? 1 : 0);
-    } else if (canPhysLoc && !BodyPawnNativeCrouching(pawn) && oGS > 0) {
-        float liveGS = readF(pawn + oGS, 0.0f);
+    } else if (canPhysLoc && !BodyPawnNativeCrouching(pawn) && !VRIsRightAimingADS() && oGS > 0) {
+        float baseGS = (oBaseGS > 0) ? readF(pawn + oBaseGS, 0.0f) : 0.0f;
+        float liveGS = (baseGS >= 400.0f && baseGS <= 3000.0f) ? baseGS : readF(pawn + oGS, 0.0f);
         if (liveGS > 500.0f && liveGS < 3000.0f && liveGS > g_pl.origGroundSpeed * 1.15f && !VRSprinting()) {
             // Re-latch true standing speed if pawn first spawned in stealth crouch (e.g. L08a Starscream 675 -> 1350)!
             if (g_pl.origGroundSpeed < 100.0f || g_pl.origGroundSpeed < 900.0f) {
@@ -5714,7 +6643,8 @@ static void UpdateTightWallCollision(uintptr_t pawn)
             float hp[3] = {}, hn[3] = {}, ht = 1.0f;
             uintptr_t ha = 0;
             float rayLen = fabsf(pb[2] - pa[2]);
-            if (WorldWallSweep(pawn, pa, pb, fminf(effRad * 0.85f, 20.0f), hp, hn, &ht, &ha) && !IsMovablePropActor(ha)) {
+            if (WorldWallSweep(pawn, pa, pb, fminf(effRad * 0.85f, 20.0f), hp, hn, &ht, &ha) &&
+                !IsMovablePropActor(ha) && !IsPawnActor(ha)) {
                 float clearDist = fmaxf(ht * rayLen - effH - skin, 0.0f);
                 dz = sign * fminf(fabsf(dz), clearDist);
             }
@@ -5731,7 +6661,8 @@ static void UpdateTightWallCollision(uintptr_t pawn)
                 float pb[3] = { cur.x + rem.x, cur.y + rem.y, cur.z };
                 float hp[3] = {}, hn[3] = {}, ht = 1.0f;
                 uintptr_t ha = 0;
-                if (!WorldWallSweep(pawn, pa, pb, fmaxf(effRad, 14.0f), hp, hn, &ht, &ha) || IsMovablePropActor(ha)) {
+                if (!WorldWallSweep(pawn, pa, pb, fmaxf(effRad, 14.0f), hp, hn, &ht, &ha) ||
+                    IsMovablePropActor(ha) || IsPawnActor(ha)) {
                     cur.x += rem.x; cur.y += rem.y; moved = true;
                     break;
                 }
@@ -5880,26 +6811,13 @@ static void UpdateTightWallCollision(uintptr_t pawn)
 
     const bool dashActive = VRSprinting();
     const bool plantBusy = PlantBusy();
-    const bool interactNearby = LeverNearPlayer() || FuseNearby();
+    const bool interactNearby = LeverNearPlayer() || FuseNearby() || PullActive() || PullWantInteract();
     static bool s_prevClimbGrip[2] = {};
     static DWORD s_climbPressAt[2] = {};
-    if (!runCrouchOnly && g_cfg.physClimb > 0 && !dashActive && !isBrut && !plantBusy && !interactNearby) {
+    if (!runCrouchOnly && g_cfg.physClimb > 0 && !dashActive && !isBrut && !BodyNoVrMelee() && !plantBusy && !interactNearby) {
         for (int h = 0; h < 2; ++h) {
             const bool dbgClimb = (g_pl.dbgClimbTest == 1 && h == 0);
             const bool propPriority = !dbgClimb && (PullCanGrabProp(h) || PullHoldingProp(h));
-            if (!propPriority && !g_pl.hand[h].grabbed && g_pl.wantHandValid[h] && now - s_climbHoverTick[h] >= 50u) {
-                Vec3 hP = {}, hN = {};
-                bool hTop = false;
-                if (probeClimb(h, g_pl.wantHandW[h], hP, hN, hTop)) {
-                    s_climbHoverOn[h] = 1;
-                    s_climbHoverW[h] = hP;
-                } else {
-                    s_climbHoverOn[h] = 0;
-                }
-                s_climbHoverTick[h] = now;
-            } else if (propPriority || g_pl.hand[h].grabbed) {
-                s_climbHoverOn[h] = 0;
-            }
             const bool wantGrab = VRClimbGripHeld(h) || dbgClimb;
             const bool justPressed = wantGrab && !s_prevClimbGrip[h];
             s_prevClimbGrip[h] = wantGrab;
@@ -5936,7 +6854,6 @@ static void UpdateTightWallCollision(uintptr_t pawn)
         s_prevClimbGrip[0] = s_prevClimbGrip[1] = false;
         s_climbPressAt[0] = s_climbPressAt[1] = 0;
         g_pl.hand[0].grabbed = g_pl.hand[1].grabbed = false;
-        s_climbHoverOn[0] = s_climbHoverOn[1] = 0;
     }
 
     int grabN = 0;
@@ -6010,7 +6927,15 @@ static void UpdateTightWallCollision(uintptr_t pawn)
         }
         g_pl.climbPhysActive = true;
         Vec3 before = pawnLoc;
-        movePawnSafe(pawnLoc, delta, true);
+        const bool isMpClimb = EngineIsMultiplayer(pawn);
+        if (CLen(delta) >= (isMpClimb ? 0.20f : 0.05f)) {
+            movePawnSafe(pawnLoc, delta, true);
+        }
+        if (isMpClimb) {
+            g_remCylO.Ensure();
+            SetActorBit(pawn, g_remCylO.forceNet, g_remCylO.mForceNet);
+            SetActorBit(pawn, g_remCylO.netDirty, g_remCylO.mNetDirty);
+        }
         Vec3 actual = CSub(pawnLoc, before);
         if (dt > 0.002f) {
             Vec3 instV = CScl(actual, 1.0f / dt);
@@ -6136,7 +7061,8 @@ static void UpdateTightWallCollision(uintptr_t pawn)
             }
         }
         const float totalErr = fabsf(wantH - g_pl.curCylH);
-        const float startThresh = bottomUp ? 3.0f : 14.0f;
+        const bool isMpNow = EngineIsMultiplayer(pawn);
+        const float startThresh = (bottomUp && isMpNow && climbing) ? 5.0f : (bottomUp ? 3.0f : 14.0f);
         const bool snapStanding = (wantH >= savedHeight - 0.5f && fabsf(g_pl.curCylH - savedHeight) >= 0.5f);
         if (totalErr >= startThresh || snapStanding) g_pl.cylResizing = true;
         float newH = g_pl.curCylH;
@@ -6149,7 +7075,7 @@ static void UpdateTightWallCollision(uintptr_t pawn)
             }
         }
         // Smooth per-frame steps at 72/90/120 Hz once transition begins; zero calls while standing/steady crouch!
-        if (fabsf(newH - g_pl.curCylH) >= 0.25f) {
+        if (fabsf(newH - g_pl.curCylH) >= ((isMpNow && climbing) ? 1.5f : 0.25f)) {
             float oldH = g_pl.curCylH;
             float oldZ = pawnLoc.z;
             Vec3 preResizeLoc = pawnLoc;
@@ -6342,6 +7268,7 @@ static void UpdateTightWallCollision(uintptr_t pawn)
         float hAmp = fminf(fmaxf(0.20f + (impSpd - 200.0f) / 1100.0f * massW, 0.20f), 0.72f);
         VRBuzz(0, hAmp, 0.055f);
         VRBuzz(1, hAmp, 0.055f);
+        g_plLastLandTick.store(GetTickCount(), std::memory_order_relaxed);
         Log("physloc: landing spring impact (fall=%.0f uu/s, massW=%.2f, hAmp=%.2f)", impSpd, massW, hAmp);
     } else if (onGround) {
         g_pl.peakFallSpeed = 0.0f;
@@ -6366,15 +7293,16 @@ static void UpdateTightWallCollision(uintptr_t pawn)
     const bool abilityBurst = dashActive || (g_pl.origGroundSpeed > 100.0f && hSpd > g_pl.origGroundSpeed * 1.48f);
     const bool nativeCrouching = BodyPawnNativeCrouching(pawn);
     if (!climbing && !nativeCrouching && g_pl.origGroundSpeed > 100.0f && oGS > 0) {
-        const bool combatSlow = VRCombatSlow() && (g_pl.dbgSprint01 < 0.05f);
+        const float liveGS = readF(pawn + oGS, g_pl.origGroundSpeed);
+        const bool vanillaSlowActive = (liveGS > 50.0f && liveGS < g_pl.origGroundSpeed * 0.94f) || VRIsRightAimingADS();
         const DWORD hitElapsed = now - CameraLastDamageTick();
         const float hitSlowMul = (hitElapsed < 500u)
             ? (0.66f + 0.34f * ((float)hitElapsed / 500.0f))
             : 1.0f;
         const float sp01 = fmaxf(VRBonelabSprint01(), g_pl.dbgSprint01);
-        const float briskMult = g_cfg.bonelabSprint ? (1.0f + (sprintMult - 1.0f) * sp01) : 1.18f;
-        const float speedMul = (combatSlow ? 0.76f : briskMult) * hitSlowMul;
-        if (!abilityBurst) {
+        const float briskMult = g_cfg.bonelabSprint ? (1.0f + (sprintMult - 1.0f) * sp01) : 1.0f;
+        const float speedMul = briskMult * hitSlowMul;
+        if (!abilityBurst && !vanillaSlowActive) {
             const float targetGS = g_pl.origGroundSpeed * speedMul;
             writeF(pawn + oGS, targetGS);
             float lsX = 0.0f, lsY = 0.0f;
@@ -6382,19 +7310,19 @@ static void UpdateTightWallCollision(uintptr_t pawn)
             const float lsMag = sqrtf(lsX * lsX + lsY * lsY);
             const bool movingStick = (lsMag > 0.25f) || (g_pl.dbgSprint01 > 0.1f);
             if (onGround && oVel > 0 && movingStick) {
-                if (!combatSlow && hitSlowMul > 0.99f && hSpd > g_pl.origGroundSpeed * 0.55f && hSpd < targetGS - 8.0f) {
+                if (hitSlowMul > 0.99f && hSpd > g_pl.origGroundSpeed * 0.55f && hSpd < targetGS - 8.0f) {
                     float boostSpd = hSpd + (targetGS - hSpd) * fminf(dt / 0.12f, 0.55f);
                     float sc = boostSpd / hSpd;
                     writeVec(pawn + oVel, { velF[0] * sc, velF[1] * sc, velF[2] });
                     velF[0] *= sc; velF[1] *= sc;
-                } else if ((combatSlow || hitSlowMul < 0.99f) && hSpd > targetGS + 15.0f) {
+                } else if (hitSlowMul < 0.99f && hSpd > targetGS + 15.0f) {
                     float dampSpd = hSpd + (targetGS - hSpd) * fminf(dt / 0.10f, 0.55f);
                     float sc = dampSpd / hSpd;
                     writeVec(pawn + oVel, { velF[0] * sc, velF[1] * sc, velF[2] });
                     velF[0] *= sc; velF[1] *= sc;
                 }
             }
-            if (onGround && !combatSlow && hitSlowMul > 0.99f && hSpd > g_pl.origGroundSpeed * 1.06f && now - g_pl.footHapticAt >= 330) {
+            if (onGround && hitSlowMul > 0.99f && hSpd > g_pl.origGroundSpeed * 1.06f && now - g_pl.footHapticAt >= 330) {
                 g_pl.footHapticAt = now;
                 g_pl.footSide ^= 1;
                 VRBuzz(g_pl.footSide, 0.06f * fminf(massW, 1.25f), 0.015f);
@@ -6421,7 +7349,10 @@ static void UpdateTightWallCollision(uintptr_t pawn)
         g_pl.pushUpPhysActive = false;
     }
     g_pl.pushUpTuck = 0.0f;
-    if (g_cfg.physPushback && !climbing && !dashActive && !plantBusy) {
+    const bool handsNearOrTwoHand = VRTwoHanded() ||
+        (g_pl.wantHandValid[0] && g_pl.wantHandValid[1] &&
+         CLen(CSub(g_pl.wantHandW[0], g_pl.wantHandW[1])) < 0.38f * ws);
+    if (g_cfg.physPushback && !climbing && !dashActive && !plantBusy && !BodyNoVrMelee() && !handsNearOrTwoHand) {
         if (!isBrut && !isGrim) {
             Vec3 pushXY = {};
             const float deadXY = 0.14f * ws;
@@ -6430,7 +7361,8 @@ static void UpdateTightWallCollision(uintptr_t pawn)
                 if (isGunHand || PullHoldingProp(h)) continue;
                 Vec3 wp = g_wallPush[h];
                 float pl = CLen(wp);
-                if (g_physHand[h].valid && g_physHand[h].touching && now - g_physHand[h].lastTick <= 160 && pl > deadXY) {
+                if (g_physHand[h].valid && g_physHand[h].touching && !IsPawnActor(g_physHand[h].hitActor) &&
+                    now - g_physHand[h].lastTick <= 160 && pl > deadXY) {
                     float excess = (pl - deadXY) / pl;
                     pushXY.x += wp.x * excess;
                     pushXY.y += wp.y * excess;
@@ -6658,6 +7590,90 @@ static bool IsLocalPlayerController(uintptr_t pc)
 
 static void LogDeepStack(const char* tag, const void* spv);
 
+// L09_FinalFight faction-switch vignettes stage TR_CharacterLogo_p.RB_Logo_STAT directly in front of the
+// Matinee lens; collapse stereo disparity while visible so the insignia never causes double vision.
+static bool CutsceneFactionLogoActive(const TPOV& rawPov)
+{
+    static uintptr_t s_logoMesh = 0, s_smCls = 0;
+    static int s_compsOff = -2, s_smOff = -2, s_bHidOff = -2, s_cHidOff = -2;
+    static uint32_t s_bHidMask = 0, s_cHidMask = 0;
+    static DWORD s_meshTryAt = 0, s_scanAt = 0;
+    static uintptr_t s_logoActors[4] = {}, s_logoComps[4] = {};
+    static int s_logoN = 0;
+    static bool s_wasActive = false;
+
+    const DWORD now = GetTickCount();
+    if (s_compsOff == -2) {
+        s_compsOff = PropOffset("Engine.Actor.Components");
+        s_smOff = PropOffset("Engine.StaticMeshComponent.StaticMesh");
+        s_bHidOff = PropOffset("Engine.Actor.bHidden", &s_bHidMask);
+        s_cHidOff = PropOffset("Engine.PrimitiveComponent.HiddenGame", &s_cHidMask);
+        s_smCls = FindObject("Engine.StaticMeshComponent");
+    }
+    if (s_logoMesh && !IsLiveObject(s_logoMesh)) { s_logoMesh = 0; s_logoN = 0; }
+    if (!s_logoMesh) {
+        if (now - s_meshTryAt >= 1000u) {
+            s_meshTryAt = now;
+            s_logoMesh = FindObject("TR_CharacterLogo_p.RB_Logo_STAT");
+            s_logoN = 0;
+        }
+    }
+    if (!s_logoMesh || !s_smCls || s_compsOff < 0 || s_smOff <= 0) {
+        s_wasActive = false;
+        return false;
+    }
+    if (now - s_scanAt >= 1500u) {
+        s_scanAt = now;
+        s_logoN = 0;
+        struct LogoCtx {
+            uintptr_t mesh, smCls;
+            int compsOff, smOff;
+            uintptr_t* actors;
+            uintptr_t* comps;
+            int* n;
+        } ctx = { s_logoMesh, s_smCls, s_compsOff, s_smOff, s_logoActors, s_logoComps, &s_logoN };
+        ForEachActor([](uintptr_t a, void* p) -> bool {
+            LogoCtx& c = *(LogoCtx*)p;
+            if (*c.n >= 4 || !a || !IsLiveObject(a)) return *c.n < 4;
+            uint32_t arr[2] = {};
+            if (!ReadMem(a + c.compsOff, arr, 8) || !arr[0] || arr[1] == 0 || arr[1] > 32) return true;
+            uint32_t comps[32];
+            if (!ReadMem(arr[0], comps, arr[1] * 4)) return true;
+            for (uint32_t i = 0; i < arr[1]; ++i) {
+                uintptr_t comp = comps[i];
+                if (!comp || !IsLiveObject(comp) || !IsA(comp, c.smCls)) continue;
+                if (ReadU32(comp + c.smOff) == c.mesh) {
+                    c.actors[*c.n] = a;
+                    c.comps[*c.n] = comp;
+                    (*c.n)++;
+                    break;
+                }
+            }
+            return *c.n < 4;
+        }, &ctx);
+    }
+
+    bool active = false;
+    for (int i = 0; i < s_logoN; ++i) {
+        uintptr_t a = s_logoActors[i], comp = s_logoComps[i];
+        if (!a || !comp || !IsLiveObject(a) || !IsLiveObject(comp)) continue;
+        if (s_bHidOff >= 0 && s_bHidMask && (ReadU32(a + s_bHidOff) & s_bHidMask)) continue;
+        if (s_cHidOff > 0 && s_cHidMask && (ReadU32(comp + s_cHidOff) & s_cHidMask)) continue;
+        float pos[3] = {};
+        if (!ActorPos(a, pos)) continue;
+        float dx = pos[0] - rawPov.x, dy = pos[1] - rawPov.y, dz = pos[2] - rawPov.z;
+        if (dx * dx + dy * dy + dz * dz < 900.0f * 900.0f) {
+            active = true;
+            break;
+        }
+    }
+    if (active != s_wasActive) {
+        s_wasActive = active;
+        Log("camera: L09 faction logo wipe %s", active ? "active -> mono convergence" : "finished");
+    }
+    return active;
+}
+
 static void __fastcall HookFillCameraCache(void* self, void* edx, TPOV* pov)
 {
     uintptr_t cam = (uintptr_t)self - 0x10;
@@ -6717,8 +7733,9 @@ static void __fastcall HookFillCameraCache(void* self, void* edx, TPOV* pov)
                 else {
                     TPOV rawL = l;
                     int calmYaw = CalmCutscene3PYaw(cam, &l, 0);
-                    ApplyHead(&l, eye, calmYaw);
-                    ApplyHead(&r, eye2, calmYaw);
+                    const bool logoWipe = CutsceneFactionLogoActive(rawL);
+                    ApplyHead(&l, eye, calmYaw, logoWipe);
+                    ApplyHead(&r, eye2, calmYaw, logoWipe);
                     if (calmYaw >= 0) NoteCutscene3PFrame(rawL, eye, calmYaw);
                     // Store 3P pause anchor separately instead of clobbering g_bodyYaw/g_base on brief 1P dropouts
                     g_pauseYaw = (float)(l.yaw & 0xFFFF);
@@ -6745,14 +7762,23 @@ static void __fastcall HookFillCameraCache(void* self, void* edx, TPOV* pov)
             if (!FirstPerson(cam, pov, eye)) {
                 TPOV rawP = *pov;
                 int calmYaw = CalmCutscene3PYaw(cam, pov, eye.eye);
-                ApplyHead(pov, eye, calmYaw);
+                const bool logoWipe = CutsceneFactionLogoActive(rawP);
+                ApplyHead(pov, eye, calmYaw, logoWipe);
                 if (eye.eye == 0 && calmYaw >= 0) NoteCutscene3PFrame(rawP, eye, calmYaw);
             }
             g_headPov = *pov;   // (HookSetFromPOV: the robot faces the head)
         }
+        if (!g_cfg.vrEnabled && pov) {
+            float grabPos[3];
+            if (BossModeLocalIsGrabbedHunter(grabPos)) {
+                pov->x = grabPos[0]; pov->y = grabPos[1]; pov->z = grabPos[2];
+            }
+        }
     } else {
         InterlockedExchange(&g_sceneSkipAsk, 0);
         ResetCutsceneGlide();
+        g_fpPawn = 0;
+        g_fpTick = 0;
         g_aimValid = false;
         g_aimPC = 0;
         g_pairMotionPawn = 0;
@@ -6769,13 +7795,22 @@ static void __fastcall HookFillCameraCache(void* self, void* edx, TPOV* pov)
         UpdateHealth(pawn);
         if (pawn != prePawn) UpdateTightWallCollision(pawn);
     } else {
+        WeaponsUpdate(CameraPlayerPawn());
         UpdateHealth(0);
         UpdateTightWallCollision(0);
     }
     StepTimed("weapons", st, kPerfWeapons);
     {
+        static bool s_netCdoTuned = false;
+        const bool engReady = ObjCount() > 0 && !EngineInServerTravel();
+        if (!s_netCdoTuned && engReady) {
+            s_netCdoTuned = true;
+            NetTuneEngineRates(true);
+        }
         uintptr_t pPawn = CameraFirstPersonPawn();
         PullUpdate(pPawn);
+        PullApplyRemoteProps();
+        if (engReady) NetTuneEngineRates(false);
         GrenadesUpdate(pPawn);
         PlantUpdate(pPawn);
         LeverUpdate(pPawn);
@@ -7006,9 +8041,9 @@ static void ApplyPlayerViewPointOverride(void* self, float* loc, int* rot, const
         const bool robotSteerHead = steer && WeaponsRobotForm() && !WeaponsMountedTurret(g_playerPawn) && !g_vehicleShotValid;
         const bool useHeadRot = losCaller || robotSteerHead ||
                                 (!steer && !WeaponsTankForm() && !WeaponsTRexForm() && handFree && !WeaponsMountedTurret(g_playerPawn) && !g_vehicleShotValid);
-        const TPOV& shot = useHeadRot ? g_headPov : (g_vehicleShotValid && !steer && !WeaponsMountedTurret(g_playerPawn) ? g_vehicleShot : g_aimPov);
+        const TPOV& shot = useHeadRot ? g_headPov : (g_vehicleShotValid && !steer && !WeaponsTRexForm() && !WeaponsMountedTurret(g_playerPawn) ? g_vehicleShot : g_aimPov);
         loc[0] = shot.x; loc[1] = shot.y; loc[2] = shot.z;
-        rot[0] = shot.pitch; rot[1] = shot.yaw; rot[2] = useHeadRot ? 0 : shot.roll;
+        rot[0] = shot.pitch; rot[1] = shot.yaw; rot[2] = 0;
     }
 }
 
@@ -7039,13 +8074,17 @@ static void* __fastcall HookFindBestGrappleTarget(void* self, void* edx)
     float savedLoc[3] = {};
     int savedRot[3] = {};
     bool swapped = false;
+    bool usedHeadRot = true;
     if (self && g_aimValid && !g_scene && !WeaponsMountedTurret(g_playerPawn) && g_aimPC && g_playerPawn) {
         uintptr_t ownerPawn = ReadU32((uintptr_t)self + 0x20);
         if (ownerPawn == g_playerPawn) {
             uintptr_t ctrl = ReadU32(ownerPawn + 0x1DC);
             if (ctrl == g_aimPC) {
                 pc = ctrl;
-                const TPOV& aim = g_vehicleShotValid ? g_vehicleShot : g_aimPov;
+                usedHeadRot = !WeaponsTankForm() && !WeaponsTRexForm() &&
+                              (VRRightEmpty() || (BodyRightHandFree() && !VRDesignatorOn())) &&
+                              !g_vehicleShotValid;
+                const TPOV& aim = usedHeadRot ? g_headPov : (g_vehicleShotValid ? g_vehicleShot : g_aimPov);
                 __try {
                     float* loc = (float*)(pc + 0xE4);
                     int* rot = (int*)(pc + 0xF0);
@@ -7059,7 +8098,30 @@ static void* __fastcall HookFindBestGrappleTarget(void* self, void* edx)
         }
     }
     void* res = g_origFindBestGrapple(self, edx);
+    int passUsed = 1;
+    if ((uintptr_t)res <= 0x10u && swapped && !usedHeadRot) {
+        __try {
+            float* loc = (float*)(pc + 0xE4);
+            int* rot = (int*)(pc + 0xF0);
+            loc[0] = g_headPov.x; loc[1] = g_headPov.y; loc[2] = g_headPov.z;
+            rot[0] = g_headPov.pitch; rot[1] = g_headPov.yaw; rot[2] = 0;
+        } __except (EXCEPTION_EXECUTE_HANDLER) {}
+        res = g_origFindBestGrapple(self, edx);
+        passUsed = 2;
+    }
     if (swapped) {
+        uintptr_t lockedTgt = ((uintptr_t)res > 0x10u) ? ((uintptr_t)res - 0x10u) : 0;
+        static uintptr_t s_lastGrappleTgt = 0;
+        if (lockedTgt != s_lastGrappleTgt) {
+            s_lastGrappleTgt = lockedTgt;
+            if (lockedTgt) {
+                char gn[96] = "?";
+                ObjName(lockedTgt, gn, sizeof gn);
+                Log("camera: grapple lock target -> %08X %s (pass=%d head=%d)", (unsigned)lockedTgt, gn, passUsed, usedHeadRot ? 1 : 0);
+            } else {
+                Log("camera: grapple lock target -> none");
+            }
+        }
         __try {
             float* loc = (float*)(pc + 0xE4);
             int* rot = (int*)(pc + 0xF0);
@@ -7140,8 +8202,9 @@ bool CameraHeldPair() { return g_held; }
 // it is (the user: "at most let the game dim the background a little" - the player chain's SceneMultiplier did not dim
 // it, MockXR). The material is put back when the hold ends; the override is the game's to clear (it does when the menu
 // closes - putting it back then would blur the world for good).
-struct MenuLookSaved { uintptr_t effect; int field; uint32_t was; };
+struct MenuLookSaved { uintptr_t effect; uintptr_t cls; uint32_t name04; uint32_t idx18; int field; uint32_t mask; uint32_t was; };
 static std::vector<MenuLookSaved> g_menuLook;
+static uintptr_t g_menuLookWorld = 0;
 static int g_lpOverride = -2;
 static uint32_t g_lpOverrideMask;
 static void MenuOverrideOff()   // (every held frame: the menu may set it again)
@@ -7162,13 +8225,17 @@ static void MenuLookOff(bool off)
 {
     static int effectsOff = -2, showOff;
     static uint32_t showMask;
-    for (auto& m : g_menuLook) {   // (back as it was, also before turning it off again)
-        if (!IsLiveObject(m.effect)) continue;
-        bool ok = false;
-        ReadU32(m.effect + m.field, &ok);
-        if (ok) *(volatile uint32_t*)(m.effect + m.field) = m.was;
+    uintptr_t curWorld = CameraPlayerController();
+    if (curWorld == g_menuLookWorld) {
+        for (auto& m : g_menuLook) {   // (back as it was, also before turning it off again)
+            if (!SameLiveObject(m.effect, m.cls, m.name04, m.idx18)) continue;
+            bool ok = false;
+            uint32_t cur = ReadU32(m.effect + m.field, &ok);
+            if (ok) *(volatile uint32_t*)(m.effect + m.field) = (cur & ~m.mask) | (m.was & m.mask);
+        }
     }
     g_menuLook.clear();
+    g_menuLookWorld = curWorld;
     if (!off) return;
     if (effectsOff == -2) {
         effectsOff = PropOffset("Engine.PostProcessChain.Effects");
@@ -7198,14 +8265,14 @@ static void MenuLookOff(bool off)
             uintptr_t e = ReadU32(data + i * 4, &ok);
             char cls[64] = "";
             if (!ok || !e || !ObjName(ObjClass(e), cls, sizeof cls)) continue;
-            auto set = [&](int field, uint32_t v) {
+            auto set = [&](int field, uint32_t mask, uint32_t v) {
                 bool rd = false;
                 uint32_t was = field >= 0 ? ReadU32(e + field, &rd) : 0;
                 if (!rd) return;
-                g_menuLook.push_back({ e, field, was });
+                g_menuLook.push_back({ e, ObjClass(e), ReadU32(e + 0x04), ReadU32(e + 0x18), field, mask, was });
                 *(volatile uint32_t*)(e + field) = v;
             };
-            if (!strcmp(cls, "MaterialEffect")) set(showOff, ReadU32(e + showOff) & ~showMask);
+            if (!strcmp(cls, "MaterialEffect")) set(showOff, showMask, ReadU32(e + showOff) & ~showMask);
         }
     }
     Log("camera: the menus' look of the world off (%d materials)", (int)g_menuLook.size());
@@ -7269,6 +8336,8 @@ static bool GamePaused()
     return ok && wi && IsLiveObject(wi) && ReadU32(wi + offPauser, &ok) && ok;
 }
 
+static bool g_mpMenuLookOff = false;
+
 static bool HeldPairWanted(bool playPair = false)
 {
     bool want = g_cfg.menuInWorld && g_pairDraw && g_pairCam && !CameraInGameplay() && !g_liveHangarActive &&
@@ -7282,6 +8351,7 @@ static bool HeldPairWanted(bool playPair = false)
     }
     if (want != g_held) {
         g_held = want;
+        g_mpMenuLookOff = false;
         Log("camera: %s", want ? "a menu paused the game: the world held in stereo around the head" :
                           playPair ? "the held world let go (a pair of play came)" : "the held world let go");
         MenuLookOff(want);
@@ -7440,6 +8510,14 @@ static void __fastcall HookViewportDraw(void* viewport, void* edx)
             g_pairMotionPawn = 0;
             held = true;
         }
+    }
+    if (!held) {
+        const bool wantMpMenuLook = CameraInGameplay() && UIMenuCapturesInput() && !StoreInUse();
+        if (wantMpMenuLook != g_mpMenuLookOff) {
+            g_mpMenuLookOff = wantMpMenuLook;
+            MenuLookOff(wantMpMenuLook);
+        }
+        if (wantMpMenuLook) MenuOverrideOff();
     }
     if (held || !CameraInGameplay()) {
         GfxTick();
@@ -7606,6 +8684,26 @@ static void InstallNearClip(uint8_t* exe)
     Log("camera: near clip plane %.1f (%d of %d projection builders)", g_cfg.nearClip, patched, (int)(sizeof sites / sizeof sites[0]));
 }
 
+typedef void(__fastcall* PFN_HkCleanupLoadedObject)(void* self, void* edx, void* obj);
+static PFN_HkCleanupLoadedObject g_origHkCleanupLoadedObject = nullptr;
+static void __fastcall HookHkCleanupLoadedObject(void* self, void* edx, void* obj)
+{
+    if (!self) return;
+    bool ok = false;
+    uintptr_t fn = ReadU32((uintptr_t)self + 0x0C, &ok);
+    if (!ok || (fn != 0 && (fn < g_exeLo + 0x1000u || fn >= g_exeHi))) {
+        static DWORD s_logAt = 0;
+        DWORD now = GetTickCount();
+        if (now - s_logAt > 1000u) {
+            s_logAt = now;
+            Log("havok: blocked corrupted hkTypeInfo::cleanupLoadedObject fn=%08X self=%08X obj=%08X",
+                (unsigned)fn, (unsigned)(uintptr_t)self, (unsigned)(uintptr_t)obj);
+        }
+        return;
+    }
+    g_origHkCleanupLoadedObject(self, edx, obj);
+}
+
 void CameraStart()
 {
     void* target = (uint8_t*)GetModuleHandleW(nullptr) + kFillCameraCacheRva;
@@ -7682,6 +8780,15 @@ void CameraStart()
             Log("camera: UTnGrappler::FindBestGrappleTarget hooked (weapon-aim grapple lock-on)");
         else
             Log("camera: UTnGrappler::FindBestGrappleTarget not found");
+        // hkTypeInfo::cleanupLoadedObject (RVA +0xCEE190): push ebp; mov ebp, esp; mov eax, [ecx+0Ch]
+        static const uint8_t hkClean[] = { 0x55, 0x8B, 0xEC, 0x8B, 0x41, 0x0C };
+        void* hk = exe + 0xCEE190;
+        if (!memcmp(hk, hkClean, sizeof hkClean) &&
+            MH_CreateHook(hk, (void*)HookHkCleanupLoadedObject, (void**)&g_origHkCleanupLoadedObject) == MH_OK &&
+            MH_EnableHook(hk) == MH_OK)
+            Log("havok: hkTypeInfo::cleanupLoadedObject guard hooked (+CEE190)");
+        else
+            Log("havok: hkTypeInfo::cleanupLoadedObject signature mismatch/not found");
     }
     // the binding routines must be those of this build (their first bytes; the push imm of the second is relocated)
     uint8_t* exe = (uint8_t*)GetModuleHandleW(nullptr);

@@ -30,6 +30,10 @@
 *.bmp
 *.png
 !/_vrmod/docs/*.png
+!/_vrmod/assets/
+!/_vrmod/assets/vr_icons/
+!/_vrmod/assets/vr_icons/*/
+!/_vrmod/assets/vr_icons/*/*.png
 __pycache__/
 *.pyc
 

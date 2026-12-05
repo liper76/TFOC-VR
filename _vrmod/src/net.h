@@ -64,7 +64,11 @@ void NetUiStepMode(int dir);
 void NetUiStepMap(int dir);
 void NetUiSelect(int mode, int map);         // map < 0: keep the current one if it fits
 int NetUiModeByTag(const char* tag);         // "TDM" -> 2 ... (-1 unknown)
+int NetUiModeCount();
 int NetUiMapCount(int mode);
+std::wstring NetModeRules(int modeIdx, bool en);
+std::string NetModeMapSet(int modeIdx);
+void NetRefreshCustomContent();
 void NetUiHost();
 void NetUiUpdateServer();
 bool NetIsHostingServer();
@@ -74,12 +78,15 @@ void NetUiSetServerFilter(int filter);
 bool NetUiConnectServer(const std::string& serverId);
 void NetUiInvite();
 void NetUiDirectJoin();
+bool NetSetTcpDriver(bool enable);
+bool NetUiAddSavedServer(const std::string& rawAddr, const std::string& rawName);
 void NetJoinFailed();                        // netui: the server didn't answer a join, the connection was cancelled
 std::string NetConnectedServerIp();          // netui: the server we joined by address ("" none / Steam P2P)
 void NetUiLeave();
 std::wstring NetModeLabel(int modeIdx, bool en);
 std::wstring NetMapLabel(int modeIdx, int mapIdx, bool en);
 std::string NetMapPackage(int modeIdx, int mapIdx);   // "ESC_Ark_BASE_m"
+bool NetHasMapPackage(const char* pkg);
 std::string NetModeTag(int modeIdx);                  // "SV", "TDM", ... "BRUT"
 bool NetModeHasTeams(const std::string& modeTag);     // TDM, DOM, CTF, HH: the team choice (?Team=N) counts there
 void NetSetTeamPref(int team);                        // the lobby's "Switch team": 0 Autobots, 1 Decepticons, -1 the game's
@@ -93,6 +100,7 @@ struct NetHostOptions {
     int access = 0;        // 0 open: Steam lobby + LAN beacon + IP; 1 LAN + IP (no Steam lobby); 2 IP only (no beacon answer)
     int timeLimit = 0;     // minutes (?TimeLimit=), versus modes but Bruticus
     int pointsToWin = 0;   // ?PointsToWin=, versus modes but Bruticus
+    int bossSelection = 0; // BRUT mode: 0 = Always Host, 1 = Boss Rotation
 };
 void NetSetHostOptions(const NetHostOptions& o);
 NetHostOptions NetGetHostOptions();
@@ -117,7 +125,7 @@ void NetApplyLiveHostOptions();               // netui: max players / access app
 void NetMigrTick();                           // netui (game thread), once a second
 void NetUiStopServer();                       // the host ends the server for everyone (no hand-over)
 uint64_t NetMigrSuccessor();                  // the host's current successor (0 none: leaving ends the server)
-std::wstring NetMigrNote();                   // the migration's status line ("" none)
+std::wstring NetMigrNote(bool en = false);    // the migration's status line ("" none)
 
 constexpr uint32_t kVrPoseMagic = 0x50525654u; // 'TVRP'
 enum VrPoseFlags : uint8_t {
@@ -130,6 +138,12 @@ enum VrPoseFlags : uint8_t {
     kVrPoseBruticus   = 1 << 6,
     kVrPoseClimbing   = 1 << 7,
 };
+
+enum VrPoseExtFlags : uint32_t {
+    kVrPoseTightCol   = 1u << 0,
+};
+
+constexpr size_t kVrPosePktV1Size = 124;
 
 #pragma pack(push, 1)
 struct VrNetPosePkt {
@@ -147,8 +161,12 @@ struct VrNetPosePkt {
     float    handFromHeadM[2][3];
     float    handQ[2][4];
     uint8_t  fingerCurl[2][4];
+    float    pelvisYawRad;
+    float    chestYawRad;
+    uint32_t extFlags;
 };
 #pragma pack(pop)
+static_assert(sizeof(VrNetPosePkt) == 136, "VrNetPosePkt must be 136 bytes");
 
 struct NetRemotePose {
     VrNetPosePkt prev;
@@ -163,12 +181,18 @@ int  NetGetRemotePoses(NetRemotePose* out, int maxCount);
 int  NetRemoteIkSimMode();   // 0=off, 1=wave, 2=crouch, 3=tall
 
 constexpr uint32_t kVrBossMagic = 0x42525654u; // 'TVRB'
+constexpr size_t kVrBossPktV1Size = 64;
 enum VrBossPhase : uint8_t {
-    kBossOff        = 0,
-    kBossWaiting    = 1,
-    kBossActive     = 2,
-    kBossHuntersWin = 3,
+    kBossOff         = 0,
+    kBossWaiting     = 1,
+    kBossActive      = 2,
+    kBossHuntersWin  = 3,
     kBossBruticusWin = 4,
+};
+enum VrBossFlags : uint8_t {
+    kVrBossRotation   = 1 << 0,
+    kVrBossGrabbing   = 1 << 1,
+    kVrBossClientGrab = 1 << 2,
 };
 
 #pragma pack(push, 1)
@@ -176,9 +200,9 @@ struct VrNetBossPkt {
     uint32_t magic;
     uint32_t seq;
     uint32_t bossNameHash;
-    uint8_t  version;
+    uint8_t  version;         // 1 (64 B) or 2 (88 B)
     uint8_t  phase;
-    uint8_t  flags;
+    uint8_t  flags;           // VrBossFlags (offset 14)
     uint8_t  bossKills;
     uint16_t timeLeftSec;
     uint16_t timeTotalSec;
@@ -188,11 +212,17 @@ struct VrNetBossPkt {
     float    bossShieldMax;
     uint8_t  huntersAlive;
     uint8_t  huntersTotal;
-    uint8_t  pad[2];
+    uint8_t  armorIntactMask; // bits 0..6 = 7 armor zones (0=CenterChest, 1=LChest, 2=RChest, 3=RShld, 4=LShld, 5=LLeg, 6=RLeg; 0x7F = all intact)
+    uint8_t  roundCount;      // 1-based round counter
     char     bossName[24];
+    uint32_t grabVictimHash;  // FNV-1a lowercase PlayerName hash of grabbed Hunter (0 if none)
+    float    grabPos[3];      // world pos of grabbed Hunter in Bruticus's hand
+    uint8_t  armorPlateCount; // popcount(armorIntactMask & 0x7F)
+    uint16_t armorStageMask;  // 2 bits per plate i=0..6: 0=intact(>66%), 1=cracked(<=66%), 2=heavy(<=33%), 3=broken(0%)
+    uint8_t  reserved[5];
 };
 #pragma pack(pop)
-static_assert(sizeof(VrNetBossPkt) == 64, "VrNetBossPkt must be 64 bytes");
+static_assert(sizeof(VrNetBossPkt) == 88, "VrNetBossPkt must be 88 bytes");
 
 constexpr uint32_t kVrMigrMagic = 0x4D525654u; // 'TVRM'
 enum VrMigrKind : uint8_t { kMigrPlan = 1, kMigrBeat = 2 };
@@ -223,3 +253,54 @@ void NetPublishBossState(const VrNetBossPkt& pkt);
 bool NetGetBossState(VrNetBossPkt& out);
 bool NetIsBossModeHost();
 void NetClearBossState();
+void NetPublishClientBossGrab(uint32_t bossNameHash, uint32_t victimHash, const float grabPos[3], bool active);
+bool NetGetClientBossGrab(uint32_t& outBossHash, uint32_t& outVictimHash, float outPos[3], bool& outActive);
+void NetClearClientBossGrab();
+
+// Networked VR prop physics sync (Channel 2 'TVRO', 68 bytes): matches remote actors by path/home or classHash+home
+constexpr uint32_t kVrPropMagic = 0x4F525654u; // 'TVRO'
+enum VrPropState : uint8_t {
+    kVrPropNone    = 0,
+    kVrPropFly     = 1,
+    kVrPropHeld    = 2,
+    kVrPropThrown  = 3,
+    kVrPropSettled = 4,
+    kVrPropReset   = 5,
+};
+enum VrPropFlags : uint8_t {
+    kVrPropFactory     = 1 << 0,
+    kVrPropPhysX       = 1 << 1,
+    kVrPropZeroRotRate = 1 << 2,
+};
+
+#pragma pack(push, 1)
+struct VrNetPropPkt {
+    uint32_t magic;        // 'TVRO'
+    uint8_t  version;      // 1
+    uint8_t  state;        // VrPropState
+    uint16_t seq;
+    uint64_t senderId;     // stamped by host bridge / game peer
+    uint32_t propId;       // deterministic FNV-1a(ObjPath) or FNV-1a(classHash + quantized home)
+    uint32_t classHash;    // fallback FNV-1a(ObjClass name)
+    float    home[3];      // original spawn / home position (uu)
+    float    pos[3];       // current world position (uu)
+    float    vel[3];       // current velocity (uu/s)
+    int16_t  rot[3];       // UE3 FRotator (pitch, yaw, roll) truncated to 16-bit
+    uint8_t  flags;        // VrPropFlags
+    uint8_t  pad;
+};
+#pragma pack(pop)
+static_assert(sizeof(VrNetPropPkt) == 68, "VrNetPropPkt must be 68 bytes");
+
+struct NetRemoteProp {
+    VrNetPropPkt prev;
+    VrNetPropPkt curr;
+    unsigned long prevTick = 0;
+    unsigned long currTick = 0;
+};
+
+void NetPublishLocalProp(const VrNetPropPkt& pkt, bool important = false);
+bool NetHasRemoteProps();
+int  NetGetRemoteProps(NetRemoteProp* out, int maxCount);
+void NetClearRemoteProps();
+void NetTuneEngineRates(bool includeCdos = false);

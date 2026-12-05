@@ -65,6 +65,9 @@ static void FreeLayer(Layer& L)
     if (L.surf9) { L.surf9->Release(); L.surf9 = nullptr; }
     if (L.tex9) { L.tex9->Release(); L.tex9 = nullptr; }
     L.w = L.h = 0;
+    L.draws = 0;
+    L.cleared = false;
+    L.fails = 0;
 }
 
 static bool IsOurs(IDirect3DSurface9* s) { return s && (s == g_layer[0].surf9 || s == g_layer[1].surf9 || s == g_layer[2].surf9); }
@@ -246,10 +249,22 @@ static HRESULT STDMETHODCALLTYPE HReset9(IDirect3DDevice9* d, D3DPRESENT_PARAMET
     FreeLayer(g_layer[0]);
     FreeLayer(g_layer[1]);
     FreeLayer(g_layer[2]);
+    if (pp && g_cfg.renderWidth > 0 && g_cfg.renderHeight > 0) {
+        pp->Windowed = TRUE;
+        pp->FullScreen_RefreshRateInHz = 0;
+        if (pp->BackBufferWidth == 0) pp->BackBufferWidth = g_cfg.renderWidth;
+        if (pp->BackBufferHeight == 0) pp->BackBufferHeight = g_cfg.renderHeight;
+    }
     Log("hud: D3D9 reset, layers freed");
     HRESULT hr = g_oReset9(d, pp);
     if (SUCCEEDED(hr)) D3D9AfterReset();
     return hr;
+}
+
+static void HookDevice9(IDirect3DDevice9* dev);
+void HudEnsureResetHook(void* dev9)
+{
+    if (dev9) HookDevice9((IDirect3DDevice9*)dev9);
 }
 
 static void HookDevice9(IDirect3DDevice9* dev)

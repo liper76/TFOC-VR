@@ -47,6 +47,8 @@ struct VRIconSpec {
     VRIconKind kind;
     const wchar_t* labelLarge;
     const wchar_t* labelSmall;
+    const char* glyphName;       // main PNG stem in BinariesVR\vr_icons\<ctrl>\ or common\ (nullptr = procedural SDF)
+    const char* cornerGlyphName; // optional top-right hardware button mini-badge PNG stem
 };
 
 inline VRIconProfile ActiveVRIconProfile() {
@@ -63,73 +65,76 @@ inline VRIconSpec SpecForSlot(VRBtnSlot slot, VRIconProfile prof, bool en) {
     auto L = [&](const wchar_t* ru, const wchar_t* eng) { return en ? eng : ru; };
     switch (slot) {
     case kSlotA:
-        return { kVRIcoButtonA, L(L"\x041F\x0420\x042B\x0416. A", L"JUMP A"), L"A" };
+        return { kVRIcoButtonA, L(L"\x041F\x0420\x042B\x0416. A", L"JUMP A"), L"A", "btn_a", nullptr };
     case kSlotB:
-        if (prof == kProfSwordDuel) return { kVRIcoSwordSlash, L(L"\x041C\x0415\x0427", L"SLASH"), nullptr };
-        if (prof == kProfGrimlock)  return { kVRIcoSwordSlash, L(L"\x041C\x0415\x0427", L"SWORD"), nullptr };
-        if (prof == kProfBruticus)  return { kVRIcoFistSmash,  L(L"\x0423\x0414\x0410\x0420", L"SMASH"), nullptr };
-        if (prof == kProfTRex)      return { kVRIcoSwing,      L(L"\x0423\x041A\x0423\x0421", L"BITE"),  nullptr };
-        return { kVRIcoSwing, L(L"\x0412\x0417\x041C\x0410\x0425", L"SWING"), nullptr };
+        if (prof == kProfSwordDuel) return { kVRIcoSwordSlash, L(L"\x041C\x0415\x0427", L"SLASH"), nullptr, "act_swing", nullptr };
+        if (prof == kProfGrimlock)  return { kVRIcoSwordSlash, L(L"\x041C\x0415\x0427", L"SWORD"), nullptr, "act_swing", nullptr };
+        if (prof == kProfBruticus)  return { kVRIcoSwing,      L(L"\x0423\x0414\x0410\x0420", L"SWING"), nullptr, "act_swing", nullptr };
+        if (prof == kProfTRex)      return { kVRIcoSwing,      L(L"\x0423\x041A\x0423\x0421", L"BITE"),  nullptr, "act_swing", nullptr };
+        return { kVRIcoSwing, L(L"\x0412\x0417\x041C\x0410\x0425", L"SWING"), nullptr, "act_swing", nullptr };
     case kSlotX:
-        if (prof == kProfSwordDuel) return { kVRIcoGripX, L(L"\x0421\x0425\x0412\x0410\x0422. X", L"CLASH X"), L"X" };
-        return { kVRIcoGripX, L(L"\x0413\x0420\x0418\x041F / X", L"GRIP / X"), L"X" };
+        if (prof == kProfSwordDuel) return { kVRIcoGripX, L(L"\x0413\x0420\x0418\x041F / X", L"GRIP / X"), L"X", "btn_x", nullptr };
+        return { kVRIcoGripX, L(L"\x0413\x0420\x0418\x041F / X", L"GRIP / X"), L"X", "btn_x", nullptr };
     case kSlotY:
         if (prof == kProfSwordDuel)
-            return { kVRIcoExecuteY, L(L"\x0414\x041E\x0411\x0418\x0422\x042C Y", L"EXEC Y"), L"Y" };
+            return { kVRIcoExecuteY, L(L"\x0414\x041E\x0411\x0418\x0422\x042C Y", L"EXEC Y"), L"Y", "btn_y", nullptr };
         if (prof == kProfGrimlock || prof == kProfTRex)
-            return { kVRIcoExecuteY, L(L"\x0414\x041E\x0411\x0418\x0422\x042C B", L"EXEC B"), L"B" };
+            return { kVRIcoExecuteY, L(L"\x0414\x041E\x0411\x0418\x0422\x042C B", L"EXEC B"), L"B", "btn_b", nullptr };
         if (prof == kProfVehicle)
-            return { kVRIcoWeaponArc, L(L"\x041E\x0420\x0423\x0416\x0418\x0415", L"WEAP"), L"Y" };
-        return { kVRIcoWeaponArc, L(L"\x0414\x0423\x0413\x0410 B/Y", L"ARC B/Y"), L"Y" };
+            return { kVRIcoWeaponArc, L(L"\x041E\x0420\x0423\x0416\x0418\x0415", L"WEAP"), L"Y", "btn_y", nullptr };
+        return { kVRIcoWeaponArc, L(L"\x0414\x0423\x0413\x0410", L"ARC"), L"Y", "act_weapon_arc", "btn_y" };
     case kSlotLB:
-        if (prof == kProfTurret) return { kVRIcoTurretSteerL, L(L"\x041B\x0415\x0412\x041E L", L"LEFT L"), L"L" };
-        if (prof == kProfBruticus) return { kVRIcoStompKick, L(L"\x041F\x0418\x041D\x041E\x041A R3", L"KICK R3"), L"R3" };
-        return { kVRIcoDashR3, L(L"\x0420\x042B\x0412\x041E\x041A R3", L"DASH R3"), L"R3" };
+        if (prof == kProfTurret) return { kVRIcoTurretSteerL, L(L"\x041B\x0415\x0412\x041E L", L"LEFT L"), L"L", "ls_left", nullptr };
+        if (prof == kProfBruticus) return { kVRIcoStompKick, L(L"\x0422\x041E\x041F\x041E\x0422", L"STOMP"), L"R3", "act_kick", "r3" };
+        return { kVRIcoDashR3, L(L"\x0420\x042B\x0412\x041E\x041A R3", L"DASH R3"), L"R3", "r3", nullptr };
     case kSlotRB:
-        if (prof == kProfTurret)    return { kVRIcoTurretSteerR, L(L"\x041F\x0420\x0410\x0412\x041E L", L"RIGHT L"), L"L" };
-        if (prof == kProfBruticus)  return { kVRIcoGroundSlamB,  L(L"\x0412\x041E\x041B\x041D\x0410 B", L"SLAM B"),  L"B" };
-        if (prof == kProfSwordDuel) return { kVRIcoDodgeB,       L(L"\x0423\x0412\x041E\x0420. B", L"DODGE B"), L"B" };
+        if (prof == kProfTurret)    return { kVRIcoTurretSteerR, L(L"\x041F\x0420\x0410\x0412\x041E L", L"RIGHT L"), L"L", "ls_right", nullptr };
+        if (prof == kProfBruticus)  return { kVRIcoGroundSlamB,  L(L"\x0412\x041E\x041B\x041D\x0410 B", L"SLAM B"),  L"B", "btn_b", nullptr };
+        if (prof == kProfSwordDuel) return { kVRIcoDodgeB,       L(L"\x0423\x0412\x041E\x0420. B", L"DODGE B"), L"B", "btn_b", nullptr };
         if (prof == kProfGrimlock || prof == kProfTRex)
-            return { kVRIcoChestTransform, L(L"\x0413\x0420\x0423\x0414\x042C/L3", L"CHEST/L3"), L"L3" };
-        if (prof == kProfVehicle)   return { kVRIcoDashR3,       L(L"\x041D\x0418\x0422\x0420\x041E B", L"NITRO B"), L"B" };
-        return { kVRIcoAbilityB, L(L"\x0423\x041C\x0415\x041D\x0418\x0415 B", L"ABIL B"), L"B" };
+            return { kVRIcoChestTransform, L(L"\x0413\x0420\x0423\x0414\x042C", L"TRANS"), L"L3", "act_transform", "l3" };
+        if (prof == kProfVehicle)   return { kVRIcoDashR3,       L(L"\x041D\x0418\x0422\x0420\x041E B", L"NITRO B"), L"B", "btn_b", nullptr };
+        return { kVRIcoAbilityB, L(L"\x0423\x041C\x0415\x041D\x0418\x0415 B", L"ABIL B"), L"B", "btn_b", nullptr };
     case kSlotLT:
-        if (prof == kProfBruticus)  return { kVRIcoRotorShieldLT, L(L"\x0412\x0418\x041D\x0422 LT", L"ROTOR LT"), L"LT" };
+        if (prof == kProfBruticus)  return { kVRIcoRotorShieldLT, L(L"\x0412\x0418\x041D\x0422 LT", L"ROTOR LT"), L"LT", "lt", nullptr };
         if (prof == kProfGrimlock || prof == kProfSwordDuel)
-            return { kVRIcoShieldLT, L(L"\x0429\x0418\x0422 LT", L"SHIELD"), L"LT" };
-        if (prof == kProfVehicle)   return { kVRIcoBoostSteerLT, L(L"\x0411\x0423\x0421\x0422 LT", L"BOOST LT"), L"LT" };
-        return { kVRIcoAimScopeLT, L(L"\x041F\x0420\x0418\x0426\x0415\x041B", L"AIM LT"), L"LT" };
+            return { kVRIcoShieldLT, L(L"\x0429\x0418\x0422 LT", L"SHIELD"), L"LT", "lt", nullptr };
+        if (prof == kProfVehicle)   return { kVRIcoBoostSteerLT, L(L"\x0411\x0423\x0421\x0422 LT", L"BOOST LT"), L"LT", "lt", nullptr };
+        return { kVRIcoAimScopeLT, L(L"\x041F\x0420\x0418\x0426\x0415\x041B", L"AIM LT"), L"LT", "lt", nullptr };
     case kSlotRT:
-        return { kVRIcoTriggerFireRT, L(L"\x041E\x0413\x041E\x041D\x042C RT", L"FIRE RT"), L"RT" };
+        if (prof == kProfGrimlock)
+            return { kVRIcoStompKick, L(L"\x0422\x041E\x041F\x041E\x0422", L"STOMP"), L"RT", "act_kick", "rt" };
+        return { kVRIcoTriggerFireRT, L(L"\x041E\x0413\x041E\x041D\x042C RT", L"FIRE RT"), L"RT", "rt", nullptr };
     case kSlotL3:
         if (prof == kProfBruticus)
-            return { kVRIcoStompKick, L(L"\x041F\x0418\x041D\x041E\x041A", L"KICK"), L"L3" };
-        return { kVRIcoChestTransform, L(L"\x0413\x0420\x0423\x0414\x042C/L3", L"CHEST/L3"), L"L3" };
+            return { kVRIcoStompKick, L(L"\x0422\x041E\x041F\x041E\x0422", L"STOMP"), L"R3", "act_kick", "r3" };
+        return { kVRIcoChestTransform, L(L"\x0413\x0420\x0423\x0414\x042C", L"TRANS"), L"L3", "act_transform", "l3" };
     case kSlotR3:
-        if (prof == kProfBruticus)  return { kVRIcoStompKick, L(L"\x041F\x0418\x041D\x041E\x041A R3", L"KICK R3"), L"R3" };
-        return { kVRIcoDashR3, L(L"\x0420\x042B\x0412\x041E\x041A R3", L"DASH R3"), L"R3" };
+        if (prof == kProfBruticus || prof == kProfGrimlock)
+            return { kVRIcoStompKick, L(L"\x0422\x041E\x041F\x041E\x0422", L"STOMP"), L"R3", "act_kick", "r3" };
+        return { kVRIcoDashR3, L(L"\x0420\x042B\x0412\x041E\x041A R3", L"DASH R3"), L"R3", "r3", nullptr };
     case kSlotLS:
-        return { kVRIcoStickMove, L(L"\x0425\x041E\x0414\x042C\x0411\x0410", L"MOVE"), L"L" };
+        return { kVRIcoStickMove, L(L"\x0425\x041E\x0414\x042C\x0411\x0410", L"MOVE"), L"L", "ls", nullptr };
     case kSlotRS:
-        return { kVRIcoStickTurn, L(L"\x041F\x041E\x0412\x041E\x0420.", L"TURN"), L"R" };
+        return { kVRIcoStickTurn, L(L"\x041F\x041E\x0412\x041E\x0420.", L"TURN"), L"R", "rs", nullptr };
     case kSlotDUp:
-        return { kVRIcoWeaponArc, L(L"\x0414\x0423\x0413\x0410 B/Y", L"ARC B/Y"), L"Y" };
+        return { kVRIcoWeaponArc, L(L"\x0414\x0423\x0413\x0410", L"ARC"), L"Y", "act_weapon_arc", "btn_y" };
     case kSlotDDown:
-        return { kVRIcoWristWatch, L(L"\x0427\x0410\x0421\x042B", L"WATCH"), nullptr };
+        return { kVRIcoWristWatch, L(L"\x041F\x0410\x041D\x0415\x041B\x042C", L"WRIST"), nullptr, "act_wrist_menu", nullptr };
     case kSlotDLeft:
-        return { kVRIcoBeltLeft, L(L"\x041F\x041E\x042F\x0421 L", L"BELT L"), nullptr };
+        return { kVRIcoBeltLeft, L(L"\x0420\x0423\x041A\x0410 1", L"WRIST 1"), nullptr, "act_wrist_left", nullptr };
     case kSlotDRight:
-        return { kVRIcoBeltRight, L(L"\x041F\x041E\x042F\x0421 R", L"BELT R"), nullptr };
+        return { kVRIcoBeltRight, L(L"\x0420\x0423\x041A\x0410 2", L"WRIST 2"), nullptr, "act_wrist_right", nullptr };
     case kSlotStart:
-        return { kVRIcoMenuStart, L(L"\x041C\x0415\x041D\x042E", L"MENU"), nullptr };
+        return { kVRIcoMenuStart, L(L"\x041C\x0415\x041D\x042E", L"MENU"), nullptr, "menu", nullptr };
     case kSlotBack:
-        return { kVRIcoMenuBack, L(L"\x0424\x041E\x041A\x0423\x0421", L"FOCUS"), nullptr };
+        return { kVRIcoMenuBack, L(L"\x0424\x041E\x041A\x0423\x0421", L"FOCUS"), nullptr, "view", nullptr };
     case kSlotAssassinate:
-        return { kVRIcoSwing, L(L"\x0412\x0417\x041C\x0410\x0425!", L"SWING!"), nullptr };
+        return { kVRIcoSwing, L(L"\x0412\x0417\x041C\x0410\x0425!", L"SWING!"), nullptr, "act_swing", nullptr };
     case kSlotStoreDPad:
-        return { kVRIcoLaserStore, L(L"\x041B\x0410\x0417\x0415\x0420", L"LASER"), nullptr };
+        return { kVRIcoLaserStore, L(L"\x041B\x0410\x0417\x0415\x0420", L"LASER"), L"RT", "act_laser", "rt" };
     default:
-        return { kVRIcoMenuStart, L"VR", nullptr };
+        return { kVRIcoMenuStart, L"VR", nullptr, "menu", nullptr };
     }
 }
 
@@ -189,7 +194,9 @@ inline bool NeedsCheckA(const char* s) {
         if (c == '<' && (p[1] == 'i' || p[1] == 'I') && (p[2] == 'm' || p[2] == 'M')) return true;
     }
     if (strstr(s, "Gamepad") || strstr(s, "FaceButton") || strstr(s, "ButtonIcons")) return true;
-    if (strstr(s, "Press B ") || strstr(s, "Mouse") || strstr(s, "\xD0\x9D\xD0\xB0\xD0\xB6\xD0\xBC\xD0\xB8\xD1\x82\xD0\xB5 B") ||
+    if (strstr(s, "Press B ") || strstr(s, "Mouse") || strstr(s, "Private") || strstr(s, "PRIVATE") ||
+        strstr(s, "\xD0\x97\xD0\xB0\xD0\xBA\xD1\x80\xD1\x8B\xD1\x82") || strstr(s, "\xD0\x97\xD0\x90\xD0\x9A\xD0\xA0\xD0\xAB\xD0\xA2") || strstr(s, "\xD0\xB7\xD0\xB0\xD0\xBA\xD1\x80\xD1\x8B\xD1\x82") ||
+        strstr(s, "\xD0\x9D\xD0\xB0\xD0\xB6\xD0\xBC\xD0\xB8\xD1\x82\xD0\xB5 B") ||
         strstr(s, "\xD0\x9D\xD0\xB0\xD0\xB6\xD0\xBC\xD0\xB8\xD1\x82\xD0\xB5 \xD0\xBA\xD0\xBD\xD0\xBE\xD0\xBF\xD0\xBA\xD1\x83") || strstr(s, "\xD0\xA3\xD0\xB4\xD0\xB5\xD1\x80\xD0\xB6\xD0\xB8\xD0\xB2\xD0\xB0\xD0\xB9\xD1\x82\xD0\xB5 \xD0\xBA\xD0\xBD\xD0\xBE\xD0\xBF\xD0\xBA\xD1\x83")) return true;
     return false;
 }
@@ -205,7 +212,9 @@ inline bool NeedsCheckW(const wchar_t* ws) {
         if (c == L'<' && (p[1] == L'i' || p[1] == L'I') && (p[2] == L'm' || p[2] == L'M')) return true;
     }
     if (wcsstr(ws, L"Gamepad") || wcsstr(ws, L"FaceButton") || wcsstr(ws, L"ButtonIcons")) return true;
-    if (wcsstr(ws, L"Press B ") || wcsstr(ws, L"Mouse") || wcsstr(ws, L"\x041D\x0430\x0436\x043C\x0438\x0442\x0435 B") ||
+    if (wcsstr(ws, L"Press B ") || wcsstr(ws, L"Mouse") || wcsstr(ws, L"Private") || wcsstr(ws, L"PRIVATE") ||
+        wcsstr(ws, L"\x0417\x0430\x043A\x0440\x044B\x0442") || wcsstr(ws, L"\x0417\x0410\x041A\x0420\x042B\x0422") || wcsstr(ws, L"\x0437\x0430\x043A\x0440\x044B\x0442") ||
+        wcsstr(ws, L"\x041D\x0430\x0436\x043C\x0438\x0442\x0435 B") ||
         wcsstr(ws, L"\x041D\x0430\x0436\x043C\x0438\x0442\x0435 \x043A\x043D\x043E\x043F\x043A\x0443") || wcsstr(ws, L"\x0423\x0434\x0435\x0440\x0436\x0438\x0432\x0430\x0439\x0442\x0435 \x043A\x043D\x043E\x043F\x043A\x0443")) return true;
     return false;
 }
@@ -240,6 +249,20 @@ inline bool IsPromptBraceToken(const std::string& tok) {
 // Rewrite whole known tutorial / special gameplay prompts cleanly into VR Russian/English,
 // keeping native Flash icon tokens ({Button...} / {a}..{rt}) so our custom glowing VR pictograms appear inline!
 inline bool TryWholePromptRewrite(const std::string& in, const std::string& low, bool en, bool tut, std::string& out) {
+    // 0. Native Lobby UI rename: "Закрытая игра" / "Private Game" -> "Создать сервер" / "Create Server"
+    if (low == "\xD0\xB7\xD0\xB0\xD0\xBA\xD1\x80\xD1\x8B\xD1\x82\xD0\xB0\xD1\x8F \xD0\xB8\xD0\xB3\xD1\x80\xD0\xB0" ||
+        low == "\xD0\xB7\xD0\xB0\xD0\xBA\xD1\x80\xD1\x8B\xD1\x82\xD1\x8B\xD0\xB9 \xD0\xBC\xD0\xB0\xD1\x82\xD1\x87") {
+        const bool allCaps = in.size() >= 6 && (unsigned char)in[0] == 0xD0 && (unsigned char)in[1] == 0x97 &&
+                             (unsigned char)in[2] == 0xD0 && (unsigned char)in[3] == 0x90;
+        out = allCaps ? "\xD0\xA1\xD0\x9E\xD0\x97\xD0\x94\xD0\x90\xD0\xA2\xD0\xAC \xD0\xA1\xD0\x95\xD0\xA0\xD0\x92\xD0\x95\xD0\xA0"
+                      : "\xD0\xA1\xD0\xBE\xD0\xB7\xD0\xB4\xD0\xB0\xD1\x82\xD1\x8C \xD1\x81\xD0\xB5\xD1\x80\xD0\xB2\xD0\xB5\xD1\x80";
+        return true;
+    }
+    if (low == "private game" || low == "private match") {
+        const bool allCaps = in.size() >= 3 && in[0] == 'P' && in[1] == 'R' && in[2] == 'I';
+        out = allCaps ? "CREATE SERVER" : "Create Server";
+        return true;
+    }
     const VRIconProfile prof = ActiveVRIconProfile();
     auto pick = [&](const char* ru, const char* eng) -> bool { out = en ? eng : ru; return true; };
     const bool hasBtnA  = HasCI(in, "{ButtonA}")  || HasCI(in, "{a}");
@@ -262,8 +285,8 @@ inline bool TryWholePromptRewrite(const std::string& in, const std::string& low,
         return pick("\xD0\x9D\xD0\xB0\xD0\xB6\xD0\xBC\xD0\xB8 {ButtonL2} (\xD0\xBB\xD0\xB5\xD0\xB2. \xD0\xBA\xD1\x83\xD1\x80\xD0\xBE\xD0\xBA) \xE2\x80\x94 <font color='#d6b5ff'>\xD0\x9C\xD0\xB5\xD0\xB3\xD0\xB0\xD1\x82\xD1\x80\xD0\xBE\xD0\xBD</font> \xD0\xB8\xD0\xBB\xD0\xB8 {ButtonR2} (\xD0\xBF\xD1\x80\xD0\xB0\xD0\xB2. \xD0\xBA\xD1\x83\xD1\x80\xD0\xBE\xD0\xBA) \xE2\x80\x94 <font color='#FF6666'>\xD0\x9E\xD0\xBF\xD1\x82\xD0\xB8\xD0\xBC\xD1\x83\xD1\x81 \xD0\x9F\xD1\x80\xD0\xB0\xD0\xB9\xD0\xBC</font>",
                     "Pull {ButtonL2} (L-Trigger) for <font color='#d6b5ff'>Megatron</font> or {ButtonR2} (R-Trigger) for <font color='#FF6666'>Optimus Prime</font>");
 
-    if (prof == kProfSwordDuel && (in == "{ButtonB}" || in == "{ButtonR3}"))
-        return pick("\xD0\x92\xD0\xB7\xD0\xBC\xD0\xB0\xD1\x85 \xD0\xBC\xD0\xB5\xD1\x87\xD0\xBE\xD0\xBC \xD0\xB8\xD0\xBB\xD0\xB8 \xD0\xBF\xD1\x80\xD0\xB0\xD0\xB2. \xD0\xB3\xD1\x80\xD0\xB8\xD0\xBF {ButtonB}!", "Swing Sword or R-Grip {ButtonB}!");
+    if ((prof == kProfSwordDuel || CameraCutsceneAllowsQTE()) && (in == "{ButtonB}" || in == "{ButtonR3}" || in == "{b}" || in == "{r3}"))
+        return pick("\xD0\x9D\xD0\xB0\xD0\xB6\xD0\xBC\xD0\xB8 B / \xD0\xB2\xD0\xB7\xD0\xBC\xD0\xB0\xD1\x85 / \xD0\xBF\xD1\x80\xD0\xB0\xD0\xB2. \xD0\xB3\xD1\x80\xD0\xB8\xD0\xBF {ButtonB}!", "Press B / Swing / R-Grip {ButtonB}!");
 
     if (hasBtnB && hasBtnY && (HasU8(low, "\xD0\xBB\xD0\xB5\xD0\xB3\xD0\xBA\xD0\xB8\xD0\xB9 \xD1\x83\xD0\xB4\xD0\xB0\xD1\x80") || HasU8(low, "\xD1\x81\xD0\xB8\xD0\xBB\xD1\x8C\xD0\xBD\xD1\x8B\xD0\xB9 \xD1\x83\xD0\xB4\xD0\xB0\xD1\x80") || HasU8(low, "light attack") || HasU8(low, "heavy attack")))
         return pick("\xD0\x92\xD0\xB7\xD0\xBC\xD0\xB0\xD1\x85 \xD0\xBC\xD0\xB5\xD1\x87\xD0\xBE\xD0\xBC / \xD0\xBF\xD1\x80\xD0\xB0\xD0\xB2. \xD0\xB3\xD1\x80\xD0\xB8\xD0\xBF {ButtonB} \xE2\x80\x94 \xD0\xBA\xD0\xBE\xD0\xBC\xD0\xB1\xD0\xBE | {ButtonL2} \xE2\x80\x94 \xD0\xB1\xD0\xBB\xD0\xBE\xD0\xBA | {ButtonR1} \xE2\x80\x94 \xD1\x83\xD0\xBA\xD0\xBB\xD0\xBE\xD0\xBD\xD0\xB5\xD0\xBD\xD0\xB8\xD0\xB5 | {ButtonY} \xE2\x80\x94 \xD0\xB4\xD0\xBE\xD0\xB1\xD0\xB8\xD0\xB2\xD0\xB0\xD0\xBD\xD0\xB8\xD0\xB5",
@@ -375,12 +398,12 @@ inline bool TryWholePromptRewrite(const std::string& in, const std::string& low,
                     "Grab designator from left hip {ButtonR1} (L-Grip) to command Metroplex");
 
     if (hasDL && (HasU8(low, "\xD0\xB1\xD1\x80\xD0\xBE\xD1\x81\xD0\xB8\xD1\x82\xD1\x8C") || HasU8(low, "\xD1\x83\xD1\x81\xD1\x82\xD0\xB0\xD0\xBD\xD0\xBE\xD0\xB2\xD0\xB8\xD1\x82\xD1\x8C") || HasU8(low, "throw") || HasU8(low, "deploy") || HasU8(low, "plant")))
-        return pick("\xD0\x92\xD0\xBE\xD0\xB7\xD1\x8C\xD0\xBC\xD0\xB8 \xD1\x81 \xD0\xBB\xD0\xB5\xD0\xB2\xD0\xBE\xD0\xB3\xD0\xBE \xD0\xBA\xD0\xB0\xD1\x80\xD0\xBC\xD0\xB0\xD0\xBD\xD0\xB0 \xD0\xBF\xD0\xBE\xD1\x8F\xD1\x81\xD0\xB0 {DpadLeft} (\xD0\xBB\xD0\xB5\xD0\xB2. \xD0\xB3\xD1\x80\xD0\xB8\xD0\xBF -> \xD0\xBA\xD1\x83\xD1\x80\xD0\xBE\xD0\xBA -> \xD0\xB1\xD1\x80\xD0\xBE\xD1\x81\xD0\xBE\xD0\xBA) \xD0\xB8\xD0\xBB\xD0\xB8 \xD1\x87\xD0\xB5\xD1\x80\xD0\xB5\xD0\xB7 \xD1\x87\xD0\xB0\xD1\x81\xD1\x8B {DpadDown}",
-                    "Grab from left belt pocket {DpadLeft} (L-Grip -> Trigger -> Throw) or watch {DpadDown}");
+        return pick("\xD0\x92\xD1\x8B\xD0\xB1\xD0\xB5\xD1\x80\xD0\xB8 \xD0\xBD\xD0\xB0 \xD0\xBF\xD0\xB0\xD0\xBD\xD0\xB5\xD0\xBB\xD0\xB8 \xD0\xBB\xD0\xB5\xD0\xB2\xD0\xBE\xD0\xB9 \xD1\x80\xD1\x83\xD0\xBA\xD0\xB8 {DpadLeft} (\xD0\xBB\xD0\xB5\xD0\xB2\xD1\x8B\xD0\xB9 \xD1\x81\xD0\xBB\xD0\xBE\xD1\x82 -> \xD0\xBA\xD1\x83\xD1\x80\xD0\xBE\xD0\xBA -> \xD0\xB1\xD1\x80\xD0\xBE\xD1\x81\xD0\xBE\xD0\xBA)",
+                    "Select on Left Wrist Panel {DpadLeft} (Slot 1 -> Trigger -> Throw)");
 
     if (hasDR && (HasU8(low, "\xD0\xB1\xD0\xB0\xD1\x80\xD1\x8C\xD0\xB5\xD1\x80") || HasU8(low, "\xD1\x83\xD1\x81\xD1\x82\xD0\xB0\xD0\xBD\xD0\xBE\xD0\xB2\xD0\xB8\xD1\x82\xD1\x8C") || HasU8(low, "barrier") || HasU8(low, "deploy")))
-        return pick("\xD0\x92\xD0\xBE\xD0\xB7\xD1\x8C\xD0\xBC\xD0\xB8 \xD1\x81 \xD0\xBF\xD1\x80\xD0\xB0\xD0\xB2\xD0\xBE\xD0\xB3\xD0\xBE \xD0\xBA\xD0\xB0\xD1\x80\xD0\xBC\xD0\xB0\xD0\xBD\xD0\xB0 \xD0\xBF\xD0\xBE\xD1\x8F\xD1\x81\xD0\xB0 {DpadRight} (\xD0\xBB\xD0\xB5\xD0\xB2. \xD0\xB3\xD1\x80\xD0\xB8\xD0\xBF -> \xD0\xBA\xD1\x83\xD1\x80\xD0\xBE\xD0\xBA -> \xD0\xB1\xD1\x80\xD0\xBE\xD1\x81\xD0\xBE\xD0\xBA) \xD0\xB8\xD0\xBB\xD0\xB8 \xD1\x87\xD0\xB5\xD1\x80\xD0\xB5\xD0\xB7 \xD1\x87\xD0\xB0\xD1\x81\xD1\x8B {DpadDown}",
-                    "Grab from right belt pocket {DpadRight} (L-Grip -> Trigger -> Throw) or watch {DpadDown}");
+        return pick("\xD0\x92\xD1\x8B\xD0\xB1\xD0\xB5\xD1\x80\xD0\xB8 \xD0\xBD\xD0\xB0 \xD0\xBF\xD0\xB0\xD0\xBD\xD0\xB5\xD0\xBB\xD0\xB8 \xD0\xBB\xD0\xB5\xD0\xB2\xD0\xBE\xD0\xB9 \xD1\x80\xD1\x83\xD0\xBA\xD0\xB8 {DpadRight} (\xD0\xBF\xD1\x80\xD0\xB0\xD0\xB2\xD1\x8B\xD0\xB9 \xD1\x81\xD0\xBB\xD0\xBE\xD1\x82 -> \xD0\xBA\xD1\x83\xD1\x80\xD0\xBE\xD0\xBA -> \xD0\xB1\xD1\x80\xD0\xBE\xD1\x81\xD0\xBE\xD0\xBA)",
+                    "Select on Left Wrist Panel {DpadRight} (Slot 2 -> Trigger -> Throw)");
 
     // 7. Core L01 / Global Campaign Tutorials (Look, Move, Aim, Fire, Dash, Sprint, Melee, Transform, Boost, Nitro, Swap)
     if (tut && hasLS && hasRS)
@@ -473,10 +496,19 @@ inline bool TryWholePromptRewrite(const std::string& in, const std::string& low,
 // Preserves the Flash {Button...} icon token so our custom glowing VR pictograms always render inline!
 inline std::string AdaptSingleToken(const std::string& tok, const std::string& lowCtx, bool en, bool tut) {
     const VRIconProfile prof = ActiveVRIconProfile();
+    const VRControllerKind ctrl = VRControllerType();
     auto L = [&](const char* ru, const char* eng) -> std::string { return en ? eng : ru; };
     auto isT = [&](const char* a, const char* b = nullptr) {
         return !_stricmp(tok.c_str(), a) || (b && !_stricmp(tok.c_str(), b));
     };
+    const std::string btnXName = (ctrl == kVRCtrlIndex) ? L("\xD0\x9B\xD0\xB5\xD0\xB2. A", "Left A")
+                               : (ctrl == kVRCtrlVive)  ? L("\xD0\x9B\xD0\xB5\xD0\xB2. \xD1\x82\xD1\x80\xD0\xB5\xD0\xBA\xD0\xBF\xD0\xB0\xD0\xB4", "L-Pad")
+                               : "X";
+    const std::string btnYName = (ctrl == kVRCtrlIndex) ? L("\xD0\x9B\xD0\xB5\xD0\xB2. B", "Left B")
+                               : (ctrl == kVRCtrlVive)  ? L("\xD0\x9B\xD0\xB5\xD0\xB2. \xD0\xBC\xD0\xB5\xD0\xBD\xD1\x8E", "L-Menu")
+                               : "Y";
+    const std::string l3Name   = (ctrl == kVRCtrlVive)  ? L("\xD0\x9B\xD0\xB5\xD0\xB2. \xD1\x82\xD1\x80\xD0\xB5\xD0\xBA\xD0\xBF\xD0\xB0\xD0\xB4", "L-Trackpad") : "L3";
+    const std::string r3Name   = (ctrl == kVRCtrlVive)  ? L("\xD0\x9F\xD1\x80\xD0\xB0\xD0\xB2. \xD1\x82\xD1\x80\xD0\xB5\xD0\xBA\xD0\xBF\xD0\xB0\xD0\xB4", "R-Trackpad") : "R3";
 
     const bool isReload = HasU8(lowCtx, "\xD0\xBF\xD0\xB5\xD1\x80\xD0\xB5\xD0\xB7\xD0\xB0\xD1\x80\xD1\x8F\xD0\xB4") || HasU8(lowCtx, "reload");
     const bool isMelee  = HasU8(lowCtx, "\xD1\x83\xD0\xB4\xD0\xB0\xD1\x80") || HasU8(lowCtx, "\xD0\xB1\xD0\xBB\xD0\xB8\xD0\xB6\xD0\xBD") || HasU8(lowCtx, "melee");
@@ -487,27 +519,27 @@ inline std::string AdaptSingleToken(const std::string& tok, const std::string& l
     if (isT("{ButtonX}", "{x}")) {
         if (isReload) return tok;
         if (prof == kProfSwordDuel) return tok;
-        if (g_cfg.gripUse) return tok + L(" (\xD0\xB3\xD1\x80\xD0\xB8\xD0\xBF / X)", " (Grip / X)");
+        if (g_cfg.gripUse) return tok + L(" (\xD0\xB3\xD1\x80\xD0\xB8\xD0\xBF / ", " (Grip / ") + btnXName + ")";
         return tok;
     }
     if (isT("{ButtonY}", "{y}") || isT("{DpadUp}", "{dup}")) {
         if (prof == kProfSwordDuel || prof == kProfGrimlock || prof == kProfTRex) return tok;
         if (prof == kProfVehicle) return tok + L(" / \xD0\xBF\xD1\x80\xD0\xB0\xD0\xB2. \xD1\x81\xD1\x82\xD0\xB8\xD0\xBA \xD0\xB2\xD0\xB2\xD0\xB5\xD1\x80\xD1\x85/\xD0\xB2\xD0\xBD\xD0\xB8\xD0\xB7", " / R-Stick U/D");
-        return tok + L(" (\xD1\x83\xD0\xB4\xD0\xB5\xD1\x80\xD0\xB6. B/Y)", " (Hold B/Y)");
+        return tok + L(" (\xD1\x83\xD0\xB4\xD0\xB5\xD1\x80\xD0\xB6. B/", " (Hold B/") + btnYName + ")";
     }
     if (isT("{ButtonB}", "{b}")) {
-        if (isSkip) return L("\xD1\x83\xD0\xB4\xD0\xB5\xD1\x80\xD0\xB6. B/Y", "Hold B/Y");
-        if (isDesc) return (tut ? std::string("{y}") : std::string("{ButtonY}")) + " (Y)";
-        if (prof == kProfSwordDuel) return tok + L(" (\xD0\xB2\xD0\xB7\xD0\xBC\xD0\xB0\xD1\x85 / \xD0\xBF\xD1\x80\xD0\xB0\xD0\xB2. \xD0\xB3\xD1\x80\xD0\xB8\xD0\xBF)", " (Swing / R-Grip)");
+        if (isSkip) return L("\xD1\x83\xD0\xB4\xD0\xB5\xD1\x80\xD0\xB6. B/", "Hold B/") + btnYName;
+        if (isDesc) return (tut ? std::string("{y}") : std::string("{ButtonY}")) + " (" + btnYName + ")";
+        if (prof == kProfSwordDuel) return tok + L(" (B / \xD0\xB2\xD0\xB7\xD0\xBC\xD0\xB0\xD1\x85 / \xD0\xBF\xD1\x80\xD0\xB0\xD0\xB2. \xD0\xB3\xD1\x80\xD0\xB8\xD0\xBF)", " (B / Swing / R-Grip)");
         if (prof == kProfGrimlock)  return tok + L(" (\xD0\xB2\xD0\xB7\xD0\xBC\xD0\xB0\xD1\x85 \xD0\xBC\xD0\xB5\xD1\x87\xD0\xBE\xD0\xBC / \xD0\xBF\xD1\x80\xD0\xB0\xD0\xB2. \xD0\xB3\xD1\x80\xD0\xB8\xD0\xBF)", " (Sword Swing / R-Grip)");
         if (prof == kProfBruticus)  return tok + L(" (\xD0\xB2\xD0\xB7\xD0\xBC\xD0\xB0\xD1\x85 \xD1\x80\xD1\x83\xD0\xBA\xD0\xBE\xD0\xB9)", " (Punch)");
-        if (isMelee) return tok + L(" (\xD0\xB2\xD0\xB7\xD0\xBC\xD0\xB0\xD1\x85)", " (Swing)");
-        return tok + " (Y)";
+        if (isMelee || CameraCutsceneAllowsQTE()) return tok + L(" (B / \xD0\xB2\xD0\xB7\xD0\xBC\xD0\xB0\xD1\x85)", " (B / Swing)");
+        return tok + " (B)";
     }
     if (isT("{ButtonL1}", "{lb}")) {
         if (prof == kProfTurret) return tok + L(" (\xD0\xBB\xD0\xB5\xD0\xB2. \xD1\x81\xD1\x82\xD0\xB8\xD0\xBA <)", " (L-Stick Left)");
         // Ability1 (Dash/Sprint) is R3 in VR -> swap icon itself to R3 Dash!
-        return (tut ? std::string("{r3}") : std::string("{ButtonR3}")) + " (R3)";
+        return (tut ? std::string("{r3}") : std::string("{ButtonR3}")) + " (" + r3Name + ")";
     }
     if (isT("{ButtonR1}", "{rb}")) {
         if (prof == kProfTurret)    return tok + L(" (\xD0\xBB\xD0\xB5\xD0\xB2. \xD1\x81\xD1\x82\xD0\xB8\xD0\xBA >)", " (L-Stick Right)");
@@ -518,20 +550,20 @@ inline std::string AdaptSingleToken(const std::string& tok, const std::string& l
     if (isT("{ButtonL2}", "{lt}")) return tok + " (LT)";
     if (isT("{ButtonR2}", "{rt}")) return tok + " (RT)";
     if (isT("{ButtonL3}", "{l3}")) {
-        if (g_cfg.transformGesture) return tok + L(" (\xD0\xB6\xD0\xB5\xD1\x81\xD1\x82 \xD0\xBE\xD1\x82 \xD0\xB3\xD1\x80\xD1\x83\xD0\xB4\xD0\xB8 / L3)", " (Chest Gesture / L3)");
-        return tok + " (L3)";
+        if (g_cfg.transformGesture) return tok + L(" (\xD0\xB6\xD0\xB5\xD1\x81\xD1\x82 \xD0\xBE\xD1\x82 \xD0\xB3\xD1\x80\xD1\x83\xD0\xB4\xD0\xB8 / ", " (Chest Gesture / ") + l3Name + ")";
+        return tok + " (" + l3Name + ")";
     }
     if (isT("{ButtonR3}", "{r3}")) {
-        if (prof == kProfBruticus) return tok + L(" (\xD0\xBF\xD0\xB8\xD0\xBD\xD0\xBE\xD0\xBA R3/L3)", " (Kick R3/L3)");
+        if (prof == kProfBruticus) return tok + L(" (\xD1\x83\xD0\xB4\xD0\xB0\xD1\x80 \xD0\xBD\xD0\xBE\xD0\xB3\xD0\xBE\xD0\xB9 ", " (Stomp ") + r3Name + "/" + l3Name + ")";
         if (isMelee) return (tut ? std::string("{b}") : std::string("{ButtonB}")) + L(" (\xD0\xB2\xD0\xB7\xD0\xBC\xD0\xB0\xD1\x85)", " (Swing)");
-        return tok + " (R3)";
+        return tok + " (" + r3Name + ")";
     }
     if (isT("{DpadLeft}", "{dleft}"))
-        return tok + L(" \xD0\x9F\xD0\xBE\xD1\x8F\xD1\x81 < / \xD0\xA7\xD0\xB0\xD1\x81\xD1\x8B", " Belt L / Watch");
+        return tok + L(" (\xD0\xBF\xD0\xB0\xD0\xBD\xD0\xB5\xD0\xBB\xD1\x8C \xD0\xBB\xD0\xB5\xD0\xB2. \xD1\x80\xD1\x83\xD0\xBA\xD0\xB8 1)", " (L-Wrist 1)");
     if (isT("{DpadRight}", "{dright}"))
-        return tok + L(" \xD0\x9F\xD0\xBE\xD1\x8F\xD1\x81 > / \xD0\xA7\xD0\xB0\xD1\x81\xD1\x8B", " Belt R / Watch");
+        return tok + L(" (\xD0\xBF\xD0\xB0\xD0\xBD\xD0\xB5\xD0\xBB\xD1\x8C \xD0\xBB\xD0\xB5\xD0\xB2. \xD1\x80\xD1\x83\xD0\xBA\xD0\xB8 2)", " (L-Wrist 2)");
     if (isT("{DpadDown}", "{ddown}"))
-        return tok + L(" (\xD0\xA7\xD0\xB0\xD1\x81\xD1\x8B)", " (Watch)");
+        return tok + L(" (\xD0\xBF\xD0\xB0\xD0\xBD\xD0\xB5\xD0\xBB\xD1\x8C \xD0\xBB\xD0\xB5\xD0\xB2. \xD1\x80\xD1\x83\xD0\xBA\xD0\xB8)", " (L-Wrist)");
     if (isT("{ButtonStart}")) return tok + L(" (\xD0\x9C\xD0\xB5\xD0\xBD\xD1\x8E)", " (Menu)");
     if (isT("{ButtonBack}"))  return tok + L(" (\xD1\x83\xD0\xB4\xD0\xB5\xD1\x80\xD0\xB6. \xD0\x9C\xD0\xB5\xD0\xBD\xD1\x8E)", " (Hold Menu)");
     return tok;
@@ -641,6 +673,10 @@ inline VRBtnSlot SlotForTexturePath(const char* path) {
     };
     if (has("MarkerAssassinate"))        return kSlotAssassinate;
     if (has("categoryIconDPad"))         return kSlotStoreDPad;
+    if (has("Hud_GFX_I356") || has("Hud_GFX_I35A")) return kSlotRB; // PC [Q]/[A] Grapple Hook & Ability center icon -> VR B
+    if (has("Hud_GFX_I358"))                        return kSlotL3; // PC [F] Transform -> animated VR Transform
+    if (has("Hud_GFX_ID0"))                         return kSlotRT; // PC LMB Fire -> VR RT
+    if (has("Hud_GFX_ID2"))                         return kSlotLT; // PC RMB Aim -> VR LT
     if (has("ButtonStart") || has("Gamepad_START"))       return kSlotStart;
     if (has("ButtonBack") || has("Gamepad_BACK"))         return kSlotBack;
     if (has("GamepadButtonL3") || has("Gamepad_L3") || has("LeftThumb"))    return kSlotL3;

@@ -18,6 +18,7 @@
 #include <intrin.h>
 #include <mutex>
 #include <queue>
+#include <deque>
 #include <unordered_map>
 #include <algorithm>
 
@@ -31,21 +32,27 @@ namespace {
 // - Push operand at RVA 0x3DC750 (UWorld::Listen, opcode 0x68 at 0x3DC74F)
 // - Push operand at RVA 0x5CC4BD (UPendingNetGame::InitNetDriver, opcode 0x68 at 0x5CC4BC)
 constexpr uint32_t kExpectedTimestamp = 1347326875u;
-constexpr uint32_t kRvaOrigNetDevStr  = 0x12AE060u;
-constexpr uint32_t kRvaPushListen            = 0x3DC750u;
-constexpr uint32_t kRvaPushPending           = 0x5CC4BDu;
-constexpr uint32_t kRvaCharLoadJne           = 0x255FC7u;   // UTnCharacterScriptBinding::execCheckCustomCharacterDataLoaded: 75 1D -> EB 1D skips offline TnLoadCustomCharactersStatusMessageBox
-constexpr uint32_t kRvaHandleOnlineDisconnect = 0x93B2C0u;   // ATnPlayerControllerOnline::HandleOnlineDisconnect(uint8 reason), __thiscall, ret 4
-constexpr uint32_t kRvaLobbyOnlineErr         = 0x2497C0u;   // ATnPlayerControllerLobby::vtable[+0x570] Demonware session error + ShowErrorDialog
-constexpr uint32_t kRvaOnlineErr              = 0x1FC260u;   // ATnPlayerControllerOnline::vtable[+0x570] Demonware SetPendingError
+constexpr uint32_t kRvaGWorld                 = 0x15FDBD0u;
+constexpr uint32_t kRvaOrigNetDevStr          = 0x12AE060u;
+constexpr uint32_t kRvaPushListen             = 0x03DC750u;
+constexpr uint32_t kRvaPushPending            = 0x05CC4BDu;
+constexpr uint32_t kRvaCharLoadJne            = 0x0255FC7u;   // UTnCharacterScriptBinding::execCheckCustomCharacterDataLoaded: 75 1D -> EB 1D skips offline TnLoadCustomCharactersStatusMessageBox
+constexpr uint32_t kRvaDwPortLoad             = 0x0180450u;   // InitBdNet: mov ax, [esp+2Ch] reads URL.Port=7777 before TcpNetDriver listens
+constexpr uint32_t kRvaOfflineLoginKick       = 0x057BC70u;   // __thiscall(self+0x10, arg) ret 4: offline disconnect local + popup
+constexpr uint32_t kRvaOfflineClientKick      = 0x05D7480u;   // __thiscall(self+0x10, arg) ret 4: offline disconnect local + travel
+constexpr uint32_t kRvaOfflineErrKick         = 0x0675300u;   // __thiscall(self+0x10): offline disconnect local + error dialog
+constexpr uint32_t kRvaOfflineSessionKick     = 0x07674D0u;   // __thiscall(self+0x10): ATnPlayerController offline session disconnect local
+constexpr uint32_t kRvaHandleOnlineDisconnect = 0x093B2C0u;   // ATnPlayerControllerOnline::HandleOnlineDisconnect(uint8 reason), __thiscall, ret 4
+constexpr uint32_t kRvaLobbyOnlineErr         = 0x02497C0u;   // ATnPlayerControllerLobby::vtable[+0x570] Demonware session error + ShowErrorDialog
+constexpr uint32_t kRvaOnlineErr              = 0x01FC260u;   // ATnPlayerControllerOnline::vtable[+0x570] Demonware SetPendingError
 // __thiscall(uint8), ret 4, a TnReservationBeacon's cleanup (called at +0x2E17A9, leaving a listen lobby): looks up
 // its named session this+0x44 ("Party") in GEngine(+0x65C) sessions (+0xEC array of 0x24, +0xF0 count) and flags the
 // registrants, with no check that it was found - offline there is none, it read [0+0x10] and the game crashed
-constexpr uint32_t kRvaSessionRegistrantFlag  = 0x39A630u;
+constexpr uint32_t kRvaSessionRegistrantFlag  = 0x039A630u;
 constexpr uint32_t kRvaGEngine                = 0x15D1FDCu;   // UEngine* GEngine
-constexpr uint32_t kRvaProcessEvent          = 0x328C60u;
-constexpr uint32_t kRvaFn4923B0       = 0x4923B0u;
-constexpr uint32_t kRvaFn71C710       = 0x71C710u;
+constexpr uint32_t kRvaProcessEvent           = 0x0328C60u;
+constexpr uint32_t kRvaFn4923B0               = 0x04923B0u;
+constexpr uint32_t kRvaFn71C710               = 0x071C710u;
 
 static const wchar_t kTcpNetDriverW[] = L"IpDrv.TcpNetDriver";
 
@@ -59,19 +66,21 @@ struct ModeDef {
     bool listen;
     const wchar_t* ru;
     const wchar_t* en;
+    const wchar_t* rulesRu = L"";
+    const wchar_t* rulesEn = L"";
+    const char* mapSet = "mp";
 };
 
-static const ModeDef kModes[] = {
-    { "esc",  "SV",  "TransContent.TnSurvivalGame",   2, 4,  true,  true,  L"\x042D\x0441\x043A\x0430\x043B\x0430\x0446\x0438\x044F (\x041A\x043E\x043E\x043F)", L"Escalation (Co-op)" },
-    { "solo", "SV",  "TransContent.TnSurvivalGame",   2, 1,  true,  false, L"\x042D\x0441\x043A\x0430\x043B\x0430\x0446\x0438\x044F (\x0421\x043E\x043B\x043E)", L"Escalation (Solo)" },
-    { "tdm",  "TDM", "TransContent.TnVersusGame",     3, 12, false, true,  L"\x041A\x043E\x043C\x0430\x043D\x0434\x043D\x044B\x0439 \x0431\x043E\x0439 (TDM)", L"Team Deathmatch" },
-    { "dom",  "DOM", "TransContent.TnVersusGame",     3, 12, false, true,  L"\x0417\x0430\x0445\x0432\x0430\x0442 \x0442\x043E\x0447\x0435\x043A (DOM)", L"Conquest (DOM)" },
-    { "ctf",  "CTF", "TransContent.TnVersusGame",     3, 12, false, true,  L"\x0417\x0430\x0445\x0432\x0430\x0442 \x0444\x043B\x0430\x0433\x0430 (CTF)", L"Capture the Flag" },
-    { "hh",   "HH",   "TransContent.TnHeadHunterGame", 3, 12, false, true,  L"\x041E\x0445\x043E\x0442\x0430 \x0437\x0430 \x0433\x043E\x043B\x043E\x0432\x0430\x043C\x0438", L"Head Hunter" },
-    { "dm",   "DM",   "TransContent.TnFreeForAllGame", 3, 12, false, true,  L"\x0411\x043E\x0439 \x043D\x0430\x0441\x043C\x0435\x0440\x0442\x044C (DM)", L"Deathmatch (FFA)" },
-    { "brut", "BRUT", "TransContent.TnVersusGame",     3, 5,  false, true,  L"\x0411\x0440\x0443\x0442\x0438\x043A\x0443\x0441 \x0411\x043E\x0441\x0441 (1 vs 4)", L"Bruticus Boss (1 vs 4)" },
+static const ModeDef kBuiltinModes[] = {
+    { "esc",  "SV",  "TransContent.TnSurvivalGame",   2, 4,  true,  true,  L"\x042D\x0441\x043A\x0430\x043B\x0430\x0446\x0438\x044F (\x041A\x043E\x043E\x043F)", L"Escalation (Co-op)", L"", L"", "esc" },
+    { "solo", "SV",  "TransContent.TnSurvivalGame",   2, 1,  true,  false, L"\x042D\x0441\x043A\x0430\x043B\x0430\x0446\x0438\x044F (\x0421\x043E\x043B\x043E)", L"Escalation (Solo)", L"", L"", "esc" },
+    { "tdm",  "TDM", "TransContent.TnVersusGame",     3, 12, false, true,  L"\x041A\x043E\x043C\x0430\x043D\x0434\x043D\x044B\x0439 \x0431\x043E\x0439 (TDM)", L"Team Deathmatch", L"", L"", "mp" },
+    { "dom",  "DOM", "TransContent.TnVersusGame",     3, 12, false, true,  L"\x0417\x0430\x0445\x0432\x0430\x0442 \x0442\x043E\x0447\x0435\x043A (DOM)", L"Conquest (DOM)", L"", L"", "mp" },
+    { "ctf",  "CTF", "TransContent.TnVersusGame",     3, 12, false, true,  L"\x0417\x0430\x0445\x0432\x0430\x0442 \x0444\x043B\x0430\x0433\x0430 (CTF)", L"Capture the Flag", L"", L"", "mp" },
+    { "hh",   "HH",   "TransContent.TnHeadHunterGame", 3, 12, false, true,  L"\x041E\x0445\x043E\x0442\x0430 \x0437\x0430 \x0433\x043E\x043B\x043E\x0432\x0430\x043C\x0438", L"Head Hunter", L"", L"", "mp" },
+    { "dm",   "DM",   "TransContent.TnFreeForAllGame", 1, 12, false, true,  L"\x0411\x043E\x0439 \x043D\x0430\x0441\x043C\x0435\x0440\x0442\x044C (DM)", L"Deathmatch (FFA)", L"", L"", "mp" },
+    { "brut", "BRUT", "TransContent.TnVersusGame",     3, 5,  false, true,  L"\x0411\x0440\x0443\x0442\x0438\x043A\x0443\x0441 \x0411\x043E\x0441\x0441 (1 vs 4)", L"Bruticus Boss (1 vs 4)", L"", L"", "boss" },
 };
-static const int kModeCount = sizeof(kModes) / sizeof(kModes[0]);
 
 struct MapDef {
     const char* shortKey;
@@ -80,15 +89,14 @@ struct MapDef {
     const wchar_t* en;
 };
 
-static const MapDef kEscMaps[] = {
+static const MapDef kBuiltinEscMaps[] = {
     { "ark",       "ESC_Ark_BASE_m",       L"\x0417\x0430\x0431\x0432\x0435\x043D\x0438\x0435 (Ark)",        L"Oblivion (Ark)" },
     { "gladiator", "ESC_Gladiator_BASE_m", L"\x0417\x0430\x0436\x0438\x0433\x0430\x043D\x0438\x0435 (Gladiator)", L"Ignition (Gladiator)" },
     { "temple",    "ESC_Temple_BASE_m",    L"\x0414\x0440\x0435\x0432\x043D\x0438\x0435 (Temple)",       L"Ancients (Temple)" },
     { "iacon",     "ESC_Iacon_BASE_m",     L"\x041F\x0430\x0434\x0435\x043D\x0438\x0435 (Iacon)",        L"Downfall (Iacon)" },
 };
-static const int kEscMapCount = sizeof(kEscMaps) / sizeof(kEscMaps[0]);
 
-static const MapDef kMpMaps[] = {
+static const MapDef kBuiltinMpMaps[] = {
     { "array",      "MP_Array_BASE_m",      L"\x0420\x0430\x0434\x0430\x0440 (Array)",            L"Array" },
     { "convoy",     "MP_Convoy_BASE_m",     L"\x041A\x043E\x043D\x0432\x043E\x0439 (Convoy)",           L"Convoy" },
     { "tempest",    "MP_Tempest_BASE_m",    L"\x0411\x0443\x0440\x044F (Tempest)",            L"Tempest" },
@@ -100,9 +108,8 @@ static const MapDef kMpMaps[] = {
     { "corrosion",  "MP_Corrosion_BASE_m",  L"\x041A\x043E\x0440\x0440\x043E\x0437\x0438\x044F (Corrosion)",   L"Corrosion" },
     { "sewers",     "MP_Sewers_BASE_m",     L"\x0422\x0443\x043D\x043D\x0435\x043B\x0438 (Sewers)",         L"Sewers" },
 };
-static const int kMpMapCount = sizeof(kMpMaps) / sizeof(kMpMaps[0]);
 
-static const MapDef kBossMaps[] = {
+static const MapDef kBuiltinBossMaps[] = {
     { "array",      "MP_Array_BASE_m",      L"\x0420\x0430\x0434\x0430\x0440 (Array)",            L"Array" },
     { "convoy",     "MP_Convoy_BASE_m",     L"\x041A\x043E\x043D\x0432\x043E\x0439 (Convoy)",           L"Convoy" },
     { "desolation", "MP_Desolation_BASE_m", L"\x041F\x0443\x0441\x0442\x043E\x0448\x044C (Desolation)",      L"Desolation" },
@@ -110,15 +117,233 @@ static const MapDef kBossMaps[] = {
     { "launch",     "MP_Launch_BASE_m",     L"\x0421\x0442\x0430\x0440\x0442 (Launch)",           L"Launch" },
     { "corrosion",  "MP_Corrosion_BASE_m",  L"\x041A\x043E\x0440\x0440\x043E\x0437\x0438\x044F (Corrosion)",   L"Corrosion" },
 };
-static const int kBossMapCount = sizeof(kBossMaps) / sizeof(kBossMaps[0]);
+
+static std::deque<std::string> g_customStrPool;
+static std::deque<std::wstring> g_customWStrPool;
+static const char* InternStr(const std::string& s) { g_customStrPool.push_back(s); return g_customStrPool.back().c_str(); }
+static const wchar_t* InternWStr(const std::wstring& s) { g_customWStrPool.push_back(s); return g_customWStrPool.back().c_str(); }
+
+static std::vector<ModeDef> kModes(std::begin(kBuiltinModes), std::end(kBuiltinModes));
+static std::vector<MapDef> kEscMaps(std::begin(kBuiltinEscMaps), std::end(kBuiltinEscMaps));
+static std::vector<MapDef> kMpMaps(std::begin(kBuiltinMpMaps), std::end(kBuiltinMpMaps));
+static std::vector<MapDef> kBossMaps(std::begin(kBuiltinBossMaps), std::end(kBuiltinBossMaps));
+static std::vector<MapDef> kAllMaps;
+#define kModeCount    ((int)kModes.size())
+#define kEscMapCount  ((int)kEscMaps.size())
+#define kMpMapCount   ((int)kMpMaps.size())
+#define kBossMapCount ((int)kBossMaps.size())
+
+static std::wstring PrettyMapName(const std::string& pkg)
+{
+    std::string s = pkg;
+    if (!_strnicmp(s.c_str(), "MP_", 3)) s = s.substr(3);
+    else if (!_strnicmp(s.c_str(), "ESC_", 4)) s = s.substr(4);
+    auto stripSuffix = [&](const char* suf) {
+        size_t sl = strlen(suf);
+        if (s.size() > sl && !_stricmp(s.c_str() + s.size() - sl, suf)) s.resize(s.size() - sl);
+    };
+    stripSuffix("_BASE_m");
+    stripSuffix("_m");
+    for (char& c : s) if (c == '_') c = ' ';
+    if (s.empty()) s = pkg;
+    return std::wstring(s.begin(), s.end());
+}
+
+static bool HasMapIn(const std::vector<MapDef>& list, const char* pkg)
+{
+    for (const auto& m : list) if (!_stricmp(m.pkg, pkg)) return true;
+    return false;
+}
+
+static std::wstring Utf8ToW(const std::string& s)
+{
+    if (s.empty()) return L"";
+    int n = MultiByteToWideChar(CP_UTF8, 0, s.c_str(), (int)s.size(), nullptr, 0);
+    if (n <= 0) return std::wstring(s.begin(), s.end());
+    std::wstring out((size_t)n, L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, s.c_str(), (int)s.size(), &out[0], n);
+    return out;
+}
+
+static void RefreshCustomContentImpl()
+{
+    kModes.assign(std::begin(kBuiltinModes), std::end(kBuiltinModes));
+    kEscMaps.assign(std::begin(kBuiltinEscMaps), std::end(kBuiltinEscMaps));
+    kMpMaps.assign(std::begin(kBuiltinMpMaps), std::end(kBuiltinMpMaps));
+    kBossMaps.assign(std::begin(kBuiltinBossMaps), std::end(kBuiltinBossMaps));
+
+    int customMaps = 0, customModes = 0;
+
+    // 1) Auto-discover any extra MP_*.xxx / ESC_*.xxx packages in TransGame\CookedPC
+    std::wstring cookedDir = ModDir() + L"..\\TransGame\\CookedPC\\";
+    WIN32_FIND_DATAW fd = {};
+    HANDLE hf = FindFirstFileW((cookedDir + L"*.xxx").c_str(), &fd);
+    if (hf != INVALID_HANDLE_VALUE) {
+        do {
+            if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
+            std::wstring fn = fd.cFileName;
+            if (fn.size() <= 4) continue;
+            fn.resize(fn.size() - 4); // strip .xxx
+            std::string pkg(fn.begin(), fn.end());
+            bool isMp = !_strnicmp(pkg.c_str(), "MP_", 3);
+            bool isEsc = !_strnicmp(pkg.c_str(), "ESC_", 4);
+            if (!isMp && !isEsc) continue;
+            // Only playable master map packages (*_BASE_m.xxx), skipping streaming sublevels (_Design_m/_Sound_m/_ART/_GEO/_LD/_FX/etc.)
+            if (pkg.size() <= 7 || _stricmp(pkg.c_str() + pkg.size() - 7, "_BASE_m") != 0) continue;
+            if (strstr(pkg.c_str(), "_LOC_") || strstr(pkg.c_str(), "_TEX") || strstr(pkg.c_str(), "_SND") ||
+                strstr(pkg.c_str(), "_SFX") || strstr(pkg.c_str(), "_ANI") || strstr(pkg.c_str(), "Lobby")) continue;
+            std::wstring pretty = PrettyMapName(pkg);
+            std::string sk = pkg;
+            for (char& c : sk) c = (char)tolower((unsigned char)c);
+            MapDef md = { InternStr(sk), InternStr(pkg), InternWStr(pretty), InternWStr(pretty) };
+            if (isEsc && !HasMapIn(kEscMaps, md.pkg)) {
+                kEscMaps.push_back(md);
+                customMaps++;
+            } else if (isMp && !HasMapIn(kMpMaps, md.pkg)) {
+                kMpMaps.push_back(md);
+                if (!HasMapIn(kBossMaps, md.pkg)) kBossMaps.push_back(md);
+                customMaps++;
+            }
+        } while (FindNextFileW(hf, &fd));
+        FindClose(hf);
+    }
+
+    // 2) Optional BinariesVR\custom_maps.ini ([MapPackage] NameRu=, NameEn=, Type=mp|esc|boss|all, ShortKey=)
+    std::wstring mapsIni = ModDir() + L"custom_maps.ini";
+    if (GetFileAttributesW(mapsIni.c_str()) != INVALID_FILE_ATTRIBUTES) {
+        std::vector<wchar_t> secs(16384, L'\0');
+        DWORD n = GetPrivateProfileSectionNamesW(secs.data(), (DWORD)secs.size(), mapsIni.c_str());
+        for (const wchar_t* p = secs.data(); p < secs.data() + n && *p; p += wcslen(p) + 1) {
+            std::wstring wsec = p;
+            std::string pkg(wsec.begin(), wsec.end());
+            wchar_t nameRu[256] = {}, nameEn[256] = {}, typeBuf[64] = {}, skBuf[64] = {};
+            GetPrivateProfileStringW(p, L"NameRu", L"", nameRu, 256, mapsIni.c_str());
+            GetPrivateProfileStringW(p, L"NameEn", L"", nameEn, 256, mapsIni.c_str());
+            GetPrivateProfileStringW(p, L"Type", L"mp", typeBuf, 64, mapsIni.c_str());
+            GetPrivateProfileStringW(p, L"ShortKey", L"", skBuf, 64, mapsIni.c_str());
+            std::wstring pretty = PrettyMapName(pkg);
+            std::wstring ru = nameRu[0] ? nameRu : (nameEn[0] ? nameEn : pretty);
+            std::wstring en = nameEn[0] ? nameEn : (nameRu[0] ? nameRu : pretty);
+            std::string sk = skBuf[0] ? std::string(skBuf, skBuf + wcslen(skBuf)) : pkg;
+            for (char& c : sk) c = (char)tolower((unsigned char)c);
+            MapDef md = { InternStr(sk), InternStr(pkg), InternWStr(ru), InternWStr(en) };
+            std::string ty(typeBuf, typeBuf + wcslen(typeBuf));
+            auto addOrUpdate = [&](std::vector<MapDef>& list) {
+                for (auto& e : list) {
+                    if (!_stricmp(e.pkg, md.pkg)) { e.ru = md.ru; e.en = md.en; return; }
+                }
+                list.push_back(md);
+                customMaps++;
+            };
+            if (!_stricmp(ty.c_str(), "esc")) addOrUpdate(kEscMaps);
+            else if (!_stricmp(ty.c_str(), "boss")) addOrUpdate(kBossMaps);
+            else if (!_stricmp(ty.c_str(), "all")) { addOrUpdate(kMpMaps); addOrUpdate(kEscMaps); addOrUpdate(kBossMaps); }
+            else { addOrUpdate(kMpMaps); addOrUpdate(kBossMaps); }
+        }
+    }
+
+    // 3) Optional BinariesVR\custom_modes.ini ([TAG] NameRu=, NameEn=, RulesRu=, RulesEn=, GameClass=, TeamStatus=, MaxPlayers=, MapSet=mp|esc|boss|all, Listen=1)
+    std::wstring modesIni = ModDir() + L"custom_modes.ini";
+    if (GetFileAttributesW(modesIni.c_str()) != INVALID_FILE_ATTRIBUTES) {
+        std::vector<wchar_t> secs(16384, L'\0');
+        DWORD n = GetPrivateProfileSectionNamesW(secs.data(), (DWORD)secs.size(), modesIni.c_str());
+        for (const wchar_t* p = secs.data(); p < secs.data() + n && *p; p += wcslen(p) + 1) {
+            std::wstring wsec = p;
+            std::string tag(wsec.begin(), wsec.end());
+            bool exists = false;
+            for (const auto& m : kModes) if (!_stricmp(m.tag, tag.c_str())) { exists = true; break; }
+            if (exists) continue;
+            wchar_t nameRu[256] = {}, nameEn[256] = {}, rulesRu[512] = {}, rulesEn[512] = {}, clsBuf[256] = {}, msBuf[32] = {};
+            GetPrivateProfileStringW(p, L"NameRu", p, nameRu, 256, modesIni.c_str());
+            GetPrivateProfileStringW(p, L"NameEn", p, nameEn, 256, modesIni.c_str());
+            GetPrivateProfileStringW(p, L"RulesRu", L"", rulesRu, 512, modesIni.c_str());
+            GetPrivateProfileStringW(p, L"RulesEn", L"", rulesEn, 512, modesIni.c_str());
+            GetPrivateProfileStringW(p, L"GameClass", L"TransContent.TnVersusGame", clsBuf, 256, modesIni.c_str());
+            GetPrivateProfileStringW(p, L"MapSet", L"mp", msBuf, 32, modesIni.c_str());
+            int teamStatus = (int)GetPrivateProfileIntW(p, L"TeamStatus", 3, modesIni.c_str());
+            int maxPlayers = (int)GetPrivateProfileIntW(p, L"MaxPlayers", 12, modesIni.c_str());
+            bool listen = GetPrivateProfileIntW(p, L"Listen", 1, modesIni.c_str()) != 0;
+            std::string sk = tag;
+            for (char& c : sk) c = (char)tolower((unsigned char)c);
+            std::string cls(clsBuf, clsBuf + wcslen(clsBuf));
+            std::string ms(msBuf, msBuf + wcslen(msBuf));
+            bool isEsc = !_stricmp(ms.c_str(), "esc");
+            ModeDef md = {};
+            md.shortKey = InternStr(sk);
+            md.tag = InternStr(tag);
+            md.gameClass = InternStr(cls);
+            md.teamStatus = teamStatus;
+            md.maxPlayers = std::max(1, std::min(maxPlayers, 16));
+            md.isEsc = isEsc;
+            md.listen = listen;
+            md.ru = InternWStr(nameRu);
+            md.en = InternWStr(nameEn);
+            md.rulesRu = InternWStr(rulesRu);
+            md.rulesEn = InternWStr(rulesEn);
+            md.mapSet = InternStr(ms);
+            kModes.push_back(md);
+            customModes++;
+        }
+    }
+
+    kAllMaps.clear();
+    for (const auto& m : kMpMaps) if (!HasMapIn(kAllMaps, m.pkg)) kAllMaps.push_back(m);
+    for (const auto& m : kEscMaps) if (!HasMapIn(kAllMaps, m.pkg)) kAllMaps.push_back(m);
+
+    if (customMaps > 0 || customModes > 0)
+        Log("net: custom content refreshed (+%d maps, +%d modes; total modes=%d mp=%d esc=%d)",
+            customMaps, customModes, kModeCount, kMpMapCount, kEscMapCount);
+}
+
+static bool g_customContentLoaded = false;
+static void EnsureCustomContentLoaded()
+{
+    if (!g_customContentLoaded) {
+        g_customContentLoaded = true;
+        RefreshCustomContentImpl();
+    }
+}
+
+bool MapPackageExists(const char* pkg)
+{
+    if (!pkg || !*pkg) return false;
+    std::wstring wpkg(pkg, pkg + strlen(pkg));
+    std::wstring p = ModDir() + L"..\\TransGame\\CookedPC\\" + wpkg + L".xxx";
+    return GetFileAttributesW(p.c_str()) != INVALID_FILE_ATTRIBUTES;
+}
+
+void EnsureMapDiscoveryLog()
+{
+    static bool s_checked = false;
+    if (s_checked) return;
+    s_checked = true;
+    EnsureCustomContentLoaded();
+    auto countSet = [](const MapDef* arr, int n) -> unsigned {
+        unsigned c = 0;
+        for (int i = 0; i < n; ++i)
+            if (MapPackageExists(arr[i].pkg)) ++c;
+        return c;
+    };
+    const unsigned foundEsc = countSet(kEscMaps.data(), kEscMapCount);
+    const unsigned foundMp = countSet(kMpMaps.data(), kMpMapCount);
+    const unsigned foundBoss = countSet(kBossMaps.data(), kBossMapCount);
+    Log("net: maps discovered on disk: esc=%u/%d mp=%u/%d boss=%u/%d",
+        foundEsc, kEscMapCount, foundMp, kMpMapCount, foundBoss, kBossMapCount);
+    if (foundEsc == 0 || foundMp == 0) {
+        Log("net: WARNING - missing *.xxx map files in TransGame\\CookedPC (esc=%u, mp=%u); Versus/Escalation servers cannot be joined until maps are installed",
+            foundEsc, foundMp);
+    }
+}
 
 const MapDef* MapListForMode(int modeIdx, int& count)
 {
+    EnsureCustomContentLoaded();
     int m = std::max(0, std::min(modeIdx, kModeCount - 1));
-    if (kModes[m].isEsc) { count = kEscMapCount; return kEscMaps; }
-    if (!strcmp(kModes[m].tag, "BRUT")) { count = kBossMapCount; return kBossMaps; }
+    if (kModes[m].mapSet && !_stricmp(kModes[m].mapSet, "all")) { count = (int)kAllMaps.size(); return kAllMaps.data(); }
+    if (kModes[m].isEsc) { count = kEscMapCount; return kEscMaps.data(); }
+    if (!strcmp(kModes[m].tag, "BRUT") || (kModes[m].mapSet && !_stricmp(kModes[m].mapSet, "boss"))) { count = kBossMapCount; return kBossMaps.data(); }
     count = kMpMapCount;
-    return kMpMaps;
+    return kMpMaps.data();
 }
 
 std::mutex g_mu;
@@ -199,12 +424,31 @@ volatile DWORD g_allowLoopbackUntil = 0;
 uint64_t g_poseTxCount = 0, g_poseRxCount = 0;
 HANDLE g_poseThread = nullptr;
 
+std::mutex g_propMu;
+struct LocalPropOut {
+    VrNetPropPkt pkt = {};
+    DWORD lastSendTick = 0;
+    int urgentRepeats = 0;
+    bool dirty = false;
+};
+std::unordered_map<uint32_t, LocalPropOut> g_localProps;
+std::vector<NetRemoteProp> g_remoteProps;
+volatile long g_remotePropCount = 0;
+uint64_t g_propTxCount = 0, g_propRxCount = 0;
+
 VrNetBossPkt g_localBossPkt = {};
 DWORD g_localBossTick = 0;
 bool g_localBossValid = false;
 VrNetBossPkt g_netBossPkt = {};
 DWORD g_netBossTick = 0;
 bool g_netBossValid = false;
+VrNetBossPkt g_localClientGrabPkt = {};
+DWORD g_localClientGrabTick = 0;
+bool g_localClientGrabValid = false;
+int g_localClientGrabUrgent = 0;
+VrNetBossPkt g_rxClientGrabPkt = {};
+DWORD g_rxClientGrabTick = 0;
+bool g_rxClientGrabValid = false;
 
 // Host migration (net.h): the host's plan to its clients each second (the successor it picked at random among the
 // players whose game sends heartbeats, mode, map, options, the server's token); a client keeps the last plan and acts
@@ -330,19 +574,138 @@ void SetConnectedServerAddr(const char* rawAddr);
 
 typedef void(__thiscall* HandleOnlineDisconnectFn_t)(void* pcVfs, uint32_t reason);
 typedef void(__thiscall* OnlineSessionErrFn_t)(void* pcVfs, uint32_t sessionName, uint8_t errType);
+typedef void(__thiscall* OfflineKickArgFn_t)(void* selfPlus10, uint32_t arg);
+typedef void(__thiscall* OfflineKickVoidFn_t)(void* selfPlus10);
 HandleOnlineDisconnectFn_t g_origHandleOnlineDisconnect = nullptr;
 OnlineSessionErrFn_t g_origLobbyOnlineErr = nullptr;
 OnlineSessionErrFn_t g_origOnlineErr = nullptr;
+OfflineKickArgFn_t g_origOfflineLoginKick = nullptr;
+OfflineKickArgFn_t g_origOfflineClientKick = nullptr;
+OfflineKickVoidFn_t g_origOfflineErrKick = nullptr;
+OfflineKickVoidFn_t g_origOfflineSessionKick = nullptr;
 typedef void(__thiscall* SessionRegistrantFlagFn_t)(void* self, uint32_t flag);
 SessionRegistrantFlagFn_t g_origSessionRegistrantFlag = nullptr;
 bool g_disconnectHookInstalled = false;
+volatile DWORD g_voluntaryLeaveUntil = 0;   // user clicked "Exit to Main Menu": pass disconnect hooks through
+volatile DWORD g_lobbyEntryUntil = 0;       // joining/hosting TcpNetDriver match: guard during early travel
+
+// `selfPlus10` in TFOC's Demonware helpers (+0x57BC70 / +0x5D7480 / +0x675300 / +0x7674D0) is Actor+0x10,
+// so WorldInfo is at +0x94 (Actor+0xA4) and WorldInfo->NetMode is at +0x3E4.
+static int ReadNetModeFromSelfPlus10(const void* selfPlus10)
+{
+    if ((uintptr_t)selfPlus10 < 0x10000u) return -1;
+    __try {
+        const uintptr_t wi = *(const uintptr_t*)((const uint8_t*)selfPlus10 + 0x94u);
+        if (wi < 0x10000u) return -1;
+        const uint8_t nm = *(const uint8_t*)(wi + 0x3E4u);
+        return (nm <= 3u) ? (int)nm : -1;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return -1;
+    }
+}
+
+static bool ReadGWorldNetState(int* outNetMode, bool* outHasNetDriver)
+{
+    if (outNetMode) *outNetMode = -1;
+    if (outHasNetDriver) *outHasNetDriver = false;
+    __try {
+        const uintptr_t base = (uintptr_t)GetModuleHandleW(nullptr);
+        if (!base) return false;
+        const uintptr_t gw = *(const uintptr_t*)(base + kRvaGWorld);
+        if (gw < 0x10000u) return false;
+        const uintptr_t netDrv = *(const uintptr_t*)(gw + 0x158u);
+        if (outHasNetDriver) *outHasNetDriver = (netDrv >= 0x10000u);
+        const uintptr_t level = *(const uintptr_t*)(gw + 0x40u);
+        if (level >= 0x10000u) {
+            const uintptr_t actorsData = *(const uintptr_t*)(level + 0x28u);
+            const int actorsNum = *(const int*)(level + 0x2Cu);
+            if (actorsData >= 0x10000u && actorsNum > 0) {
+                const uintptr_t wi = *(const uintptr_t*)actorsData;
+                if (wi >= 0x10000u) {
+                    const uint8_t nm = *(const uint8_t*)(wi + 0x3E4u);
+                    if (outNetMode && nm <= 3u) *outNetMode = (int)nm;
+                }
+            }
+        }
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
 
 static int LiveGameNetMode()
 {
+    int gwNm = -1;
+    if (ReadGWorldNetState(&gwNm, nullptr) && gwNm >= 0) return gwNm;
     uintptr_t netActor = CameraPlayerPawn();
     if (!netActor) netActor = CameraPlayerController();
     if (!netActor) netActor = CameraCurrentActor();
     return EngineWorldNetMode(netActor);
+}
+
+static bool LiveGWorldHasNetDriver()
+{
+    bool hasDrv = false;
+    ReadGWorldNetState(nullptr, &hasDrv);
+    return hasDrv;
+}
+
+static bool ShouldSuppressOfflineKick(const char* kind, uint32_t rva, const void* selfPlus10)
+{
+    const DWORD now = GetTickCount();
+    const bool entering = (g_lobbyEntryUntil != 0 && (int)(g_lobbyEntryUntil - now) > 0);
+    const bool voluntary = !entering && (g_voluntaryLeaveUntil != 0 && (int)(g_voluntaryLeaveUntil - now) > 0);
+    const int nmSelf = ReadNetModeFromSelfPlus10(selfPlus10);
+    int nmWorld = -1;
+    bool hasNetDriver = false;
+    ReadGWorldNetState(&nmWorld, &hasNetDriver);
+    const int nm = (nmSelf >= 0) ? nmSelf : (nmWorld >= 0 ? nmWorld : LiveGameNetMode());
+    if (g_tcpPatched && !voluntary && (nm >= 2 || hasNetDriver || entering)) {
+        static DWORD lastLog = 0;
+        static uint32_t lastRva = 0;
+        if (now - lastLog > 1500 || lastRva != rva) {
+            lastLog = now;
+            lastRva = rva;
+            Log("net: suppressed offline Demonware %s (RVA +0x%X, netMode=%d, netDrv=%d, entering=%d)",
+                kind, rva, nm, hasNetDriver ? 1 : 0, entering ? 1 : 0);
+        }
+        return true;
+    }
+    Log("net: offline Demonware %s pass-through (RVA +0x%X, voluntary=%d, netMode=%d, netDrv=%d)",
+        kind, rva, voluntary ? 1 : 0, nm, hasNetDriver ? 1 : 0);
+    return false;
+}
+
+void __fastcall HookOfflineLoginKick(void* selfPlus10, void*, uint32_t arg)
+{
+    if (ShouldSuppressOfflineKick("login-kick", kRvaOfflineLoginKick, selfPlus10)) return;
+    g_origOfflineLoginKick(selfPlus10, arg);
+}
+
+void __fastcall HookOfflineClientKick(void* selfPlus10, void*, uint32_t arg)
+{
+    if (ShouldSuppressOfflineKick("client-kick", kRvaOfflineClientKick, selfPlus10)) return;
+    g_origOfflineClientKick(selfPlus10, arg);
+}
+
+void __fastcall HookOfflineErrKick(void* selfPlus10, void*)
+{
+    if (ShouldSuppressOfflineKick("err-kick", kRvaOfflineErrKick, selfPlus10)) return;
+    g_origOfflineErrKick(selfPlus10);
+}
+
+void __fastcall HookOfflineSessionKick(void* selfPlus10, void*)
+{
+    if (ShouldSuppressOfflineKick("session-kick", kRvaOfflineSessionKick, selfPlus10)) return;
+    g_origOfflineSessionKick(selfPlus10);
+}
+
+static bool MatchSehPrologue(const uint8_t* p, const uint8_t* base, uint32_t sehRva)
+{
+    static const uint8_t kTail[9] = { 0x64, 0xA1, 0x00, 0x00, 0x00, 0x00, 0x50, 0x83, 0xEC };
+    return p[0] == 0x6A && p[1] == 0xFF && p[2] == 0x68 &&
+           *(const uint32_t*)(p + 3) == (uint32_t)(uintptr_t)(base + sehRva) &&
+           !memcmp(p + 7, kTail, sizeof kTail);
 }
 
 // The listen server of a live MP map. The post-match lobby (UI_Lobby_m) is a listen world too, but a ServerTravel
@@ -352,7 +715,8 @@ static bool InListenMpMap()
     if (LiveGameNetMode() != 2) return false;
     uintptr_t pc = CameraPlayerController();
     char path[256] = "";
-    return pc && ObjPath(pc, path, sizeof path) && !_strnicmp(path, "MP_", 3);
+    return pc && ObjPath(pc, path, sizeof path) &&
+           (!_strnicmp(path, "MP_", 3) || !_strnicmp(path, "ESC_", 4));
 }
 
 void __fastcall HookHandleOnlineDisconnect(void* pcVfs, void*, uint32_t reason)
@@ -372,6 +736,7 @@ void __fastcall HookHandleOnlineDisconnect(void* pcVfs, void*, uint32_t reason)
         return;
     }
     if (r == 0) {
+        NetNoteVoluntaryLeave();
         int nm = LiveGameNetMode();
         bool hadBridgeSession = false;
         const bool bridgeRunning = IsBridgeRunning();
@@ -467,6 +832,47 @@ void __fastcall HookSessionRegistrantFlag(void* self, void*, uint32_t flag)
     g_origSessionRegistrantFlag(self, flag);
 }
 
+static const uint32_t kRvaOfflineNotifPopup = 0x475520u;
+static const uint32_t kRvaShowNotification  = 0x97D350u;
+typedef void(__thiscall* OfflineNotifPopupFn_t)(void* selfPlus10);
+typedef void(__thiscall* ShowNotificationFn_t)(void* pcPlus10, uint32_t kind, const void* msgFStr, const void* titleFStr, uint32_t bFlag);
+static OfflineNotifPopupFn_t g_origOfflineNotifPopup = nullptr;
+static ShowNotificationFn_t  g_origShowNotification  = nullptr;
+
+static void __fastcall HookOfflineNotifPopup(void* selfPlus10, void*)
+{
+    static int s_logged = 0;
+    if (++s_logged <= 5) Log("net: suppressed offline login notification popup (#%d)", s_logged);
+}
+
+static bool IsSuppressedOfflineAlert(const void* msgFStr)
+{
+    if (!msgFStr) return false;
+    struct FStrView { const wchar_t* data; int32_t num; int32_t max; };
+    FStrView fs = {};
+    if (!ReadMem((uintptr_t)msgFStr, &fs, sizeof(fs)) || !fs.data || fs.num <= 1 || fs.num > 1024) return false;
+    std::wstring s;
+    s.resize((size_t)(fs.num - 1));
+    if (!ReadMem((uintptr_t)fs.data, &s[0], s.size() * sizeof(wchar_t))) return false;
+    // RU: "для участия в сетевых играх необходимо войти под своим именем" / "войти под своим именем" / "недоступн"
+    // EN: "must be signed in" / "online games" / "service is not available" / "not signed in"
+    return s.find(L"\x0432\x043E\x0439\x0442\x0438 \x043F\x043E\x0434 \x0441\x0432\x043E\x0438\x043C \x0438\x043C\x0435\x043D\x0435\x043C") != std::wstring::npos ||
+           s.find(L"\x0434\x043B\x044F \x0443\x0447\x0430\x0441\x0442\x0438\x044F \x0432 \x0441\x0435\x0442\x0435\x0432\x044B\x0445 \x0438\x0433\x0440\x0430\x0445") != std::wstring::npos ||
+           s.find(L"signed in") != std::wstring::npos ||
+           s.find(L"Signed in") != std::wstring::npos ||
+           s.find(L"not available") != std::wstring::npos;
+}
+
+static void __fastcall HookShowNotification(void* pcPlus10, void*, uint32_t kind, const void* msgFStr, const void* titleFStr, uint32_t bFlag)
+{
+    if (kind == 4u && IsSuppressedOfflineAlert(msgFStr)) {
+        static int s_logged = 0;
+        if (++s_logged <= 5) Log("net: suppressed ShowNotification(kind=4) offline login alert (#%d)", s_logged);
+        return;
+    }
+    if (g_origShowNotification) g_origShowNotification(pcPlus10, kind, msgFStr, titleFStr, bFlag);
+}
+
 void InstallOnlineDisconnectHook()
 {
     if (g_disconnectHookInstalled) return;
@@ -491,6 +897,32 @@ void InstallOnlineDisconnectHook()
         (s == MH_OK) ? "ok" : "fail", (s2 == MH_OK) ? "ok" : "fail", (s3 == MH_OK) ? "ok" : "fail",
         (s4 == MH_OK) ? "ok" : "fail", kRvaHandleOnlineDisconnect, kRvaLobbyOnlineErr, kRvaOnlineErr,
         kRvaSessionRegistrantFlag);
+
+    auto installKickHook = [&](const char* label, uint32_t rva, uint32_t sehRva, void* hook, void** orig) -> const char* {
+        uint8_t* p = base + rva;
+        if (!MatchSehPrologue(p, base, sehRva)) {
+            Log("net: %s skipped (unexpected bytes %02X %02X %02X %02X %02X %02X at RVA +0x%X)",
+                label, p[0], p[1], p[2], p[3], p[4], p[5], rva);
+            return "skip";
+        }
+        MH_STATUS st = MH_CreateHook(p, hook, orig);
+        if (st == MH_OK) st = MH_EnableHook(p);
+        return (st == MH_OK) ? "ok" : "fail";
+    };
+    const char* sLogin = installKickHook("OfflineLoginKick", kRvaOfflineLoginKick, 0x0DB4898u,
+        (void*)HookOfflineLoginKick, (void**)&g_origOfflineLoginKick);
+    const char* sClient = installKickHook("OfflineClientKick", kRvaOfflineClientKick, 0x0DB4830u,
+        (void*)HookOfflineClientKick, (void**)&g_origOfflineClientKick);
+    const char* sErr = installKickHook("OfflineErrKick", kRvaOfflineErrKick, 0x0DB4860u,
+        (void*)HookOfflineErrKick, (void**)&g_origOfflineErrKick);
+    const char* sSess = installKickHook("OfflineSessionKick", kRvaOfflineSessionKick, 0x0DB48E0u,
+        (void*)HookOfflineSessionKick, (void**)&g_origOfflineSessionKick);
+    const char* sNotif = installKickHook("NotifPopup", kRvaOfflineNotifPopup, 0x0DB24F8u,
+        (void*)HookOfflineNotifPopup, (void**)&g_origOfflineNotifPopup);
+    const char* sShow = installKickHook("ShowNotif", kRvaShowNotification, 0x0D97A10u,
+        (void*)HookShowNotification, (void**)&g_origShowNotification);
+    Log("net: OfflineLoginKick=%s OfflineClientKick=%s OfflineErrKick=%s OfflineSessionKick=%s NotifPopup=%s ShowNotif=%s",
+        sLogin, sClient, sErr, sSess, sNotif, sShow);
 }
 
 typedef void(__thiscall* ProcessEventFn_t)(void* obj, void* func, void* parms, void* result);
@@ -787,6 +1219,7 @@ void __cdecl HookFn71C710()
         uint32_t retOff = (ret >= base) ? (uint32_t)(ret - base) : (uint32_t)ret;
         Log("nettrace: fn_71C710 (disconnect local + UI_FrontEnd_m!) ret=+0x%X", retOff);
     }
+    if (ShouldSuppressOfflineKick("DisconnectFront", kRvaFn71C710, nullptr)) return;
     g_origFn71C710();
 }
 
@@ -1038,6 +1471,52 @@ void QueueBridgeReq(const std::string& req)
     if (g_wakeEv) SetEvent(g_wakeEv);
 }
 
+static std::string GameRulesForModeTag(const char* tag)
+{
+    if (!tag || !*tag) return "";
+    const char* lookupTag = !_stricmp(tag, "BRUT") ? "TDM" : tag;
+    if (ObjCount() > 0) {
+        char cdoPath[96];
+        _snprintf_s(cdoPath, _TRUNCATE, "TransGame.Default__TnOnlineGameSettings%s", lookupTag);
+        uintptr_t cdo = FindObject(cdoPath);
+        if (cdo && IsLiveObject(cdo)) {
+            static int oRules = -2;
+            if (oRules == -2) {
+                oRules = EngineFindPropOnClass(ObjClass(cdo), "GameRules", "ArrayProperty");
+                if (oRules < 0) oRules = 0xBC;   // verified in TnOnlineGameSettingsBase::GetMapURL (0x713edf)
+            }
+            if (oRules >= 0) {
+                struct { uint32_t data; int32_t num; int32_t max; } arr = {};
+                if (ReadMem(cdo + oRules, &arr, sizeof(arr)) && arr.data >= 0x10000u && arr.num > 0 && arr.num <= 32) {
+                    std::string out;
+                    for (int32_t i = 0; i < arr.num; ++i) {
+                        uint32_t clsPtr = ReadU32(arr.data + (uintptr_t)i * 4u);
+                        if (!clsPtr || !IsLiveObject(clsPtr)) continue;
+                        char pbuf[160] = "";
+                        if (!ObjPath(clsPtr, pbuf, sizeof(pbuf)) || !strstr(pbuf, "TnGameRules")) continue;
+                        if (!out.empty()) out.push_back(',');
+                        out += pbuf;
+                    }
+                    if (!out.empty()) return out;
+                }
+            }
+        }
+    }
+    if (!_stricmp(tag, "TDM") || !_stricmp(tag, "BRUT"))
+        return "TransGame.TnGameRules_ScoreKillsTDM,TransGame.TnGameRules_TrackKillsMP,TransGame.TnGameRules_ReportGameProgressTime,TransGame.TnGameRules_ReportGameProgressKills";
+    if (!_stricmp(tag, "DM"))
+        return "TransGame.TnGameRules_ScoreKillsDM,TransGame.TnGameRules_TrackKillsMP,TransGame.TnGameRules_ReportGameProgressTime,TransGame.TnGameRules_ReportGameProgressKills";
+    if (!_stricmp(tag, "DOM"))
+        return "TransGame.TnGameRules_ScoreDomination,TransGame.TnGameRules_ScoreKillsDOM,TransGame.TnGameRules_TrackKillsMP,TransGame.TnGameRules_ReportGameProgressTime,TransGame.TnGameRules_ReportGameProgressPoints";
+    if (!_stricmp(tag, "CTF"))
+        return "TransGame.TnGameRules_ScoreCTF,TransGame.TnGameRules_ScoreKillsMP,TransGame.TnGameRules_TrackKillsMP,TransGame.TnGameRules_ReportGameProgressTime,TransGame.TnGameRules_ReportGameProgressPointsLow";
+    if (!_stricmp(tag, "HH"))
+        return "TransGame.TnGameRules_ScoreHH,TransGame.TnGameRules_TrackKillsMP,TransGame.TnGameRules_ReportGameProgressTime,TransGame.TnGameRules_ReportGameProgressPointsHigh";
+    if (!_stricmp(tag, "SV"))
+        return "TransGame.TnGameRules_ScoreKillsSV";
+    return "";
+}
+
 std::string BuildTravelUrl(int modeIdx, int mapIdx)
 {
     int m = std::max(0, std::min(modeIdx, kModeCount - 1));
@@ -1045,15 +1524,18 @@ std::string BuildTravelUrl(int modeIdx, int mapIdx)
     const MapDef* maps = MapListForMode(m, cnt);
     int mi = std::max(0, std::min(mapIdx, cnt - 1));
     const NetHostOptions o = HostOptions();
-    char buf[400];
+    const std::string gameRules = GameRulesForModeTag(kModes[m].tag);
+    char buf[1024];
     if (!strcmp(kModes[m].tag, "BRUT")) {
-        _snprintf_s(buf, _TRUNCATE, "%s?Game=TransContent.TnVersusGame?GameModeTag=TDM?GameTeamStatus=3?MaxPlayers=%d?TimeLimit=6?PointsToWin=999?listen",
-                    maps[mi].pkg, kModes[m].maxPlayers);
+        std::string grOpt = gameRules.empty() ? std::string() : ("?GameRules=" + gameRules);
+        _snprintf_s(buf, _TRUNCATE, "%s?Game=TransContent.TnVersusGame?GameModeTag=TDM?GameTeamStatus=3?MaxPlayers=%d%s?TimeLimit=360?PointsToWin=999%s?listen",
+                    maps[mi].pkg, kModes[m].maxPlayers, grOpt.c_str(), o.bossSelection ? "?BossRot=1" : "");
     } else {
-        // the host settings' time limit and score (the game's own rows; the versus modes read ?TimeLimit / ?PointsToWin)
+        // TFOC InitGame/GetMapURL passes GameRules + TimeLimit in seconds (PC-TransGame.ini TimeLimits=600,900,1200)
         std::string rules;
+        if (!gameRules.empty()) rules += "?GameRules=" + gameRules;
         if (!kModes[m].isEsc) {
-            if (o.timeLimit > 0) rules += "?TimeLimit=" + std::to_string(o.timeLimit);
+            if (o.timeLimit > 0) rules += "?TimeLimit=" + std::to_string(o.timeLimit * 60);
             if (o.pointsToWin > 0) rules += "?PointsToWin=" + std::to_string(o.pointsToWin);
         }
         _snprintf_s(buf, _TRUNCATE, "%s?Game=%s?GameModeTag=%s?GameTeamStatus=%d?MaxPlayers=%d%s%s%s",
@@ -1491,7 +1973,7 @@ void RunUnifiedRefresh(const std::vector<std::string>* extraIps = nullptr, uint3
             e.maxPlayers = lb.maxMembers;
             e.pingMs = -1;
             e.online = true;
-            e.isLocalSelf = (g_ui.lobbyId != 0 && lb.lobbyId == g_ui.lobbyId);
+            e.isLocalSelf = (g_ui.role == "HOST" && g_ui.lobbyId != 0 && lb.lobbyId == g_ui.lobbyId);
             e.migr = lb.migr;
             merged.push_back(std::move(e));
             ++cSteam;
@@ -1627,7 +2109,9 @@ DWORD WINAPI NetThread(LPVOID)
         }
         const std::string sendStr = req.empty() ? "PING" : req;
         std::string resp;
-        bool ok = SendBridgeCmd(sendStr, resp, req.empty() ? 200 : req == "SELFTEST" ? 15000 : 3500);   // (the self-test looks for its lobby ~10 s)
+        // JoinLobby waits up to 7 s inside the bridge.
+        bool ok = SendBridgeCmd(sendStr, resp, req.empty() ? 200 : req == "SELFTEST" ? 15000 :
+                                req.rfind("JOIN ", 0) == 0 ? 8500 : 3500);
         if (req.empty()) {
             lastPing = GetTickCount();
             if (ok) ApplyStatusResponse(resp);
@@ -1662,7 +2146,7 @@ DWORD WINAPI NetThread(LPVOID)
             Log("net: bridge cmd \"%s\" timed out", req.c_str());
             continue;
         }
-        Log("net: bridge \"%s\" -> %.160s", req.c_str(), resp.c_str());
+        Log("net: bridge \"%s\" -> %.256s", req.c_str(), resp.c_str());
         ApplyStatusResponse(resp);
         if (req.rfind("JOIN ", 0) == 0) {
             std::string addr = ExtractField(resp, "addr");
@@ -1670,6 +2154,7 @@ DWORD WINAPI NetThread(LPVOID)
             _snprintf_s(expectedTunnel, _TRUNCATE, "127.0.0.1:%d", g_cfg.netTunnelPort);
             if (resp.rfind("OK ", 0) == 0 && addr == expectedTunnel) {
                 NetSetTcpDriver(true);
+                NetProtectLobbyEntry(25000);
                 NativeUiNoteJoin();   // netui watches the connection: no answer -> cancelled
                 std::string joinMode;
                 {
@@ -1677,6 +2162,7 @@ DWORD WINAPI NetThread(LPVOID)
                     joinMode = g_joinModeTag;
                 }
                 GfxQueueClientTravel((addr + TeamUrlOption(joinMode)).c_str());
+                Log("net: Steam tunnel ready, queued client travel to %s", addr.c_str());
                 std::lock_guard<std::mutex> lk(g_mu);
                 g_ui.busy = false;
                 g_ui.noteRu = L"\x041F\x043E\x0434\x043A\x043B\x044E\x0447\x0435\x043D\x0438\x0435 \x043A Steam-\x043B\x043E\x0431\x0431\x0438...";
@@ -1758,7 +2244,7 @@ struct LanPosePeer {
 
 bool ValidateAndSanitizePosePkt(VrNetPosePkt& p)
 {
-    if (p.magic != kVrPoseMagic || p.version != 1) return false;
+    if (p.magic != kVrPoseMagic || (p.version != 1 && p.version != 2)) return false;
     for (int i = 0; i < 3; ++i) if (!isfinite(p.pawnLoc[i])) return false;
     if (!isfinite(p.bodyYawRad) || !isfinite(p.standEyeM) || !isfinite(p.crouchFrac)) return false;
     auto fixQuat = [](float q[4]) -> bool {
@@ -1779,13 +2265,37 @@ bool ValidateAndSanitizePosePkt(VrNetPosePkt& p)
     p.standEyeM = std::min(std::max(p.standEyeM, 1.35f), 2.00f);
     p.crouchFrac = std::min(std::max(p.crouchFrac, 0.0f), 0.58f);
     p.bodyYawRad = remainderf(p.bodyYawRad, 6.2831853f);
-    p.flags &= 0x7Fu;
+    if (p.version == 1) {
+        p.pelvisYawRad = p.bodyYawRad;
+        p.chestYawRad = p.bodyYawRad;
+        p.extFlags = 0;
+        p.version = 2;
+    } else {
+        if (!isfinite(p.pelvisYawRad) || !isfinite(p.chestYawRad)) return false;
+        p.pelvisYawRad = remainderf(p.pelvisYawRad, 6.2831853f);
+        p.chestYawRad = remainderf(p.chestYawRad, 6.2831853f);
+        p.extFlags &= 0xFFu;
+    }
+    p.flags &= 0xFFu;
+    return true;
+}
+
+bool ValidateAndSanitizePropPkt(VrNetPropPkt& p)
+{
+    if (p.magic != kVrPropMagic || p.version != 1) return false;
+    if (p.state < kVrPropFly || p.state > kVrPropReset || !p.propId) return false;
+    for (int i = 0; i < 3; ++i) {
+        if (!isfinite(p.home[i]) || !isfinite(p.pos[i]) || !isfinite(p.vel[i])) return false;
+        if (fabsf(p.home[i]) > 500000.0f || fabsf(p.pos[i]) > 500000.0f) return false;
+        p.vel[i] = std::min(std::max(p.vel[i], -5000.0f), 5000.0f);
+    }
+    p.flags &= 0x07u;
     return true;
 }
 
 static bool ValidateAndSanitizeBossPkt(VrNetBossPkt& b)
 {
-    if (b.magic != kVrBossMagic || b.version != 1) return false;
+    if (b.magic != kVrBossMagic || (b.version != 1 && b.version != 2)) return false;
     if (b.phase > kBossBruticusWin) return false;
     if (!isfinite(b.bossHp) || !isfinite(b.bossHpMax) || !isfinite(b.bossShield) || !isfinite(b.bossShieldMax)) return false;
     if (b.bossHp < 0.0f || b.bossHpMax < 0.0f || b.bossShield < 0.0f || b.bossShieldMax < 0.0f) return false;
@@ -1797,6 +2307,37 @@ static bool ValidateAndSanitizeBossPkt(VrNetBossPkt& b)
     if (b.timeTotalSec > 3600) b.timeTotalSec = 3600;
     if (b.huntersAlive > 16) b.huntersAlive = 16;
     if (b.huntersTotal > 16) b.huntersTotal = 16;
+    if (b.version == 1) {
+        b.version = 2;
+        b.flags &= (kVrBossRotation | kVrBossGrabbing);
+        b.armorIntactMask = 0x7Fu;
+        b.armorPlateCount = 7;
+        b.armorStageMask = 0;
+        b.roundCount = 1;
+        b.grabVictimHash = 0;
+        b.grabPos[0] = b.grabPos[1] = b.grabPos[2] = 0.0f;
+        memset(b.reserved, 0, sizeof(b.reserved));
+    } else {
+        b.flags &= (kVrBossRotation | kVrBossGrabbing | kVrBossClientGrab);
+        b.armorIntactMask &= 0x7Fu;
+        b.armorStageMask &= 0x3FFFu;
+        uint8_t cnt = 0;
+        uint16_t sanitizedStages = 0;
+        for (int i = 0; i < 7; ++i) {
+            const bool intact = (b.armorIntactMask & (1u << i)) != 0;
+            if (intact) ++cnt;
+            uint16_t st = (uint16_t)((b.armorStageMask >> (2 * i)) & 3u);
+            if (!intact) st = 3u;
+            else if (st == 3u) st = 2u;
+            sanitizedStages |= (uint16_t)(st << (2 * i));
+        }
+        b.armorPlateCount = cnt;
+        b.armorStageMask = sanitizedStages;
+        for (int i = 0; i < 3; ++i) {
+            if (!isfinite(b.grabPos[i])) return false;
+            b.grabPos[i] = std::min(std::max(b.grabPos[i], -200000.0f), 200000.0f);
+        }
+    }
     b.bossName[23] = 0;
     for (int i = 0; i < 23 && b.bossName[i]; ++i) {
         unsigned char c = (unsigned char)b.bossName[i];
@@ -1813,12 +2354,14 @@ DWORD WINAPI NetPoseThread(LPVOID)
     bool sockIsHost = false;
     std::unordered_map<uint64_t, LanPosePeer> lanPeers;
     DWORD lastSendTick = 0, lastPruneTick = 0;
-    uint16_t txSeq = 0;
+    uint16_t txSeq = 0, propTxSeq = 0;
     // host migration: the host's candidates (the players whose game sends the heartbeat), by sender id
     struct MigrPeer { sockaddr_in addr; DWORD lastTick; bool steam; };
     std::unordered_map<uint64_t, MigrPeer> migPeers;
     DWORD lastPlanTick = 0, lastBeatTick = 0;
     uint16_t migSeq = 0;
+    bool loggedPoseTx = false, loggedPoseRx = false, loggedPropTx = false, loggedPropRx = false;
+    bool loggedBeatTx = false, loggedBeatRx = false;
 
     auto reopenSocket = [&](bool asHost) {
         if (ps != INVALID_SOCKET) { closesocket(ps); ps = INVALID_SOCKET; }
@@ -1842,6 +2385,8 @@ DWORD WINAPI NetPoseThread(LPVOID)
         ps = s;
         sockIsHost = asHost;
         migPeers.clear();
+        lanPeers.clear();
+        lastBeatTick = 0;
     };
 
     while (!g_stop) {
@@ -1876,8 +2421,75 @@ DWORD WINAPI NetPoseThread(LPVOID)
         }
         DWORD now = GetTickCount();
 
+        // Send a channel-2 packet to all known LAN/Direct-IP peers (both pose-sending VR clients and beat-only -flat clients).
+        auto sendToLanPeers = [&](const void* data, int len, bool hasSkip, uint64_t skipKey) -> bool {
+            bool any = false;
+            for (const auto& kv : lanPeers) {
+                if (hasSkip && kv.first == skipKey) continue;
+                sendto(ps, (const char*)data, len, 0, (const sockaddr*)&kv.second.addr, sizeof(kv.second.addr));
+                any = true;
+            }
+            for (const auto& kv : migPeers) {
+                if (kv.second.steam || now - kv.second.lastTick > 10000) continue;
+                const uint64_t mk = ((uint64_t)kv.second.addr.sin_addr.s_addr << 16) | (uint64_t)kv.second.addr.sin_port;
+                if ((hasSkip && mk == skipKey) || lanPeers.find(mk) != lanPeers.end()) continue;
+                sendto(ps, (const char*)data, len, 0, (const sockaddr*)&kv.second.addr, sizeof(kv.second.addr));
+                any = true;
+            }
+            return any;
+        };
+
+        auto sendToBridgePose = [&](const void* data, int len) -> bool {
+            if (!bridgeOnline || role.empty() || role == "IDLE") return false;
+            sockaddr_in bdst = {};
+            bdst.sin_family = AF_INET;
+            bdst.sin_port = htons((uint16_t)g_cfg.netBridgePosePort);
+            inet_pton(AF_INET, "127.0.0.1", &bdst.sin_addr);
+            sendto(ps, (const char*)data, len, 0, (const sockaddr*)&bdst, sizeof(bdst));
+            return true;
+        };
+
+        auto dispatchLocalCh2 = [&](const void* data, int len) -> bool {
+            bool any = sendToBridgePose(data, len);
+            if (hostActive) {
+                if (sendToLanPeers(data, len, false, 0)) any = true;
+            } else if (!curSrvIp.empty()) {
+                in_addr ip = {};
+                if (inet_pton(AF_INET, curSrvIp.c_str(), &ip) == 1) {
+                    sockaddr_in dst = {};
+                    dst.sin_family = AF_INET;
+                    dst.sin_port = htons((uint16_t)g_cfg.netPosePort);
+                    dst.sin_addr = ip;
+                    sendto(ps, (const char*)data, len, 0, (const sockaddr*)&dst, sizeof(dst));
+                    any = true;
+                }
+            }
+            return any;
+        };
+
+        auto acceptClientSrc = [&](const sockaddr_in& from, bool fromBridge) -> bool {
+            if (hostActive || fromBridge) return true;
+            in_addr srvIn = {};
+            return !curSrvIp.empty() && inet_pton(AF_INET, curSrvIp.c_str(), &srvIn) == 1 &&
+                   from.sin_addr.s_addr == srvIn.s_addr && ntohs(from.sin_port) == (uint16_t)g_cfg.netPosePort;
+        };
+
+        auto registerLanPeer = [&](uint64_t pKey, const sockaddr_in& from, uint64_t senderId, bool checkRate) -> bool {
+            auto pit = lanPeers.find(pKey);
+            if (pit == lanPeers.end()) {
+                if (lanPeers.size() >= 16) return false;
+                for (const auto& kv : lanPeers) if (kv.second.boundSenderId == senderId) return false;
+                lanPeers.emplace(pKey, LanPosePeer{ from, now, senderId });
+                return true;
+            }
+            if (checkRate && now - pit->second.lastTick < 8) return false;
+            if (pit->second.boundSenderId != senderId) return false;
+            pit->second.lastTick = now;
+            return true;
+        };
+
         if (ps != INVALID_SOCKET) {
-            for (int r = 0; r < 32; ++r) {
+            for (int r = 0; r < 48; ++r) {
                 char rbuf[512];
                 sockaddr_in from = {}; int flen = sizeof(from);
                 int got = recvfrom(ps, rbuf, sizeof(rbuf), 0, (sockaddr*)&from, &flen);
@@ -1920,6 +2532,11 @@ DWORD WINAPI NetPoseThread(LPVOID)
                                 if (dupAddr) continue;   // one address, one player
                             }
                             migPeers.emplace(mp.senderId, MigrPeer{ fromBridge ? sockaddr_in{} : from, now, fromBridge });
+                            if (!loggedBeatRx) {
+                                loggedBeatRx = true;
+                                Log("net: migr beat RX (id=%llu, steam=%d, port=%u)",
+                                    (unsigned long long)mp.senderId, fromBridge ? 1 : 0, (unsigned)ntohs(from.sin_port));
+                            }
                         }
                     } else if (mp.kind == kMigrPlan && !hostActive) {
                         // the host's plan: only from our server (its pose port) or our Steam host via the bridge
@@ -1953,8 +2570,20 @@ DWORD WINAPI NetPoseThread(LPVOID)
                     continue;
                 }
 
-                if (got == (int)sizeof(VrNetBossPkt) && *(const uint32_t*)rbuf == kVrBossMagic) {
-                    if (hostActive && !loopOk) continue;   // Host never accepts boss state from clients
+                if ((got == (int)kVrBossPktV1Size || got == (int)sizeof(VrNetBossPkt)) && *(const uint32_t*)rbuf == kVrBossMagic) {
+                    VrNetBossPkt bp = {};
+                    memcpy(&bp, rbuf, (size_t)got);
+                    if (!ValidateAndSanitizeBossPkt(bp)) continue;
+                    const bool isClientGrab = (got == (int)sizeof(VrNetBossPkt) && (bp.flags & kVrBossClientGrab) != 0);
+                    if (hostActive && !loopOk) {
+                        if (isClientGrab) {
+                            std::lock_guard<std::mutex> lk(g_poseMu);
+                            g_rxClientGrabPkt = bp;
+                            g_rxClientGrabTick = now;
+                            g_rxClientGrabValid = true;
+                        }
+                        continue;   // Host only accepts client-grab updates into g_rxClientGrabPkt
+                    }
                     if (!hostActive && !fromBridge && !loopOk) {
                         in_addr srvIn = {};
                         if (curSrvIp.empty() || inet_pton(AF_INET, curSrvIp.c_str(), &srvIn) != 1 ||
@@ -1962,9 +2591,7 @@ DWORD WINAPI NetPoseThread(LPVOID)
                             continue;
                         }
                     }
-                    VrNetBossPkt bp = {};
-                    memcpy(&bp, rbuf, sizeof(bp));
-                    if (!ValidateAndSanitizeBossPkt(bp)) continue;
+                    if (isClientGrab) continue;   // Ignore unauthenticated client-grab on non-host
                     {
                         std::lock_guard<std::mutex> lk(g_poseMu);
                         g_netBossPkt = bp;
@@ -1975,35 +2602,61 @@ DWORD WINAPI NetPoseThread(LPVOID)
                     continue;
                 }
 
-                if (got != (int)sizeof(VrNetPosePkt)) continue;
-                VrNetPosePkt pkt;
-                memcpy(&pkt, rbuf, sizeof(pkt));
+                if (got == (int)sizeof(VrNetPropPkt) && *(const uint32_t*)rbuf == kVrPropMagic) {
+                    VrNetPropPkt pkt;
+                    memcpy(&pkt, rbuf, sizeof(pkt));
+                    if (!ValidateAndSanitizePropPkt(pkt) || pkt.senderId == myId) continue;
+                    if (!acceptClientSrc(from, fromBridge)) continue;
+                    const uint64_t pKey = ((uint64_t)from.sin_addr.s_addr << 16) | (uint64_t)from.sin_port;
+                    if (hostActive && !fromBridge && !registerLanPeer(pKey, from, pkt.senderId, false)) continue;
+                    memcpy(rbuf, &pkt, sizeof(pkt));
+
+                    {
+                        std::lock_guard<std::mutex> lk(g_propMu);
+                        bool updated = false;
+                        for (auto& ent : g_remoteProps) {
+                            if (ent.curr.senderId == pkt.senderId && ent.curr.propId == pkt.propId) {
+                                ent.prev = ent.curr;
+                                ent.prevTick = ent.currTick;
+                                ent.curr = pkt;
+                                ent.currTick = now;
+                                updated = true;
+                                break;
+                            }
+                        }
+                        if (!updated && g_remoteProps.size() < 64) {
+                            NetRemoteProp ent;
+                            ent.prev = pkt; ent.curr = pkt;
+                            ent.prevTick = now; ent.currTick = now;
+                            g_remoteProps.push_back(ent);
+                        }
+                        ++g_propRxCount;
+                        InterlockedExchange(&g_remotePropCount, (long)g_remoteProps.size());
+                    }
+                    if (!loggedPropRx) {
+                        loggedPropRx = true;
+                        Log("net: prop RX active (%s, sender=%llu id=%08X state=%u)",
+                            fromBridge ? "Steam" : "LAN", (unsigned long long)pkt.senderId, pkt.propId, pkt.state);
+                    }
+                    if (hostActive) {
+                        sendToLanPeers(rbuf, got, !fromBridge, pKey);
+                        if (!fromBridge && role == "HOST") sendToBridgePose(rbuf, got);
+                    }
+                    continue;
+                }
+
+                if (got != (int)sizeof(VrNetPosePkt) && got != (int)kVrPosePktV1Size) continue;
+                VrNetPosePkt pkt = {};
+                memcpy(&pkt, rbuf, got);
                 if (!ValidateAndSanitizePosePkt(pkt)) continue;
 
                 if (pkt.senderId == myId && !loopOk) continue;
-                if (!hostActive && !fromBridge && !loopOk) {
-                    in_addr srvIn = {};
-                    if (curSrvIp.empty() || inet_pton(AF_INET, curSrvIp.c_str(), &srvIn) != 1 ||
-                        from.sin_addr.s_addr != srvIn.s_addr || ntohs(from.sin_port) != (uint16_t)g_cfg.netPosePort) {
-                        continue;   // Client strictly rejects pose packets from non-server sources
-                    }
-                }
+                if (!loopOk && !acceptClientSrc(from, fromBridge)) continue;
                 const uint64_t pKey = ((uint64_t)from.sin_addr.s_addr << 16) | (uint64_t)from.sin_port;
                 if (hostActive && !fromBridge && !(loopOk && pkt.senderId == myId)) {
-                    auto pit = lanPeers.find(pKey);
-                    if (pit == lanPeers.end()) {
-                        if (lanPeers.size() >= 16) continue;
-                        bool dupSender = false;
-                        for (const auto& kv : lanPeers) if (kv.second.boundSenderId == pkt.senderId) { dupSender = true; break; }
-                        if (dupSender) continue;
-                        lanPeers.emplace(pKey, LanPosePeer{ from, now, pkt.senderId });
-                    } else {
-                        if (now - pit->second.lastTick < 15) continue;   // per-peer rate limit
-                        if (pit->second.boundSenderId != pkt.senderId) continue;   // anti-spoof
-                        pit->second.lastTick = now;
-                    }
+                    if (!registerLanPeer(pKey, from, pkt.senderId, true)) continue;
                 }
-                memcpy(rbuf, &pkt, sizeof(pkt));   // relay sanitized finite data only
+                if (got == (int)sizeof(VrNetPosePkt)) memcpy(rbuf, &pkt, sizeof(pkt));   // relay sanitized finite data only
 
                 {
                     std::lock_guard<std::mutex> lk(g_poseMu);
@@ -2022,6 +2675,11 @@ DWORD WINAPI NetPoseThread(LPVOID)
                     ++g_poseRxCount;
                     InterlockedExchange(&g_remotePoseCount, (long)g_remotePoses.size());
                 }
+                if (!loggedPoseRx && !loopOk) {
+                    loggedPoseRx = true;
+                    Log("net: pose RX active (%s, sender=%llu flags=0x%02X crouch=%.2f)",
+                        fromBridge ? "Steam" : "LAN", (unsigned long long)pkt.senderId, pkt.flags, pkt.crouchFrac);
+                }
 
                 if (loopOk) {
                     static DWORD lastLoopLog = 0;
@@ -2033,86 +2691,103 @@ DWORD WINAPI NetPoseThread(LPVOID)
                 }
 
                 if (hostActive && !(loopOk && pkt.senderId == myId)) {
-                    for (const auto& kv : lanPeers) {
-                        if (!fromBridge && kv.first == pKey) continue;
-                        sendto(ps, rbuf, got, 0, (const sockaddr*)&kv.second.addr, sizeof(kv.second.addr));
-                    }
-                    if (!fromBridge && bridgeOnline && role == "HOST") {
-                        sockaddr_in bdst = {};
-                        bdst.sin_family = AF_INET;
-                        bdst.sin_port = htons((uint16_t)g_cfg.netBridgePosePort);
-                        inet_pton(AF_INET, "127.0.0.1", &bdst.sin_addr);
-                        sendto(ps, rbuf, got, 0, (const sockaddr*)&bdst, sizeof(bdst));
-                    }
+                    sendToLanPeers(rbuf, got, !fromBridge, pKey);
+                    if (!fromBridge && role == "HOST") sendToBridgePose(rbuf, got);
                 }
             }
 
-            if (now - lastSendTick >= 40) {
+            if (now - lastSendTick >= 16) {
                 static DWORD lastBossSendTick = 0;
+                static DWORD lastClientGrabSendTick = 0;
                 lastSendTick = now;
                 VrNetPosePkt sendPkt;
                 bool doSend = false;
                 VrNetBossPkt sendBoss = {};
                 bool doSendBoss = false;
-                std::string srvIp;
+                VrNetBossPkt sendClientGrab = {};
+                bool doSendClientGrab = false;
                 {
                     std::lock_guard<std::mutex> lk(g_poseMu);
                     if (g_localPoseFresh && (now - g_localPoseTick) < 250) {
                         sendPkt = g_localPose;
                         doSend = true;
                     }
-                    if (hostActive && g_localBossValid && (now - g_localBossTick) < 1200 && (now - lastBossSendTick) >= 150) {
+                    const DWORD bossInterval = (g_localBossPkt.flags & kVrBossGrabbing) ? 24u : 150u;
+                    if (hostActive && g_localBossValid && (now - g_localBossTick) < 1200 && (now - lastBossSendTick) >= bossInterval) {
                         sendBoss = g_localBossPkt;
                         doSendBoss = true;
                     }
-                    srvIp = g_connectedServerIp;
+                    if (!hostActive && (g_localClientGrabUrgent > 0 || (g_localClientGrabValid && (now - g_localClientGrabTick) < 1200)) &&
+                        (now - lastClientGrabSendTick) >= 24u) {
+                        sendClientGrab = g_localClientGrabPkt;
+                        doSendClientGrab = true;
+                        if (g_localClientGrabUrgent > 0) --g_localClientGrabUrgent;
+                    }
                 }
                 if (doSendBoss) {
                     lastBossSendTick = now;
-                    if (bridgeOnline && role == "HOST") {
-                        sockaddr_in bdst = {};
-                        bdst.sin_family = AF_INET;
-                        bdst.sin_port = htons((uint16_t)g_cfg.netBridgePosePort);
-                        inet_pton(AF_INET, "127.0.0.1", &bdst.sin_addr);
-                        sendto(ps, (const char*)&sendBoss, sizeof(sendBoss), 0, (const sockaddr*)&bdst, sizeof(bdst));
-                    }
-                    for (const auto& kv : lanPeers) {
-                        sendto(ps, (const char*)&sendBoss, sizeof(sendBoss), 0, (const sockaddr*)&kv.second.addr, sizeof(kv.second.addr));
-                    }
+                    if (role == "HOST") sendToBridgePose(&sendBoss, sizeof(sendBoss));
+                    sendToLanPeers(&sendBoss, sizeof(sendBoss), false, 0);
+                }
+                if (doSendClientGrab) {
+                    lastClientGrabSendTick = now;
+                    dispatchLocalCh2(&sendClientGrab, sizeof(sendClientGrab));
                 }
                 if (doSend) {
                     sendPkt.magic = kVrPoseMagic;
-                    sendPkt.version = 1;
+                    sendPkt.version = 2;
                     sendPkt.seq = ++txSeq;
                     sendPkt.senderId = myId;
-                    bool sentAny = false;
-                    if (bridgeOnline && !role.empty() && role != "IDLE") {
-                        sockaddr_in bdst = {};
-                        bdst.sin_family = AF_INET;
-                        bdst.sin_port = htons((uint16_t)g_cfg.netBridgePosePort);
-                        inet_pton(AF_INET, "127.0.0.1", &bdst.sin_addr);
-                        sendto(ps, (const char*)&sendPkt, sizeof(sendPkt), 0, (const sockaddr*)&bdst, sizeof(bdst));
-                        sentAny = true;
-                    }
-                    if (hostActive) {
-                        for (const auto& kv : lanPeers) {
-                            sendto(ps, (const char*)&sendPkt, sizeof(sendPkt), 0, (const sockaddr*)&kv.second.addr, sizeof(kv.second.addr));
-                            sentAny = true;
+                    if (dispatchLocalCh2(&sendPkt, sizeof(sendPkt))) {
+                        {
+                            std::lock_guard<std::mutex> lk(g_poseMu);
+                            ++g_poseTxCount;
                         }
-                    } else if (!srvIp.empty()) {
-                        in_addr ip = {};
-                        if (inet_pton(AF_INET, srvIp.c_str(), &ip) == 1) {
-                            sockaddr_in dst = {};
-                            dst.sin_family = AF_INET;
-                            dst.sin_port = htons((uint16_t)g_cfg.netPosePort);
-                            dst.sin_addr = ip;
-                            sendto(ps, (const char*)&sendPkt, sizeof(sendPkt), 0, (const sockaddr*)&dst, sizeof(dst));
-                            sentAny = true;
+                        if (!loggedPoseTx) {
+                            loggedPoseTx = true;
+                            Log("net: pose TX active (sender=%llu flags=0x%02X)", (unsigned long long)myId, sendPkt.flags);
                         }
                     }
-                    if (sentAny) {
-                        std::lock_guard<std::mutex> lk(g_poseMu);
-                        ++g_poseTxCount;
+                }
+            }
+
+            // Outbound pulled/thrown prop state packets (urgent immediate/repeat for throw/settle/reset, 16 ms throttle for motion)
+            {
+                std::vector<VrNetPropPkt> toSend;
+                {
+                    std::lock_guard<std::mutex> lk(g_propMu);
+                    for (auto it = g_localProps.begin(); it != g_localProps.end(); ) {
+                        LocalPropOut& o = it->second;
+                        bool want = (o.urgentRepeats > 0 && (o.lastSendTick == 0 || now - o.lastSendTick >= 40)) ||
+                                    (o.dirty && (o.lastSendTick == 0 || now - o.lastSendTick >= 16));
+                        if (want) {
+                            o.pkt.magic = kVrPropMagic;
+                            o.pkt.version = 1;
+                            o.pkt.seq = ++propTxSeq;
+                            o.pkt.senderId = myId;
+                            toSend.push_back(o.pkt);
+                            o.lastSendTick = now;
+                            o.dirty = false;
+                            if (o.urgentRepeats > 0) --o.urgentRepeats;
+                        }
+                        if (o.urgentRepeats == 0 && !o.dirty && o.pkt.state == kVrPropReset && now - o.lastSendTick > 1000) {
+                            it = g_localProps.erase(it);
+                        } else {
+                            ++it;
+                        }
+                    }
+                }
+                for (const VrNetPropPkt& pkt : toSend) {
+                    if (dispatchLocalCh2(&pkt, sizeof(pkt))) {
+                        {
+                            std::lock_guard<std::mutex> lk(g_propMu);
+                            ++g_propTxCount;
+                        }
+                        if (!loggedPropTx) {
+                            loggedPropTx = true;
+                            Log("net: prop TX active (sender=%llu id=%08X state=%u)",
+                                (unsigned long long)myId, pkt.propId, pkt.state);
+                        }
                     }
                 }
             }
@@ -2173,7 +2848,7 @@ DWORD WINAPI NetPoseThread(LPVOID)
                     sendto(ps, (const char*)&mp, sizeof(mp), 0, (const sockaddr*)&bdst, sizeof(bdst));
                 if (leaving) InterlockedIncrement(&g_migLeaveSent);
             }
-            if (!hostActive && now - lastBeatTick >= 1000 && g_migInMatchTick && now - g_migInMatchTick < 3000) {
+            if (!hostActive && (lastBeatTick == 0 || now - lastBeatTick >= 1000) && g_migInMatchTick && now - g_migInMatchTick < 3000) {
                 lastBeatTick = now;
                 VrNetMigrPkt mp = {};
                 mp.magic = kVrMigrMagic;
@@ -2188,9 +2863,18 @@ DWORD WINAPI NetPoseThread(LPVOID)
                     dst.sin_port = htons((uint16_t)g_cfg.netPosePort);
                     dst.sin_addr = ip;
                     sendto(ps, (const char*)&mp, sizeof(mp), 0, (const sockaddr*)&dst, sizeof(dst));
+                    if (!loggedBeatTx) {
+                        loggedBeatTx = true;
+                        Log("net: migr beat TX -> %s:%d (id=%llu)", curSrvIp.c_str(), g_cfg.netPosePort, (unsigned long long)myId);
+                    }
                 }
-                if (bridgeOnline && role == "CLIENT")
+                if (bridgeOnline && role == "CLIENT") {
                     sendto(ps, (const char*)&mp, sizeof(mp), 0, (const sockaddr*)&bdst, sizeof(bdst));
+                    if (!loggedBeatTx) {
+                        loggedBeatTx = true;
+                        Log("net: migr beat TX -> SteamBridge (id=%llu)", (unsigned long long)myId);
+                    }
+                }
             }
         }
 
@@ -2204,14 +2888,28 @@ DWORD WINAPI NetPoseThread(LPVOID)
                 if (now - it->second.lastTick > 10000) it = lanPeers.erase(it);
                 else ++it;
             }
-            std::lock_guard<std::mutex> lk(g_poseMu);
-            for (auto it = g_remotePoses.begin(); it != g_remotePoses.end();) {
-                if (now - it->second.currTick > 2500) it = g_remotePoses.erase(it);
-                else ++it;
+            {
+                std::lock_guard<std::mutex> lk(g_poseMu);
+                for (auto it = g_remotePoses.begin(); it != g_remotePoses.end();) {
+                    if (now - it->second.currTick > 2500) it = g_remotePoses.erase(it);
+                    else ++it;
+                }
+                InterlockedExchange(&g_remotePoseCount, (long)g_remotePoses.size());
             }
-            InterlockedExchange(&g_remotePoseCount, (long)g_remotePoses.size());
+            {
+                std::lock_guard<std::mutex> lk(g_propMu);
+                for (auto it = g_remoteProps.begin(); it != g_remoteProps.end();) {
+                    const uint32_t age = now - it->currTick;
+                    const bool drop = (it->curr.state == kVrPropReset && age > 4000) ||
+                                      (it->curr.state != kVrPropSettled && it->curr.state != kVrPropReset && age > 5000) ||
+                                      (age > 120000);
+                    if (drop) it = g_remoteProps.erase(it);
+                    else ++it;
+                }
+                InterlockedExchange(&g_remotePropCount, (long)g_remoteProps.size());
+            }
         }
-        Sleep(10);
+        Sleep((hostActive || !curSrvIp.empty() || bridgeOnline) ? 4 : 15);
     }
 
     if (ps != INVALID_SOCKET) closesocket(ps);
@@ -2237,6 +2935,88 @@ void NetCallOrigProcessEvent(void* obj, void* func, void* parms, void* result)
 void NetFormatFuncParms(uintptr_t func, uintptr_t parms, bool outs, char* out, int cap)
 {
     FormatFuncParms(func, parms, outs, out, cap);
+}
+
+// Redirects Demonware's startup bdNet UDP socket from URL.Port (7777) to Demonware's default 3074 so UDP 7777
+// stays free for IpDrv.TcpNetDriver when hosting (must run before OnlineSubsystemDemonware initializes at boot).
+static void PatchDemonwarePort(bool useAltPort)
+{
+    uint8_t* base = (uint8_t*)GetModuleHandleW(nullptr);
+    if (!base) return;
+    auto nt = (IMAGE_NT_HEADERS*)(base + ((IMAGE_DOS_HEADER*)base)->e_lfanew);
+    if (nt->FileHeader.TimeDateStamp != kExpectedTimestamp) return;
+    uint8_t* p = base + kRvaDwPortLoad;
+    static const uint8_t kOrig[5] = { 0x66, 0x8B, 0x44, 0x24, 0x2C }; // mov ax, word ptr [esp+2Ch]
+    static const uint8_t kAlt[5]  = { 0x66, 0xB8, 0x02, 0x0C, 0x90 }; // mov ax, 3074; nop
+    const uint8_t* want = useAltPort ? kAlt : kOrig;
+    const uint8_t* other = useAltPort ? kOrig : kAlt;
+    if (!memcmp(p, want, 5)) return;
+    if (memcmp(p, other, 5)) {
+        Log("net: Demonware port patch skipped (unexpected bytes %02X %02X %02X %02X %02X at RVA +0x%X)",
+            p[0], p[1], p[2], p[3], p[4], kRvaDwPortLoad);
+        return;
+    }
+    DWORD old = 0;
+    if (!VirtualProtect(p, 5, PAGE_EXECUTE_READWRITE, &old)) return;
+    memcpy(p, want, 5);
+    VirtualProtect(p, 5, old, &old);
+    FlushInstructionCache(GetCurrentProcess(), p, 5);
+    Log("net: Demonware bdNet port %s",
+        useAltPort ? "redirected 7777 -> 3074 (frees UDP 7777 for TcpNetDriver)" : "restored to URL.Port");
+}
+
+void NetEarlyPatches()
+{
+    if (g_cfg.netUseTcpDriver) PatchDemonwarePort(true);
+}
+
+typedef int(WSAAPI* WSAStartupFn_t)(WORD wVersionRequested, LPWSADATA lpWSAData);
+static WSAStartupFn_t g_origWSAStartup = nullptr;
+
+static int WSAAPI HookWSAStartup(WORD wVersionRequested, LPWSADATA lpWSAData)
+{
+    static volatile long s_ran = 0;
+    if (!s_ran) {
+        uint8_t* base = (uint8_t*)GetModuleHandleW(nullptr);
+        if (base) {
+            auto nt = (IMAGE_NT_HEADERS*)(base + ((IMAGE_DOS_HEADER*)base)->e_lfanew);
+            const uintptr_t ret = (uintptr_t)_ReturnAddress();
+            const uintptr_t b = (uintptr_t)base;
+            if (ret >= b && ret < b + nt->OptionalHeader.SizeOfImage) {
+                if (InterlockedCompareExchange(&s_ran, 1, 0) == 0) {
+                    Log("net: WSAStartup from TFOC.exe+0x%X -> applying NetEarlyPatches", (unsigned)(ret - b));
+                    NetEarlyPatches();
+                }
+            }
+        }
+    }
+    return g_origWSAStartup(wVersionRequested, lpWSAData);
+}
+
+void NetInstallEarlyHooks()
+{
+    HMODULE ws2 = GetModuleHandleW(L"ws2_32.dll");
+    if (!ws2) ws2 = LoadLibraryW(L"ws2_32.dll");
+    if (!ws2) return;
+    void* fn = (void*)GetProcAddress(ws2, "WSAStartup");
+    if (!fn) return;
+    MH_STATUS st = MH_CreateHook(fn, (void*)HookWSAStartup, (void**)&g_origWSAStartup);
+    if (st == MH_OK) st = MH_EnableHook(fn);
+    Log("net: ws2_32!WSAStartup early hook=%s", st == MH_OK ? "ok" : "fail");
+}
+
+void NetNoteVoluntaryLeave()
+{
+    g_lobbyEntryUntil = 0;
+    const DWORD t = GetTickCount() + 6000;
+    g_voluntaryLeaveUntil = t ? t : 1;
+}
+
+void NetProtectLobbyEntry(uint32_t durationMs)
+{
+    g_voluntaryLeaveUntil = 0;
+    const DWORD t = GetTickCount() + durationMs;
+    g_lobbyEntryUntil = t ? t : 1;
 }
 
 bool NetSetTcpDriver(bool enable)
@@ -2289,6 +3069,7 @@ bool NetSetTcpDriver(bool enable)
         FlushInstructionCache(GetCurrentProcess(), pCharLoad, 2);
     }
     g_tcpPatched = enable;
+    PatchDemonwarePort(enable);
     if (enable) EngineDisableNetDownloads();
     Log("net: NetworkDevice switched to %s (Listen+Pending+CharLoad patched)", enable ? "IpDrv.TcpNetDriver (UDP 7777)" : "engine-ini Demonware/Warehouse");
     {
@@ -2301,6 +3082,7 @@ bool NetSetTcpDriver(bool enable)
 
 void NetStart()
 {
+    EnsureMapDiscoveryLog();
     InstallOnlineDisconnectHook();
     // UObject::ProcessEvent stays hooked: the game's own menus call into UnrealScript through it, and netui.cpp
     // answers a few of those calls (Multiplayer / Escalation, the lobby) with our netplay
@@ -2453,6 +3235,7 @@ void NetUiHost()
             return;
         }
     }
+    NetClearRemoteProps();
     MigrForget();   // a client's old plan is void once it hosts
     {
         std::lock_guard<std::mutex> lk(g_mu);
@@ -2473,8 +3256,11 @@ void NetUiHost()
         g_netTraceUntil = GetTickCount() + 12000;
         g_netTraceActive = true;
     }
-    if (md.listen) NetSetTcpDriver(true);
-    if (md.listen) SetConnectedServerAddr("");
+    if (md.listen) {
+        NetSetTcpDriver(true);
+        NetProtectLobbyEntry(25000);
+        SetConnectedServerAddr("");
+    }
     if (!strcmp(md.tag, "BRUT")) {
         GfxQueueBruticusPreload(true);
         BossModeSetHostActive(true, 360);
@@ -2533,9 +3319,9 @@ void NetUiHost()
 
 bool NetIsHostingServer()
 {
-    int gm = LiveGameNetMode();
     std::lock_guard<std::mutex> lk(g_mu);
-    return g_hostBeaconActive || g_ui.role == "HOST" || gm == 2;
+    // The local party menu also runs a listen world, even for a player browsing other servers.
+    return g_hostBeaconActive || g_ui.role == "HOST";
 }
 
 std::string NetGetCurrentHostUrl()
@@ -2565,6 +3351,7 @@ void NetUiUpdateServer()
     int mi = std::max(0, std::min(map, cnt - 1));
     std::string url = BuildTravelUrl(mode, map);
     NetSetTcpDriver(true);
+    NetProtectLobbyEntry(25000);
     SetConnectedServerAddr("");
     if (!strcmp(md.tag, "BRUT")) {
         GfxQueueBruticusPreload(true);
@@ -2635,10 +3422,23 @@ void NetUiSetServerFilter(int filter)
 
 static bool ConnectServerEntry(const NetServerEntry& srv, bool migrating = false)
 {
+    if (!srv.map.empty() && srv.map != "?" && !MapPackageExists(srv.map.c_str())) {
+        std::wstring wPkg = Utf8ToW(srv.map.c_str());
+        {
+            std::lock_guard<std::mutex> lk(g_mu);
+            g_ui.busy = false;
+            g_ui.noteRu = L"\x041D\x0435\x0442 \x043A\x0430\x0440\x0442\x044B: " + wPkg + L".xxx (\x043D\x0435\x0442 \x0432 TransGame\\CookedPC)";
+            g_ui.noteEn = L"Missing map: " + wPkg + L".xxx (not in TransGame\\CookedPC)";
+            g_ui.version++;
+        }
+        Log("net: blocked join to %s - missing map file %s.xxx", srv.id.c_str(), srv.map.c_str());
+        return false;
+    }
     if (!migrating) {
         MigrHostLeaving(kMigrNow);
         MigrForget();
     }
+    NetClearRemoteProps();
     if (srv.source == kSrvSteam) {
         if (srv.isLocalSelf) {
             std::lock_guard<std::mutex> lk(g_mu);
@@ -2661,6 +3461,7 @@ static bool ConnectServerEntry(const NetServerEntry& srv, bool migrating = false
         BossModeSetHostActive(false, 0);
         NetClearBossState();
         NetSetTcpDriver(true);
+        NetProtectLobbyEntry(25000);
         SetConnectedServerAddr("");
         if (!_stricmp(srv.mode.c_str(), "BRUT")) GfxQueueBruticusPreload(true);
         char cmd[64];
@@ -2690,6 +3491,7 @@ static bool ConnectServerEntry(const NetServerEntry& srv, bool migrating = false
     BossModeSetHostActive(false, 0);
     NetClearBossState();
     NetSetTcpDriver(true);
+    NetProtectLobbyEntry(25000);
     SetConnectedServerAddr(addr.c_str());
     if (!_stricmp(srv.mode.c_str(), "BRUT")) GfxQueueBruticusPreload(true);
     NativeUiNoteJoin();   // netui watches the connection: no answer -> cancelled
@@ -2730,7 +3532,7 @@ static bool NetUiConnectServerFiltered(int filteredIdx)
     return found && ConnectServerEntry(match);
 }
 
-static bool NetUiAddSavedServer(const std::string& rawAddr, const std::string& rawName)
+bool NetUiAddSavedServer(const std::string& rawAddr, const std::string& rawName)
 {
     std::string host, addr;
     int port = 7777;
@@ -2794,6 +3596,7 @@ void NetUiDirectJoin()
     BossModeSetHostActive(false, 0);
     NetClearBossState();
     NetSetTcpDriver(true);
+    NetProtectLobbyEntry(25000);
     SetConnectedServerAddr(addr.c_str());
     NativeUiNoteJoin();   // netui watches the connection: no answer -> cancelled
     GfxQueueClientTravel(addr.c_str());
@@ -2829,6 +3632,8 @@ void NetJoinFailed()
 
 void NetUiLeave()
 {
+    NetNoteVoluntaryLeave();
+    NetClearRemoteProps();
     MigrHostLeaving(kMigrNow);   // the host leaves: a random player takes the server over (NetUiStopServer: no)
     MigrForget();
     {
@@ -2867,6 +3672,11 @@ std::string NetMapPackage(int modeIdx, int mapIdx)
     return maps[std::max(0, std::min(mapIdx, cnt - 1))].pkg;
 }
 
+bool NetHasMapPackage(const char* pkg)
+{
+    return MapPackageExists(pkg);
+}
+
 std::string NetModeTag(int modeIdx)
 {
     return kModes[std::max(0, std::min(modeIdx, kModeCount - 1))].tag;
@@ -2882,15 +3692,34 @@ void NetSetHostOptions(const NetHostOptions& o)
         std::lock_guard<std::mutex> lk(g_optMu);
         g_hostOpt = o;
         g_hostOpt.access = std::max(0, std::min(o.access, 2));
+        g_hostOpt.bossSelection = (o.bossSelection != 0) ? 1 : 0;
     }
     std::lock_guard<std::mutex> lk(g_mu);
     g_ui.version++;
 }
 
 NetHostOptions NetGetHostOptions() { return HostOptions(); }
-int NetModeMaxPlayers(int modeIdx) { return kModes[std::max(0, std::min(modeIdx, kModeCount - 1))].maxPlayers; }
-bool NetModeIsEsc(int modeIdx) { return kModes[std::max(0, std::min(modeIdx, kModeCount - 1))].isEsc; }
-bool NetModeIsListen(int modeIdx) { return kModes[std::max(0, std::min(modeIdx, kModeCount - 1))].listen; }
+int NetModeMaxPlayers(int modeIdx) { EnsureCustomContentLoaded(); return kModes[std::max(0, std::min(modeIdx, kModeCount - 1))].maxPlayers; }
+bool NetModeIsEsc(int modeIdx) { EnsureCustomContentLoaded(); return kModes[std::max(0, std::min(modeIdx, kModeCount - 1))].isEsc; }
+bool NetModeIsListen(int modeIdx) { EnsureCustomContentLoaded(); return kModes[std::max(0, std::min(modeIdx, kModeCount - 1))].listen; }
+int NetUiModeCount() { EnsureCustomContentLoaded(); return kModeCount; }
+std::wstring NetModeRules(int modeIdx, bool en)
+{
+    EnsureCustomContentLoaded();
+    int m = std::max(0, std::min(modeIdx, kModeCount - 1));
+    return en ? (kModes[m].rulesEn ? kModes[m].rulesEn : L"") : (kModes[m].rulesRu ? kModes[m].rulesRu : L"");
+}
+std::string NetModeMapSet(int modeIdx)
+{
+    EnsureCustomContentLoaded();
+    int m = std::max(0, std::min(modeIdx, kModeCount - 1));
+    return kModes[m].mapSet ? kModes[m].mapSet : "mp";
+}
+void NetRefreshCustomContent()
+{
+    g_customContentLoaded = true;
+    RefreshCustomContentImpl();
+}
 
 NetHostInfo NetGetHostInfo()
 {
@@ -3195,13 +4024,25 @@ uint64_t NetMigrSuccessor()
     return g_mig.succId;
 }
 
-std::wstring NetMigrNote()
+std::wstring NetMigrNote(bool en)
 {
     std::lock_guard<std::mutex> lk(g_migMu);
     int k = kMnNone;
     if (g_mig.phase == kMigrSeek) k = kMnSeek;
     else if (g_mig.phase == kMigrJoining) k = kMnJoin;
     else if (g_mig.note != kMnSeek && g_mig.note != kMnJoin && (int)(g_mig.noteUntil - GetTickCount()) > 0) k = g_mig.note;
+    if (en) {
+        switch (k) {
+        case kMnSucc:   return L"Host left: you are now the host and admin";
+        case kMnSeek:   return L"Host left: searching for new host's server...";
+        case kMnJoin:   return L"Connecting to the new host's server...";
+        case kMnFail:   return L"New host's server not found";
+        case kMnDone:   return L"Server migrated to a new host";
+        case kMnClosed: return L"Host stopped the server";
+        case kMnBad:    return L"Server migration plan invalid";
+        default:        return std::wstring();
+        }
+    }
     switch (k) {
     case kMnSucc:   return L"\x0422\x0435\x043F\x0435\x0440\x044C \x0432\x044B \x0445\x043E\x0441\x0442 \x0438 \x0430\x0434\x043C\x0438\x043D \x0441\x0435\x0440\x0432\x0435\x0440\x0430";
     case kMnSeek:   return L"\x0425\x043E\x0441\x0442 \x0432\x044B\x0448\x0435\x043B: \x0438\x0449\x0435\x043C \x043D\x043E\x0432\x044B\x0439 \x0441\x0435\x0440\x0432\x0435\x0440...";
@@ -3273,6 +4114,54 @@ int NetRemoteIkSimMode()
     return (int)InterlockedCompareExchange(&g_ikSimMode, 0, 0);
 }
 
+void NetPublishLocalProp(const VrNetPropPkt& pkt, bool important)
+{
+    if (!pkt.propId) return;
+    std::lock_guard<std::mutex> lk(g_propMu);
+    auto& o = g_localProps[pkt.propId];
+    const uint8_t prevState = o.pkt.state;
+    const DWORD lastTick = o.lastSendTick;
+    o.pkt = pkt;
+    o.lastSendTick = lastTick;
+    if (important || prevState != pkt.state) {
+        o.urgentRepeats = important ? 2 : 1;
+        o.dirty = true;
+    } else {
+        o.dirty = true;
+    }
+}
+
+bool NetHasRemoteProps() { return InterlockedCompareExchange(&g_remotePropCount, 0, 0) > 0; }
+
+int NetGetRemoteProps(NetRemoteProp* out, int maxCount)
+{
+    if (!out || maxCount <= 0) return 0;
+    DWORD now = GetTickCount();
+    std::lock_guard<std::mutex> lk(g_propMu);
+    int n = 0;
+    for (const auto& ent : g_remoteProps) {
+        if (now - ent.currTick > 120000) continue;
+        if (n >= maxCount) break;
+        out[n++] = ent;
+    }
+    return n;
+}
+
+void NetClearRemoteProps()
+{
+    {
+        std::lock_guard<std::mutex> lk(g_propMu);
+        g_localProps.clear();
+        g_remoteProps.clear();
+        InterlockedExchange(&g_remotePropCount, 0);
+    }
+    {
+        std::lock_guard<std::mutex> lk(g_poseMu);
+        g_remotePoses.clear();
+        InterlockedExchange(&g_remotePoseCount, 0);
+    }
+}
+
 void NetPublishBossState(const VrNetBossPkt& pkt)
 {
     VrNetBossPkt cp = pkt;
@@ -3308,6 +4197,58 @@ void NetClearBossState()
     g_localBossPkt = {};
     g_netBossValid = false;
     g_netBossPkt = {};
+    g_localClientGrabValid = false;
+    g_localClientGrabPkt = {};
+    g_localClientGrabUrgent = 0;
+    g_rxClientGrabValid = false;
+    g_rxClientGrabPkt = {};
+}
+
+void NetPublishClientBossGrab(uint32_t bossNameHash, uint32_t victimHash, const float grabPos[3], bool active)
+{
+    VrNetBossPkt cp = {};
+    cp.magic = kVrBossMagic;
+    cp.version = 2;
+    cp.phase = kBossActive;
+    cp.flags = (uint8_t)(kVrBossClientGrab | (active ? kVrBossGrabbing : 0));
+    cp.bossNameHash = bossNameHash;
+    cp.bossHpMax = 5800.0f;
+    cp.grabVictimHash = active ? victimHash : 0;
+    if (active && grabPos) memcpy(cp.grabPos, grabPos, 12);
+    if (!ValidateAndSanitizeBossPkt(cp)) return;
+    DWORD now = GetTickCount();
+    std::lock_guard<std::mutex> lk(g_poseMu);
+    g_localClientGrabPkt = cp;
+    g_localClientGrabTick = now;
+    if (!active && g_localClientGrabValid) g_localClientGrabUrgent = 3;
+    g_localClientGrabValid = active;
+}
+
+bool NetGetClientBossGrab(uint32_t& outBossHash, uint32_t& outVictimHash, float outPos[3], bool& outActive)
+{
+    DWORD now = GetTickCount();
+    std::lock_guard<std::mutex> lk(g_poseMu);
+    if (!g_rxClientGrabValid || (now - g_rxClientGrabTick) > 800) {
+        outBossHash = 0;
+        outVictimHash = 0;
+        outActive = false;
+        return false;
+    }
+    outBossHash = g_rxClientGrabPkt.bossNameHash;
+    outVictimHash = g_rxClientGrabPkt.grabVictimHash;
+    if (outPos) memcpy(outPos, g_rxClientGrabPkt.grabPos, 12);
+    outActive = (g_rxClientGrabPkt.flags & kVrBossGrabbing) != 0 && outVictimHash != 0;
+    return true;
+}
+
+void NetClearClientBossGrab()
+{
+    std::lock_guard<std::mutex> lk(g_poseMu);
+    g_localClientGrabValid = false;
+    g_localClientGrabPkt = {};
+    g_localClientGrabUrgent = 0;
+    g_rxClientGrabValid = false;
+    g_rxClientGrabPkt = {};
 }
 
 void NetHandleCommand(const char* args)
@@ -3415,7 +4356,7 @@ void NetHandleCommand(const char* args)
         InstallNetTraceHooks();
         {
             std::lock_guard<std::mutex> lk(g_traceMu);
-            strcpy_s(g_asTraceFilter, *filt ? filt : "ActionScriptBinding");
+            strncpy_s(g_asTraceFilter, *filt ? filt : "ActionScriptBinding", _TRUNCATE);
             g_asFuncFilter.clear();
             g_asSeen.clear();
         }
@@ -3483,13 +4424,20 @@ void NetHandleCommand(const char* args)
     if (!_strnicmp(args, "host ", 5) || !_strnicmp(args, "serverupdate ", 13)) {
         const bool isUpd = !_strnicmp(args, "serverupdate ", 13);
         const char* pArgs = args + (isUpd ? 13 : 5);
-        char mTok[32] = "", mapTok[64] = "";
-        sscanf_s(pArgs, "%31s %63s", mTok, (unsigned)sizeof(mTok), mapTok, (unsigned)sizeof(mapTok));
+        char mTok[32] = "", mapTok[64] = "", opt3[32] = "";
+        sscanf_s(pArgs, "%31s %63s %31s", mTok, (unsigned)sizeof(mTok), mapTok, (unsigned)sizeof(mapTok),
+                 opt3, (unsigned)sizeof(opt3));
         int modeIdx = -1;
         for (int i = 0; i < kModeCount; i++) {
             if (!_stricmp(mTok, kModes[i].shortKey) || !_stricmp(mTok, kModes[i].tag)) { modeIdx = i; break; }
         }
         if (modeIdx < 0) { Log("net: unknown mode '%s'", mTok); return; }
+        if (opt3[0]) {
+            NetHostOptions ho = HostOptions();
+            if (!_stricmp(opt3, "rot") || !_stricmp(opt3, "rotation")) ho.bossSelection = 1;
+            else if (!_stricmp(opt3, "host") || !_stricmp(opt3, "alwayshost")) ho.bossSelection = 0;
+            NetSetHostOptions(ho);
+        }
         int cnt = 0, mapIdx = 0;
         const MapDef* maps = MapListForMode(modeIdx, cnt);
         if (mapTok[0]) {
@@ -3517,23 +4465,37 @@ void NetHandleCommand(const char* args)
     }
     if (!_stricmp(args, "ikstatus")) {
         DWORD now = GetTickCount();
-        std::lock_guard<std::mutex> lk(g_poseMu);
-        Log("net: ikstatus senderId=%llu tx=%llu rx=%llu remotes=%d sim=%ld",
-            (unsigned long long)g_myPoseSenderId, (unsigned long long)g_poseTxCount,
-            (unsigned long long)g_poseRxCount, (int)g_remotePoses.size(), g_ikSimMode);
-        for (const auto& kv : g_remotePoses) {
-            const auto& p = kv.second.curr;
-            Log("net:   remote %llu seq=%u age=%lums name=%08X eye=%.2f crouch=%.2f",
-                (unsigned long long)p.senderId, p.seq, now - kv.second.currTick,
-                p.nameHash, p.standEyeM, p.crouchFrac);
+        {
+            std::lock_guard<std::mutex> lk(g_poseMu);
+            Log("net: ikstatus senderId=%llu tx=%llu rx=%llu remotes=%d sim=%ld",
+                (unsigned long long)g_myPoseSenderId, (unsigned long long)g_poseTxCount,
+                (unsigned long long)g_poseRxCount, (int)g_remotePoses.size(), g_ikSimMode);
+            for (const auto& kv : g_remotePoses) {
+                const auto& p = kv.second.curr;
+                Log("net:   remote %llu seq=%u age=%lums name=%08X eye=%.2f crouch=%.2f",
+                    (unsigned long long)p.senderId, p.seq, now - kv.second.currTick,
+                    p.nameHash, p.standEyeM, p.crouchFrac);
+            }
+        }
+        {
+            std::lock_guard<std::mutex> lk(g_propMu);
+            Log("net: propstatus propTx=%llu propRx=%llu localProps=%d remoteProps=%d",
+                (unsigned long long)g_propTxCount, (unsigned long long)g_propRxCount,
+                (int)g_localProps.size(), (int)g_remoteProps.size());
+            for (const auto& rp : g_remoteProps) {
+                const auto& c = rp.curr;
+                Log("net:   prop id=%08X cls=%08X state=%u age=%lums pos=(%.0f %.0f %.0f)",
+                    c.propId, c.classHash, c.state, now - rp.currTick, c.pos[0], c.pos[1], c.pos[2]);
+            }
         }
         return;
     }
     if (!_stricmp(args, "iktest")) {
         VrNetPosePkt tp = {};
         tp.magic = kVrPoseMagic;
-        tp.version = 1;
+        tp.version = 2;
         tp.flags = kVrPoseHeadOk | kVrPoseLeftOk | kVrPoseRightOk;
+        tp.extFlags = kVrPoseTightCol;
         tp.seq = 777;
         {
             std::lock_guard<std::mutex> lk(g_poseMu);
@@ -3576,27 +4538,45 @@ void NetHandleCommand(const char* args)
         bool urlOk = u1 && u2 && u3 && u4 && u5;
 
         VrNetPosePkt badNaN = {};
-        badNaN.magic = kVrPoseMagic; badNaN.version = 1;
+        badNaN.magic = kVrPoseMagic; badNaN.version = 2;
         badNaN.headQ[3] = badNaN.handQ[0][3] = badNaN.handQ[1][3] = 1.0f;
         badNaN.pawnLoc[0] = NAN;
         bool p1 = !ValidateAndSanitizePosePkt(badNaN);
 
         VrNetPosePkt badZeroQ = {};
-        badZeroQ.magic = kVrPoseMagic; badZeroQ.version = 1;
+        badZeroQ.magic = kVrPoseMagic; badZeroQ.version = 2;
         bool p2 = !ValidateAndSanitizePosePkt(badZeroQ);
 
         VrNetPosePkt bigP = {};
-        bigP.magic = kVrPoseMagic; bigP.version = 1;
+        bigP.magic = kVrPoseMagic; bigP.version = 2;
+        bigP.flags = kVrPoseHeadOk | kVrPoseClimbing;
+        bigP.extFlags = kVrPoseTightCol;
         bigP.headQ[3] = bigP.handQ[0][3] = bigP.handQ[1][3] = 1.0f;
         bigP.standEyeM = 99.0f;
         bigP.handFromHeadM[0][0] = 50.0f;
-        bool p3 = ValidateAndSanitizePosePkt(bigP) && fabsf(bigP.standEyeM - 2.00f) < 1e-4f && fabsf(bigP.handFromHeadM[0][0] - 1.35f) < 1e-4f;
-        bool poseOk = p1 && p2 && p3;
+        bool p3 = ValidateAndSanitizePosePkt(bigP) && fabsf(bigP.standEyeM - 2.00f) < 1e-4f &&
+                  fabsf(bigP.handFromHeadM[0][0] - 1.35f) < 1e-4f &&
+                  (bigP.flags & kVrPoseClimbing) && (bigP.extFlags & kVrPoseTightCol);
+
+        VrNetPosePkt v1P = {};
+        v1P.magic = kVrPoseMagic; v1P.version = 1; v1P.bodyYawRad = 1.25f;
+        v1P.headQ[3] = v1P.handQ[0][3] = v1P.handQ[1][3] = 1.0f;
+        bool p4 = ValidateAndSanitizePosePkt(v1P) && v1P.version == 2 && fabsf(v1P.pelvisYawRad - 1.25f) < 1e-4f;
+        bool poseOk = p1 && p2 && p3 && p4;
 
         VrNetBossPkt bNaN = {}; bNaN.magic = kVrBossMagic; bNaN.version = 1; bNaN.bossHp = NAN;
         VrNetBossPkt bBadPh = {}; bBadPh.magic = kVrBossMagic; bBadPh.version = 1; bBadPh.phase = 99;
         VrNetBossPkt bGood = {}; bGood.magic = kVrBossMagic; bGood.version = 1; bGood.phase = kBossActive; bGood.bossHp = 4500; bGood.bossHpMax = 5800;
-        bool bossOk = !ValidateAndSanitizeBossPkt(bNaN) && !ValidateAndSanitizeBossPkt(bBadPh) && ValidateAndSanitizeBossPkt(bGood);
+        VrNetBossPkt bV2 = {}; bV2.magic = kVrBossMagic; bV2.version = 2; bV2.phase = kBossActive; bV2.bossHp = 4500; bV2.bossHpMax = 5800;
+        bV2.armorIntactMask = 0x55u; bV2.armorStageMask = 0x0012u;
+        bV2.roundCount = 2; bV2.grabVictimHash = 0x12345678u; bV2.grabPos[0] = 100.0f;
+        VrNetBossPkt bV2BadPos = bV2; bV2BadPos.grabPos[1] = NAN;
+        bool bossOk = !ValidateAndSanitizeBossPkt(bNaN) && !ValidateAndSanitizeBossPkt(bBadPh) &&
+                      ValidateAndSanitizeBossPkt(bGood) && bGood.version == 2 &&
+                      bGood.armorIntactMask == 0x7Fu && bGood.armorPlateCount == 7 && bGood.armorStageMask == 0 &&
+                      ValidateAndSanitizeBossPkt(bV2) && bV2.armorPlateCount == 4 &&
+                      ((bV2.armorStageMask >> 2) & 3u) == 3u && (bV2.armorStageMask & 3u) == 2u &&
+                      !ValidateAndSanitizeBossPkt(bV2BadPos);
 
         bool dlOk = EngineDisableNetDownloads();
 
@@ -3617,6 +4597,7 @@ void NetHandleCommand(const char* args)
         while (*addrRaw == ' ') addrRaw++;
         std::string h, addr; int pt = 0;
         if (NormalizeServerAddr(addrRaw, g_cfg.netGamePort, h, pt, addr)) {
+            NetClearRemoteProps();
             MigrHostLeaving(kMigrNow);
             MigrForget();
             {
@@ -3627,6 +4608,7 @@ void NetHandleCommand(const char* args)
             BossModeSetHostActive(false, 0);
             NetClearBossState();
             NetSetTcpDriver(true);
+            NetProtectLobbyEntry(25000);
             SetConnectedServerAddr(addr.c_str());
             NativeUiNoteJoin();   // netui watches the connection: no answer -> cancelled
             GfxQueueClientTravel(addr.c_str());
@@ -3712,4 +4694,367 @@ void NetHandleCommand(const char* args)
         return;
     }
     Log("net: unknown mp command '%s'", args);
+}
+
+namespace {
+
+bool TuneReadU32(uintptr_t addr, uint32_t& out)
+{
+    __try {
+        out = *(const uint32_t*)addr;
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+bool TuneWriteU32(uintptr_t addr, uint32_t val)
+{
+    __try {
+        *(uint32_t*)addr = val;
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+bool TuneReadI32(uintptr_t addr, int& out)
+{
+    __try {
+        out = *(const int*)addr;
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+bool TuneWriteI32(uintptr_t addr, int val)
+{
+    __try {
+        *(int*)addr = val;
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+bool TuneReadF32(uintptr_t addr, float& out)
+{
+    __try {
+        out = *(const float*)addr;
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+bool TuneWriteF32(uintptr_t addr, float val)
+{
+    __try {
+        *(float*)addr = val;
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+bool ReadGWorldTuneState(uintptr_t& outNetDrv,
+                         uintptr_t& outActorsData, int& outActorsNum,
+                         uintptr_t& outWorldInfo, int& outNetMode)
+{
+    outNetDrv = outActorsData = outWorldInfo = 0;
+    outActorsNum = 0;
+    outNetMode = -1;
+    __try {
+        const uintptr_t base = (uintptr_t)GetModuleHandleW(nullptr);
+        if (!base) return false;
+        auto nt = (const IMAGE_NT_HEADERS*)(base + ((const IMAGE_DOS_HEADER*)base)->e_lfanew);
+        if (nt->FileHeader.TimeDateStamp != kExpectedTimestamp) return false;
+        const uintptr_t gw = *(const uintptr_t*)(base + kRvaGWorld);
+        if (gw < 0x10000u) return false;
+        const uintptr_t netDrv = *(const uintptr_t*)(gw + 0x158u);
+        if (netDrv >= 0x10000u) outNetDrv = netDrv;
+        const uintptr_t level = *(const uintptr_t*)(gw + 0x40u);
+        if (level >= 0x10000u) {
+            outActorsData = *(const uintptr_t*)(level + 0x28u);
+            outActorsNum = *(const int*)(level + 0x2Cu);
+            if (outActorsData >= 0x10000u && outActorsNum > 0) {
+                const uintptr_t wi = *(const uintptr_t*)outActorsData;
+                if (wi >= 0x10000u) {
+                    outWorldInfo = wi;
+                    const uint8_t nm = *(const uint8_t*)(wi + 0x3E4u);
+                    if (nm <= 3u) outNetMode = (int)nm;
+                }
+            }
+        }
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+}  // namespace
+
+void NetTuneEngineRates(bool includeCdos)
+{
+    if (ObjCount() == 0) return;
+
+    static uintptr_t s_lastNetDrv = 0;
+    static DWORD s_lastCheck = 0;
+    static bool s_cdoDone = false;
+
+    uintptr_t netDrv = 0, actorsData = 0, worldInfo = 0;
+    int actorsNum = 0, nm = -1;
+    ReadGWorldTuneState(netDrv, actorsData, actorsNum, worldInfo, nm);
+
+    const DWORD now = GetTickCount();
+    const bool wantCdo = includeCdos || !s_cdoDone;
+    if (!wantCdo && netDrv == s_lastNetDrv && now - s_lastCheck < 1000u) return;
+    s_lastCheck = now;
+    const bool newDrv = (netDrv && netDrv != s_lastNetDrv);
+    s_lastNetDrv = netDrv;
+
+    constexpr int   kWantNetSpeed         = 100000;
+    constexpr int   kWantServerTick       = 120;
+    constexpr int   kWantTotalBw          = 500000;
+    constexpr int   kWantMinDynBw         = 50000;
+    constexpr float kWantPlayerNetFreq    = 100.0f;
+    constexpr float kWantPlayerMinNetFreq = 60.0f;
+    constexpr float kWantAiNetFreq        = 60.0f;
+    constexpr float kWantAiMinNetFreq     = 30.0f;
+
+    static bool s_offInit = false;
+    static int oCurNetSpeed = -1, oCfgInetSpeed = -1, oCfgLanSpeed = -1;
+    static int oPcPlayer = -1, oWiGame = -1;
+    static int oTotalBw = -1, oMaxDynBw = -1, oMinDynBw = -1;
+    static int oNetFreq = -1, oMinNetFreq = -1, oPawnPri = -1;
+    static int oLanTick = -1;
+    // Verified in TFOC.exe UNetDriver::StaticConstructor (0x9a853a..0x9a866f):
+    static int oNetMaxClient = 0x64, oNetMaxInet = 0x68, oNetSrvTick = 0x6C, oClampTick = 0x70;
+    static uint32_t mClampTick = 1u;
+    static uintptr_t clsNetDrv = 0, clsPlayer = 0, clsNetConn = 0, clsPawn = 0;
+    if (!s_offInit) {
+        s_offInit = true;
+        int o = -1;
+        if ((o = PropOffset("Engine.Player.CurrentNetSpeed")) >= 0) oCurNetSpeed = o;
+        if ((o = PropOffset("Engine.Player.ConfiguredInternetSpeed")) >= 0) oCfgInetSpeed = o;
+        if ((o = PropOffset("Engine.Player.ConfiguredLanSpeed")) >= 0) oCfgLanSpeed = o;
+        oPcPlayer = PropOffset("Engine.PlayerController.Player");
+        oWiGame = PropOffset("Engine.WorldInfo.Game");
+        oTotalBw = PropOffset("Engine.GameInfo.TotalNetBandwidth");
+        oMaxDynBw = PropOffset("Engine.GameInfo.MaxDynamicBandwidth");
+        oMinDynBw = PropOffset("Engine.GameInfo.MinDynamicBandwidth");
+        oNetFreq = PropOffset("Engine.Actor.NetUpdateFrequency");
+        oMinNetFreq = PropOffset("Engine.Actor.MinNetUpdateFrequency");
+        oPawnPri = PropOffset("Engine.Pawn.PlayerReplicationInfo");
+        oLanTick = PropOffset("IpDrv.TcpNetDriver.LanServerMaxTickRate");
+        if ((o = PropOffset("Engine.NetDriver.MaxClientRate")) >= 0) oNetMaxClient = o;
+        if ((o = PropOffset("Engine.NetDriver.MaxInternetClientRate")) >= 0) oNetMaxInet = o;
+        if ((o = PropOffset("Engine.NetDriver.NetServerMaxTickRate")) >= 0) oNetSrvTick = o;
+        uint32_t m = 0;
+        if ((o = PropOffset("Engine.NetDriver.bClampListenServerTickRate", &m)) >= 0 && m) {
+            oClampTick = o;
+            mClampTick = m;
+        }
+        uintptr_t cc = FindObject("Class");
+        clsNetDrv  = cc ? FindObject("Engine.NetDriver", cc) : FindObject("Engine.NetDriver");
+        clsPlayer  = cc ? FindObject("Engine.Player", cc) : FindObject("Engine.Player");
+        clsNetConn = cc ? FindObject("Engine.NetConnection", cc) : FindObject("Engine.NetConnection");
+        clsPawn    = cc ? FindObject("Engine.Pawn", cc) : FindObject("Engine.Pawn");
+    }
+
+    int oldDrvTick = 0, newDrvTick = 0;
+    int oldMaxRate = 0, newMaxRate = 0;
+    int oldInetRate = 0, newInetRate = 0;
+    int clampVal = -1, dynBwVal = 0;
+    int connsTuned = 0, pawnsTuned = 0;
+    bool anyChanged = false;
+
+    auto tuneNetDriver = [&](uintptr_t drv) {
+        if (!drv || !IsLiveObject(drv)) return;
+        int cur = 0;
+        if (TuneReadI32(drv + oNetMaxClient, cur)) {
+            if (!oldMaxRate) oldMaxRate = cur;
+            if (cur < kWantNetSpeed && TuneWriteI32(drv + oNetMaxClient, kWantNetSpeed)) {
+                cur = kWantNetSpeed;
+                anyChanged = true;
+            }
+            newMaxRate = cur;
+        }
+        if (TuneReadI32(drv + oNetMaxInet, cur)) {
+            if (!oldInetRate) oldInetRate = cur;
+            if (cur < kWantNetSpeed && TuneWriteI32(drv + oNetMaxInet, kWantNetSpeed)) {
+                cur = kWantNetSpeed;
+                anyChanged = true;
+            }
+            newInetRate = cur;
+        }
+        if (TuneReadI32(drv + oNetSrvTick, cur)) {
+            if (!oldDrvTick) oldDrvTick = cur;
+            if (cur < kWantServerTick && TuneWriteI32(drv + oNetSrvTick, kWantServerTick)) {
+                cur = kWantServerTick;
+                anyChanged = true;
+            }
+            newDrvTick = cur;
+        }
+        if (oLanTick >= 0 && TuneReadI32(drv + oLanTick, cur) && cur < kWantServerTick) {
+            if (TuneWriteI32(drv + oLanTick, kWantServerTick)) anyChanged = true;
+        }
+        uint32_t bits = 0;
+        if (mClampTick && TuneReadU32(drv + oClampTick, bits)) {
+            if ((bits & mClampTick) != 0 && TuneWriteU32(drv + oClampTick, bits & ~mClampTick)) {
+                bits &= ~mClampTick;
+                anyChanged = true;
+            }
+            clampVal = (bits & mClampTick) ? 1 : 0;
+        }
+    };
+
+    auto tunePlayerObj = [&](uintptr_t pl) {
+        if (!pl || !IsLiveObject(pl)) return;
+        bool changed = false;
+        int cur = 0;
+        if (oCfgInetSpeed >= 0 && TuneReadI32(pl + oCfgInetSpeed, cur) && cur < kWantNetSpeed) {
+            if (TuneWriteI32(pl + oCfgInetSpeed, kWantNetSpeed)) changed = true;
+        }
+        if (oCfgLanSpeed >= 0 && TuneReadI32(pl + oCfgLanSpeed, cur) && cur < kWantNetSpeed) {
+            if (TuneWriteI32(pl + oCfgLanSpeed, kWantNetSpeed)) changed = true;
+        }
+        if (oCurNetSpeed >= 0 && TuneReadI32(pl + oCurNetSpeed, cur) && cur > 0 && cur < kWantNetSpeed) {
+            if (TuneWriteI32(pl + oCurNetSpeed, kWantNetSpeed)) changed = true;
+        }
+        if (changed) {
+            ++connsTuned;
+            anyChanged = true;
+        }
+    };
+
+    if (wantCdo) {
+        s_cdoDone = true;
+        int cdoDrv = 0, cdoPl = 0;
+        const uint32_t cnt = ObjCount();
+        std::vector<int8_t> cidKind(0x2000, -1);
+        for (uint32_t base = 0; base < cnt; base += 256) {
+            uintptr_t objs[256];
+            uint16_t cids[256];
+            const uint32_t got = ObjRun(base, 256, objs, cids);
+            for (uint32_t k = 0; k < got; ++k) {
+                const uintptr_t o = objs[k];
+                if (!o || !IsLiveObject(o)) continue;
+                int kind = 0;
+                const uint16_t cid = cids[k];
+                if (cid < 0x2000) {
+                    if (cidKind[cid] < 0) {
+                        if (clsNetDrv && IsA(o, clsNetDrv)) cidKind[cid] = 1;
+                        else if (clsPlayer && IsA(o, clsPlayer)) cidKind[cid] = 2;
+                        else cidKind[cid] = 0;
+                    }
+                    kind = cidKind[cid];
+                } else {
+                    if (clsNetDrv && IsA(o, clsNetDrv)) kind = 1;
+                    else if (clsPlayer && IsA(o, clsPlayer)) kind = 2;
+                }
+                if (kind == 1) { tuneNetDriver(o); ++cdoDrv; }
+                else if (kind == 2) { tunePlayerObj(o); ++cdoPl; }
+            }
+        }
+        Log("net: CDO high-rate init (drivers=%d players=%d cur=%d inet=%d lan=%d tick=%d rate=%d)",
+            cdoDrv, cdoPl, oCurNetSpeed, oCfgInetSpeed, oCfgLanSpeed, kWantServerTick, kWantNetSpeed);
+    }
+
+    if (nm < 2 && !netDrv) return;
+
+    if (netDrv && IsLiveObject(netDrv)) {
+        tuneNetDriver(netDrv);
+    }
+    if (oCurNetSpeed >= 0 || oCfgInetSpeed >= 0 || oCfgLanSpeed >= 0) {
+        static DWORD s_lastConnScan = 0;
+        if (clsNetConn && (newDrv || s_lastConnScan == 0 || (now - s_lastConnScan) >= 10000u)) {
+            s_lastConnScan = now;
+            static std::vector<int8_t> s_cidConn(0x2000, -1);
+            static uintptr_t s_lastNetConnCls = 0;
+            if (s_lastNetConnCls != clsNetConn) {
+                std::fill(s_cidConn.begin(), s_cidConn.end(), (int8_t)-1);
+                s_lastNetConnCls = clsNetConn;
+            }
+            const uint32_t cnt = ObjCount();
+            for (uint32_t base = 0; base < cnt; base += 256) {
+                uintptr_t objs[256];
+                uint16_t cids[256];
+                const uint32_t got = ObjRun(base, 256, objs, cids);
+                for (uint32_t k = 0; k < got; ++k) {
+                    const uint16_t cid = cids[k];
+                    if (cid < 0x2000) {
+                        if (s_cidConn[cid] == 0) continue;
+                        const uintptr_t o = objs[k];
+                        if (!o || !IsLiveObject(o)) continue;
+                        if (s_cidConn[cid] < 0) s_cidConn[cid] = IsA(o, clsNetConn) ? 1 : 0;
+                        if (s_cidConn[cid] == 1) tunePlayerObj(o);
+                    } else {
+                        const uintptr_t o = objs[k];
+                        if (o && IsLiveObject(o) && IsA(o, clsNetConn)) tunePlayerObj(o);
+                    }
+                }
+            }
+        }
+        const uintptr_t pc = CameraPlayerController();
+        if (pc && oPcPlayer >= 0 && IsLiveObject(pc)) {
+            const uintptr_t lp = ReadU32(pc + oPcPlayer);
+            if (lp) tunePlayerObj(lp);
+        }
+    }
+
+    if (nm == 2 && worldInfo && IsLiveObject(worldInfo)) {
+        const uintptr_t game = (oWiGame >= 0) ? ReadU32(worldInfo + oWiGame) : 0;
+        if (game && IsLiveObject(game)) {
+            int bw = 0;
+            if (oTotalBw >= 0 && TuneReadI32(game + oTotalBw, bw) && bw < kWantTotalBw) {
+                if (TuneWriteI32(game + oTotalBw, kWantTotalBw)) anyChanged = true;
+            }
+            if (oMaxDynBw >= 0 && TuneReadI32(game + oMaxDynBw, bw)) {
+                if (bw < kWantNetSpeed && TuneWriteI32(game + oMaxDynBw, kWantNetSpeed)) {
+                    bw = kWantNetSpeed;
+                    anyChanged = true;
+                }
+                dynBwVal = bw;
+            }
+            if (oMinDynBw >= 0 && TuneReadI32(game + oMinDynBw, bw) && bw < kWantMinDynBw) {
+                if (TuneWriteI32(game + oMinDynBw, kWantMinDynBw)) anyChanged = true;
+            }
+        }
+        if (clsPawn && oNetFreq >= 0 && actorsData >= 0x10000u && actorsNum > 0) {
+            const int lim = std::min(actorsNum, 16384);
+            for (int i = 0; i < lim; ++i) {
+                uint32_t av = 0;
+                if (!TuneReadU32(actorsData + (uintptr_t)i * 4u, av) || av < 0x10000u) continue;
+                const uintptr_t a = (uintptr_t)av;
+                if (!IsLiveObject(a) || !IsA(a, clsPawn)) continue;
+                bool isPlayer = (oPawnPri >= 0 && ReadU32(a + oPawnPri) != 0);
+                if (!isPlayer) {
+                    char nmBuf[96] = "";
+                    if (ObjName(a, nmBuf, sizeof nmBuf) && strstr(nmBuf, "Player")) isPlayer = true;
+                }
+                const float wantFreq = isPlayer ? kWantPlayerNetFreq : kWantAiNetFreq;
+                const float wantMin  = isPlayer ? kWantPlayerMinNetFreq : kWantAiMinNetFreq;
+                bool pChanged = false;
+                float fv = 0.0f;
+                if (TuneReadF32(a + oNetFreq, fv) && fv < wantFreq) {
+                    if (TuneWriteF32(a + oNetFreq, wantFreq)) pChanged = true;
+                }
+                if (oMinNetFreq >= 0 && TuneReadF32(a + oMinNetFreq, fv) && fv < wantMin) {
+                    if (TuneWriteF32(a + oMinNetFreq, wantMin)) pChanged = true;
+                }
+                if (pChanged) {
+                    ++pawnsTuned;
+                    anyChanged = true;
+                }
+            }
+        }
+    }
+
+    if (anyChanged || newDrv) {
+        Log("net: high-rate tuning (drvTick %d->%d maxRate %d->%d inet %d->%d clamp=%d dynBW=%d conns=%d pawns=%d)",
+            oldDrvTick, newDrvTick, oldMaxRate, newMaxRate, oldInetRate, newInetRate,
+            clampVal, dynBwVal, connsTuned, pawnsTuned);
+    }
 }

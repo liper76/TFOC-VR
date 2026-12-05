@@ -9,6 +9,7 @@ using System.Diagnostics;
 using System.Drawing;
 using System.Globalization;
 using System.IO;
+using System.IO.Compression;
 using System.Reflection;
 using System.Security.Cryptography;
 using System.Text;
@@ -23,12 +24,12 @@ using Microsoft.Win32;
 [assembly: AssemblyTitle("TFOC VR mod setup")]
 [assembly: AssemblyProduct("Transformers: Fall of Cybertron VR mod")]
 #endif
-[assembly: AssemblyVersion("0.2.0.0")]
-[assembly: AssemblyFileVersion("0.2.0.0")]
+[assembly: AssemblyVersion("0.3.0.0")]
+[assembly: AssemblyFileVersion("0.3.0.0")]
 
 static class Setup
 {
-    public const string Version = "0.2.0";
+    public const string Version = "0.3.0";
     // The Steam TFOC.exe the mod was made for (PE timestamp 1347326875). Other mods (DLSS feeders...) may patch the
     // one in Binaries: then an existing good target copy is kept.
     public const string KnownExeMd5 = "5c17d8024bc3f09b6f312088f9e7e133";
@@ -286,6 +287,27 @@ static class Setup
             File.WriteAllBytes(dstPath, data);
             log(Payload[i, 1]);
         }
+        var iconsZip = Res("vr_icons.zip");
+        if (iconsZip != null) {
+            string iconsRoot = Path.Combine(dstDir, "vr_icons");
+            Directory.CreateDirectory(iconsRoot);
+            int iconCount = 0;
+            using (var ms = new MemoryStream(iconsZip))
+            using (var za = new ZipArchive(ms, ZipArchiveMode.Read)) {
+                foreach (var entry in za.Entries) {
+                    if (string.IsNullOrEmpty(entry.Name)) continue;
+                    string rel = entry.FullName.Replace('/', '\\').TrimStart('\\');
+                    string outFile = Path.Combine(iconsRoot, rel);
+                    string outDir = Path.GetDirectoryName(outFile);
+                    if (!string.IsNullOrEmpty(outDir)) Directory.CreateDirectory(outDir);
+                    using (var es = entry.Open())
+                    using (var fs = File.Create(outFile))
+                        es.CopyTo(fs);
+                    iconCount++;
+                }
+            }
+            log(TargetDirName + @"\vr_icons\ (" + iconCount + " icons)");
+        }
         string ini = Path.Combine(dstDir, "tfocvr.ini");
         if (File.Exists(ini)) {
             if (resetSettings) {
@@ -331,6 +353,11 @@ static class Setup
         TryDeleteFile(Path.Combine(dstDir, @"steam_bridge\Steam_api.dll"), game, log);
         TryDeleteFile(Path.Combine(dstDir, @"steam_bridge\steam_bridge.log"), game, log);
         for (int i = 0; i < Payload.GetLength(0); i++) TryDeleteFile(Path.Combine(game, Payload[i, 1]), game, log);
+        string iconsDir = Path.Combine(dstDir, "vr_icons");
+        if (Directory.Exists(iconsDir)) {
+            Directory.Delete(iconsDir, true);
+            log(T("deleted ", "\u0443\u0434\u0430\u043b\u0451\u043d ") + TargetDirName + @"\vr_icons\");
+        }
         TryDeleteEmptyDir(Path.Combine(dstDir, "steam_bridge"));
         TryDeleteEmptyDir(Path.Combine(dstDir, "menu_rooms"));
         TryDeleteEmptyDir(dstDir);

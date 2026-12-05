@@ -38,6 +38,7 @@ static void* __stdcall HookOpen(const char* name, unsigned flags)
 {
     void* b = g_origOpen(name, flags);
     if (!b) return b;
+    InterlockedExchange(&g_skip, 0);
     char base[64] = "";
     if (!(flags & 0x00800000u)) {   // (BINKFILEHANDLE: name is a file handle)
         __try {

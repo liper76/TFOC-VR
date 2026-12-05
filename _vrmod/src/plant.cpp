@@ -13,6 +13,7 @@
 #include <math.h>
 #include <string.h>
 #include <unordered_map>
+#include <unordered_set>
 
 namespace {
 
@@ -34,6 +35,7 @@ DWORD g_scanAt;
 
 int g_cur = -1;          // the site near the player
 volatile LONG g_blockUse;
+volatile DWORD g_xStart;
 volatile DWORD g_xUntil;
 
 struct {
@@ -335,20 +337,77 @@ void HoldUpdate(uintptr_t actor, uintptr_t pawn)
         }
         Log("plant: the use conditions off till the plant is over: %s(bDisabled +0x%X/%X)", names, dis, mask);
     }
+    // Neutralize UE3 adjust-to-interact actions on TnInteractDetpack so Boneworks tight hitbox / wall trim never stalls the plant!
+    static std::unordered_set<uintptr_t> s_neutralizedDetpacks;
+    if (!s_neutralizedDetpacks.count(actor)) {
+        if (s_neutralizedDetpacks.size() > 64) s_neutralizedDetpacks.clear();
+        s_neutralizedDetpacks.insert(actor);
+        static int offInterActs = -2, offSeqActs = -2;
+        static int offAdjDur = -2, offAdjZ = -2, offAdjSpd = -2;
+        static uint32_t maskAdjZ = 0;
+        if (offInterActs == -2) {
+            offInterActs = PropOffset("TransGame.TnInteractBase.InteractActions");
+            offSeqActs   = PropOffset("TransGame.TnInteractActionSequence.Actions");
+            offAdjDur    = PropOffset("TransGame.TnInteractActionAdjustUserToInteractLocation.Duration");
+            offAdjZ      = PropOffset("TransGame.TnInteractActionAdjustUserToInteractLocation.AdjustZ", &maskAdjZ);
+            offAdjSpd    = PropOffset("TransGame.TnInteractActionAdjustUserToInteractLocation.DesiredSpeed");
+        }
+        auto patchFloat = [](uintptr_t obj, int off, float val) {
+            if (off < 0) return false;
+            return WriteProcessMemory(GetCurrentProcess(), (void*)(obj + off), &val, sizeof val, nullptr) != 0;
+        };
+        auto ownedByActor = [&](uintptr_t obj) {
+            for (int depth = 0; obj && depth < 5; ++depth) { if (obj == actor) return true; obj = ObjOuter(obj); }
+            return false;
+        };
+        std::unordered_set<uintptr_t> vis;
+        unsigned pa = 0;
+        auto patchObj = [&](auto&& self, uintptr_t obj, int depth) -> void {
+            if (!obj || depth > 4 || !vis.insert(obj).second) return;
+            uintptr_t c = ObjClass(obj);
+            char cn[96] = {};
+            if (!c || !ObjName(c, cn, sizeof cn)) return;
+            if (!strcmp(cn, "TnInteractActionAdjustUserToInteractLocation")) {
+                patchFloat(obj, offAdjDur, 0.001f);
+                patchFloat(obj, offAdjSpd, 0.0f);
+                if (offAdjZ >= 0 && maskAdjZ) {
+                    bool okZ = false;
+                    uint32_t zw = ReadU32(obj + offAdjZ, &okZ) & ~maskAdjZ;
+                    if (okZ) WriteProcessMemory(GetCurrentProcess(), (void*)(obj + offAdjZ), &zw, sizeof zw, nullptr);
+                }
+                pa++;
+            } else if (!strcmp(cn, "TnInteractActionSequence") && offSeqActs >= 0) {
+                uint32_t sd = ReadU32(obj + offSeqActs), sn = ReadU32(obj + offSeqActs + 4);
+                for (uint32_t j = 0; sd && j < sn && j < 24; ++j) {
+                    uintptr_t sub = ReadU32(sd + j * 4);
+                    if (sub) self(self, sub, depth + 1);
+                }
+            }
+        };
+        if (offInterActs >= 0) {
+            uint32_t id = ReadU32(actor + offInterActs), in = ReadU32(actor + offInterActs + 4);
+            for (uint32_t i = 0; id && i < in && i < 16; ++i) {
+                uintptr_t act = ReadU32(id + i * 4);
+                if (act) patchObj(patchObj, act, 0);
+            }
+        }
+        if (pa == 0) {
+            for (uint32_t off = 0x30; off < 0x380; off += 4) {
+                uintptr_t cand = ReadU32(actor + off);
+                if (cand >= 0x10000 && !(cand & 3) && ownedByActor(ObjOuter(cand))) patchObj(patchObj, cand, 0);
+            }
+        }
+        Log("plant: neutralized %u adjust actions on det-pack %08X", pa, (unsigned)actor);
+    }
     if (ReadU32(actor + users + 4)) return;   // (the game has it: its walk's target stays)
     float at[3], p[3];
     if (!ActorPos(actor, at) || !ActorPos(pawn, p)) return;
     int siteYaw = (int)ReadU32(actor + rotation + 4), pawnYaw = (int)ReadU32(pawn + rotation + 4);
     float a = (siteYaw & 0xFFFF) * (6.2831853f / 65536.0f), c = cosf(a), s = sinf(a);
-    float b = (pawnYaw & 0xFFFF) * (6.2831853f / 65536.0f);
-    float tw[3] = { p[0] + 5.0f * cosf(b), p[1] + 5.0f * sinf(b), p[2] };
-    if (!WorldLineClear(pawn, p, tw, false)) { tw[0] = p[0]; tw[1] = p[1]; tw[2] = p[2]; }
-    float dx = tw[0] - at[0], dy = tw[1] - at[1];
-    float xy[2] = { dx * c + dy * s, -dx * s + dy * c };   // (in the site's own axes)
+    float dx = p[0] - at[0], dy = p[1] - at[1];
+    float xy[2] = { dx * c + dy * s, -dx * s + dy * c };   // (in the site's own axes, exact pawn pos — no wall push)
     int yaw = (int16_t)(pawnYaw - siteYaw);
     float hLen2 = g_hold.loc[0] * g_hold.loc[0] + g_hold.loc[1] * g_hold.loc[1];
-    // Test true wall plane at g_show.spot (normal pointing toward g_show.home) so standing chest-flush
-    // between site.home and g_show.spot with Boneworks tight hitbox is always accepted on the front side.
     bool sameSide = true;
     float wf[2] = { g_show.home[0] - g_show.spot[0], g_show.home[1] - g_show.spot[1] };
     float wLen = sqrtf(wf[0] * wf[0] + wf[1] * wf[1]);
@@ -408,6 +467,8 @@ void PutBack(bool hide, const char* why)
             why, (unsigned)SceneInfo(m));
     }
     g_show = {};
+    g_xStart = 0;
+    g_xUntil = 0;
     HoldEnd(why);
 }
 
@@ -644,14 +705,25 @@ void Placed(uintptr_t pawn, DWORD now)
         }
         if (armed && owner == g_show.actor) {
             HoldUpdate(g_show.actor, pawn);
-            if (!g_show.pressAt && now - g_show.placedAt > 2500) {
+            static int oCandP = -2;
+            if (oCandP == -2) oCandP = PropOffset("TransGame.TnPawn._UseableInteract");
+            uintptr_t candP = (pawn && oCandP > 0) ? ReadU32(pawn + oCandP) : 0;
+            const DWORD xs = g_xStart, xu = g_xUntil;
+            if (xu != 0 && (int32_t)(xs - now) > 0 && candP == g_show.actor && now - g_show.placedAt >= 35) {
+                g_xStart = now;
+                g_xUntil = now + 180;
+            }
+            if (xu != 0 && (int32_t)(now - xu) >= 220) {
+                g_xStart = now;
+                g_xUntil = now + 180;
                 g_show.pressAt = now;
-                g_xUntil = now + 1500;
-                Log("plant: not taken yet - the use held again");
+                Log("plant: retrying use pulse (cand=%08X == site %d)", (unsigned)candP, candP == g_show.actor ? 1 : 0);
             }
             if (now - g_show.placedAt > 6000) { PutBack(true, "the game did not plant it"); return; }
         } else {
             g_show.gameAt = now;
+            g_xStart = 0;
+            g_xUntil = 0;
             Log("plant: the game took the det-pack (%.1f s) - held on its place through its plant", (now - g_show.placedAt) * 0.001f);
         }
     }
@@ -661,7 +733,37 @@ void Placed(uintptr_t pawn, DWORD now)
         HoldEnd("attach watchdog");
     }
     if (g_show.gameAt && !g_show.sawPawn && now - g_show.gameAt > 6000) {
+        static int oUsers = -2, oDis = -2;
+        static uint32_t mDis = 0;
+        if (oUsers == -2) {
+            oUsers = PropOffset("TransGame.TnInteractBase.Users");
+            oDis   = PropOffset("TransGame.TnInteractBase._Disabled", &mDis);
+        }
+        uint32_t uNum = (oUsers >= 0 && g_show.actor) ? ReadU32(g_show.actor + oUsers + 4) : 0;
+        uint32_t disW = (oDis >= 0 && g_show.actor) ? ReadU32(g_show.actor + oDis) : 0;
+        uintptr_t resetAct = g_show.actor;
+        Log("plant: attach timeout on %08X (users=%u, disabled=%d) — recovering site so it never softlocks",
+            (unsigned)resetAct, uNum, (mDis && (disW & mDis)) ? 1 : 0);
         PutBack(true, "attach timeout");
+        if (resetAct && uNum == 0) {
+            if (oDis >= 0 && mDis && (disW & mDis)) {
+                uint32_t nv = disW & ~mDis;
+                WriteProcessMemory(GetCurrentProcess(), (void*)(resetAct + oDis), &nv, 4, nullptr);
+            }
+            for (int si = 0; si < g_nSites; ++si) {
+                if (g_sites[si].actor == resetAct) {
+                    uintptr_t attD = ReadU32(resetAct + AttachedOff());
+                    uint32_t attN = ReadU32(resetAct + AttachedOff() + 4);
+                    uintptr_t ghost = (attD >= 0x10000 && attN > 0) ? ReadU32(attD) : 0;
+                    if (ghost && IsLiveObject(ghost) && g_off.hiddenGame >= 0 && g_off.hiddenMask) {
+                        uint32_t hm = ReadU32(ghost + g_off.hiddenGame) & ~g_off.hiddenMask;
+                        WriteProcessMemory(GetCurrentProcess(), (void*)(ghost + g_off.hiddenGame), &hm, 4, nullptr);
+                    }
+                    g_sites[si].done = false;
+                    break;
+                }
+            }
+        }
         return;
     }
     if (g_show.gameAt && (ReadU32(g_show.mesh + g_off.hiddenGame) & g_off.hiddenMask)) {
@@ -677,7 +779,7 @@ void Placed(uintptr_t pawn, DWORD now)
     // Eliminate post-plant movement freeze: once the det-pack is officially re-attached onto the site (holdDone),
     // clear UE3's IgnoreMoveInput lock on PlayerController so you can turn and run away immediately without ever
     // aborting the initial 0.4 s attachment handoff!
-    if (g_show.gameAt && g_show.holdDone && pawn) {
+    if (g_show.gameAt && g_show.sawPawn && g_show.holdDone && pawn) {
         static int oCtrl = -2, oIgnMove = -2, oPhys = -2;
         if (oCtrl == -2) {
             oCtrl    = PropOffset("Engine.Pawn.Controller");
@@ -774,9 +876,10 @@ void PlantUpdate(uintptr_t pawn)
     if (VRPlantPlaced()) {
         site.done = true;
         site.doneAt = now;
-        g_xUntil = now + 1500;
-        Log("plant: the det-pack on its spot - the use button held for the game");
+        Log("plant: the det-pack on its spot - scheduling use pulse after conditions clear");
         if (g_show.on) { Place(); HoldUpdate(site.actor, pawn); }
+        g_xStart = now + 80;
+        g_xUntil = now + 260;
         Off(nullptr);
     }
 }
@@ -801,5 +904,13 @@ void PlantResetSites(bool forceIfActive)
 
 void PlantNoteActor(uintptr_t actor) { NoteDetpackActor(actor, false); }
 bool PlantBlocksUse() { return g_cfg.plantByHand && g_blockUse; }
-bool PlantWantInteract() { return GetTickCount() < g_xUntil; }
-bool PlantBusy() { return g_cfg.plantByHand && (g_show.on || g_show.placedAt != 0 || GetTickCount() < g_xUntil); }
+bool PlantWantInteract()
+{
+    DWORD n = GetTickCount(), s = g_xStart, u = g_xUntil;
+    return u != 0 && (int32_t)(n - s) >= 0 && (int32_t)(u - n) > 0;
+}
+bool PlantBusy()
+{
+    DWORD u = g_xUntil;
+    return g_cfg.plantByHand && (g_show.on || g_show.placedAt != 0 || (u != 0 && (int32_t)(u - GetTickCount()) > 0));
+}

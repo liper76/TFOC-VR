@@ -62,7 +62,7 @@ bool OffWheelClass(const char* cls, bool vehicle)
 {
     static const char* const kinds[] = { "Grenade", "Empty", "Axe", "Sword", "Club", "Hammer", "Maul", "Mace", "Staff",
                                          "Dagger", "Spear", "Blade", "Melee", "CarryObject", "Ability", "Sentry", "Drone",
-                                         "Jammer", "Data" };
+                                         "Jammer", "Data", "Equipment", "KillStreak", "Killstreak" };
     // (TnWeaponGrenadeLauncher is a gun - a heavy one, _WeaponType 2 - the thrown grenades are the GrenadeBag)
     if (strstr(cls, "GrenadeLauncher") && (vehicle || !strstr(cls, "Vehicle"))) return false;
     for (const char* k : kinds)
@@ -133,6 +133,7 @@ int g_equipmentKind[2];            // the two T.E.C.H. items' kinds (kTech...; v
 std::vector<uint32_t> g_equipmentIcon[2];   // ... and their icons from the game (straight RGBA, square; empty: none)
 int g_equipmentIconSize[2];
 unsigned g_equipmentIconVersion[2];
+std::atomic<bool> g_mainAbilityReady{ true };
 static uintptr_t g_techKnown[2];   // the ability each slot's kind and icon were found for
 
 // The game's own icons of the T.E.C.H. items (item 11 of 2026-11-17: "take the items' icons from the game itself - the
@@ -281,6 +282,7 @@ static int TechKind(uintptr_t ability, unsigned slot)
 
 unsigned ReadEquipmentSlots(uintptr_t pawn, int kinds[2])
 {
+    if (BodyIsBruticus()) return 0;
     static const int manager = PropOffset("TransGame.TnPawn.AbilityManager");
     static const int abilities = PropOffset("TransGame.TnAbilityManager.Abilities");
     static const int managerOwner = PropOffset("TransGame.TnAbilityManager.OwnerPawn");
@@ -320,6 +322,102 @@ unsigned ReadEquipmentSlots(uintptr_t pawn, int kinds[2])
             slots |= 1u << slot;
     }
     return slots;
+}
+
+static bool ContainsNoCase(const char* hay, const char* needle)
+{
+    if (!hay || !needle || !needle[0]) return false;
+    const size_t nlen = strlen(needle);
+    for (const char* p = hay; *p; ++p) {
+        if (_strnicmp(p, needle, nlen) == 0) return true;
+    }
+    return false;
+}
+
+static bool ReadMainAbilityReady(uintptr_t pawn)
+{
+    static int manager = -2, abilities = -1, managerOwner = -1, owner = -1, resource = -1, resourceData = -1, required = -1;
+    static int isActOff = -1;
+    static uint32_t isActMask = 0;
+    if (manager == -2) {
+        manager = PropOffset("TransGame.TnPawn.AbilityManager");
+        abilities = PropOffset("TransGame.TnAbilityManager.Abilities");
+        managerOwner = PropOffset("TransGame.TnAbilityManager.OwnerPawn");
+        owner = PropOffset("TransGame.TnAbility.OwnerPawn");
+        resource = PropOffset("TransGame.TnAbility.CurrentResource");
+        resourceData = PropOffset("TransGame.TnAbility.CurrentResourceData");
+        required = PropOffset("TransGame.TnAbility.AbilityResourceData.ResourceRequired");
+        isActOff = PropOffset("TransGame.TnAbility._IsActive", &isActMask);
+        if (isActOff < 0 || !isActMask) isActOff = PropOffset("TransGame.TnAbility.bIsActive", &isActMask);
+    }
+    if (manager <= 0 || abilities <= 0 || managerOwner <= 0 || owner <= 0 || resource <= 0 ||
+        resourceData <= 0 || required < 0)
+        return true;
+
+    uintptr_t m = ReadU32(pawn + manager);
+    if (!m || ReadU32(m + managerOwner) != pawn) return true;
+    uintptr_t data = ReadU32(m + abilities);
+    unsigned count = ReadU32(m + abilities + 4);
+    unsigned capacity = ReadU32(m + abilities + 8);
+    if (!data || count == 0 || count > capacity || capacity > 64) return true;
+
+    const unsigned scanN = count < 4u ? count : 4u;
+    const bool isBrut = BodyIsBruticus();
+    uintptr_t chosen = 0;
+    unsigned chosenIdx = 0;
+    char chosenCls[96] = "";
+    for (unsigned idx = 0; idx < scanN; ++idx) {
+        uintptr_t ab = ReadU32(data + idx * sizeof(uint32_t));
+        if (!ab || ReadU32(ab + owner) != pawn) continue;
+        char cls[96] = "", nm[96] = "";
+        ClassName(ab, cls, sizeof cls);
+        ObjName(ab, nm, sizeof nm);
+        if (!chosen) {
+            chosen = ab;
+            chosenIdx = idx;
+            strcpy_s(chosenCls, cls[0] ? cls : nm);
+        }
+        if (isBrut && (ContainsNoCase(cls, "Shockwave") || ContainsNoCase(cls, "GroundSlam") ||
+                       ContainsNoCase(nm, "Shockwave") || ContainsNoCase(nm, "GroundSlam"))) {
+            chosen = ab;
+            chosenIdx = idx;
+            strcpy_s(chosenCls, cls[0] ? cls : nm);
+            break;
+        }
+    }
+    if (!chosen) return true;
+
+    bool readCurrent = false, readRequired = false;
+    uint32_t currentBits = ReadU32(chosen + resource, &readCurrent);
+    uint32_t requiredBits = ReadU32(chosen + resourceData + required, &readRequired);
+    float current = 0.0f, minimum = 0.0f;
+    memcpy(&current, &currentBits, sizeof current);
+    memcpy(&minimum, &requiredBits, sizeof minimum);
+    bool activeNow = false;
+    if (isActOff > 0 && isActMask) {
+        bool okAct = false;
+        uint32_t abits = ReadU32(chosen + isActOff, &okAct);
+        if (okAct && (abits & isActMask)) activeNow = true;
+    }
+
+    const bool ready = (!readCurrent || !readRequired || minimum < 0.0f)
+        ? true
+        : (!activeNow && current >= minimum - 1e-3f);
+
+    static uintptr_t s_logPawn = 0, s_logAb = 0;
+    static bool s_logReady = true;
+    if (pawn != s_logPawn || chosen != s_logAb) {
+        s_logPawn = pawn;
+        s_logAb = chosen;
+        s_logReady = ready;
+        Log("weapons: main ability [%u] %s (res=%.1f req=%.1f active=%d ready=%d)",
+            chosenIdx, chosenCls[0] ? chosenCls : "?", current, minimum, activeNow ? 1 : 0, ready ? 1 : 0);
+    } else if (isBrut && ready != s_logReady) {
+        s_logReady = ready;
+        Log("weapons: Bruticus main ability %s (res=%.1f req=%.1f active=%d)",
+            ready ? "READY" : "COOLDOWN", current, minimum, activeNow ? 1 : 0);
+    }
+    return ready;
 }
 
 // The weapon in hand: Pawn.Weapon, or (it can stay empty in this game) the robot form's
@@ -376,6 +474,7 @@ void UpdateList(uintptr_t pawn)
         }
     }
     WeaponList l;
+    l.known = (inv != 0 && IsLiveObject(inv));
     void* ptrs[8] = {};
     char text[512] = {}, left[512] = {};
     for (int i = 0; i < n && l.count < 8; i++) {
@@ -581,6 +680,7 @@ static void FlashScan(uintptr_t pawn, bool robot, uintptr_t formObj)
         bool known = false;
         for (int ci = 0; ci < cachedN; ci++) if (cachedComps[ci] == o) { known = true; break; }
         if (!known && cachedN < 32) cachedComps[cachedN++] = o;
+        if (!IsLiveObject(o)) continue;
         float was = *(float*)(o + scaleOff);
         if (fabsf(was - targetScale) > 0.02f) {
             *(float*)(o + scaleOff) = targetScale;
@@ -770,6 +870,7 @@ void WeaponsUpdate(uintptr_t pawn)
     }
     int kinds[2] = { kTechGeneric, kTechGeneric };
     unsigned equipment = robot ? ReadEquipmentSlots(pawn, kinds) : 0;
+    g_mainAbilityReady.store(robot ? ReadMainAbilityReady(pawn) : true, std::memory_order_relaxed);
     {
         std::lock_guard<std::mutex> lock(g_equipmentMutex);
         g_equipmentSlots = equipment;
@@ -1048,6 +1149,11 @@ unsigned WeaponsEquipmentSlots()
                ? g_equipmentSlots | g_equipmentFake : 0;
 }
 
+bool WeaponsMainAbilityReady()
+{
+    return g_mainAbilityReady.load(std::memory_order_relaxed);
+}
+
 // The gun in hand is a mounted turret's weapon (TnWeaponMountedHeavyIonBlaster...): such a turret turns with the
 // pawn's rotation (TnMountableTurretBase.DesiredAimRotation), not with the player controller's.
 bool WeaponsMountedTurret(uintptr_t pawn)
@@ -1127,11 +1233,10 @@ bool WeaponsTurretEntering(uintptr_t pawn)
 bool WeaponsTurretMounting(uintptr_t pawn)
 {
     if (WeaponsMountedTurret(pawn)) return true;
-    if (WeaponsTransforming() || BodyIsBruticus() || BodyIsGrimlock() || WeaponsTRexForm()) return false;
+    if (WeaponsTransforming() || WeaponsVehicleForm() || BodyIsBruticus() || BodyIsGrimlock() || WeaponsTRexForm()) return false;
     if (!pawn || !IsLiveObject(pawn)) return false;
     ResolveTurretOffsets();
     if (g_turInUseOff <= 0 || !g_turInUseMask) return false;
-    if ((uintptr_t)CurrentWeapon(pawn) != 0) return false;
     const DWORD now = GetTickCount();
     static uintptr_t s_resPawn = 0;
     static DWORD s_resTick = 0;
@@ -1159,7 +1264,7 @@ bool WeaponsTurretMounting(uintptr_t pawn)
         ForEachActor([](uintptr_t a, void* v) -> bool {
             ScanCtx& c = *(ScanCtx*)v;
             if (*c.n >= 16 || a < 0x10000 || (a & 3)) return *c.n < 16;
-            uint16_t cid = (uint16_t)(*(const uint32_t*)(a + 0x14) & 0x1FFFu);
+            uint16_t cid = (uint16_t)(ReadU32(a + 0x14) & 0x1FFFu);
             uintptr_t cls = ClassByIdFast(cid);
             if (!cls) return true;
             if (c.cidCls[cid] != cls) {
@@ -1180,7 +1285,7 @@ bool WeaponsTurretMounting(uintptr_t pawn)
         float tLoc[3] = {};
         if (!ReadMem(a + oLoc, tLoc, 12)) continue;
         float dx = tLoc[0] - pLoc[0], dy = tLoc[1] - pLoc[1], dz = tLoc[2] - pLoc[2];
-        if (dx * dx + dy * dy + dz * dz <= 360.0f * 360.0f) { hit = true; break; }
+        if (dx * dx + dy * dy + dz * dz <= 500.0f * 500.0f) { hit = true; break; }
     }
     s_resPawn = pawn;
     s_resTick = now;

@@ -634,4 +634,201 @@ inline bool RenderVRIconRGBA(int w, int h, VRIconKind kind, const wchar_t* label
     return true;
 }
 
+inline float Smoothstep(float e0, float e1, float x) {
+    float t = Clamp01((x - e0) / (e1 - e0));
+    return t * t * (3.0f - 2.0f * t);
+}
+
+inline uint32_t PackRGBA(float r, float g, float b, float a) {
+    uint32_t R = (uint32_t)(Clamp01(r) * 255.0f + 0.5f);
+    uint32_t G = (uint32_t)(Clamp01(g) * 255.0f + 0.5f);
+    uint32_t B = (uint32_t)(Clamp01(b) * 255.0f + 0.5f);
+    uint32_t A = (uint32_t)(Clamp01(a) * 255.0f + 0.5f);
+    return R | (G << 8) | (B << 16) | (A << 24);
+}
+
+// Area-averaged (box-filter) RGBA sampler for crisp high-res PNG -> 64x64 / 32x32 downscaling.
+inline void SampleAreaRGBA(const uint32_t* src, int sw, int sh,
+                           float x0, float y0, float x1, float y1,
+                           float& outR, float& outG, float& outB, float& outA) {
+    int ix0 = (int)floorf(x0), iy0 = (int)floorf(y0);
+    int ix1 = (int)ceilf(x1) - 1, iy1 = (int)ceilf(y1) - 1;
+    if (ix1 < ix0) ix1 = ix0;
+    if (iy1 < iy0) iy1 = iy0;
+    float sumR = 0, sumG = 0, sumB = 0, sumA = 0, sumW = 0;
+    for (int iy = iy0; iy <= iy1; iy++) {
+        if (iy < 0 || iy >= sh) continue;
+        float wy = fminf((float)(iy + 1), y1) - fmaxf((float)iy, y0);
+        if (wy <= 0.0f) continue;
+        for (int ix = ix0; ix <= ix1; ix++) {
+            if (ix < 0 || ix >= sw) continue;
+            float wx = fminf((float)(ix + 1), x1) - fmaxf((float)ix, x0);
+            if (wx <= 0.0f) continue;
+            float w = wx * wy;
+            uint32_t c = src[(size_t)iy * sw + ix];
+            float a = (float)((c >> 24) & 255) / 255.0f;
+            float r = (float)(c & 255) / 255.0f;
+            float g = (float)((c >> 8) & 255) / 255.0f;
+            float b = (float)((c >> 16) & 255) / 255.0f;
+            sumR += r * a * w;
+            sumG += g * a * w;
+            sumB += b * a * w;
+            sumA += a * w;
+            sumW += w;
+        }
+    }
+    if (sumW > 1e-6f && sumA > 1e-6f) {
+        outA = Clamp01(sumA / sumW);
+        outR = Clamp01(sumR / sumA);
+        outG = Clamp01(sumG / sumA);
+        outB = Clamp01(sumB / sumA);
+    } else {
+        outR = outG = outB = outA = 0.0f;
+    }
+}
+
+// Renders a crisp hardware controller PNG glyph centered on a dark Cybertronian chamfered badge.
+inline bool RenderHardwareBadgeRGBA(int w, int h, VRIconKind kind,
+                                    const uint32_t* glyphPx, int gw, int gh,
+                                    std::vector<uint32_t>& out) {
+    if (w < 8 || h < 8 || w > 512 || h > 512 || !glyphPx || gw <= 0 || gh <= 0) return false;
+    out.assign((size_t)w * h, 0u);
+    const RGB accRaw = AccentForKind(kind);
+    const float accR = accRaw.r / 255.0f, accG = accRaw.g / 255.0f, accB = accRaw.b / 255.0f;
+    const float fw = (float)w, fh = (float)h;
+    const float pxSize = 2.0f / fminf(fw, fh);
+    const float aa = pxSize * 1.15f;
+
+    // 1. Cybertronian dark chamfered badge + glowing rim
+    for (int y = 0; y < h; y++) {
+        float ny = ((float)y + 0.5f) / fh * 2.0f - 1.0f;
+        for (int x = 0; x < w; x++) {
+            float nx = ((float)x + 0.5f) / fw * 2.0f - 1.0f;
+            float dPlate = SdBox(nx, ny, 0.0f, 0.0f, 0.90f, 0.90f, 0.24f);
+            if (dPlate > aa * 2.5f) continue;
+            float alpha = 1.0f - Smoothstep(-aa, aa, dPlate);
+            float grad = Clamp01(0.55f - ny * 0.45f);
+            float radLen = sqrtf(nx * nx + ny * ny);
+            float r = 0.035f + 0.045f * grad + accR * 0.07f * (1.0f - Clamp01(radLen));
+            float g = 0.055f + 0.065f * grad + accG * 0.07f * (1.0f - Clamp01(radLen));
+            float b = 0.095f + 0.095f * grad + accB * 0.09f * (1.0f - Clamp01(radLen));
+            float rim = 1.0f - Smoothstep(0.0f, aa * 1.8f, fabsf(dPlate + 0.032f) - 0.020f);
+            float glow = (1.0f - Smoothstep(-0.02f, 0.14f, fabsf(dPlate + 0.02f))) * 0.28f * alpha;
+            r += accR * (rim * 0.85f + glow);
+            g += accG * (rim * 0.85f + glow);
+            b += accB * (rim * 0.85f + glow);
+            out[(size_t)y * w + x] = PackRGBA(r, g, b, alpha * 0.94f);
+        }
+    }
+
+    // 2. Composite area-averaged hardware PNG glyph at 74% of badge size with subtle drop shadow
+    const float scale = 0.74f;
+    const float dstW = fw * scale, dstH = fh * scale;
+    const float ox = (fw - dstW) * 0.5f, oy = (fh - dstH) * 0.5f;
+    const float sxPerPx = (float)gw / dstW;
+    const float syPerPx = (float)gh / dstH;
+    const float shOff = fmaxf(1.0f, fh * 0.025f);
+
+    for (int y = 0; y < h; y++) {
+        for (int x = 0; x < w; x++) {
+            // Subtle drop shadow
+            float sfx = ((float)x - ox - shOff) * sxPerPx;
+            float sfy = ((float)y - oy - shOff) * syPerPx;
+            if (sfx + sxPerPx > 0.0f && sfx < (float)gw && sfy + syPerPx > 0.0f && sfy < (float)gh) {
+                float sr, sg, sb, sa;
+                SampleAreaRGBA(glyphPx, gw, gh, sfx, sfy, sfx + sxPerPx, sfy + syPerPx, sr, sg, sb, sa);
+                if (sa > 0.02f) {
+                    float dk = sa * 0.55f;
+                    uint32_t d = out[(size_t)y * w + x];
+                    float dr = (float)(d & 255) / 255.0f * (1.0f - dk);
+                    float dg = (float)((d >> 8) & 255) / 255.0f * (1.0f - dk);
+                    float db = (float)((d >> 16) & 255) / 255.0f * (1.0f - dk);
+                    float da = fmaxf((float)((d >> 24) & 255) / 255.0f, dk);
+                    out[(size_t)y * w + x] = PackRGBA(dr, dg, db, da);
+                }
+            }
+            // Main glyph
+            float fx = ((float)x - ox) * sxPerPx;
+            float fy = ((float)y - oy) * syPerPx;
+            if (fx + sxPerPx <= 0.0f || fx >= (float)gw || fy + syPerPx <= 0.0f || fy >= (float)gh) continue;
+            float gr, gg, gb, ga;
+            SampleAreaRGBA(glyphPx, gw, gh, fx, fy, fx + sxPerPx, fy + syPerPx, gr, gg, gb, ga);
+            if (ga <= 0.01f) continue;
+            uint32_t d = out[(size_t)y * w + x];
+            float dr = (float)(d & 255) / 255.0f;
+            float dg = (float)((d >> 8) & 255) / 255.0f;
+            float db = (float)((d >> 16) & 255) / 255.0f;
+            float da = (float)((d >> 24) & 255) / 255.0f;
+            float outA = ga + da * (1.0f - ga);
+            float outR = (gr * ga + dr * da * (1.0f - ga)) / fmaxf(outA, 1e-4f);
+            float outG = (gg * ga + dg * da * (1.0f - ga)) / fmaxf(outA, 1e-4f);
+            float outB = (gb * ga + db * da * (1.0f - ga)) / fmaxf(outA, 1e-4f);
+            out[(size_t)y * w + x] = PackRGBA(outR, outG, outB, outA);
+        }
+    }
+    return true;
+}
+
+// Overlays a small circular hardware glyph mini-badge in the bottom-right corner of a VR gesture pictogram.
+inline void OverlayCornerGlyphRGBA(int w, int h, VRIconKind kind,
+                                   const uint32_t* glyphPx, int gw, int gh,
+                                   std::vector<uint32_t>& out) {
+    if (w < 24 || h < 24 || !glyphPx || gw <= 0 || gh <= 0 || out.size() != (size_t)w * h) return;
+    const RGB accRaw = AccentForKind(kind);
+    const float accR = accRaw.r / 255.0f, accG = accRaw.g / 255.0f, accB = accRaw.b / 255.0f;
+    const float fw = (float)w, fh = (float)h;
+    const float rad = fminf(fw, fh) * 0.21f;
+    const float cx = fw - rad - fmaxf(1.5f, fw * 0.03f);
+    const float cy = rad + fmaxf(1.5f, fh * 0.03f);
+    const float gSize = rad * 1.56f;
+    const float ox = cx - gSize * 0.5f, oy = cy - gSize * 0.5f;
+    const float sxPerPx = (float)gw / gSize;
+    const float syPerPx = (float)gh / gSize;
+
+    int y0 = std::max(0, (int)floorf(cy - rad - 2.0f));
+    int y1 = std::min(h - 1, (int)ceilf(cy + rad + 2.0f));
+    int x0 = std::max(0, (int)floorf(cx - rad - 2.0f));
+    int x1 = std::min(w - 1, (int)ceilf(cx + rad + 2.0f));
+
+    for (int y = y0; y <= y1; y++) {
+        for (int x = x0; x <= x1; x++) {
+            float dx = ((float)x + 0.5f) - cx;
+            float dy = ((float)y + 0.5f) - cy;
+            float dist = sqrtf(dx * dx + dy * dy);
+            float bgA = 1.0f - Smoothstep(rad - 1.1f, rad + 0.6f, dist);
+            if (bgA <= 0.01f) continue;
+            float rim = 1.0f - Smoothstep(0.0f, 1.4f, fabsf(dist - (rad - 1.0f)));
+            float br = 0.05f + accR * rim * 0.85f;
+            float bg = 0.07f + accG * rim * 0.85f;
+            float bb = 0.11f + accB * rim * 0.85f;
+            float ba = bgA * 0.94f;
+
+            uint32_t d = out[(size_t)y * w + x];
+            float dr = (float)(d & 255) / 255.0f;
+            float dg = (float)((d >> 8) & 255) / 255.0f;
+            float db = (float)((d >> 16) & 255) / 255.0f;
+            float da = (float)((d >> 24) & 255) / 255.0f;
+            float curA = ba + da * (1.0f - ba);
+            float curR = (br * ba + dr * da * (1.0f - ba)) / fmaxf(curA, 1e-4f);
+            float curG = (bg * ba + dg * da * (1.0f - ba)) / fmaxf(curA, 1e-4f);
+            float curB = (bb * ba + db * da * (1.0f - ba)) / fmaxf(curA, 1e-4f);
+
+            float fx = ((float)x - ox) * sxPerPx;
+            float fy = ((float)y - oy) * syPerPx;
+            if (fx + sxPerPx > 0.0f && fx < (float)gw && fy + syPerPx > 0.0f && fy < (float)gh) {
+                float gr, gg, gb, ga;
+                SampleAreaRGBA(glyphPx, gw, gh, fx, fy, fx + sxPerPx, fy + syPerPx, gr, gg, gb, ga);
+                if (ga > 0.01f) {
+                    float fA = ga + curA * (1.0f - ga);
+                    curR = (gr * ga + curR * curA * (1.0f - ga)) / fmaxf(fA, 1e-4f);
+                    curG = (gg * ga + curG * curA * (1.0f - ga)) / fmaxf(fA, 1e-4f);
+                    curB = (gb * ga + curB * curA * (1.0f - ga)) / fmaxf(fA, 1e-4f);
+                    curA = fA;
+                }
+            }
+            out[(size_t)y * w + x] = PackRGBA(curR, curG, curB, curA);
+        }
+    }
+}
+
 }  // namespace vricon
