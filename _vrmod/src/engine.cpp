@@ -3108,16 +3108,32 @@ bool EnginePreloadBruticus(bool applyBossBalance)
         }
         if (uintptr_t mset = FindObject("TR_Bruticus_MS_p.BruticusMeleeSet")) {
             int oAtk = PropOffset("TransGame.TnMeleeSet.Attacks");
+            int oCombos = PropOffset("TransGame.TnMeleeSet.Combos");
+            int oComboAtks = PropOffset("TransGame.TnMeleeSet.TnMeleeCombo.Attacks");
             uintptr_t atkStruct = FindObject("TransGame.TnMeleeSet.TnMeleeAttack");
+            uintptr_t comboStruct = FindObject("TransGame.TnMeleeSet.TnMeleeCombo");
             int oAtkDmg = PropOffset("TransGame.TnMeleeSet.TnMeleeAttack.Damage");
-            if (oAtk >= 0 && atkStruct && oAtkDmg >= 0) {
+            if (atkStruct && oAtkDmg >= 0) {
                 uint32_t stride = U32(atkStruct + 0x34) & 0xFFFFu;
-                TArr arr = {};
-                if (stride >= (uint32_t)(oAtkDmg + 4) && Rd(mset + oAtk, &arr.data, 12) && arr.data >= 0x10000 && arr.num <= 32) {
-                    for (uint32_t k = 0; k < arr.num; ++k) {
-                        float dv = 0.0f;
-                        if (Rd(arr.data + k * stride + oAtkDmg, &dv, 4) && dv > 250.0f) {
-                            wrF(arr.data + k * stride + oAtkDmg, 220.0f);
+                auto clampAtkArr = [&](uintptr_t arrAddr) {
+                    TArr arr = {};
+                    if (stride >= (uint32_t)(oAtkDmg + 4) && Rd(arrAddr, &arr.data, 12) && arr.data >= 0x10000 && arr.num <= 32) {
+                        for (uint32_t k = 0; k < arr.num; ++k) {
+                            float dv = 0.0f;
+                            if (Rd(arr.data + k * stride + oAtkDmg, &dv, 4) && dv > 250.0f) {
+                                wrF(arr.data + k * stride + oAtkDmg, 220.0f);
+                            }
+                        }
+                    }
+                };
+                if (oAtk >= 0) clampAtkArr(mset + oAtk);
+                if (oCombos >= 0 && comboStruct && oComboAtks >= 0) {
+                    uint32_t cStride = U32(comboStruct + 0x34) & 0xFFFFu;
+                    TArr cArr = {};
+                    if (cStride >= (uint32_t)(oComboAtks + 12) && Rd(mset + oCombos, &cArr.data, 12) &&
+                        cArr.data >= 0x10000 && cArr.num <= 16) {
+                        for (uint32_t ci = 0; ci < cArr.num; ++ci) {
+                            clampAtkArr(cArr.data + ci * cStride + oComboAtks);
                         }
                     }
                 }
@@ -3167,6 +3183,63 @@ bool EnginePreloadBruticus(bool applyBossBalance)
         if (oProjDmg >= 0) {
             if (uintptr_t p1 = FindObject("TransContent.Default__TnProjectileExplosivePathBruticus")) wrF(p1 + oProjDmg, 160.0f);
             if (uintptr_t p2 = FindObject("TransContent.Default__TnProjectileExplosivePathSpecialBruticus")) wrF(p2 + oProjDmg, 280.0f);
+        }
+    }
+
+    // In MP, TnProjectileExplosivePathBruticus uses MultiplayerData (WEP_ExplosivePath_p.ExplosivePath_PROJDATA),
+    // which has GravityScale=0.6 & ExplodeWhenHittingPawn=1 (vs GravityScale=0 in SP ExplosivePath_Bruticus_PROJDATA).
+    // That makes Explosion[0] drop into the floor/BlockingVolume 1 tick after spawn (t=+1 ms, BEFORE Melee_SPW
+    // raises/slams!) and kill players in front immediately. Zero GravityScale + ExplodeWhenHittingPawn so every
+    // ground-slam projectile waits its full FirstSpawnDelay (1.6 s) / SpawnDelay (0.15 s) LifeSpan!
+    {
+        int oData = PropOffset("Engine.Projectile.Data");
+        int oMpData = PropOffset("TransGame.TnProjectile.MultiplayerData");
+        int oGrav = PropOffset("HM_Engine.HmProjectileData.GravityScale");
+        uint32_t mExplPawn = 0;
+        int oExplPawn = PropOffset("TransGame.TnProjectileDataGrenadeLauncher.ExplodeWhenHittingPawn", &mExplPawn);
+        uintptr_t datas[6] = {};
+        int nd = 0;
+        auto addData = [&](uintptr_t d) {
+            if (!d || !IsObj(d)) return;
+            for (int k = 0; k < nd; ++k) if (datas[k] == d) return;
+            if (nd < 6) datas[nd++] = d;
+        };
+        const char* const kProjs[] = {
+            "TransContent.Default__TnProjectileExplosivePathBruticus",
+            "TransContent.Default__TnProjectileExplosivePathSpecialBruticus"
+        };
+        for (const char* pn : kProjs) {
+            uintptr_t p = FindObject(pn);
+            if (!p) continue;
+            if (oData >= 0) addData(U32(p + oData));
+            if (oMpData >= 0) addData(U32(p + oMpData));
+        }
+        addData(FindObject("WEP_ExplosivePath_p.ExplosivePath_PROJDATA"));
+        addData(FindObject("WEP_ExplosivePath_p.ExplosivePathSpecial_PROJDATA"));
+        int fixedN = 0;
+        for (int k = 0; k < nd; ++k) {
+            uintptr_t d = datas[k];
+            bool chg = false;
+            if (oGrav >= 0) {
+                float g = 0.0f;
+                if (Rd(d + oGrav, &g, 4) && g != 0.0f) {
+                    float zero = 0.0f;
+                    WriteProcessMemory(GetCurrentProcess(), (LPVOID)(d + oGrav), &zero, 4, nullptr);
+                    chg = true;
+                }
+            }
+            if (oExplPawn >= 0 && mExplPawn) {
+                uint32_t fl = U32(d + oExplPawn);
+                if (fl & mExplPawn) {
+                    uint32_t nv = fl & ~mExplPawn;
+                    WriteProcessMemory(GetCurrentProcess(), (LPVOID)(d + oExplPawn), &nv, 4, nullptr);
+                    chg = true;
+                }
+            }
+            if (chg) ++fixedN;
+        }
+        if (fixedN > 0) {
+            Log("engine: Bruticus ExplosivePath timing fix applied to %d PROJDATA object(s) (GravityScale=0, ExplodeWhenHittingPawn=0)", fixedN);
         }
     }
 
@@ -3861,12 +3934,6 @@ uintptr_t EngineSpawnDebrisProxy(uintptr_t contextActor, const float loc[3], con
         }
     }
 
-    // Fallback: spawn a non-colliding skeletal debris proxy if Bruticus mesh is loaded
-    uintptr_t brutSkel = FindObject("TR_Bruticus_ROBO_p.SkelMesh.RB_Bruticus_SKEL");
-    if (brutSkel && IsObj(brutSkel)) {
-        uintptr_t smcOut = 0;
-        return EngineSpawnSkeletalMeshActor(contextActor, brutSkel, loc, rot, drawScale * 0.35f, smcOut);
-    }
     return 0;
 }
 
@@ -4104,15 +4171,20 @@ uintptr_t EngineSpawnPropProxyByMesh(uintptr_t contextActor, uint32_t meshPathHa
         for (int k = 0; k < 3; ++k) sc3[k] = (isfinite(scale3D[k]) && scale3D[k] > 0.05f && scale3D[k] < 50.0f) ? scale3D[k] : 1.0f;
     }
 
-    // Exact SkeletalMesh match
+    // Exact SkeletalMesh match (never spawn full character skeletons as static debris/prop proxies!)
     if (meshKind == 2 && meshPathHash != 0) {
         auto it = s_skelMap.find(meshPathHash);
         if (it != s_skelMap.end() && IsObj(it->second)) {
-            if (outMeshName && outMeshCap > 0) ObjName(it->second, outMeshName, outMeshCap);
-            uintptr_t smcOut = 0;
-            uintptr_t sp = EngineSpawnSkeletalMeshActor(contextActor, it->second, loc, rot, 1.0f, smcOut);
-            if (sp && IsObj(sp) && oScale3D >= 0) memcpy((void*)(sp + oScale3D), sc3, 12);
-            return sp;
+            char spath[256] = "";
+            ObjPath(it->second, spath, sizeof spath);
+            const bool isCharSkel = strstr(spath, "Bruticus") || strstr(spath, "_ROBO_") || strstr(spath, "_SKEL");
+            if (!isCharSkel) {
+                if (outMeshName && outMeshCap > 0) ObjName(it->second, outMeshName, outMeshCap);
+                uintptr_t smcOut = 0;
+                uintptr_t sp = EngineSpawnSkeletalMeshActor(contextActor, it->second, loc, rot, 1.0f, smcOut);
+                if (sp && IsObj(sp) && oScale3D >= 0) memcpy((void*)(sp + oScale3D), sc3, 12);
+                return sp;
+            }
         }
     }
 

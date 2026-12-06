@@ -18,11 +18,13 @@ struct GpuMesh {
 
 constexpr DWORD kSdkFvf = D3DFVF_XYZ | D3DFVF_NORMAL | D3DFVF_TEX1;
 
-IDirect3DSurface9* g_sceneRT = nullptr;
 IDirect3DSurface9* g_sceneDS = nullptr;
+UINT g_sceneDSW = 0;
+UINT g_sceneDSH = 0;
 IDirect3DStateBlock9* g_stateBlock = nullptr;
 std::unordered_map<std::string, GpuMesh> g_gpuMeshes;
 bool g_loggedDraw = false;
+bool g_loggedFlameDraw = false;
 
 IDirect3DTexture9* LoadPngTextureD3D9(IDirect3DDevice9* dev, const std::string& path)
 {
@@ -123,9 +125,22 @@ void BuildUe3ViewProj(const float eye[3], const int rot[3], float fovDeg, float 
 
 void SdkRenderNoteSceneSurfaces(IDirect3DSurface9* colorRT, IDirect3DSurface9* depthDS)
 {
-    if (colorRT && depthDS) {
-        g_sceneRT = colorRT;
+    (void)colorRT;
+    if (!depthDS) return;
+    D3DSURFACE_DESC dd = {};
+    if (FAILED(depthDS->GetDesc(&dd))) return;
+    if (dd.Width < 640 || dd.Height < 480) return;
+    if (g_sceneDS == depthDS) {
+        g_sceneDSW = dd.Width;
+        g_sceneDSH = dd.Height;
+        return;
+    }
+    if (!g_sceneDS || (dd.Width >= g_sceneDSW && dd.Height >= g_sceneDSH)) {
+        if (g_sceneDS) g_sceneDS->Release();
         g_sceneDS = depthDS;
+        g_sceneDS->AddRef();
+        g_sceneDSW = dd.Width;
+        g_sceneDSH = dd.Height;
     }
 }
 
@@ -142,11 +157,20 @@ void SdkRenderWorld3D(IDirect3DDevice9* dev)
     int rot[3] = {};
     if (!CameraGetDrawPov(eye, rot, fov, zn)) return;
 
+    IDirect3DSurface9* curRT = nullptr;
+    D3DSURFACE_DESC curDesc = {};
+    if (FAILED(dev->GetRenderTarget(0, &curRT)) || !curRT) return;
+    const bool gotRTDesc = SUCCEEDED(curRT->GetDesc(&curDesc));
+    curRT->Release();
+    if (!gotRTDesc || curDesc.Width < 64 || curDesc.Height < 64) return;
+
     if (!g_stateBlock) dev->CreateStateBlock(D3DSBT_ALL, &g_stateBlock);
     if (g_stateBlock) g_stateBlock->Capture();
 
-    if (g_sceneRT) dev->SetRenderTarget(0, g_sceneRT);
-    if (g_sceneDS) dev->SetDepthStencilSurface(g_sceneDS);
+    IDirect3DSurface9* prevDS = nullptr;
+    HRESULT hrPrevDS = dev->GetDepthStencilSurface(&prevDS);
+    const bool haveMatchDepth = (g_sceneDS && curDesc.Width == g_sceneDSW && curDesc.Height == g_sceneDSH);
+    if (haveMatchDepth) dev->SetDepthStencilSurface(g_sceneDS);
 
     D3DVIEWPORT9 vp = {};
     dev->GetViewport(&vp);
@@ -159,14 +183,24 @@ void SdkRenderWorld3D(IDirect3DDevice9* dev)
     dev->SetPixelShader(nullptr);
     dev->SetTransform(D3DTS_VIEW, &mView);
     dev->SetTransform(D3DTS_PROJECTION, &mProj);
-    dev->SetRenderState(D3DRS_ZENABLE, TRUE);
-    dev->SetRenderState(D3DRS_ZWRITEENABLE, TRUE);
+    dev->SetRenderState(D3DRS_ZENABLE, haveMatchDepth ? TRUE : FALSE);
+    dev->SetRenderState(D3DRS_ZWRITEENABLE, haveMatchDepth ? TRUE : FALSE);
     dev->SetRenderState(D3DRS_ZFUNC, D3DCMP_LESSEQUAL);
     dev->SetRenderState(D3DRS_CULLMODE, D3DCULL_NONE);
     dev->SetRenderState(D3DRS_ALPHABLENDENABLE, FALSE);
+    dev->SetRenderState(D3DRS_ALPHATESTENABLE, FALSE);
+    dev->SetRenderState(D3DRS_FOGENABLE, FALSE);
+    dev->SetRenderState(D3DRS_STENCILENABLE, FALSE);
+    dev->SetRenderState(D3DRS_SCISSORTESTENABLE, FALSE);
+    dev->SetRenderState(D3DRS_COLORWRITEENABLE, 0x0Fu);
+    dev->SetRenderState(D3DRS_SRGBWRITEENABLE, FALSE);
+    dev->SetRenderState(D3DRS_CLIPPING, TRUE);
+    dev->SetRenderState(D3DRS_SPECULARENABLE, FALSE);
     dev->SetRenderState(D3DRS_LIGHTING, TRUE);
     dev->SetRenderState(D3DRS_AMBIENT, D3DCOLOR_XRGB(90, 125, 135));
     dev->SetRenderState(D3DRS_NORMALIZENORMALS, TRUE);
+    dev->SetTextureStageState(1, D3DTSS_COLOROP, D3DTOP_DISABLE);
+    dev->SetTextureStageState(1, D3DTSS_ALPHAOP, D3DTOP_DISABLE);
 
     D3DLIGHT9 sun = {};
     sun.Type = D3DLIGHT_DIRECTIONAL;
@@ -200,8 +234,8 @@ void SdkRenderWorld3D(IDirect3DDevice9* dev)
 
     if (drawRemoteFlame) {
         struct FlameVert { float x, y, z; D3DCOLOR col; };
-        constexpr int kSegs = 12;
-        FlameVert fv[2 * kSegs * 3 * 2];
+        constexpr int kSegs = 14;
+        FlameVert fv[512];
         int fn = 0;
         float dl = sqrtf(flameDir[0] * flameDir[0] + flameDir[1] * flameDir[1] + flameDir[2] * flameDir[2]);
         float fx = dl > 1e-4f ? flameDir[0] / dl : 1.0f;
@@ -217,7 +251,7 @@ void SdkRenderWorld3D(IDirect3DDevice9* dev)
 
         const float t = (float)GetTickCount() * 0.018f;
         auto addCone = [&](float r0, float r1, float len, D3DCOLOR c0, D3DCOLOR c1, float spinOff) {
-            for (int i = 0; i < kSegs; ++i) {
+            for (int i = 0; i < kSegs && fn + 6 <= 512; ++i) {
                 float a0 = ((float)i / kSegs) * 6.2831853f + t * 0.45f + spinOff;
                 float a1 = ((float)(i + 1) / kSegs) * 6.2831853f + t * 0.45f + spinOff;
                 float wob0 = 1.0f + 0.16f * sinf(t * 2.3f + (float)i * 1.7f);
@@ -239,17 +273,52 @@ void SdkRenderWorld3D(IDirect3DDevice9* dev)
                 fv[fn++] = p01; fv[fn++] = p11; fv[fn++] = p10;
             }
         };
-        addCone(24.0f, 195.0f, 1550.0f, D3DCOLOR_ARGB(170, 255, 95, 15), D3DCOLOR_ARGB(0, 180, 30, 0), 0.0f);
-        addCone(12.0f, 88.0f, 1080.0f, D3DCOLOR_ARGB(235, 255, 235, 145), D3DCOLOR_ARGB(0, 255, 145, 25), 0.25f);
+        addCone(32.0f, 240.0f, 1600.0f, D3DCOLOR_ARGB(175, 255, 75, 10),  D3DCOLOR_ARGB(0, 175, 25, 0),  0.0f);
+        addCone(20.0f, 145.0f, 1320.0f, D3DCOLOR_ARGB(215, 255, 145, 25), D3DCOLOR_ARGB(0, 235, 70, 5),  0.22f);
+        addCone(10.0f, 65.0f,  950.0f,  D3DCOLOR_ARGB(245, 255, 245, 175), D3DCOLOR_ARGB(0, 255, 175, 40), 0.45f);
+
+        auto addQuad = [&](float cx, float cy, float cz,
+                           float ax, float ay, float az,
+                           float bx, float by, float bz, D3DCOLOR col) {
+            if (fn + 6 > 512) return;
+            FlameVert v0 = { cx - ax - bx, cy - ay - by, cz - az - bz, col };
+            FlameVert v1 = { cx + ax - bx, cy + ay - by, cz + az - bz, col };
+            FlameVert v2 = { cx + ax + bx, cy + ay + by, cz + az + bz, col };
+            FlameVert v3 = { cx - ax + bx, cy - ay + by, cz - az + bz, col };
+            fv[fn++] = v0; fv[fn++] = v1; fv[fn++] = v2;
+            fv[fn++] = v0; fv[fn++] = v2; fv[fn++] = v3;
+        };
+        for (int k = 0; k < 8; ++k) {
+            float frac = fmodf(t * 0.14f + (float)k * 0.125f, 1.0f);
+            float dist = 35.0f + frac * 1450.0f;
+            float rad = 28.0f + frac * 105.0f;
+            float fade = (frac < 0.12f) ? (frac / 0.12f) : (1.0f - (frac - 0.12f) / 0.88f);
+            if (fade < 0.0f) fade = 0.0f;
+            int alpha = (int)(fade * 225.0f);
+            int gcol = (int)(245.0f - frac * 165.0f);
+            int bcol = (int)(160.0f * (1.0f - frac) * (1.0f - frac));
+            D3DCOLOR fcol = D3DCOLOR_ARGB(alpha, 255, gcol, bcol);
+            float swirl = frac * 4.5f + (float)k * 1.1f;
+            float latR = sinf(swirl) * (12.0f + frac * 34.0f);
+            float latV = cosf(swirl * 0.85f) * (12.0f + frac * 34.0f);
+            float cx = flameOrg[0] + fx * dist + rx * latR + vx * latV;
+            float cy = flameOrg[1] + fy * dist + ry * latR + vy * latV;
+            float cz = flameOrg[2] + fz * dist + rz * latR + vz * latV;
+            addQuad(cx, cy, cz, rx * rad, ry * rad, rz * rad, vx * rad, vy * rad, vz * rad, fcol);
+            addQuad(cx, cy, cz, fx * rad, fy * rad, fz * rad, rx * rad, ry * rad, rz * rad, fcol);
+            addQuad(cx, cy, cz, fx * rad, fy * rad, fz * rad, vx * rad, vy * rad, vz * rad, fcol);
+        }
 
         D3DMATRIX mId = {};
         mId._11 = mId._22 = mId._33 = mId._44 = 1.0f;
         dev->SetTransform(D3DTS_WORLD, &mId);
         dev->SetTexture(0, nullptr);
         dev->SetRenderState(D3DRS_LIGHTING, FALSE);
+        dev->SetRenderState(D3DRS_SHADEMODE, D3DSHADE_GOURAUD);
+        dev->SetRenderState(D3DRS_ZENABLE, haveMatchDepth ? TRUE : FALSE);
         dev->SetRenderState(D3DRS_ZWRITEENABLE, FALSE);
         dev->SetRenderState(D3DRS_ALPHABLENDENABLE, TRUE);
-        dev->SetRenderState(D3DRS_SRCBLEND, D3DBLEND_ONE);
+        dev->SetRenderState(D3DRS_SRCBLEND, D3DBLEND_SRCALPHA);
         dev->SetRenderState(D3DRS_DESTBLEND, D3DBLEND_ONE);
         dev->SetTextureStageState(0, D3DTSS_COLOROP, D3DTOP_SELECTARG1);
         dev->SetTextureStageState(0, D3DTSS_COLORARG1, D3DTA_DIFFUSE);
@@ -257,6 +326,11 @@ void SdkRenderWorld3D(IDirect3DDevice9* dev)
         dev->SetTextureStageState(0, D3DTSS_ALPHAARG1, D3DTA_DIFFUSE);
         dev->SetFVF(D3DFVF_XYZ | D3DFVF_DIFFUSE);
         dev->DrawPrimitiveUP(D3DPT_TRIANGLELIST, (UINT)(fn / 3), fv, sizeof(FlameVert));
+        if (!g_loggedFlameDraw) {
+            g_loggedFlameDraw = true;
+            Log("sdk_render: drawing remote Bruticus 3D flame jet (rt=%ux%u dsMatch=%d org=%.0f,%.0f,%.0f)",
+                curDesc.Width, curDesc.Height, haveMatchDepth ? 1 : 0, flameOrg[0], flameOrg[1], flameOrg[2]);
+        }
     }
 
     if (!g_loggedDraw && totalTris > 0) {
@@ -264,17 +338,21 @@ void SdkRenderWorld3D(IDirect3DDevice9* dev)
         Log("sdk_render: drew %u custom 3D triangles in D3D9 world space (stereo/flat Z-tested)", totalTris);
     }
 
+    if (haveMatchDepth) dev->SetDepthStencilSurface(SUCCEEDED(hrPrevDS) ? prevDS : nullptr);
+    if (prevDS) prevDS->Release();
     if (g_stateBlock) g_stateBlock->Apply();
 }
 
 void SdkRenderBeforeReset()
 {
     if (g_stateBlock) { g_stateBlock->Release(); g_stateBlock = nullptr; }
-    g_sceneRT = nullptr;
-    g_sceneDS = nullptr;
+    if (g_sceneDS) { g_sceneDS->Release(); g_sceneDS = nullptr; }
+    g_sceneDSW = 0;
+    g_sceneDSH = 0;
 }
 
 void SdkRenderAfterReset()
 {
     g_loggedDraw = false;
+    g_loggedFlameDraw = false;
 }

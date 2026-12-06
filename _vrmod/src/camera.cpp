@@ -7916,6 +7916,7 @@ static void __fastcall HookFillCameraCache(void* self, void* edx, TPOV* pov)
             if (BossModeLocalIsGrabbedHunter(grabPos)) {
                 pov->x = grabPos[0]; pov->y = grabPos[1]; pov->z = grabPos[2];
             }
+            g_headPov = *pov;
         }
     } else {
         InterlockedExchange(&g_sceneSkipAsk, 0);

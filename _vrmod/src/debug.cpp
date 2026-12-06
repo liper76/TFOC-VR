@@ -1332,6 +1332,159 @@ static void ProbeOffAll()
     Log("probe: all removed");
 }
 
+// ---- dmgspy <ms>: temporary/diagnostic trace of ProcessEvent + AActor::TakeDamage ----
+static volatile DWORD g_dmgSpyUntil = 0;
+typedef void(__thiscall* DmgSpyVoidFn)(void* ecx);
+static DmgSpyVoidFn g_origDmgSpySpawnNext = nullptr;
+typedef void*(__thiscall* DmgSpySpawnExpFn)(void* ecx, const float* off, uint32_t bSpec, float delay);
+static DmgSpySpawnExpFn g_origDmgSpySpawnExp = nullptr;
+typedef void(__thiscall* DmgSpyExplodeFn)(void* ecx, const float* hitLoc, const float* hitNorm);
+static DmgSpyExplodeFn g_origDmgSpyExplode = nullptr;
+typedef void(__thiscall* DmgSpyTDFn)(
+    void* targetVfs, float damage, void* instigatorVfs, const float* hitLocation,
+    const float* momentum, void* damageTypeClassVfs, const void* traceHitInfo, void* damageCauserVfs);
+struct DmgSpyTDSlot { uintptr_t fnAddr; DmgSpyTDFn orig; };
+static DmgSpyTDSlot g_dmgSpyTD[6] = {};
+static DmgSpyTDFn g_dmgSpyTDPrimary = nullptr;
+static const char* ModuleAt(const void* p, char* buf, size_t n);
+
+static void __fastcall HookDmgSpySpawnNext(void* ecx, void* /*edx*/)
+{
+    DWORD until = g_dmgSpyUntil;
+    if (until && (int)(until - GetTickCount()) > 0 && ecx) {
+        uintptr_t vfs = (uintptr_t)ecx;
+        uintptr_t uobj = vfs - 0x10;
+        int cnt = (int)ReadU32(uobj + 0x14C);
+        float firstD = 0.0f, spD = 0.0f;
+        ReadMem(uobj + 0x138, &firstD, 4);
+        ReadMem(uobj + 0x134, &spD, 4);
+        char on[96] = "?", st[256] = "";
+        ObjName(uobj, on, sizeof on);
+        StackTrace((uintptr_t)&ecx - 4, 240, 20, st, sizeof st);
+        Log("dmgspy: SpawnNextExplosion on %s (%08X) cnt=%d firstD=%.3f spD=%.3f stack:%s",
+            on, (unsigned)uobj, cnt, firstD, spD, st);
+    }
+    if (g_origDmgSpySpawnNext) g_origDmgSpySpawnNext(ecx);
+}
+
+static void* __fastcall HookDmgSpySpawnExp(void* ecx, void* /*edx*/, const float* off, uint32_t bSpec, float delay)
+{
+    void* r = g_origDmgSpySpawnExp ? g_origDmgSpySpawnExp(ecx, off, bSpec, delay) : nullptr;
+    DWORD until = g_dmgSpyUntil;
+    if (until && (int)(until - GetTickCount()) > 0) {
+        float ox = off ? off[0] : 0.0f, oy = off ? off[1] : 0.0f, oz = off ? off[2] : 0.0f;
+        char on[96] = "?";
+        if (ecx) ObjName((uintptr_t)ecx - 0x10, on, sizeof on);
+        Log("dmgspy: SpawnExp on %s off=(%.0f %.0f %.0f) spec=%u delay=%.3f -> ret=%p",
+            on, ox, oy, oz, bSpec, delay, r);
+    }
+    return r;
+}
+
+static void __fastcall HookDmgSpyExplode(void* ecx, void* /*edx*/, const float* hitLoc, const float* hitNorm)
+{
+    DWORD until = g_dmgSpyUntil;
+    if (until && (int)(until - GetTickCount()) > 0 && ecx) {
+        uintptr_t proj = (uintptr_t)ecx - 0x10;
+        char pn[96] = "?", dn[64] = "?", mn[64] = "?", st[384] = "";
+        ObjName(proj, pn, sizeof pn);
+        uintptr_t pData = ReadU32(proj + 0x1D4);
+        uintptr_t mData = ReadU32(proj + 0x24C);
+        if (pData) ObjName(pData, dn, sizeof dn);
+        if (mData) ObjName(mData, mn, sizeof mn);
+        float loc[3] = {}, fuse[2] = {};
+        ReadMem(proj + 0xE4, loc, 12);
+        if (mData) ReadMem(mData + 0x90, fuse, 8);
+        float fuseSp[2] = {};
+        if (pData) ReadMem(pData + 0x90, fuseSp, 8);
+        float hlx = hitLoc ? hitLoc[0] : 0.0f, hly = hitLoc ? hitLoc[1] : 0.0f, hlz = hitLoc ? hitLoc[2] : 0.0f;
+        float fuseMax = 0.0f, lifeSpan = 0.0f;
+        ReadMem(proj + 0x264, &fuseMax, 4);
+        ReadMem(proj + 0xA8, &lifeSpan, 4);
+        StackTrace((uintptr_t)&hitLoc - 4, 300, 28, st, sizeof st);
+        Log("dmgspy: EXPLODE %s (%08X) pos=(%.0f %.0f %.0f) hit=(%.0f %.0f %.0f) data=%s(fuse=%.3f,%.3f) mpData=%s(fuse=%.3f,%.3f) fuseMax=%.3f life=%.3f stack:%s",
+            pn, (unsigned)proj, loc[0], loc[1], loc[2], hlx, hly, hlz,
+            dn, fuseSp[0], fuseSp[1], mn, fuse[0], fuse[1], fuseMax, lifeSpan, st);
+    }
+    if (g_origDmgSpyExplode) g_origDmgSpyExplode(ecx, hitLoc, hitNorm);
+}
+
+template <int I>
+static void __fastcall HookDmgSpyTD(
+    void* targetVfs, void* /*edx*/,
+    float damage, void* instigatorVfs, const float* hitLocation, const float* momentum,
+    void* damageTypeClassVfs, const void* traceHitInfo, void* damageCauserVfs)
+{
+    DWORD until = g_dmgSpyUntil;
+    if (until && (int)(until - GetTickCount()) > 0 && damage > 0.0f) {
+        uintptr_t target = ((uintptr_t)targetVfs >= 0x10000) ? ((uintptr_t)targetVfs - 0x10) : 0;
+        uintptr_t causer = ((uintptr_t)damageCauserVfs >= 0x10000) ? ((uintptr_t)damageCauserVfs - 0x10) : 0;
+        uintptr_t dt = ((uintptr_t)damageTypeClassVfs >= 0x10000) ? ((uintptr_t)damageTypeClassVfs - 0x10) : 0;
+        char tCls[64] = "?", tName[64] = "?", dtName[64] = "?", cName[64] = "?";
+        if (target) { ObjName(ObjClass(target), tCls, sizeof tCls); ObjName(target, tName, sizeof tName); }
+        if (dt) ObjName(dt, dtName, sizeof dtName);
+        if (causer) ObjName(causer, cName, sizeof cName);
+        char mod[64] = "?", stack[384] = "";
+        ModuleAt(_ReturnAddress(), mod, sizeof mod);
+        StackTrace((uintptr_t)&damage - 4, 300, 28, stack, sizeof stack);
+        Log("dmgspy: TD target=%s.%s (%08X) dmg=%.1f dt=%s causer=%s (%08X) ret=%s stack:%s",
+            tCls, tName, (unsigned)target, damage, dtName, cName, (unsigned)causer, mod, stack);
+    }
+    if (g_dmgSpyTD[I].orig)
+        g_dmgSpyTD[I].orig(targetVfs, damage, instigatorVfs, hitLocation, momentum, damageTypeClassVfs, traceHitInfo, damageCauserVfs);
+}
+
+static void ArmDmgSpy(DWORD ms)
+{
+    static bool s_hooksDone = false;
+    if (!s_hooksDone) {
+        s_hooksDone = true;
+        auto hkFn = [](uintptr_t rva, void* hk, void** orig, const char* nm) {
+            void* tg = (void*)(g_exeLo + rva);
+            MH_STATUS st = MH_CreateHook(tg, hk, orig);
+            if (st == MH_OK) st = MH_EnableHook(tg);
+            Log("dmgspy: hook %s (exe+%X) -> st=%d", nm, (unsigned)rva, (int)st);
+        };
+        hkFn(0x1E00D0u, (void*)&HookDmgSpySpawnNext, (void**)&g_origDmgSpySpawnNext, "SpawnNextExplosion");
+        hkFn(0x5DDED0u, (void*)&HookDmgSpySpawnExp, (void**)&g_origDmgSpySpawnExp, "SpawnExpAtOffset");
+        hkFn(0x8B00A0u, (void*)&HookDmgSpyExplode, (void**)&g_origDmgSpyExplode, "Explode");
+    }
+    static const char* const kTdClasses[] = {
+        "TransGame.Default__TnHtnAiPawn",
+        "TransGame.Default__TnPlayerPawn",
+        "TransGame.Default__TnPawn",
+        "Engine.Default__Actor"
+    };
+    for (const char* cname : kTdClasses) {
+        uintptr_t o = FindObject(cname);
+        if (!o) continue;
+        uintptr_t vt = ReadU32(o + 0x10);
+        if (vt < g_exeLo || vt >= g_exeHi) continue;
+        uintptr_t fn = ReadU32(vt + 0x14C);
+        if (!InExe(fn)) continue;
+        bool seen = false;
+        for (const auto& s : g_dmgSpyTD) if (s.fnAddr == fn) { seen = true; break; }
+        if (seen) continue;
+        for (int i = 0; i < 6; ++i) {
+            if (g_dmgSpyTD[i].fnAddr) continue;
+            void* hk = (i == 0) ? (void*)&HookDmgSpyTD<0> : (i == 1) ? (void*)&HookDmgSpyTD<1> :
+                       (i == 2) ? (void*)&HookDmgSpyTD<2> : (i == 3) ? (void*)&HookDmgSpyTD<3> :
+                       (i == 4) ? (void*)&HookDmgSpyTD<4> : (void*)&HookDmgSpyTD<5>;
+            if (MH_CreateHook((void*)fn, hk, (void**)&g_dmgSpyTD[i].orig) == MH_OK &&
+                MH_EnableHook((void*)fn) == MH_OK) {
+                g_dmgSpyTD[i].fnAddr = fn;
+                if (!g_dmgSpyTDPrimary) g_dmgSpyTDPrimary = g_dmgSpyTD[i].orig;
+                Log("dmgspy: hooked TakeDamage[%d] for %s at exe+%X", i, cname, (unsigned)(fn - g_exeLo));
+            } else {
+                Log("dmgspy: hook TakeDamage skipped/already hooked for %s (exe+%X)", cname, (unsigned)(fn - g_exeLo));
+            }
+            break;
+        }
+    }
+    g_dmgSpyUntil = GetTickCount() + (ms ? ms : 8000);
+    Log("dmgspy: armed for %lu ms", (unsigned long)(ms ? ms : 8000));
+}
+
 static void RunLine(const char* line)
 {
     char cmd[32] = {}, a[256] = {};
@@ -1380,6 +1533,8 @@ static void RunLine(const char* line)
         ProbeSet(ParseAddr(a), (int)v, u ? (int)u : 10); v = 0; u = 0;
     } else if (!strncmp(line, "unprobe", 7)) {
         ProbeOffAll();
+    } else if (sscanf_s(line, "dmgspy %f", &v) == 1) {
+        ArmDmgSpy((DWORD)(v > 0 ? v : 8000));
     } else if (!strncmp(line, "unwatch", 7)) {
         SetWatch(0);
     } else if (sscanf_s(line, "poke %31s %x", a, 32u, &u) == 2 || sscanf_s(line, "setbits %31s %x", a, 32u, &u) == 2) {

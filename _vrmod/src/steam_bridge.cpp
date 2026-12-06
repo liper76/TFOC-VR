@@ -313,8 +313,9 @@ struct BridgeState {
 
     // Host: map remote player SteamID -> ephemeral local UDP socket talking to 127.0.0.1:gamePort
     std::map<uint64_t, PeerSock> hostPeers;
-    // Client: single local UDP proxy socket bound to 127.0.0.1:tunnelPort
+    // Client: single local UDP proxy socket bound to 127.0.0.1:<ephemeral port>
     SOCKET clientProxy = INVALID_SOCKET;
+    uint16_t activeTunnelPort = 0;
     sockaddr_in clientGameAddr = {};
     bool clientGameAddrKnown = false;
     bool clientEstablished = false;
@@ -394,8 +395,24 @@ static void CloseTunnelSockets()
         closesocket(g_st.clientProxy);
         g_st.clientProxy = INVALID_SOCKET;
     }
+    g_st.activeTunnelPort = 0;
     g_st.clientGameAddrKnown = false;
     g_st.clientEstablished = false;
+}
+
+static void DrainP2PChannels()
+{
+    if (!g_st.steamOk) return;
+    ISteamNetworking005* net = g_api.Networking();
+    if (!net) return;
+    uint8_t discard[2048];
+    CSteamID sender;
+    for (int ch = 0; ch <= 2; ++ch) {
+        uint32_t msgSz = 0;
+        for (int k = 0; k < 256 && net->IsP2PPacketAvailable(&msgSz, ch); ++k) {
+            if (!net->ReadP2PPacket(discard, sizeof(discard), &msgSz, &sender, ch)) break;
+        }
+    }
 }
 
 static void LeaveCurrentLobby()
@@ -405,6 +422,7 @@ static void LeaveCurrentLobby()
         g_api.Matchmaking()->LeaveLobby(CSteamID(g_st.lobbyId));
         BridgeLog("Lobby: left %llu", (unsigned long long)g_st.lobbyId);
     }
+    DrainP2PChannels();
     g_st.lobbyId = 0;
     g_st.hostId = 0;
     g_st.role = kIdle;
@@ -537,6 +555,20 @@ static void PumpTunnel()
                 g_st.clientEstablished = true;
                 sendto(g_st.clientProxy, (const char*)buf, (int)msgSz, 0,
                        (const sockaddr*)&g_st.clientGameAddr, sizeof(g_st.clientGameAddr));
+            }
+        }
+    }
+
+    // 1b) Steam P2P Channel 1 (client reconnect reset token) -> drop stale hostPeer socket so next Channel 0 gets a fresh UE3 UNetConnection
+    for (int lim1 = 0; lim1 < 16 && net->IsP2PPacketAvailable(&msgSz, 1); ++lim1) {
+        if (net->ReadP2PPacket(buf, sizeof(buf), &msgSz, &sender, 1) && g_st.role == kHost) {
+            uint64_t sid = sender.ConvertToUint64();
+            if (!IsLobbyMember(sid)) continue;
+            auto it = g_st.hostPeers.find(sid);
+            if (it != g_st.hostPeers.end()) {
+                closesocket(it->second.sock);
+                g_st.hostPeers.erase(it);
+                BridgeLog("P2P: reset host peer socket for reconnecting client %llu", (unsigned long long)sid);
             }
         }
     }
@@ -759,24 +791,13 @@ static std::string CmdList()
 
 static std::string JoinReply()
 {
-    return BuildStatusLine("OK") + " addr=127.0.0.1:" + std::to_string(g_tunnelPort);
+    const uint16_t p = g_st.activeTunnelPort ? g_st.activeTunnelPort : (uint16_t)g_tunnelPort;
+    return BuildStatusLine("OK") + " addr=127.0.0.1:" + std::to_string(p);
 }
 
 static std::string CmdJoin(uint64_t lobbyId)
 {
     if (!g_st.steamOk || !lobbyId) return BuildStatusLine("ERR reason=bad_arg");
-    if (g_st.role == kClient && g_st.lobbyId == lobbyId && g_st.clientProxy != INVALID_SOCKET) {
-        const uint64_t ownerId = g_api.Matchmaking()->GetLobbyOwner(CSteamID(g_st.lobbyId)).ConvertToUint64();
-        if (ownerId) g_st.hostId = ownerId;
-        g_st.clientGameAddrKnown = false;
-        g_st.clientEstablished = false;
-        const char hello = 0;
-        if (g_st.hostId) {
-            g_api.Networking()->AcceptP2PSessionWithUser(CSteamID(g_st.hostId));
-            g_api.Networking()->SendP2PPacket(CSteamID(g_st.hostId), &hello, 0, k_EP2PSendReliable, 1);
-        }
-        return JoinReply();
-    }
     LeaveCurrentLobby();
     ISteamMatchmaking009* mm = g_api.Matchmaking();
     LobbyEnter_t enter = {};
@@ -790,18 +811,29 @@ static std::string CmdJoin(uint64_t lobbyId)
         LeaveCurrentLobby();
         return BuildStatusLine("ERR reason=no_owner");
     }
-    g_st.clientProxy = MakeNonBlockUdp((uint16_t)g_tunnelPort);
+    DrainP2PChannels();
+    g_st.clientProxy = MakeNonBlockUdp(0);
+    if (g_st.clientProxy == INVALID_SOCKET) {
+        g_st.clientProxy = MakeNonBlockUdp((uint16_t)g_tunnelPort);
+    }
     if (g_st.clientProxy == INVALID_SOCKET) {
         LeaveCurrentLobby();
         return BuildStatusLine("ERR reason=port_busy");
     }
+    sockaddr_in bound = {};
+    int blen = sizeof(bound);
+    if (getsockname(g_st.clientProxy, (sockaddr*)&bound, &blen) == 0 && ntohs(bound.sin_port) != 0) {
+        g_st.activeTunnelPort = ntohs(bound.sin_port);
+    } else {
+        g_st.activeTunnelPort = (uint16_t)g_tunnelPort;
+    }
     g_st.role = kClient;
-    // Proactively prime P2P handshake with host on channel 0/1
-    const char hello = 0;
+    // Proactively prime P2P handshake & reset any prior hostPeer socket on channel 1
+    static const char kResetTok[4] = { 'H', 'E', 'L', 'O' };
     g_api.Networking()->AcceptP2PSessionWithUser(CSteamID(g_st.hostId));
-    g_api.Networking()->SendP2PPacket(CSteamID(g_st.hostId), &hello, 0, k_EP2PSendReliable, 1);
-    BridgeLog("Lobby: joined %llu (owner=%llu), UDP tunnel 127.0.0.1:%d",
-              (unsigned long long)g_st.lobbyId, (unsigned long long)g_st.hostId, g_tunnelPort);
+    g_api.Networking()->SendP2PPacket(CSteamID(g_st.hostId), kResetTok, sizeof(kResetTok), k_EP2PSendReliable, 1);
+    BridgeLog("Lobby: joined %llu (owner=%llu), UDP tunnel 127.0.0.1:%u",
+              (unsigned long long)g_st.lobbyId, (unsigned long long)g_st.hostId, (unsigned)g_st.activeTunnelPort);
     return JoinReply();
 }
 

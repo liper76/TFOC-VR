@@ -18,6 +18,7 @@ bool BossModeLocalIsGrabbedHunter(float outPos[3]);
 bool BossModeIsGrabbingHunterNow();
 bool BossModeConsumeForceReleaseGrab();
 bool BossModeGetRemoteAttackState(bool& firingFlame, bool& shieldActive, uint8_t& kickSeq);
+bool BossModeGetRemoteFlameRay(float outOrigin[3], float outDir[3]);
 bool BossModeIsPawnGrabbedHunter(uintptr_t pawn);
 bool BossModeGetEscapeQteState(bool& outActive, float& outProgress01, bool& outNextRight, float& outMsgSec);
 void BossModeReportGrabPad(int lx, unsigned buttons);

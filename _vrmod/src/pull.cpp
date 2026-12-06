@@ -5034,6 +5034,7 @@ static void BruticusAndKickUpdate(uintptr_t pawn, float dt)
             float spdUU = sqrtf(rv.x * rv.x + rv.y * rv.y + rv.z * rv.z);
             float spdM = ws > 1.0f ? (spdUU / ws) : 0.0f;
             bool handBusyGrab = (g_handGrab[h].actor != 0);
+            bool handBusyExec = BodyExecutionAnimActive(pawn);
             bool handBusyShield = (h == 0 && shieldOn);   // Grimlock LT block still allows full shield bashing!
             bool brutFlameRight = (isBrut && h == 1 && !rightEmpty);
             bool freeHand = (h == 0) || rightEmpty;
@@ -5093,7 +5094,7 @@ static void BruticusAndKickUpdate(uintptr_t pawn, float dt)
 
             // (a) Universal gentle hand / physical sword pushing (NO button required, ZERO damage/breakage on light touch!):
             //     Gently shoves debris chunks, dead corpses, props, AND live enemies when hand or sword blade touches them.
-            if (!handBusyGrab && !handBusyShield && !brutFlameRight && (freeHand || swordBlade) &&
+            if (!handBusyGrab && !handBusyExec && !handBusyShield && !brutFlameRight && (freeHand || swordBlade) &&
                 effSpdM >= (swordBlade ? 0.15f : 0.25f) && effSpdM < minSpd && now - g_brutHands.pushAt[h] >= (swordBlade ? 60u : 75u)) {
                 const float pushPad = isBrut ? (0.16f * ws) : swordBlade ? (0.16f * ws) : (0.10f * ws);
                 const float maxPropR = isBrut ? (1.50f * ws) : swordBlade ? (1.40f * ws) : (0.85f * ws);
@@ -5198,7 +5199,7 @@ static void BruticusAndKickUpdate(uintptr_t pawn, float dt)
                                    (stdMelee && s_stdLastMeleeAt && now >= s_stdLastMeleeAt && (now - s_stdLastMeleeAt < stdCdMs));
             // The sword hand carrying an impaled enemy does not strike: its swings fling or pull the enemy off (2b below).
             const bool bladeLoaded = (h == 1 && g_impale.actor != 0);
-            if (!handBusyGrab && !handBusyShield && !brutFlameRight && !turnTeleGuarded && !bladeLoaded && (now >= g_brutHands.smashAt[h])) {
+            if (!handBusyGrab && !handBusyExec && !handBusyShield && !brutFlameRight && !turnTeleGuarded && !bladeLoaded && (now >= g_brutHands.smashAt[h])) {
                 if (smashOnCd || !mpSwingOk) {
                     if (effSpdM >= minSpd && smashOnCd) {
                         DWORD prevEarly = g_meleeEarlyAt[h].load(std::memory_order_relaxed);
@@ -8077,6 +8078,18 @@ void PullLaunchArmorChunk(uintptr_t actor, uintptr_t bossPawn, const float pos[3
         if (th.actor == actor) { th.bounces = 1; break; }
     }
     g_brutNearDirty = true;
+}
+
+bool PullIsActorHeldLiveEnemy(uintptr_t actor)
+{
+    if (!actor) return false;
+    for (int h = 0; h < 2; ++h) {
+        const auto& gr = g_handGrab[h];
+        if (gr.actor == actor && gr.kind == kBrutEnemy && !gr.isRagdoll && !gr.grabAnimFN) {
+            return true;
+        }
+    }
+    return false;
 }
 
 bool PullEnsureLevelArrays(uintptr_t anyLevelActor)

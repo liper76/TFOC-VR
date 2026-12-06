@@ -408,6 +408,7 @@ int VRDrawEye();                         // the eye of the stereo pair drawing u
 struct ID3D11Device;
 struct ID3D11ShaderResourceView;
 void HudInstall(ID3D11Device* dev);
+void HudInstallSetRtHook();
 ID3D11ShaderResourceView* HudEndFrame(UINT bbW, UINT bbH);   // at each present: the frame's HUD layer (or null)
 ID3D11ShaderResourceView* HudSubtitleLayer();  // ... and its subtitles' layer, or null
 ID3D11ShaderResourceView* HudReticleLayer();   // ... and its reticle layer (the game's crosshair), or null
@@ -737,6 +738,7 @@ void PlantResetSites(bool forceIfActive = false);
 bool PullMeleeCooldown(int hand, float& progress01, bool& earlySwing);
 void PullBodyShoveProps(uintptr_t pawn, const float pawnLoc[3], const float pawnVel[3], float radiusUU, float massScale);
 void PullLaunchArmorChunk(uintptr_t actor, uintptr_t bossPawn, const float pos[3], const float vel[3], const float angVel[3]);
+bool PullIsActorHeldLiveEnemy(uintptr_t actor);
 // Boneworks / Bonelab physical locomotion cross-module bridges (vr.cpp <-> camera.cpp <-> body.cpp)
 float VRBonelabSprint01();
 float VRGripValue(int hand);

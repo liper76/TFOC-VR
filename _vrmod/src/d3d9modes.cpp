@@ -41,6 +41,7 @@ static HRESULT STDMETHODCALLTYPE HookCreateDevice(IDirect3D9* d, UINT adapter, D
         g_dev->CreateQuery(D3DQUERYTYPE_EVENT, &g_flushQuery);
         Log("d3d9: device %p, flush query %p", g_dev, g_flushQuery);
         HudEnsureResetHook(*out);
+        HudInstallSetRtHook();
     }
     return hr;
 }

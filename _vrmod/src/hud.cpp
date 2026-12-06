@@ -406,8 +406,22 @@ void HudSetLayer(int layer)
     if (L && L != &g_panel && (VRDrawEye() == 1 || !g_cfg.stereoPerFrame)) L->draws++;
 }
 
+void HudInstallSetRtHook()
+{
+    static bool rtDone = false;
+    if (rtDone) return;
+    rtDone = true;
+    // sub esp, 0x20; mov eax, [__security_cookie]
+    static const uint8_t sig[] = { 0x83, 0xEC, 0x20, 0xA1 };
+    uint8_t* fn = (uint8_t*)GetModuleHandleW(nullptr) + kSetRTRva;
+    bool ok = !memcmp(fn, sig, sizeof sig) && MH_CreateHook(fn, (void*)HookSetRT, (void**)&g_origSetRT) == MH_OK &&
+              MH_EnableHook(fn) == MH_OK;
+    Log("hud: GFx SetRenderTarget %p %s", fn, ok ? "hooked" : "NOT FOUND - HUD/3D world overlay inactive");
+}
+
 void HudInstall(ID3D11Device* dev)
 {
+    HudInstallSetRtHook();
     static bool done;
     if (done || !g_cfg.vrHud) return;
     done = true;
@@ -417,12 +431,6 @@ void HudInstall(ID3D11Device* dev)
     void** vt = *(void***)dev;
     MH_CreateHook(vt[5], (void*)HCreateTex2D, (void**)&g_oCreateTex2D);   // ID3D11Device::CreateTexture2D
     MH_EnableHook(vt[5]);
-    // sub esp, 0x20; mov eax, [__security_cookie]
-    static const uint8_t sig[] = { 0x83, 0xEC, 0x20, 0xA1 };
-    uint8_t* fn = (uint8_t*)GetModuleHandleW(nullptr) + kSetRTRva;
-    bool ok = !memcmp(fn, sig, sizeof sig) && MH_CreateHook(fn, (void*)HookSetRT, (void**)&g_origSetRT) == MH_OK &&
-              MH_EnableHook(fn) == MH_OK;
-    Log("hud: GFx SetRenderTarget %p %s", fn, ok ? "hooked" : "NOT FOUND - HUD stays in the eyes");
 }
 
 // debug "hudsave": the layer drawn over grey, as the panel's shader takes its coverage

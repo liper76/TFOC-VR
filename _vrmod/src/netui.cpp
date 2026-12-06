@@ -1102,8 +1102,8 @@ const wchar_t* const kTxtJoiningRu   = L"\x041F\x043E\x0434\x043A\x043B\x044E\x0
 const wchar_t* const kTxtJoiningEn   = L"Connecting: ";
 const wchar_t* const kTxtNoAnswerRu  = L"\x041D\x0435\x0442 \x043E\x0442\x0432\x0435\x0442\x0430: ";
 const wchar_t* const kTxtNoAnswerEn  = L"No answer: ";
-const wchar_t* const kTxtDescNoAnsRu = L"\x0421\x0435\x0440\x0432\x0435\x0440 \x043D\x0435 \x043E\x0442\x0432\x0435\x0442\x0438\x043B \x0437\x0430 25 \x0441: \x043F\x043E\x0434\x043A\x043B\x044E\x0447\x0435\x043D\x0438\x0435 \x043E\x0442\x043C\x0435\x043D\x0435\x043D\x043E.";
-const wchar_t* const kTxtDescNoAnsEn = L"Server did not reply in 25 s: connection cancelled.";
+const wchar_t* const kTxtDescNoAnsRu = L"\x0421\x0435\x0440\x0432\x0435\x0440 \x043D\x0435 \x043E\x0442\x0432\x0435\x0442\x0438\x043B \x0437\x0430 20 \x0441: \x043F\x043E\x0434\x043A\x043B\x044E\x0447\x0435\x043D\x0438\x0435 \x043E\x0442\x043C\x0435\x043D\x0435\x043D\x043E.";
+const wchar_t* const kTxtDescNoAnsEn = L"Server did not reply in 20 s: connection cancelled.";
 
 std::vector<Row> MakeRows()
 {
@@ -1634,7 +1634,7 @@ void RunRow(int i)
 // CancelPending; through the Scaleform debug binding, engine.cpp EngineDebugConsoleCommand - this build has no
 // Actor.ConsoleCommand), net.cpp's status says so and Find Game's row that started it reads "no answer".
 // net.cpp's joins (Find Game, the VR menu, "mp join") start it.
-constexpr DWORD kJoinWaitMs = 25000;
+constexpr DWORD kJoinWaitMs = 20000;
 volatile DWORD g_joinWatchUntil = 0;   // set from net.cpp's thread too
 uintptr_t g_gameEngine = 0;
 int g_offPendingLevel = -2;
@@ -1683,7 +1683,10 @@ void JoinWatch()
     }
     if (now - g_pendSince < kJoinWaitMs) return;
     Log("netui: no answer from the server in %u s - connection cancelled", (unsigned)(kJoinWaitMs / 1000));
-    if (!EngineDebugConsoleCommand("cancel")) Log("netui: the cancel didn't run: the engine gives up by itself in ~60 s");
+    if (!EngineDebugConsoleCommand("cancel")) {
+        Log("netui: cancel binding unavailable on frozen travel - recovering via UI_FrontEnd_m");
+        GfxQueueClientTravel("UI_FrontEnd_m");
+    }
     g_pendSince = 0;
     g_joinFailUntil = now + 20000;
     g_joinNext = now + 1000;
@@ -2962,8 +2965,34 @@ void NativeUiCancelJoin()
 
 void NativeUiNoteJoin()
 {
+    g_pendSince = 0;
+    g_joinFailUntil = 0;
+    g_joinNext = 0;
     const DWORD t = GetTickCount() + 60000;
     g_joinWatchUntil = t ? t : 1;
+}
+
+void NativeUiCancelStalePendingBeforeTravel()
+{
+    if (g_offPendingLevel == -2) g_offPendingLevel = PropOffset("Engine.GameEngine.GPendingLevel");
+    if (g_offPendingLevel < 0) return;
+    if (!g_gameEngine) {
+        const uintptr_t cls = ClassNamed("GameEngine");
+        char nm[64];
+        for (uint32_t i = 0, n = ObjCount(); cls && i < n && !g_gameEngine; i++) {
+            const uintptr_t x = ObjAt(i);
+            if (x && IsA(x, cls) && ObjName(x, nm, sizeof nm) && strncmp(nm, "Default__", 9)) g_gameEngine = x;
+        }
+    }
+    if (!g_gameEngine) return;
+    const uintptr_t pending = ReadU32(g_gameEngine + g_offPendingLevel);
+    if (pending) {
+        Log("netui: cancelling stale GPendingLevel %08X before switching servers", (unsigned)pending);
+        EngineDebugConsoleCommand("cancel");
+    }
+    g_pendSince = 0;
+    g_joinFailUntil = 0;
+    g_joinNext = 0;
 }
 
 void NativeUiNoteQuit()

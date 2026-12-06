@@ -7,6 +7,7 @@ bool NativeUiProcessEvent(void* obj, void* func, void* parms, void* result);   /
 void NativeUiPump(void* obj, void* func);                                  // game thread: "mp call"s, the lobby watch
 bool NativeUiCommand(const char* args);                                    // "mp nui ...", "mp call ...", "mp travel ..."
 void NativeUiNoteJoin();                                                   // a join's ClientTravel queued: watch it
+void NativeUiCancelStalePendingBeforeTravel();                             // drop any prior stuck GPendingLevel before switching servers
 void NativeUiNoteQuit();                                                   // a match quit from its pause menu (game thread)
 
 // net.cpp

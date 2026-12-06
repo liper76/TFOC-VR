@@ -3,6 +3,7 @@
 // (+0x30) is the native FGFxMovie, which holds the GFxMovieView.
 #include "common.h"
 #include "serverbrowser.h"
+#include "netui.h"
 #include "bossmode.h"
 #include "sdk_mods.h"
 #include "vricons.h"
@@ -2136,7 +2137,12 @@ void GfxTick()
             for (const auto& ev : causeEvents) EngineCauseEvent(pc, ev.c_str());
             for (const auto& cc : consoleCmds) EngineConsoleCommand(pc, cc.c_str());
             if (!serverTravelUrl.empty()) EngineServerTravel(pc, serverTravelUrl.c_str(), true);
-            if (!travelUrl.empty()) EngineClientTravel(pc, travelUrl.c_str());
+            if (!travelUrl.empty()) {
+                const bool isRemoteAddr = (strchr(travelUrl.c_str(), ':') != nullptr) ||
+                                          (travelUrl[0] >= '0' && travelUrl[0] <= '9');
+                if (isRemoteAddr) NativeUiCancelStalePendingBeforeTravel();
+                EngineClientTravel(pc, travelUrl.c_str());
+            }
             if (!switchUrl.empty()) EngineSwitchLevel(pc, switchUrl.c_str());
         } else {
             if (!switchUrl.empty()) Log("gfx: switchlevel \"%s\" failed (no PlayerController)", switchUrl.c_str());

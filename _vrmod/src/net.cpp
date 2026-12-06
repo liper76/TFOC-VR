@@ -2198,9 +2198,15 @@ DWORD WINAPI NetThread(LPVOID)
         ApplyStatusResponse(resp);
         if (req.rfind("JOIN ", 0) == 0) {
             std::string addr = ExtractField(resp, "addr");
-            char expectedTunnel[64];
-            _snprintf_s(expectedTunnel, _TRUNCATE, "127.0.0.1:%d", g_cfg.netTunnelPort);
-            if (resp.rfind("OK ", 0) == 0 && addr == expectedTunnel) {
+            auto parseLoopbackTunnel = [](const std::string& s) -> bool {
+                if (s.rfind("127.0.0.1:", 0) != 0) return false;
+                const char* pstr = s.c_str() + 10;
+                if (!*pstr) return false;
+                char* end = nullptr;
+                unsigned long pt = strtoul(pstr, &end, 10);
+                return end != pstr && *end == '\0' && pt >= 1024 && pt <= 65535;
+            };
+            if (resp.rfind("OK ", 0) == 0 && parseLoopbackTunnel(addr)) {
                 NetSetTcpDriver(true);
                 NetProtectLobbyEntry(25000);
                 NativeUiNoteJoin();   // netui watches the connection: no answer -> cancelled
@@ -2803,7 +2809,9 @@ DWORD WINAPI NetPoseThread(LPVOID)
                         sendPkt = g_localPose;
                         doSend = true;
                     }
-                    const DWORD bossInterval = ((g_localBossPkt.flags & kVrBossGrabbing) || g_localBossUrgent > 0) ? 24u : 150u;
+                    const DWORD bossInterval = (g_localBossUrgent > 0) ? 24u :
+                                             ((g_localBossPkt.flags & kVrBossGrabbing) ? 24u :
+                                              ((g_localBossPkt.flags & kVrBossFiringFlame) ? 32u : 150u));
                     if (hostActive && g_localBossValid && (now - g_localBossTick) < 1200 &&
                         (g_localBossUrgent > 0 || (now - lastBossSendTick) >= bossInterval)) {
                         sendBoss = g_localBossPkt;
@@ -3614,14 +3622,19 @@ static bool ConnectServerEntry(const NetServerEntry& srv, bool migrating = false
         Log("net: security: blocked connect to invalid addr \"%s\"", srv.address.c_str());
         return false;
     }
+    bool needLeaveBridge = IsBridgeRunning();
     {
         std::lock_guard<std::mutex> lk(g_mu);
+        if (g_ui.lobbyId != 0 || g_ui.role != "IDLE") needLeaveBridge = true;
+        g_ui.lobbyId = 0;
+        g_ui.role = "IDLE";
         g_hostBeaconActive = false;
         g_hostTravelUrl.clear();
         g_ui.noteRu = L"\x041F\x043E\x0434\x043A\x043B\x044E\x0447\x0435\x043D\x0438\x0435: " + Utf8ToW(srv.name.c_str()) + L" (" + Utf8ToW(addr.c_str()) + L")";
         g_ui.noteEn = L"Connecting: " + Utf8ToW(srv.name.c_str()) + L" (" + Utf8ToW(addr.c_str()) + L")";
         g_ui.version++;
     }
+    if (needLeaveBridge) QueueBridgeReq("LEAVE");
     BossModeSetHostActive(false, 0);
     NetClearBossState();
     NetSetTcpDriver(true);
@@ -3723,14 +3736,20 @@ void NetUiDirectJoin()
     }
     MigrHostLeaving(kMigrNow);
     MigrForget();
+    NetClearRemoteProps();
+    bool needLeaveBridge = IsBridgeRunning();
     {
         std::lock_guard<std::mutex> lk(g_mu);
+        if (g_ui.lobbyId != 0 || g_ui.role != "IDLE") needLeaveBridge = true;
+        g_ui.lobbyId = 0;
+        g_ui.role = "IDLE";
         g_hostBeaconActive = false;
         g_hostTravelUrl.clear();
         g_ui.noteRu = L"\x041F\x0440\x044F\x043C\x043E\x0435 \x043F\x043E\x0434\x043A\x043B\x044E\x0447\x0435\x043D\x0438\x0435: " + Utf8ToW(addr.c_str());
         g_ui.noteEn = L"Direct connect: " + Utf8ToW(addr.c_str());
         g_ui.version++;
     }
+    if (needLeaveBridge) QueueBridgeReq("LEAVE");
     BossModeSetHostActive(false, 0);
     NetClearBossState();
     NetSetTcpDriver(true);
@@ -4363,8 +4382,12 @@ void NetPublishBossState(const VrNetBossPkt& pkt)
     std::lock_guard<std::mutex> lk(g_poseMu);
     const bool hadGrab = g_localBossValid && ((g_localBossPkt.flags & kVrBossGrabbing) != 0);
     const bool hasGrab = ((cp.flags & kVrBossGrabbing) != 0);
+    const bool hadFlame = g_localBossValid && ((g_localBossPkt.flags & kVrBossFiringFlame) != 0);
+    const bool hasFlame = ((cp.flags & kVrBossFiringFlame) != 0);
     if (hadGrab != hasGrab || cp.phase != g_localBossPkt.phase || cp.roundCount != g_localBossPkt.roundCount)
         g_localBossUrgent = 5;
+    else if (hadFlame != hasFlame && g_localBossUrgent < 3)
+        g_localBossUrgent = 3;
     g_localBossPkt = cp;
     g_localBossTick = now;
     g_localBossValid = (cp.phase != kBossOff);

@@ -2073,28 +2073,6 @@ static void BossJumpPadLaunch(uintptr_t pawn, uintptr_t wi)
         s[0], s[1], s[2], tg[0], tg[1], aimZ, t, v[0], v[1], v[2], g);
 }
 
-static uintptr_t ResolvePawnRobotSkelMesh(uintptr_t pawn)
-{
-    static int oRf = -2, oFormMesh = -2, oSkel = -2, oPawnMesh = -2;
-    if (oRf == -2) {
-        oRf = PropOffset("TransGame.TnPawn._RobotForm");
-        oFormMesh = PropOffset("TransGame.TnTransformerForm._MeshComponent");
-        oSkel = PropOffset("Engine.SkeletalMeshComponent.SkeletalMesh");
-        oPawnMesh = PropOffset("Engine.Pawn.Mesh");
-    }
-    uintptr_t sk = 0;
-    if (oRf >= 0 && oFormMesh >= 0 && oSkel >= 0) {
-        uintptr_t rf = ReadU32Local(pawn + oRf);
-        uintptr_t fm = (rf && IsLiveObject(rf)) ? ReadU32Local(rf + oFormMesh) : 0;
-        sk = (fm && IsLiveObject(fm)) ? ReadU32Local(fm + oSkel) : 0;
-    }
-    if ((!sk || !IsLiveObject(sk)) && oPawnMesh >= 0 && oSkel >= 0) {
-        uintptr_t pm = ReadU32Local(pawn + oPawnMesh);
-        if (pm && IsLiveObject(pm)) sk = ReadU32Local(pm + oSkel);
-    }
-    return (sk && IsLiveObject(sk)) ? sk : 0;
-}
-
 static void SyncDroppedArmorChunks(uintptr_t bossPawn, uint8_t roundCount, uint16_t curStages)
 {
     if (!bossPawn || !IsLiveObject(bossPawn) || EngineInServerTravel() || curStages == 0) return;
@@ -2120,10 +2098,8 @@ static void SyncDroppedArmorChunks(uintptr_t bossPawn, uint8_t roundCount, uint1
             if (g_boss.spawnedChunkMask & bit) continue;
 
             float spawnPos[3] = {};
-            uintptr_t skelMesh = 0;
-            bool gotWorld = BodyGetBruticusPlateWorldPos(plateIdx, tier, spawnPos, skelMesh);
-            if (!skelMesh || !IsLiveObject(skelMesh)) skelMesh = ResolvePawnRobotSkelMesh(bossPawn);
-            if (!skelMesh) return;   // wait until Bruticus mesh is ready
+            uintptr_t dummySkel = 0;
+            bool gotWorld = BodyGetBruticusPlateWorldPos(plateIdx, tier, spawnPos, dummySkel);
 
             g_boss.spawnedChunkMask |= bit;
             if (!gotWorld) {
@@ -2150,38 +2126,12 @@ static void SyncDroppedArmorChunks(uintptr_t bossPawn, uint8_t roundCount, uint1
             const uint32_t propId = 0xB7000000u | (((uint32_t)roundCount & 0xFFu) << 8) |
                                     ((uint32_t)plateIdx << 2) | (uint32_t)tier;
 
-            float chunkScale = 2.05f;
-            {
-                static int oRf = -2, oFormMesh = -2, oPawnMesh = -2;
-                if (oRf == -2) {
-                    oRf = PropOffset("TransGame.TnPawn._RobotForm");
-                    oFormMesh = PropOffset("TransGame.TnTransformerForm._MeshComponent");
-                    oPawnMesh = PropOffset("Engine.Pawn.Mesh");
-                }
-                uintptr_t meshComp = 0;
-                if (oRf >= 0 && oFormMesh >= 0) {
-                    uintptr_t rf = ReadU32Local(bossPawn + oRf);
-                    if (rf && IsLiveObject(rf)) meshComp = ReadU32Local(rf + oFormMesh);
-                }
-                if ((!meshComp || !IsLiveObject(meshComp)) && oPawnMesh >= 0)
-                    meshComp = ReadU32Local(bossPawn + oPawnMesh);
-                if (meshComp && IsLiveObject(meshComp)) {
-                    float mLtw[16];
-                    if (EngineCompLocalToWorld(meshComp, mLtw)) {
-                        float c0 = sqrtf(mLtw[0] * mLtw[0] + mLtw[1] * mLtw[1] + mLtw[2] * mLtw[2]);
-                        if (c0 > 1.05f && c0 < 4.0f) chunkScale = c0;
-                    }
-                }
-            }
-            if (chunkScale < 1.0f) chunkScale = 1.0f;
-            if (chunkScale > 3.5f) chunkScale = 3.5f;
-
-            uintptr_t smc = 0;
-            uintptr_t act = EngineSpawnSkeletalMeshActor(bossPawn, skelMesh, spawnPos, rot, chunkScale, smc, true);
-            if (act && smc) {
-                BodyRegisterArmorChunk(act, smc, plateIdx, tier, propId);
+            const float debrisScale = 0.45f + 0.12f * (float)tier;
+            uintptr_t act = EngineSpawnDebrisProxy(bossPawn, spawnPos, rot, debrisScale);
+            if (act) {
+                BodyRegisterArmorChunk(act, 0, plateIdx, tier, propId);
                 PullLaunchArmorChunk(act, bossPawn, spawnPos, popVel, popAng);
-                Log("boss: dropped armor chunk %08X plate=%d(%s) tier=%d propId=%08X at %.0f %.0f %.0f",
+                Log("boss: dropped static armor debris %08X plate=%d(%s) tier=%d propId=%08X at %.0f %.0f %.0f",
                     (unsigned)act, plateIdx, kPlateNames[plateIdx], tier, propId,
                     spawnPos[0], spawnPos[1], spawnPos[2]);
             }
@@ -2533,7 +2483,7 @@ static void BossModeClientTick(uintptr_t pc, DWORD now)
 
     if (!g_boss.dbgGrabOverride) {
         g_boss.grabVictimHash = (bp.flags & kVrBossGrabbing) ? bp.grabVictimHash : 0;
-        memcpy(g_boss.grabPos, bp.grabPos, 12);
+        if (bp.flags & kVrBossGrabbing) memcpy(g_boss.grabPos, bp.grabPos, 12);
     }
     BossModeUpdateLocalGrabPhysics();
 
@@ -3380,7 +3330,9 @@ void BossModeTick()
     }
 
     const uint32_t effGrabHash = g_boss.dbgGrabOverride ? g_boss.dbgGrabHash : g_boss.grabVictimHash;
-    const DWORD pubInterval = (effGrabHash != 0) ? 24u : 150u;
+    float fOrig[3] = {}, fDir[3] = {};
+    const bool firingFlame = BodyIsBruticusFiringFlame(fOrig, fDir);
+    const DWORD pubInterval = (effGrabHash != 0) ? 24u : (firingFlame ? 32u : 150u);
     if (now - g_boss.lastPubTick >= pubInterval || g_boss.phase >= kBossHuntersWin) {
         g_boss.lastPubTick = now;
         VrNetBossPkt pkt = {};
@@ -3390,7 +3342,7 @@ void BossModeTick()
         pkt.phase = g_boss.phase;
         pkt.flags = (uint8_t)((g_boss.rotationMode ? kVrBossRotation : 0) |
                               (effGrabHash != 0 ? kVrBossGrabbing : 0) |
-                              (BodyIsBruticusFiringFlame() ? kVrBossFiringFlame : 0) |
+                              (firingFlame ? kVrBossFiringFlame : 0) |
                               (VRBruticusShieldActive() ? kVrBossShieldActive : 0));
         pkt.kickSeq = BodyBruticusKickSeq();
         pkt.timeLeftSec = (uint16_t)std::max(0, std::min(timeLeft, 14400));
@@ -3411,6 +3363,22 @@ void BossModeTick()
         pkt.grabVictimHash = effGrabHash;
         if (effGrabHash != 0) {
             memcpy(pkt.grabPos, g_boss.dbgGrabOverride ? g_boss.dbgGrabPos : g_boss.grabPos, 12);
+        } else if (firingFlame) {
+            memcpy(pkt.grabPos, fOrig, 12);
+            float dlen = sqrtf(fDir[0] * fDir[0] + fDir[1] * fDir[1] + fDir[2] * fDir[2]);
+            float nx = dlen > 1e-4f ? (fDir[0] / dlen) : 1.0f;
+            float ny = dlen > 1e-4f ? (fDir[1] / dlen) : 0.0f;
+            float nz = dlen > 1e-4f ? (fDir[2] / dlen) : 0.0f;
+            auto enc = [](float v) -> uint8_t {
+                int q = (int)lroundf(v * 127.0f);
+                if (q < -127) q = -127;
+                if (q > 127) q = 127;
+                return (uint8_t)(int8_t)q;
+            };
+            pkt.reserved[0] = enc(nx);
+            pkt.reserved[1] = enc(ny);
+            pkt.reserved[2] = enc(nz);
+            pkt.reserved[3] = 0xF1u;
         }
         NetPublishBossState(pkt);
     }
@@ -3678,6 +3646,28 @@ bool BossModeGetRemoteAttackState(bool& firingFlame, bool& shieldActive, uint8_t
     firingFlame = (bp.flags & kVrBossFiringFlame) != 0;
     shieldActive = (bp.flags & kVrBossShieldActive) != 0;
     kickSeq = bp.kickSeq;
+    return true;
+}
+
+bool BossModeGetRemoteFlameRay(float outOrigin[3], float outDir[3])
+{
+    VrNetBossPkt bp = {};
+    if (!NetGetBossState(bp) || bp.phase != kBossActive || !(bp.flags & kVrBossFiringFlame) ||
+        (bp.flags & kVrBossGrabbing) || bp.reserved[3] != 0xF1u) {
+        return false;
+    }
+    if (!isfinite(bp.grabPos[0]) || !isfinite(bp.grabPos[1]) || !isfinite(bp.grabPos[2])) return false;
+    float dx = (float)(int8_t)bp.reserved[0] / 127.0f;
+    float dy = (float)(int8_t)bp.reserved[1] / 127.0f;
+    float dz = (float)(int8_t)bp.reserved[2] / 127.0f;
+    float dlen = sqrtf(dx * dx + dy * dy + dz * dz);
+    if (dlen < 0.1f) return false;
+    if (outOrigin) memcpy(outOrigin, bp.grabPos, 12);
+    if (outDir) {
+        outDir[0] = dx / dlen;
+        outDir[1] = dy / dlen;
+        outDir[2] = dz / dlen;
+    }
     return true;
 }
 
