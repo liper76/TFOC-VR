@@ -284,12 +284,24 @@ static void HookDevice9(IDirect3DDevice9* dev)
         g_oSetRS9 ? "blends on its own" : "stays a*a");
 }
 
+static size_t SafeStackDwords(const void* sp, size_t maxDwords)
+{
+    const NT_TIB* tib = (const NT_TIB*)NtCurrentTeb();
+    const uintptr_t cur = (uintptr_t)sp;
+    const uintptr_t top = tib ? (uintptr_t)tib->StackBase : 0;
+    if (!top || cur >= top) return 0;
+    const size_t avail = (top - cur) / sizeof(uintptr_t);
+    return avail < maxDwords ? avail : maxDwords;
+}
+
 // Is one of the exe's return addresses (rva) on the stack just above this frame?
 static bool CalledFrom(const void* sp, uintptr_t rva)
 {
-    uintptr_t want = (uintptr_t)GetModuleHandleW(nullptr) + rva;
+    static uintptr_t s_exe = (uintptr_t)GetModuleHandleW(nullptr);
+    uintptr_t want = s_exe + rva;
     const uintptr_t* p = (const uintptr_t*)sp;
-    for (int k = 0; k < 0xC0; k++)
+    const size_t n = SafeStackDwords(sp, 0xC0);
+    for (size_t k = 0; k < n; k++)
         if (p[k] == want) return true;
     return false;
 }
@@ -311,7 +323,8 @@ static void TraceSetRT(void* self, void* rt, const void* sp)
                         !rt ? "default" : (uint8_t*)rt - 0xC == *(void**)((uint8_t*)self + 0x10) ? "frame" : "other");
     uintptr_t lo = (uintptr_t)GetModuleHandleW(nullptr);
     const uintptr_t* p = (const uintptr_t*)sp;
-    for (int k = 0, m = 0; k < 0x100 && m < 8 && len < 240; k++)
+    const size_t n = SafeStackDwords(sp, 0x100);
+    for (size_t k = 0, m = 0; k < n && m < 8 && len < 240; k++)
         if (p[k] > lo + 0x1000 && p[k] < lo + 0xF61000) { len += sprintf_s(b + len, sizeof b - len, " %X", (unsigned)(p[k] - lo)); m++; }
     Log("%s", b);
 }
