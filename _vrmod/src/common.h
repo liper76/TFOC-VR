@@ -340,6 +340,7 @@ uint32_t EnginePawnPlayerNameHash(uintptr_t pawn);
 bool EngineDisableNetDownloads();
 uintptr_t EngineSpawnSkeletalMeshActor(uintptr_t contextActor, uintptr_t skelMesh, const float loc[3],
                                        const int rot[3], float drawScale, uintptr_t& outSkelComp);
+uintptr_t EngineSpawnDebrisProxy(uintptr_t contextActor, const float loc[3], const int rot[3], float drawScale);
 void EngineDestroyActor(uintptr_t actor);
 
 // net.cpp: Multiplayer & Escalation session manager (IpDrv.TcpNetDriver + Steam Spacewar sidecar)
@@ -365,6 +366,7 @@ bool EnginePreloadBruticus(bool applyBossBalance);
 bool EngineBruticusLoaded();
 void GfxQueueBruticusPreload(bool applyBossBalance);
 bool VRFlatSettingsOpen();
+void VRCloseOverlaysOnTravel();
 void VRDebugFlatShot(const char* path);
 
 // vr.cpp: OpenXR output from a hook on the D3D11 Present that dgVoodoo calls: theater screen, or stereo
@@ -530,6 +532,7 @@ bool GameSingleThreadRender();           // main.cpp: the engine renders on the 
 void DebugStart();
 void DebugInstallExitGuards();   // InitThread, once the exe's code is final (after CameraStart)
 void FocusStart();
+void FocusReleaseClipCursor();
 bool DebugGetPad(XINPUT_GAMEPAD& out);   // true while a script drives the pad
 
 // engine.cpp: held/impaled actor pawn-collision suppression & pure VR destructible grab trigger

@@ -2,6 +2,7 @@
 // written by path in a movie's view. The movies are the GFxMoviePlayer objects ui.cpp finds; a player's pMovie
 // (+0x30) is the native FGFxMovie, which holds the GFxMovieView.
 #include "common.h"
+#include "serverbrowser.h"
 #include "bossmode.h"
 #include "vricons.h"
 #include "vrprompts.h"
@@ -622,8 +623,8 @@ void __fastcall HookDisplay(void* view, void* edx)
 {
     if (VRPanoCapHideOverlay()) return;
     DrawnEntry& entry = NoteDrawn(view);
-    if (entry.kind == kViewCursor && g_menuPtrActive.load() && !g_dbgShowCursor.load()) {
-        if (!g_loggedCursorHide) { g_loggedCursorHide = true; Log("gfx: hiding native flash mouse cursor while VR laser is active"); }
+    if (entry.kind == kViewCursor && (g_menuPtrActive.load() || ServerBrowserIsOpen() || VRFlatSettingsOpen()) && !g_dbgShowCursor.load()) {
+        if (!g_loggedCursorHide) { g_loggedCursorHide = true; Log("gfx: hiding native flash mouse cursor while VR laser or overlay is active"); }
         return;
     }
     if (g_rtTrace > 0)
@@ -2039,6 +2040,7 @@ void GfxQueueSwitchLevel(const char* url)
 void GfxQueueClientTravel(const char* url)
 {
     if (!url || !*url) return;
+    VRCloseOverlaysOnTravel();
     std::lock_guard<std::mutex> g(g_lock);
     g_pendingClientTravel = url;
 }

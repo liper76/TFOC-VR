@@ -8738,9 +8738,11 @@ void __fastcall HookCompose(void* comp, void* edx, float arg)
                 bool rFlame = false, rShield = false;
                 uint8_t rKick = 0;
                 if (BossModeGetRemoteAttackState(rFlame, rShield, rKick)) {
-                    static int s_rfInit = 0, s_rfAtt = -1, s_rfTmpl = -1, s_rfAct = -1, s_rfHid = -1;
-                    static uint32_t s_rfActM = 0, s_rfHidM = 0;
+                    static int s_rfInit = 0, s_rfAtt = -1, s_rfTmpl = -1, s_rfAct = -1, s_rfHid = -1, s_rfReatt = -1;
+                    static int s_rfWep = -1, s_rfComps = -1;
+                    static uint32_t s_rfActM = 0, s_rfHidM = 0, s_rfReattM = 0;
                     static uintptr_t s_rfPsc = 0;
+                    static bool s_prevRFlame = false, s_prevRShield = false;
                     if (!s_rfInit) {
                         s_rfInit = 1;
                         s_rfPsc  = FindObject("Engine.ParticleSystemComponent");
@@ -8748,31 +8750,61 @@ void __fastcall HookCompose(void* comp, void* edx, float arg)
                         s_rfTmpl = PropOffset("Engine.ParticleSystemComponent.Template");
                         s_rfAct  = PropOffset("Engine.ParticleSystemComponent.bIsActive", &s_rfActM);
                         s_rfHid  = PropOffset("Engine.PrimitiveComponent.HiddenGame", &s_rfHidM);
+                        s_rfReatt = PropOffset("Engine.ActorComponent.bNeedsReattach", &s_rfReattM);
+                        s_rfWep  = PropOffset("Engine.Pawn.weapon");
+                        s_rfComps = PropOffset("Engine.Actor.Components");
                     }
+                    int toggledFlame = 0, toggledShield = 0;
+                    auto applyPsc = [&](uintptr_t psc) {
+                        if (!psc || !IsLiveObject(psc) || !IsA(psc, s_rfPsc)) return;
+                        uintptr_t tm = ReadU32(psc + s_rfTmpl);
+                        char tn[96] = "";
+                        if (!tm || !IsLiveObject(tm) || !ObjName(tm, tn, sizeof tn)) return;
+                        bool isFlameFx = ContainsCI(tn, "FlamethrowerTorch");
+                        bool isShieldFx = ContainsCI(tn, "Heliblade_Shield");
+                        if (!isFlameFx && !isShieldFx) return;
+                        bool wantOn = isFlameFx ? rFlame : rShield;
+                        bool dirty = false;
+                        if (s_rfAct > 0 && s_rfActM) {
+                            uint32_t w = ReadU32(psc + s_rfAct);
+                            uint32_t nw = wantOn ? (w | s_rfActM) : (w & ~s_rfActM);
+                            if (nw != w) { *(volatile uint32_t*)(psc + s_rfAct) = nw; dirty = true; }
+                        }
+                        if (s_rfHid > 0 && s_rfHidM) {
+                            uint32_t w = ReadU32(psc + s_rfHid);
+                            uint32_t nw = wantOn ? (w & ~s_rfHidM) : (w | s_rfHidM);
+                            if (nw != w) { *(volatile uint32_t*)(psc + s_rfHid) = nw; dirty = true; }
+                        }
+                        if (dirty && s_rfReatt > 0 && s_rfReattM) {
+                            uint32_t rw = ReadU32(psc + s_rfReatt);
+                            *(volatile uint32_t*)(psc + s_rfReatt) = rw | s_rfReattM;
+                        }
+                        if (isFlameFx) ++toggledFlame;
+                        if (isShieldFx) ++toggledShield;
+                    };
                     if (s_rfPsc && s_rfAtt > 0 && s_rfTmpl > 0) {
                         uintptr_t ad = ReadU32((uintptr_t)comp + s_rfAtt);
                         uint32_t an = ReadU32((uintptr_t)comp + s_rfAtt + 4);
                         for (uint32_t i = 0; ad >= 0x10000 && i < an && i < 64; ++i) {
-                            uintptr_t psc = ReadU32(ad + i * 0x30);
-                            if (!psc || !IsLiveObject(psc) || !IsA(psc, s_rfPsc)) continue;
-                            uintptr_t tm = ReadU32(psc + s_rfTmpl);
-                            char tn[96] = "";
-                            if (!tm || !IsLiveObject(tm) || !ObjName(tm, tn, sizeof tn)) continue;
-                            bool isFlameFx = ContainsCI(tn, "FlamethrowerTorch");
-                            bool isShieldFx = ContainsCI(tn, "Heliblade_Shield");
-                            if (!isFlameFx && !isShieldFx) continue;
-                            bool wantOn = isFlameFx ? rFlame : rShield;
-                            if (s_rfAct > 0 && s_rfActM) {
-                                uint32_t w = ReadU32(psc + s_rfAct);
-                                uint32_t nw = wantOn ? (w | s_rfActM) : (w & ~s_rfActM);
-                                if (nw != w) *(volatile uint32_t*)(psc + s_rfAct) = nw;
-                            }
-                            if (s_rfHid > 0 && s_rfHidM) {
-                                uint32_t w = ReadU32(psc + s_rfHid);
-                                uint32_t nw = wantOn ? (w & ~s_rfHidM) : (w | s_rfHidM);
-                                if (nw != w) *(volatile uint32_t*)(psc + s_rfHid) = nw;
+                            applyPsc(ReadU32(ad + i * 0x30));
+                        }
+                        if (toggledFlame == 0 && s_rfWep > 0 && s_rfComps > 0) {
+                            uintptr_t bp = ResolveRemoteRobotPawn((uintptr_t)comp);
+                            uintptr_t bw = (bp && IsLiveObject(bp)) ? ReadU32(bp + s_rfWep) : 0;
+                            if (bw && IsLiveObject(bw)) {
+                                uintptr_t cd = ReadU32(bw + s_rfComps);
+                                uint32_t cn = ReadU32(bw + s_rfComps + 4);
+                                for (uint32_t i = 0; cd >= 0x10000 && i < cn && i < 32; ++i) {
+                                    applyPsc(ReadU32(cd + i * 4));
+                                }
                             }
                         }
+                    }
+                    if (rFlame != s_prevRFlame || rShield != s_prevRShield) {
+                        s_prevRFlame = rFlame;
+                        s_prevRShield = rShield;
+                        Log("body: remote Bruticus FX flame=%d(psc=%d) shield=%d(psc=%d)",
+                            rFlame ? 1 : 0, toggledFlame, rShield ? 1 : 0, toggledShield);
                     }
                 }
             }

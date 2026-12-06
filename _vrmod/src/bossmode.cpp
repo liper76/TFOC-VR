@@ -305,7 +305,7 @@ static void EnsureBruticusVisible(uintptr_t pawn)
     if (!pawn || !IsLiveObject(pawn)) return;
     static int oActHidden = -2, oPrimHidden = -2, oOwnerNoSee = -2, oOnlyOwner = -2;
     static int oNeedsReatt = -2, oCompScale = -2, oSkelMesh = -2;
-    static int oRf = -2, oMesh = -2, oFormMesh = -2, oFormAtt = -2;
+    static int oRf = -2, oMesh = -2, oFormMesh = -2, oFormAtt = -2, oSemiOpac = -2;
     static int oCloak = -2, oStealthMgr = -2, oStealthing = -2;
     static uint32_t mActHidden = 0, mPrimHidden = 0, mOwnerNoSee = 0, mOnlyOwner = 0;
     static uint32_t mNeedsReatt = 0, mCloak = 0, mStealthing = 0;
@@ -322,6 +322,7 @@ static void EnsureBruticusVisible(uintptr_t pawn)
         oMesh = PropOffset("Engine.Pawn.Mesh");
         oFormMesh = PropOffset("TransGame.TnTransformerForm._MeshComponent");
         oFormAtt = PropOffset("TransGame.TnTransformerForm._MeshAttachments");
+        oSemiOpac = PropOffset("TransGame.TnPawn.SemiTransparentRenderingOpacity");
         oCloak = PropOffset("TransGame.TnPawn._IsCloaking", &mCloak);
         oStealthMgr = PropOffset("TransGame.TnPawn._StealthManager");
         oStealthing = PropOffset("TransGame.TnStealthManager._IsStealthing", &mStealthing);
@@ -335,6 +336,13 @@ static void EnsureBruticusVisible(uintptr_t pawn)
         }
     };
     clearActorHidden(pawn);
+    if (oSemiOpac >= 0) {
+        float op = 1.0f;
+        if (ReadMem(pawn + oSemiOpac, &op, 4) && (!isfinite(op) || op < 0.99f)) {
+            float one = 1.0f;
+            memcpy((void*)(pawn + oSemiOpac), &one, 4);
+        }
+    }
     if (oCloak >= 0 && mCloak) {
         uint32_t cv = ReadU32Local(pawn + oCloak);
         if (cv & mCloak) { uint32_t nv = cv & ~mCloak; memcpy((void*)(pawn + oCloak), &nv, 4); }
@@ -808,6 +816,23 @@ static int TrySpawnBossAsBruticus(uintptr_t gameInfo, uintptr_t worldInfo, uintp
 
     auto finalizeBruticusPlacement = [&](uintptr_t pw) -> int {
         restorePawnColAndPhys(pw);
+        // Ensure Bruticus is always net-relevant to all hunters regardless of distance.
+        {
+            static int oAlwaysRel = -2, oOnlyOwnerRel = -2;
+            static uint32_t mAlwaysRel = 0, mOnlyOwnerRel = 0;
+            if (oAlwaysRel == -2) {
+                oAlwaysRel = PropOffset("Engine.Actor.bAlwaysRelevant", &mAlwaysRel);
+                oOnlyOwnerRel = PropOffset("Engine.Actor.bOnlyRelevantToOwner", &mOnlyOwnerRel);
+            }
+            if (oAlwaysRel >= 0 && mAlwaysRel) {
+                uint32_t v = ReadU32Local(pw + oAlwaysRel) | mAlwaysRel;
+                memcpy((void*)(pw + oAlwaysRel), &v, 4);
+            }
+            if (oOnlyOwnerRel >= 0 && mOnlyOwnerRel) {
+                uint32_t v = ReadU32Local(pw + oOnlyOwnerRel) & ~mOnlyOwnerRel;
+                memcpy((void*)(pw + oOnlyOwnerRel), &v, 4);
+            }
+        }
         EnsureBruticusVisible(pw);
         EngineSetPawnCollisionSize(pw, origR, origH);
         float targetPos[3] = {};
@@ -1973,30 +1998,42 @@ static bool CallOnRepCharacterDataSafe(uintptr_t fnAddr, uintptr_t pri)
 }
 
 // Client-side reconstruction of Bruticus when UConnectionPackageMap serialized ChassisType/_Blueprint as NULL.
+static int g_clientBrutRepairTries = 0;
 static void RepairClientBruticusPawn(uintptr_t boss, DWORD now)
 {
     static uintptr_t s_lastPawn = 0;
     static DWORD s_lastTryAt = 0;
-    static int s_tries = 0;
-    if (boss != s_lastPawn) { s_lastPawn = boss; s_lastTryAt = 0; s_tries = 0; }
-    if (s_tries >= 10 || (s_lastTryAt && (now - s_lastTryAt) < 1000u)) return;
+    if (boss != s_lastPawn) { s_lastPawn = boss; s_lastTryAt = 0; g_clientBrutRepairTries = 0; }
+    if (s_lastTryAt && (now - s_lastTryAt) < 1500u) return;
     s_lastTryAt = now;
-    ++s_tries;
+    ++g_clientBrutRepairTries;
+    const int s_tries = g_clientBrutRepairTries;
 
     static int oPawnPri = -2, oSelChar = -2, oRepData = -2, oRepCd = -2, oBp = -2, oSemiOpac = -2;
-    static int oRf = -2, oFormMesh = -2, oSkel = -2;
-    static uintptr_t s_onRepFn = 0;
+    static int oRf = -2, oFormMesh = -2, oPawnMesh = -2, oSkel = -2, oScale3D = -2, oNeedsReatt = -2;
+    static int oTfAt = -2;
+    static uint32_t mNeedsReatt = 0;
+    static uintptr_t s_onRepFn = 0, fnSetSkelMesh = 0, fnSetAnimTree = 0;
+    static int oSetMeshParam = -1, oSetAtParam = -1;
+    static uint16_t szSetMesh = 0, szSetAt = 0;
     static int s_onRepChecked = 0;
     if (oPawnPri == -2) {
         oPawnPri  = PropOffset("Engine.Pawn.PlayerReplicationInfo");
         oSelChar  = PropOffset("TransGame.TnPlayerReplicationInfo._SelectedCharacter");
         oRepData  = PropOffset("TransGame.TnPlayerReplicationInfo.ReplicatedCharacterData");
-        oRepCd    = PropOffset("TransGame.TnPlayerReplicationInfo.CharacterDataReplicationStruct.CD");
+        oRepCd    = PropOffset("TransGame.TnPlayerReplicationInfo.CharacterDataReplication.CD");
+        if (oRepCd < 0 && oRepData >= 0) oRepCd = 0;
         oBp       = PropOffset("TransGame.TnPawn._Blueprint");
         oSemiOpac = PropOffset("TransGame.TnPawn.SemiTransparentRenderingOpacity");
         oRf       = PropOffset("TransGame.TnPawn._RobotForm");
         oFormMesh = PropOffset("TransGame.TnTransformerForm._MeshComponent");
+        oPawnMesh = PropOffset("Engine.Pawn.Mesh");
         oSkel     = PropOffset("Engine.SkeletalMeshComponent.SkeletalMesh");
+        oScale3D  = PropOffset("Engine.PrimitiveComponent.Scale3D");
+        oNeedsReatt = PropOffset("Engine.ActorComponent.bNeedsReattach", &mNeedsReatt);
+        oTfAt     = PropOffset("TransGame.TnTransformer.AnimTree");
+        Log("boss: client repair offsets oRepData=%d oRepCd=%d oSelChar=%d oBp=%d oRf=%d",
+            oRepData, oRepCd, oSelChar, oBp, oRf);
     }
     if (!s_onRepChecked) {
         s_onRepChecked = 1;
@@ -2009,9 +2046,24 @@ static void RepairClientBruticusPawn(uintptr_t boss, DWORD now)
         } else {
             Log("boss: client OnRepReplicatedCharacterData prologue MISMATCH at %08X", (unsigned)fn);
         }
+        uintptr_t fnCls = FindObject("Function", FindObject("Class"));
+        fnSetSkelMesh = FindObject("Engine.SkeletalMeshComponent.SetSkeletalMesh", fnCls);
+        if (fnSetSkelMesh) {
+            szSetMesh = EngineFuncParmsSize(fnSetSkelMesh);
+            oSetMeshParam = EngineFuncParamOffset(fnSetSkelMesh, "NewMesh");
+            if (oSetMeshParam < 0) oSetMeshParam = 0;
+        }
+        fnSetAnimTree = FindObject("Engine.SkeletalMeshComponent.SetAnimTreeTemplate", fnCls);
+        if (fnSetAnimTree) {
+            szSetAt = EngineFuncParmsSize(fnSetAnimTree);
+            oSetAtParam = EngineFuncParamOffset(fnSetAnimTree, "NewTemplate");
+            if (oSetAtParam < 0) oSetAtParam = 0;
+        }
     }
 
+    if (!EngineBruticusLoaded() && !EnginePreloadBruticus(true)) return;
     uintptr_t brutDef = FindObject("TR_Bruticus_ROBODEF_p.Bruticus_ROBODEF");
+    uintptr_t brutSkel = FindObject("TR_Bruticus_ROBO_p.SkelMesh.RB_Bruticus_SKEL");
     uintptr_t flameCls = FindObject("TransContent.TnWeaponBruticusFlameThrower");
     uintptr_t abilCls = FindObject("TransContent.TnAbilityExplosionPathBruticus");
     if (!brutDef || !IsLiveObject(brutDef)) return;
@@ -2044,11 +2096,50 @@ static void RepairClientBruticusPawn(uintptr_t boss, DWORD now)
     uintptr_t rfAfter = (oRf >= 0) ? ReadU32Local(boss + oRf) : 0;
     uintptr_t fmAfter = (rfAfter && IsLiveObject(rfAfter) && oFormMesh >= 0) ? ReadU32Local(rfAfter + oFormMesh) : 0;
     uintptr_t skAfter = (fmAfter && IsLiveObject(fmAfter) && oSkel >= 0) ? ReadU32Local(fmAfter + oSkel) : 0;
-    char skNm[64] = "none";
-    if (skAfter && IsLiveObject(skAfter)) ObjName(skAfter, skNm, sizeof skNm);
-    Log("boss: client repaired boss pawn %08X (try %d, pri=%08X onRep=%d bp=%08X->%08X rf=%08X->%08X mesh=%s)",
-        (unsigned)boss, s_tries, (unsigned)bossPri, calledRep ? 1 : 0,
-        (unsigned)bpBefore, (unsigned)brutDef, (unsigned)rfBefore, (unsigned)rfAfter, skNm);
+
+    // Tier-2 direct SkeletalMeshComponent fallback if OnRepReplicatedCharacterData did not attach RB_Bruticus_SKEL.
+    if (s_tries >= 2 && brutSkel && IsLiveObject(brutSkel) && skAfter != brutSkel) {
+        uintptr_t targetComp = (fmAfter && IsLiveObject(fmAfter)) ? fmAfter
+                             : (oPawnMesh >= 0 ? ReadU32Local(boss + oPawnMesh) : 0);
+        if (targetComp && IsLiveObject(targetComp) && fnSetSkelMesh && IsLiveObject(fnSetSkelMesh) && szSetMesh <= 32) {
+            alignas(16) uint8_t pbuf[32] = {};
+            uint32_t sk32 = (uint32_t)brutSkel;
+            memcpy(pbuf + oSetMeshParam, &sk32, 4);
+            EngineProcessEvent(targetComp, fnSetSkelMesh, pbuf);
+            if (oTfAt >= 0 && fnSetAnimTree && IsLiveObject(fnSetAnimTree) && szSetAt <= 32) {
+                uintptr_t brutAt = ReadU32Local(brutDef + oTfAt);
+                if (brutAt && IsLiveObject(brutAt)) {
+                    alignas(16) uint8_t abuf[32] = {};
+                    uint32_t at32 = (uint32_t)brutAt;
+                    memcpy(abuf + oSetAtParam, &at32, 4);
+                    EngineProcessEvent(targetComp, fnSetAnimTree, abuf);
+                }
+            }
+            if (oScale3D >= 0) {
+                float sc3[3] = { 1.0f, 1.0f, 1.0f };
+                if (ReadMem(targetComp + oScale3D, sc3, 12) && sc3[0] > 0.5f && sc3[0] < 1.5f) {
+                    float s205[3] = { 2.05f, 2.05f, 2.05f };
+                    memcpy((void*)(targetComp + oScale3D), s205, 12);
+                }
+            }
+            if (oNeedsReatt >= 0 && mNeedsReatt) {
+                uint32_t nv = ReadU32Local(targetComp + oNeedsReatt) | mNeedsReatt;
+                memcpy((void*)(targetComp + oNeedsReatt), &nv, 4);
+            }
+            EnsureBruticusVisible(boss);
+            skAfter = (oSkel >= 0) ? ReadU32Local(targetComp + oSkel) : skAfter;
+            Log("boss: client Tier-2 direct SetSkeletalMesh applied on %08X (comp=%08X skel=%08X)",
+                (unsigned)boss, (unsigned)targetComp, (unsigned)skAfter);
+        }
+    }
+
+    if (s_tries <= 5 || (s_tries % 10) == 0) {
+        char skNm[64] = "none";
+        if (skAfter && IsLiveObject(skAfter)) ObjName(skAfter, skNm, sizeof skNm);
+        Log("boss: client repaired boss pawn %08X (try %d, pri=%08X onRep=%d bp=%08X->%08X rf=%08X->%08X mesh=%s)",
+            (unsigned)boss, s_tries, (unsigned)bossPri, calledRep ? 1 : 0,
+            (unsigned)bpBefore, (unsigned)brutDef, (unsigned)rfBefore, (unsigned)rfAfter, skNm);
+    }
 }
 
 // Client side of "Bruticus sometimes spawns invisible" (MP, 2026-11-27): the host's fix-up (EnsureBruticusVisible at
@@ -2149,6 +2240,7 @@ static void BossModeClientTick(uintptr_t pc, DWORD now)
         if (!isBrut || !hasBrutMesh) {
             RepairClientBruticusPawn(boss, now);
         } else {
+            g_clientBrutRepairTries = 0;
             EnsureBruticusVisible(boss);
         }
     }
@@ -2525,7 +2617,31 @@ void BossModeTick()
     }
     if (g_boss.bossSpawnedAsBruticus) {
         if (g_boss.bossPC) BlockBruticusEquipmentPickup(g_boss.bossPC);
-        if (bossPawn) StripBruticusActiveItems(bossPawn, now);
+        if (bossPawn) {
+            StripBruticusActiveItems(bossPawn, now);
+            // Host Bruticus MP hitbox watchdog: never let CollisionRadius drop below 250 uu.
+            static DWORD s_lastColChkAt = 0;
+            if (now - s_lastColChkAt >= 500u) {
+                s_lastColChkAt = now;
+                static int oColCompW = -2, oCylRW = -2, oCylHW = -2;
+                if (oColCompW == -2) {
+                    oColCompW = PropOffset("Engine.Actor.CollisionComponent");
+                    oCylRW = PropOffset("Engine.CylinderComponent.CollisionRadius");
+                    oCylHW = PropOffset("Engine.CylinderComponent.CollisionHeight");
+                }
+                if (oColCompW >= 0 && oCylRW >= 0) {
+                    uintptr_t cc = ReadU32Local(bossPawn + oColCompW);
+                    if (cc && IsLiveObject(cc)) {
+                        float curR = ReadF32Local(cc + oCylRW, 260.0f);
+                        float curH = (oCylHW >= 0) ? ReadF32Local(cc + oCylHW, 620.0f) : 620.0f;
+                        if (isfinite(curR) && curR > 1.0f && curR < 250.0f) {
+                            EngineSetPawnCollisionSize(bossPawn, 260.0f, (isfinite(curH) && curH >= 200.0f) ? curH : 620.0f);
+                            Log("boss: restored Bruticus MP CollisionRadius %.1f -> 260.0 uu", curR);
+                        }
+                    }
+                }
+            }
+        }
         // Host-authoritative Bruticus flamethrower cone burn vs MP Hunters (TnWeaponBruticusFlameThrower is SP-only)
         static DWORD s_lastBurnAt = 0;
         float fOrig[3] = {}, fDir[3] = {};

@@ -548,6 +548,7 @@ void HandleClickLocked(int x, int y, bool isDblClick)
             g_closeReq.store(true, std::memory_order_relaxed);
             g_open.store(false, std::memory_order_relaxed);
         }
+        FocusReleaseClipCursor();
         break;
     default:
         break;
@@ -1252,6 +1253,7 @@ void ServerBrowserSetOpen(bool open)
         if (!g_demo.load(std::memory_order_relaxed))
             g_acts.push_back({ kActRefresh, "", L"" });
         Log("netui: CS-style Server Browser opened");
+        FocusReleaseClipCursor();
     } else if (!open && prev) {
         std::lock_guard<std::mutex> lk(g_mu);
         g_ipFocused = false;
@@ -1371,6 +1373,34 @@ void ServerBrowserPointer(float u, float v, bool pressed, float wheelDelta, bool
     g_ptrDown = pressed;
 }
 
+void ServerBrowserPollCursor(float u, float v, bool active)
+{
+    if (!g_open.load(std::memory_order_relaxed)) return;
+    std::lock_guard<std::mutex> lk(g_mu);
+    g_ptrActive = active;
+    // Unified top-most D3D11 arrow cursor is drawn in FlatOverlayPresent; avoid duplicate software cursor.
+    g_drawCursor = false;
+    if (!active || u < 0.0f || v < 0.0f) {
+        g_ptrX = g_ptrY = -1;
+        g_hoverKind = kHitNone;
+        g_hoverRow = -1;
+        g_hoverAny.store(false, std::memory_order_relaxed);
+        return;
+    }
+    int cx = (int)((u - g_vpU0) / (g_vpU1 - g_vpU0) * (float)W);
+    int cy = (int)((v - g_vpV0) / (g_vpV1 - g_vpV0) * (float)H);
+    g_ptrX = cx; g_ptrY = cy;
+    NetUiState st = GetEffectiveState();
+    int counts[4] = {};
+    auto rows = BuildFilteredSortedRows(st, g_cfg.english != 0, g_tab, g_modeFilter, g_sortCol, g_sortAsc, counts);
+    ClampSelectionLocked(rows);
+    int hr = -1;
+    HitKind hk = HitTest(cx, cy, (int)rows.size(), g_scroll, hr);
+    g_hoverKind = hk;
+    g_hoverRow = hr;
+    g_hoverAny.store(hk != kHitNone, std::memory_order_relaxed);
+}
+
 bool ServerBrowserPointerHover()
 {
     return g_open.load(std::memory_order_relaxed) && g_hoverAny.load(std::memory_order_relaxed);
@@ -1393,12 +1423,26 @@ bool ServerBrowserHandleWndMsg(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam
     };
 
     switch (msg) {
+    case WM_SETCURSOR:
+        SetCursor(nullptr);
+        return true;
+    case WM_INPUT:
+    case WM_RBUTTONDOWN:
+    case WM_RBUTTONUP:
+    case WM_RBUTTONDBLCLK:
+    case WM_MBUTTONDOWN:
+    case WM_MBUTTONUP:
+    case WM_MBUTTONDBLCLK:
+    case WM_KEYUP:
+    case WM_SYSKEYDOWN:
+    case WM_SYSKEYUP:
+        return true;
     case WM_MOUSEMOVE: {
         RECT cr = {};
         if (GetClientRect(hwnd, &cr) && cr.right > 0 && cr.bottom > 0) {
             float u = (float)(short)LOWORD(lParam) / (float)cr.right;
             float v = (float)(short)HIWORD(lParam) / (float)cr.bottom;
-            ServerBrowserPointer(u, v, (wParam & MK_LBUTTON) != 0, 0.0f, true, true);
+            ServerBrowserPointer(u, v, (wParam & MK_LBUTTON) != 0, 0.0f, true, false);
         }
         return true;
     }
@@ -1407,7 +1451,7 @@ bool ServerBrowserHandleWndMsg(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam
         int cx = 0, cy = 0;
         if (clientToUV(cx, cy)) {
             std::lock_guard<std::mutex> lk(g_mu);
-            g_ptrActive = true; g_drawCursor = true; g_ptrX = cx; g_ptrY = cy; g_ptrDown = true;
+            g_ptrActive = true; g_drawCursor = false; g_ptrX = cx; g_ptrY = cy; g_ptrDown = true;
             HandleClickLocked(cx, cy, msg == WM_LBUTTONDBLCLK);
         }
         return true;
@@ -1429,6 +1473,7 @@ bool ServerBrowserHandleWndMsg(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam
         return true;
     }
     case WM_KEYDOWN: {
+        if (wParam == VK_F9) return false;
         std::lock_guard<std::mutex> lk(g_mu);
         EnsureIpInitLocked();
         NetUiState st = GetEffectiveState();
@@ -1438,8 +1483,10 @@ bool ServerBrowserHandleWndMsg(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam
 
         if (wParam == VK_ESCAPE) {
             if (g_ipFocused) { g_ipFocused = false; return true; }
-            if (g_demo.load(std::memory_order_relaxed)) { g_demo.store(false); g_open.store(false); }
-            else { g_closeReq.store(true); g_open.store(false); }
+            if (g_demo.load(std::memory_order_relaxed)) { g_demo.store(false); }
+            else { g_closeReq.store(true); }
+            g_open.store(false);
+            FocusReleaseClipCursor();
             return true;
         }
         if (g_ipFocused) {
@@ -1535,8 +1582,10 @@ bool ServerBrowserHandleGamepad(XINPUT_GAMEPAD& pad)
         if (pressed & XINPUT_GAMEPAD_A) { QueueConnectSelectedLocked(rows); }
         if (pressed & XINPUT_GAMEPAD_B) {
             VRSound(kSndBeep);
-            if (g_demo.load(std::memory_order_relaxed)) { g_demo.store(false); g_open.store(false); }
-            else { g_closeReq.store(true); g_open.store(false); }
+            if (g_demo.load(std::memory_order_relaxed)) { g_demo.store(false); }
+            else { g_closeReq.store(true); }
+            g_open.store(false);
+            FocusReleaseClipCursor();
         }
     }
 

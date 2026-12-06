@@ -6191,35 +6191,9 @@ void CameraSyncRemotePawnState(uintptr_t remotePawn, bool wantTightCol, bool cli
     st.pawnN0 = pN0;
     st.pawnN1 = pN1;
 
-    // 1) Mirror peer's 28 uu TightWallApproach collision cylinder for standard MP robots (never touch Bruticus boss >= 220 uu)
-    if (wantTightCol && !inVehicle && curComp && IsLiveObject(curComp)) {
-        if (!st.tightApplied || curComp != st.comp || !SameLiveObjTfoc(st.comp, st.compCls, st.compN0, st.compN1)) {
-            if (st.tightApplied) RestoreRemotePawnSync(remotePawn, st);
-            float r = CylReadF(curComp + g_remCylO.rad, 0.0f);
-            float h = CylReadF(curComp + g_remCylO.h, r);
-            if (r >= 8.0f && r < 220.0f && h >= 120.0f && h <= 2000.0f) {
-                st.comp = curComp;
-                st.compCls = ObjClass(curComp);
-                st.compN0 = ReadU32(curComp + 0x04);
-                st.compN1 = ReadU32(curComp + 0x18);
-                st.savedRadius = r;
-                st.savedHeight = h;
-                const float want = fminf(r, 28.0f);
-                if (r > want + 0.5f) {
-                    ApplyRemoteCylSizeAll(remotePawn, curComp, want, h);
-                    Log("physloc: remote %08X Boneworks hitbox ON (%.1f -> %.1f uu)", (unsigned)remotePawn, r, want);
-                }
-                st.tightApplied = true;
-            }
-        } else {
-            const float want = fminf(st.savedRadius, 28.0f);
-            float curR = CylReadF(curComp + g_remCylO.rad, 0.0f);
-            float curH = CylReadF(curComp + g_remCylO.h, st.savedHeight);
-            if (st.savedRadius > want + 0.5f && curR > want + 1.0f) {
-                ApplyRemoteCylSizeAll(remotePawn, curComp, want, curH > 10.0f ? curH : st.savedHeight);
-            }
-        }
-    } else if (st.tightApplied) {
+    // 1) Never shrink remote MP pawns' collision cylinder: keep native MP hitboxes so every weapon hits reliably.
+    (void)wantTightCol;
+    if (st.tightApplied) {
         Log("physloc: remote %08X Boneworks hitbox OFF (restored %.1f uu)", (unsigned)remotePawn, st.savedRadius);
         bool keepClimb = st.climbApplied;
         RestoreRemotePawnSync(remotePawn, st);
@@ -6283,7 +6257,7 @@ static void UpdateTightWallCollision(uintptr_t pawn)
     // allow physical crouch cylinder height shrinking under bridges while keeping MP CollisionRadius=260 & GroundSpeed untouched!
     const bool mpHostBrutCrouch = pawn && mpNet && !EngineIsNetworkClient(pawn) && isBrut && !inVehOrXform &&
                                   !WeaponsMountedTurret(pawn) && !CameraSceneOn();
-    const bool wantTight = pawn && !(mpNet && isBrut) && g_bodyInit && g_cfg.tightWallApproach && WeaponsRobotForm() &&
+    const bool wantTight = pawn && !mpNet && g_bodyInit && g_cfg.tightWallApproach && WeaponsRobotForm() &&
                            !inVehOrXform && !CameraSceneOn() && (!CameraSpecialMove() || g_anyGrappleActive);
     const bool wantCapsTrack = wantTight || mpHostBrutCrouch;
     if (pawn && g_fp.ready) {
@@ -6394,7 +6368,7 @@ static void UpdateTightWallCollision(uintptr_t pawn)
                 savedHeight = h;
                 g_pl.savedCylH = h;
                 g_pl.curCylH = h;
-                const bool brutCyl = isBrut || r >= 350.0f;
+                const bool brutCyl = isBrut || r >= 240.0f;
                 const float want = !wantTight ? r
                                  : brutCyl ? fminf(r, 105.0f)
                                  : isGrim ? fminf(r, 56.0f)
@@ -6414,7 +6388,7 @@ static void UpdateTightWallCollision(uintptr_t pawn)
         } else {
             // Never let Bruticus stay locked at a transient pre-combine 225.0 height: promote to his true 620/1000 height!
             float liveH = readH(curComp, savedHeight);
-            const bool brutCyl = isBrut || savedRadius >= 350.0f;
+            const bool brutCyl = isBrut || savedRadius >= 240.0f;
             if (brutCyl && savedHeight < 500.0f && liveH >= 550.0f) {
                 savedHeight = liveH;
                 g_pl.savedCylH = liveH;

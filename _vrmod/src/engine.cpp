@@ -3637,3 +3637,173 @@ uintptr_t EngineSpawnSkeletalMeshActor(uintptr_t contextActor, uintptr_t skelMes
         (unsigned)spawned, spawnClsNm, (unsigned)smc, (unsigned)skelMesh, drawScale, loc[0], loc[1], loc[2]);
     return spawned;
 }
+
+uintptr_t EngineSpawnDebrisProxy(uintptr_t contextActor, const float loc[3], const int rot[3], float drawScale)
+{
+    if (!contextActor || !loc || !IsObj(contextActor) || !ObjCount() || EngineInServerTravel() || !g_imgLo) {
+        return 0;
+    }
+
+    static const uintptr_t kRvaActorSpawn = 0x14A8F0;
+    typedef uintptr_t(__thiscall* ActorSpawnFn)(
+        void* contextActor, uintptr_t spawnClass, uintptr_t spawnOwner, const uint32_t* spawnTag,
+        const float* spawnLocation, const int* spawnRotation, uintptr_t actorTemplate,
+        uint32_t bNoCollisionFail, const void* extraEmptyArr);
+
+    static bool init = false, fnOk = false;
+    static ActorSpawnFn fnSpawnNative = nullptr;
+    static uintptr_t clsStaticMesh = 0, clsSmc = 0, spawnCls = 0, spawnCdo = 0, cdoSmc = 0;
+    static int oSmc = -2, oMeshProp = -2, oHidden = -2, oColAct = -2, oBlkAct = -2, oColWld = -2;
+    static int oPhys = -2, oScale = -2, oCompHid = -2, oStatic = -2, oNoDel = -2, oNeedRe = -2;
+    static uint32_t mHidden = 0, mColAct = 0, mBlkAct = 0, mColWld = 0, mCompHid = 0, mStatic = 0, mNoDel = 0, mNeedRe = 0;
+    if (!init) {
+        init = true;
+        uintptr_t pAddr = g_imgLo + kRvaActorSpawn;
+        uint8_t pb[8] = {};
+        if (Rd(pAddr, pb, sizeof(pb)) &&
+            pb[0] == 0x8B && pb[1] == 0x41 && pb[2] == 0x08 && pb[3] == 0x25 &&
+            pb[4] == 0x00 && pb[5] == 0x02 && pb[6] == 0x00 && pb[7] == 0x00) {
+            fnSpawnNative = (ActorSpawnFn)pAddr;
+            fnOk = true;
+        }
+        uintptr_t clsCls = FindObject("Class");
+        clsStaticMesh = FindObject("Engine.StaticMesh", clsCls);
+        clsSmc = FindObject("Engine.StaticMeshComponent", clsCls);
+        oSmc = PropOffset("Engine.StaticMeshActor.StaticMeshComponent");
+        oMeshProp = PropOffset("Engine.StaticMeshComponent.StaticMesh");
+        oHidden = PropOffset("Engine.Actor.bHidden", &mHidden);
+        oColAct = PropOffset("Engine.Actor.bCollideActors", &mColAct);
+        oBlkAct = PropOffset("Engine.Actor.bBlockActors", &mBlkAct);
+        oColWld = PropOffset("Engine.Actor.bCollideWorld", &mColWld);
+        oPhys = PropOffset("Engine.Actor.Physics");
+        oScale = PropOffset("Engine.Actor.DrawScale");
+        oStatic = PropOffset("Engine.Actor.bStatic", &mStatic);
+        oNoDel = PropOffset("Engine.Actor.bNoDelete", &mNoDel);
+        oCompHid = PropOffset("Engine.PrimitiveComponent.HiddenGame", &mCompHid);
+        oNeedRe = PropOffset("Engine.ActorComponent.bNeedsReattach", &mNeedRe);
+        spawnCls = clsCls ? FindObject("Engine.StaticMeshActor", clsCls) : FindObject("Engine.StaticMeshActor");
+        spawnCdo = FindObject("Engine.Default__StaticMeshActor");
+        cdoSmc = (spawnCdo && oSmc >= 0) ? U32(spawnCdo + oSmc) : 0;
+        if (!cdoSmc || !IsObj(cdoSmc)) cdoSmc = FindObject("Engine.Default__StaticMeshActor.StaticMeshComponent0");
+    }
+
+    // Cache a suitable loaded debris StaticMesh per world/map
+    static uintptr_t s_cachedMesh = 0;
+    static DWORD s_lastScanAt = 0;
+    if (!s_cachedMesh || !IsObj(s_cachedMesh) || (clsStaticMesh && !IsA(s_cachedMesh, clsStaticMesh))) {
+        s_cachedMesh = 0;
+        DWORD now = GetTickCount();
+        if (clsStaticMesh && (!s_lastScanAt || now - s_lastScanAt > 2000u)) {
+            s_lastScanAt = now;
+            uintptr_t best = 0, fallback = 0;
+            uint32_t cnt = ObjCount();
+            for (uint32_t i = 0; i < cnt; ++i) {
+                uintptr_t o = ObjAt(i);
+                if (!o || !IsObj(o) || ObjClass(o) != clsStaticMesh) continue;
+                char nm[128] = "";
+                if (!ObjName(o, nm, sizeof nm)) continue;
+                if (strstr(nm, "Sky") || strstr(nm, "sky") || strstr(nm, "Plane") || strstr(nm, "Default")) continue;
+                if (strstr(nm, "Debris") || strstr(nm, "Chunk") || strstr(nm, "Rubble") || strstr(nm, "Rock") ||
+                    strstr(nm, "Crate") || strstr(nm, "Barrel") || strstr(nm, "Box")) {
+                    best = o;
+                    break;
+                }
+                if (!fallback && (strstr(nm, "Prop") || strstr(nm, "Cover") || strstr(nm, "Pillar") || strstr(nm, "Metal"))) {
+                    fallback = o;
+                }
+            }
+            s_cachedMesh = best ? best : fallback;
+            if (s_cachedMesh) {
+                char nm[128] = "";
+                ObjName(s_cachedMesh, nm, sizeof nm);
+                Log("engine: cached client debris proxy StaticMesh %08X (%s)", (unsigned)s_cachedMesh, nm);
+            }
+        }
+    }
+
+    if (fnOk && fnSpawnNative && spawnCls && IsObj(spawnCls) && s_cachedMesh && IsObj(s_cachedMesh) && oMeshProp >= 0) {
+        bool restoredStatic = false, restoredNoDel = false, restoredCdoMesh = false, restoredCdoHid = false;
+        uint32_t origStaticWord = 0, origNoDelWord = 0, origCdoMesh = 0, origCdoHidWord = 0;
+        if (spawnCdo && IsObj(spawnCdo)) {
+            if (oStatic >= 0 && mStatic && Rd(spawnCdo + oStatic, &origStaticWord, 4) && (origStaticWord & mStatic)) {
+                *(volatile uint32_t*)(spawnCdo + oStatic) = origStaticWord & ~mStatic;
+                restoredStatic = true;
+            }
+            if (oNoDel >= 0 && mNoDel && Rd(spawnCdo + oNoDel, &origNoDelWord, 4) && (origNoDelWord & mNoDel)) {
+                *(volatile uint32_t*)(spawnCdo + oNoDel) = origNoDelWord & ~mNoDel;
+                restoredNoDel = true;
+            }
+        }
+        if (cdoSmc && IsObj(cdoSmc)) {
+            if (Rd(cdoSmc + oMeshProp, &origCdoMesh, 4)) {
+                *(volatile uint32_t*)(cdoSmc + oMeshProp) = (uint32_t)s_cachedMesh;
+                restoredCdoMesh = true;
+            }
+            if (oCompHid >= 0 && mCompHid && Rd(cdoSmc + oCompHid, &origCdoHidWord, 4) && (origCdoHidWord & mCompHid)) {
+                *(volatile uint32_t*)(cdoSmc + oCompHid) = origCdoHidWord & ~mCompHid;
+                restoredCdoHid = true;
+            }
+        }
+
+        uintptr_t spawned = 0;
+        __try {
+            uint32_t zeroTag = 0;
+            uint32_t emptyArr[4] = {};
+            int zeroRot[3] = {};
+            spawned = fnSpawnNative((void*)contextActor, spawnCls, 0, &zeroTag, loc,
+                                    rot ? rot : zeroRot, 0, 1u, emptyArr);
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+            spawned = 0;
+        }
+
+        if (restoredCdoHid && cdoSmc && IsObj(cdoSmc)) {
+            *(volatile uint32_t*)(cdoSmc + oCompHid) = (*(volatile uint32_t*)(cdoSmc + oCompHid) & ~mCompHid) | (origCdoHidWord & mCompHid);
+        }
+        if (restoredCdoMesh && cdoSmc && IsObj(cdoSmc)) {
+            *(volatile uint32_t*)(cdoSmc + oMeshProp) = origCdoMesh;
+        }
+        if (restoredNoDel && spawnCdo && IsObj(spawnCdo)) {
+            *(volatile uint32_t*)(spawnCdo + oNoDel) = (*(volatile uint32_t*)(spawnCdo + oNoDel) & ~mNoDel) | (origNoDelWord & mNoDel);
+        }
+        if (restoredStatic && spawnCdo && IsObj(spawnCdo)) {
+            *(volatile uint32_t*)(spawnCdo + oStatic) = (*(volatile uint32_t*)(spawnCdo + oStatic) & ~mStatic) | (origStaticWord & mStatic);
+        }
+
+        if (spawned && IsObj(spawned)) {
+            auto clearBit = [](uintptr_t obj, int off, uint32_t mask) {
+                if (off >= 0 && mask) {
+                    uint32_t v = 0;
+                    if (Rd(obj + off, &v, 4) && (v & mask)) *(volatile uint32_t*)(obj + off) = v & ~mask;
+                }
+            };
+            clearBit(spawned, oStatic, mStatic);
+            clearBit(spawned, oNoDel, mNoDel);
+            clearBit(spawned, oHidden, mHidden);
+            clearBit(spawned, oColAct, mColAct);
+            clearBit(spawned, oBlkAct, mBlkAct);
+            clearBit(spawned, oColWld, mColWld);
+            if (oPhys >= 0) *(volatile uint8_t*)(spawned + oPhys) = 0;
+            if (oScale >= 0 && isfinite(drawScale) && drawScale > 0.05f) {
+                *(volatile float*)(spawned + oScale) = drawScale;
+            }
+            uintptr_t smc = (oSmc >= 0) ? U32(spawned + oSmc) : 0;
+            if (smc && IsObj(smc)) {
+                clearBit(smc, oCompHid, mCompHid);
+                *(volatile uint32_t*)(smc + 0x38) |= 0x04u;
+                if (oNeedRe >= 0 && mNeedRe) {
+                    uint32_t v = 0;
+                    if (Rd(smc + oNeedRe, &v, 4)) *(volatile uint32_t*)(smc + oNeedRe) = v | mNeedRe;
+                }
+            }
+            return spawned;
+        }
+    }
+
+    // Fallback: spawn a non-colliding skeletal debris proxy if Bruticus mesh is loaded
+    uintptr_t brutSkel = FindObject("TR_Bruticus_ROBO_p.SkelMesh.RB_Bruticus_SKEL");
+    if (brutSkel && IsObj(brutSkel)) {
+        uintptr_t smcOut = 0;
+        return EngineSpawnSkeletalMeshActor(contextActor, brutSkel, loc, rot, drawScale * 0.35f, smcOut);
+    }
+    return 0;
+}

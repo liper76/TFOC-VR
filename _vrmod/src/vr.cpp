@@ -3251,12 +3251,15 @@ static void UpdateInput()
         else if (dbgSub >= 0) SettingsSetTab(kVRMenuNetTab, (int)dbgSub);
     } else if (SettingsIsOpen() &&
                ((menuBtn && !g_in.menuWas) ||
-                ((gameMenu || loadingMenu) && bBtnNow && !s_bMenuWas) ||
+                ((gameplay || gameMenu || loadingMenu) && bBtnNow && !s_bMenuWas) ||
                 (!gameplay && !gameMenu && !loadingMenu) ||
                 dbgSet == 0)) {
         SettingsClose();
         g_in.menuCombo = menuBtn;
     }
+    static bool s_vrWasGameplay = false;
+    if (gameplay && !s_vrWasGameplay) VRCloseOverlaysOnTravel();
+    s_vrWasGameplay = gameplay;
     s_yMenuWas = yBtnNow;
     s_bMenuWas = bBtnNow;
     if (SettingsIsOpen()) SettingsUpdate(now);
@@ -4943,19 +4946,22 @@ static void BlitServerBrowserIntoTarget(ID3D11Device* dev, ID3D11DeviceContext* 
         ID3D11ShaderResourceView* srv = nullptr;
         bool failed = false;
     } s_sb;
+    bool freshTex = false;
     if (s_sb.dev != dev) {
         SafeRelease(s_sb.srv); SafeRelease(s_sb.tex);
         s_sb.dev = dev; s_sb.failed = !s_sb.blit.Init(dev);
         if (!s_sb.failed) {
             D3D11_TEXTURE2D_DESC td = { (UINT)kServerBrowserW, (UINT)kServerBrowserH, 1, 1, DXGI_FORMAT_B8G8R8A8_UNORM, {1,0}, D3D11_USAGE_DEFAULT, D3D11_BIND_SHADER_RESOURCE, 0, 0 };
-            if (SUCCEEDED(dev->CreateTexture2D(&td, nullptr, &s_sb.tex)) && s_sb.tex)
+            if (SUCCEEDED(dev->CreateTexture2D(&td, nullptr, &s_sb.tex)) && s_sb.tex) {
                 dev->CreateShaderResourceView(s_sb.tex, nullptr, &s_sb.srv);
+                freshTex = true;
+            }
         }
     }
     static std::vector<uint32_t> s_sbPx;
     int sbW = 0, sbH = 0; bool sbChg = false;
     if (!s_sb.failed && s_sb.tex && s_sb.srv && ServerBrowserRenderPixels(s_sbPx, sbW, sbH, sbChg) && !s_sbPx.empty()) {
-        if (sbChg) imm->UpdateSubresource(s_sb.tex, 0, nullptr, s_sbPx.data(), (UINT)sbW * 4, 0);
+        if (sbChg || freshTex) imm->UpdateSubresource(s_sb.tex, 0, nullptr, s_sbPx.data(), (UINT)sbW * 4, 0);
         float px0 = 0, py0 = 0, pw = 0, ph = 0, cu0 = 0, cv0 = 0, cu1 = 1, cv1 = 1;
         ComputeServerBrowserRect((float)targetW, (float)targetH, cropNorm, px0, py0, pw, ph, cu0, cv0, cu1, cv1);
         ServerBrowserSetViewportNorm(cu0, cv0, cu1, cv1);
@@ -11232,6 +11238,7 @@ static void SettingChange(int i, int dir)
         } else if (!wcscmp(it.key, L"@net_map")) {
             NetUiStepMap(dir);
         } else if (!wcscmp(it.key, L"@net_host")) {
+            VRCloseOverlaysOnTravel();
             NetUiHost();
             SettingsSetTab(kVRMenuNetTab, 2);
             g_set.note = L"\x0421\x0435\x0440\x0432\x0435\x0440 \x0437\x0430\x043F\x0443\x0449\x0435\x043D \x2014 \x0443\x043F\x0440\x0430\x0432\x043B\x044F\x0439\x0442\x0435 \x043A\x0430\x0440\x0442\x043E\x0439 \x0438 \x0440\x0435\x0436\x0438\x043C\x043E\x043C \x0437\x0434\x0435\x0441\x044C";
@@ -13627,7 +13634,7 @@ static void PresentFrame(ID3D11Texture2D* bb)
     const bool allowLoadingVrMenu = !CameraInGameplay() && !MoviePlaying();
     const bool drawBezel = interactiveMainMenu;
     if (drawBezel) ComputeMenuCrop(tbd.Width, tbd.Height, bezelRect, false);
-    if (xr.device && bb && ServerBrowserIsOpen()) {
+    if (xr.device && bb && ServerBrowserIsOpen() && !CameraInGameplay()) {
         ID3D11DeviceContext* imm = nullptr;
         ID3D11RenderTargetView* rtv = nullptr;
         xr.device->GetImmediateContext(&imm);
@@ -13767,6 +13774,14 @@ static void SaveBackbufferBmp(ID3D11Device* dev, ID3D11DeviceContext* imm, ID3D1
     if (resolved) resolved->Release();
 }
 
+void VRCloseOverlaysOnTravel()
+{
+    g_set.open = false;
+    g_set.ptr = false;
+    ServerBrowserSetOpen(false);
+    FocusReleaseClipCursor();
+}
+
 static void FlatOverlayPresent(IDXGISwapChain* sc)
 {
     static ID3D11Device* fDev = nullptr;
@@ -13777,7 +13792,9 @@ static void FlatOverlayPresent(IDXGISwapChain* sc)
     static ID3D11ShaderResourceView* fBossSrv = nullptr;
     static ID3D11Texture2D* fHintTex = nullptr;
     static ID3D11ShaderResourceView* fHintSrv = nullptr;
-    static bool s_f9Was = false, s_escWas = false, s_hintReady = false;
+    static ID3D11Texture2D* fCurTex = nullptr;
+    static ID3D11ShaderResourceView* fCurSrv = nullptr;
+    static bool s_f9Was = false, s_escWas = false, s_hintReady = false, s_wasGameplay = false;
 
     ID3D11Texture2D* bb = nullptr;
     if (FAILED(sc->GetBuffer(0, __uuidof(ID3D11Texture2D), (void**)&bb)) || !bb) return;
@@ -13787,6 +13804,7 @@ static void FlatOverlayPresent(IDXGISwapChain* sc)
         SafeRelease(fSetSrv); SafeRelease(fSetTex);
         SafeRelease(fBossSrv); SafeRelease(fBossTex);
         SafeRelease(fHintSrv); SafeRelease(fHintTex);
+        SafeRelease(fCurSrv); SafeRelease(fCurTex);
         s_hintReady = false;
         fBlit.Reset();
         fBlit.Init(dev);
@@ -13799,8 +13817,14 @@ static void FlatOverlayPresent(IDXGISwapChain* sc)
     DXGI_SWAP_CHAIN_DESC sd = {};
     sc->GetDesc(&sd);
 
+    const bool inGameplay = CameraInGameplay();
+    if (inGameplay && !s_wasGameplay) VRCloseOverlaysOnTravel();
+    s_wasGameplay = inGameplay;
+
     DWORD now = GetTickCount();
-    const bool fgOk = (!sd.OutputWindow || g_cfg.alwaysFocused || GetForegroundWindow() == sd.OutputWindow);
+    HWND rootWnd = sd.OutputWindow ? GetAncestor(sd.OutputWindow, GA_ROOT) : nullptr;
+    if (!rootWnd) rootWnd = sd.OutputWindow;
+    const bool fgOk = (!rootWnd || g_cfg.alwaysFocused || GetForegroundWindow() == rootWnd);
     bool f9 = fgOk && ((GetAsyncKeyState(VK_F9) & 0x8000) != 0);
     bool esc = fgOk && ((GetAsyncKeyState(VK_ESCAPE) & 0x8000) != 0);
     long dbgSet = InterlockedExchange(&g_dbgSettings, -1);
@@ -13813,6 +13837,7 @@ static void FlatOverlayPresent(IDXGISwapChain* sc)
         g_set.openedAt = now;
         g_set.trigWas = true;
         g_set.dirty = true;
+        FocusReleaseClipCursor();
         if (f9 && !s_f9Was) SettingsSetTab(kVRMenuNetTab, NetIsHostingServer() ? 2 : 0);
     } else if (((f9 && !s_f9Was) || (esc && !s_escWas) || dbgSet == 0) && g_set.open) {
         g_set.open = false;
@@ -13821,6 +13846,27 @@ static void FlatOverlayPresent(IDXGISwapChain* sc)
     if (dbgTab >= 0 || dbgSub >= 0) SettingsSetTab(dbgTab >= 0 ? (int)dbgTab : kVRMenuNetTab, (int)dbgSub);
     s_f9Was = f9;
     s_escWas = esc;
+
+    const bool sbOpen = ServerBrowserIsOpen() && !inGameplay;
+    bool curValid = false;
+    float curSx = 0.0f, curSy = 0.0f, curNormU = -1.0f, curNormV = -1.0f;
+    if ((g_set.open || sbOpen) && sd.OutputWindow) {
+        POINT cur = {};
+        RECT cr = {};
+        if (GetCursorPos(&cur) && ScreenToClient(sd.OutputWindow, &cur) &&
+            GetClientRect(sd.OutputWindow, &cr) && cr.right > cr.left && cr.bottom > cr.top) {
+            const float cw = (float)(cr.right - cr.left);
+            const float ch = (float)(cr.bottom - cr.top);
+            curNormU = (float)cur.x / cw;
+            curNormV = (float)cur.y / ch;
+            curSx = curNormU * (float)bd.Width;
+            curSy = curNormV * (float)bd.Height;
+            curValid = (curNormU >= 0.0f && curNormU <= 1.0f && curNormV >= 0.0f && curNormV <= 1.0f);
+        }
+        if (sbOpen && !g_set.open) {
+            ServerBrowserPollCursor(curNormU, curNormV, curValid);
+        }
+    }
 
     ID3D11RenderTargetView* rtv = nullptr;
     if (imm && fBlit.ps && SUCCEEDED(dev->CreateRenderTargetView(bb, nullptr, &rtv)) && rtv && bd.Width > 64 && bd.Height > 64) {
@@ -13852,8 +13898,8 @@ static void FlatOverlayPresent(IDXGISwapChain* sc)
             }
         }
 
-        // 1.5) Native-integrated Cybertronian Server Browser overlay (flatscreen PC mode)
-        if (ServerBrowserIsOpen()) {
+        // 1.5) Native-integrated Cybertronian Server Browser overlay (flatscreen PC mode, menus only)
+        if (sbOpen) {
             BlitServerBrowserIntoTarget(dev, imm, rtv, bd.Width, bd.Height, nullptr, isLinear);
         }
 
@@ -13864,18 +13910,12 @@ static void FlatOverlayPresent(IDXGISwapChain* sc)
             float px0 = ((float)bd.Width - pw) * 0.5f;
             float py0 = ((float)bd.Height - ph) * 0.5f;
 
-            POINT cur = {};
             bool ptrIn = false;
             float mu = 0.5f, mv = 0.5f;
-            if (sd.OutputWindow && GetCursorPos(&cur) && ScreenToClient(sd.OutputWindow, &cur)) {
-                RECT cr = {};
-                if (GetClientRect(sd.OutputWindow, &cr) && cr.right > cr.left && cr.bottom > cr.top) {
-                    float sx = (float)cur.x * ((float)bd.Width / (float)(cr.right - cr.left));
-                    float sy = (float)cur.y * ((float)bd.Height / (float)(cr.bottom - cr.top));
-                    mu = (sx - px0) / pw;
-                    mv = (sy - py0) / ph;
-                    ptrIn = (mu >= -0.03f && mu <= 1.03f && mv >= -0.03f && mv <= 1.03f);
-                }
+            if (curValid) {
+                mu = (curSx - px0) / pw;
+                mv = (curSy - py0) / ph;
+                ptrIn = (mu >= -0.03f && mu <= 1.03f && mv >= -0.03f && mv <= 1.03f);
             }
             bool lbtn = (GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0;
             SettingsUpdatePointerAndClick(now, ptrIn, mu, mv, lbtn, false);
@@ -13892,7 +13932,7 @@ static void FlatOverlayPresent(IDXGISwapChain* sc)
                     fBlit.Draw(dev, imm, fSetSrv, rtv, bd.Width, bd.Height, isLinear, true, &vp, true);
                 }
             }
-        } else if (!CameraInGameplay()) {
+        } else if (!inGameplay) {
             // 3) Subtle F9 hotkey hint in menus on PC flatscreen
             if (!s_hintReady) {
                 s_hintReady = true;
@@ -13931,6 +13971,53 @@ static void FlatOverlayPresent(IDXGISwapChain* sc)
             if (fHintSrv) {
                 D3D11_VIEWPORT vp = { 18.0f, (float)bd.Height - 48.0f, 280.0f, 34.0f, 0.0f, 1.0f };
                 fBlit.Draw(dev, imm, fHintSrv, rtv, bd.Width, bd.Height, isLinear, true, &vp, true);
+            }
+        }
+
+        // 4) Unified top-most crisp 32x32 D3D11 arrow cursor (always ABOVE Boss HUD, Server Browser, and F9 overlay)
+        if ((g_set.open || sbOpen) && curValid) {
+            if (!fCurTex) {
+                static const char* kCurArt[20] = {
+                    "#...............",
+                    "##..............",
+                    "#@#.............",
+                    "#@@#............",
+                    "#@@@#...........",
+                    "#@@@@#..........",
+                    "#@@@@@#.........",
+                    "#@@@@@@#........",
+                    "#@@@@@@@#.......",
+                    "#@@@@@@@@#......",
+                    "#@@@@@@@@@#.....",
+                    "#@@@@@@@@@@#....",
+                    "#@@@@@@#####....",
+                    "#@@@#@@#........",
+                    "#@@#.#@@#.......",
+                    "#@#..#@@#.......",
+                    "##....#@@#......",
+                    "#.....#@@#......",
+                    ".......##.......",
+                    "................",
+                };
+                uint32_t cpx[32 * 32] = {};
+                for (int y = 0; y < 20; ++y) {
+                    for (int x = 0; x < 16; ++x) {
+                        char ch = kCurArt[y][x];
+                        uint32_t col = 0;
+                        if (ch == '#') col = 0xFF0A141Cu;       // dark outline
+                        else if (ch == '@') col = 0xFFECF8FFu;  // crisp cyan-white fill
+                        cpx[y * 32 + x] = col;
+                    }
+                }
+                D3D11_TEXTURE2D_DESC td = { 32, 32, 1, 1, DXGI_FORMAT_B8G8R8A8_UNORM, {1,0}, D3D11_USAGE_DEFAULT, D3D11_BIND_SHADER_RESOURCE, 0, 0 };
+                D3D11_SUBRESOURCE_DATA initD = { cpx, 32 * 4, 0 };
+                if (SUCCEEDED(dev->CreateTexture2D(&td, &initD, &fCurTex)) && fCurTex)
+                    dev->CreateShaderResourceView(fCurTex, nullptr, &fCurSrv);
+            }
+            if (fCurSrv) {
+                const float curSize = std::max(28.0f, std::min(44.0f, (float)bd.Height * 0.036f));
+                D3D11_VIEWPORT vp = { curSx, curSy, curSize, curSize, 0.0f, 1.0f };
+                fBlit.Draw(dev, imm, fCurSrv, rtv, bd.Width, bd.Height, isLinear, true, &vp, true);
             }
         }
     }

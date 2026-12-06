@@ -7763,10 +7763,12 @@ struct RemotePropBind {
     int savedRate[3] = {};
     bool hasSavedRate = false;
     bool isFactory = false;
+    bool isProxy = false;
     bool loggedSync = false;
     bool loggedSettled = false;
     uint8_t lastState = 0;
     DWORD lastSearchAt = 0;
+    DWORD settledAt = 0;
 };
 constexpr int kMaxRemotePropBinds = 32;
 RemotePropBind g_remotePropBinds[kMaxRemotePropBinds];
@@ -7796,12 +7798,16 @@ bool IsLocalPropOwned(uintptr_t a)
 bool IsRemotePropCandidate(uintptr_t a, bool physX)
 {
     char an[160] = "", cn[128] = "";
-    if (!physX) {
-        if (!ObjName(a, an, sizeof an)) return false;
-        return strstr(an, "Pickup") || strstr(an, "Dropped");
-    }
     uintptr_t cls = ObjClass(a);
-    if (!cls || !ObjName(cls, cn, sizeof cn)) return false;
+    const bool hasCls = cls && ObjName(cls, cn, sizeof cn);
+    if (!physX) {
+        if (ObjName(a, an, sizeof an) && (strstr(an, "Pickup") || strstr(an, "Dropped"))) return true;
+        if (!hasCls) return false;
+        return strstr(cn, "KActor") || strstr(cn, "SpawnedChunk") || strstr(cn, "FracturedStaticMeshPart") ||
+               strstr(cn, "TnThrowable") || strstr(cn, "StaticMeshActor") || strstr(cn, "InterpActor") ||
+               strstr(cn, "SkeletalMeshActor") || strstr(cn, "Destructible") || strstr(cn, "KAsset");
+    }
+    if (!hasCls) return false;
     return strstr(cn, "KActor") || strstr(cn, "SpawnedChunk") || strstr(cn, "FracturedStaticMeshPart") ||
            strstr(cn, "TnThrowable") || strstr(cn, "RigidBody") || strstr(cn, "RB_") || strstr(cn, "KAsset");
 }
@@ -7820,7 +7826,7 @@ uintptr_t FindLocalActorForRemoteProp(const VrNetPropPkt& pkt)
 
     const bool physX = (pkt.flags & kVrPropPhysX) != 0;
     uintptr_t bestClassMatch = 0;
-    float bestD2 = 400.0f * 400.0f;
+    float bestD2 = physX ? (1200.0f * 1200.0f) : (400.0f * 400.0f);
 
     for (uint32_t l = 0; l < lv[1]; ++l) {
         uintptr_t level = levels[l];
@@ -7839,7 +7845,10 @@ uintptr_t FindLocalActorForRemoteProp(const VrNetPropPkt& pkt)
                 Vec3f loc = {};
                 if (ActorLocation(a, loc)) {
                     float dx = loc.x - pkt.home[0], dy = loc.y - pkt.home[1], dz = loc.z - pkt.home[2];
-                    float d2 = dx * dx + dy * dy + dz * dz;
+                    float d2h = dx * dx + dy * dy + dz * dz;
+                    float px = loc.x - pkt.pos[0], py = loc.y - pkt.pos[1], pz = loc.z - pkt.pos[2];
+                    float d2p = px * px + py * py + pz * pz;
+                    float d2 = d2h < d2p ? d2h : d2p;
                     if (d2 < bestD2) { bestD2 = d2; bestClassMatch = a; }
                 }
             }
@@ -7851,14 +7860,19 @@ uintptr_t FindLocalActorForRemoteProp(const VrNetPropPkt& pkt)
 void RestoreRemotePropBind(RemotePropBind& b, bool moveHome)
 {
     if (SameRemotePropActor(b.actor, b.cls, b.name0, b.name1)) {
-        const int rrOff = ActorRotationRateOffset();
-        if (b.hasSavedRate && rrOff >= 0) {
-            WriteProcessMemory(GetCurrentProcess(), (LPVOID)(b.actor + rrOff), b.savedRate, 12, nullptr);
-        }
-        if (moveHome && b.isFactory) MoveActor(b.actor, b.home, true);
-        if (b.loggedSync) {
-            Log("pullnet: reset remote prop %08X (id=%08X) to home %.0f %.0f %.0f",
-                (unsigned)b.actor, b.propId, b.home.x, b.home.y, b.home.z);
+        if (b.isProxy) {
+            EngineDestroyActor(b.actor);
+            Log("pullnet: destroyed debris proxy %08X (id=%08X)", (unsigned)b.actor, b.propId);
+        } else {
+            const int rrOff = ActorRotationRateOffset();
+            if (b.hasSavedRate && rrOff >= 0) {
+                WriteProcessMemory(GetCurrentProcess(), (LPVOID)(b.actor + rrOff), b.savedRate, 12, nullptr);
+            }
+            if (moveHome && b.isFactory) MoveActor(b.actor, b.home, true);
+            if (b.loggedSync) {
+                Log("pullnet: reset remote prop %08X (id=%08X) to home %.0f %.0f %.0f",
+                    (unsigned)b.actor, b.propId, b.home.x, b.home.y, b.home.z);
+            }
         }
     }
     b = {};
@@ -7901,6 +7915,12 @@ void PullApplyRemoteProps()
             if (anyBound) for (auto& b : g_remotePropBinds) RestoreRemotePropBind(b, true);
             return;
         }
+        // Ensure offsets & level arrays are initialized even in PC -flat mode where CameraFirstPersonPawn() is 0!
+        if (!g_off.ready) InitOffsets();
+        if (g_off.ready && (g_off.worldLevels < 0 || g_off.levelActors < 0)) {
+            uintptr_t ctxPawn = CameraPlayerPawn();
+            if (ctxPawn && IsLiveObject(ctxPawn)) FindLevelArrays(ctxPawn);
+        }
         NetRemoteProp list[32];
         int nr = NetGetRemoteProps(list, 32);
         DWORD now = GetTickCount();
@@ -7940,6 +7960,20 @@ void PullApplyRemoteProps()
                 if (b.lastSearchAt && now - b.lastSearchAt < 500) continue;
                 b.lastSearchAt = now;
                 uintptr_t a = FindLocalActorForRemoteProp(pkt);
+                bool spawnedProxy = false;
+                if (!a && (pkt.state == kVrPropHeld || pkt.state == kVrPropThrown || pkt.state == kVrPropFly) &&
+                    !(pkt.flags & kVrPropFactory) && (pkt.propId & 0xFF000000u) != 0xB7000000u) {
+                    uintptr_t ctxPawn = CameraPlayerPawn();
+                    if (ctxPawn && IsLiveObject(ctxPawn)) {
+                        int rotInit[3] = { (int)(uint16_t)pkt.rot[0], (int)(uint16_t)pkt.rot[1], (int)(uint16_t)pkt.rot[2] };
+                        a = EngineSpawnDebrisProxy(ctxPawn, pkt.pos, rotInit, 1.0f);
+                        if (a && IsLiveObject(a)) {
+                            spawnedProxy = true;
+                            Log("pullnet: spawned client debris proxy %08X (id=%08X state=%u) at %.0f %.0f %.0f",
+                                (unsigned)a, pkt.propId, pkt.state, pkt.pos[0], pkt.pos[1], pkt.pos[2]);
+                        }
+                    }
+                }
                 if (!a) continue;
                 b.actor = a;
                 b.cls = ObjClass(a);
@@ -7947,12 +7981,23 @@ void PullApplyRemoteProps()
                 b.name1 = ReadU32(a + 0x30);
                 b.home = { pkt.home[0], pkt.home[1], pkt.home[2] };
                 b.isFactory = (pkt.flags & kVrPropFactory) != 0;
+                b.isProxy = spawnedProxy;
+                b.settledAt = 0;
             }
             if (!b.actor || IsLocalPropOwned(b.actor)) continue;
 
             if (pkt.state == kVrPropReset || ((pkt.flags & kVrPropFactory) && FactoryEmpty(b.actor))) {
                 RestoreRemotePropBind(b, true);
                 continue;
+            }
+            if (b.isProxy && pkt.state == kVrPropSettled) {
+                if (!b.settledAt) b.settledAt = now;
+                else if (now - b.settledAt > 6000u) {
+                    RestoreRemotePropBind(b, false);
+                    continue;
+                }
+            } else {
+                b.settledAt = 0;
             }
 
             Vec3f tgtPos = { pkt.pos[0], pkt.pos[1], pkt.pos[2] };
@@ -7966,7 +8011,7 @@ void PullApplyRemoteProps()
                 }
             }
 
-            if (pkt.flags & kVrPropPhysX) {
+            if ((pkt.flags & kVrPropPhysX) && !b.isProxy) {
                 uintptr_t rbComp = FindActorRBComp(b.actor);
                 if (rbComp) {
                     EngineRBWake(rbComp);

@@ -1497,6 +1497,10 @@ std::wstring g_sbJoinWho;
 
 void SyncServerBrowserNative()
 {
+    static DWORD s_sbCloseLatchUntil = 0;
+    static bool s_sbWaitNativeClose = false;
+    const DWORD now = GetTickCount();
+
     void* view = LobbyView();
     bool open = false;
     if (view) {
@@ -1512,10 +1516,21 @@ void SyncServerBrowserNative()
         sprintf_s(path, "%s.closeMenu", kPlaylistsMenu);
         GfxCall(view, path);
         ServerBrowserSetOpen(false);
+        s_sbCloseLatchUntil = now + 1500u;
+        s_sbWaitNativeClose = true;
         return;
     }
-    if (!ServerBrowserIsDemoMode()) ServerBrowserSetOpen(open);
-    if (open && view) {
+    if (s_sbWaitNativeClose) {
+        if (!open || now >= s_sbCloseLatchUntil) {
+            s_sbWaitNativeClose = false;
+        } else {
+            ServerBrowserSetOpen(false);
+            ServerBrowserGameTick();
+            return;
+        }
+    }
+    if (!ServerBrowserIsDemoMode()) ServerBrowserSetOpen(open && !CameraInGameplay());
+    if (open && view && !CameraInGameplay()) {
         char path[160];
         sprintf_s(path, "%s._alpha", kPlaylistsMenu);
         GfxVal a = {}; a.type = 3; a.n = 0.0;

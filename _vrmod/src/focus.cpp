@@ -44,10 +44,19 @@ static HWND WINAPI HookGetActiveWindow() { return (g_cfg.alwaysFocused && OwnThr
 static HWND WINAPI HookGetFocus() { return (g_cfg.alwaysFocused && OwnThreadOwnsGame()) ? g_gameWnd : g_origGetFocus(); }
 
 static bool ShouldMuteDesktopMouse() { return g_cfg.vrEnabled && (VRIsRunning() || g_offscreen); }
+static bool OverlayMouseActive() { return !VRIsRunning() && (VRFlatSettingsOpen() || ServerBrowserIsOpen()); }
 
 static LRESULT CALLBACK GameWndProc(HWND h, UINT msg, WPARAM w, LPARAM l)
 {
-    if (ServerBrowserIsOpen() && ServerBrowserHandleWndMsg(h, msg, w, l)) return 0;
+    if (!VRIsRunning() && VRFlatSettingsOpen()) {
+        if (msg == WM_SETCURSOR) { SetCursor(nullptr); return TRUE; }
+        if (msg == WM_INPUT || (msg >= WM_MOUSEFIRST && msg <= WM_MOUSELAST) ||
+            msg == WM_KEYDOWN || msg == WM_KEYUP || msg == WM_CHAR || msg == WM_SYSKEYDOWN || msg == WM_SYSKEYUP) {
+            return 0;
+        }
+    } else if (ServerBrowserIsOpen() && ServerBrowserHandleWndMsg(h, msg, w, l)) {
+        return 0;
+    }
     switch (msg) {
     case WM_ACTIVATEAPP: if (g_cfg.alwaysFocused && !w) return 0; break;
     case WM_ACTIVATE: if (g_cfg.alwaysFocused && LOWORD(w) == WA_INACTIVE) return 0; break;
@@ -239,11 +248,18 @@ static BOOL WINAPI HookGetCursorPos(LPPOINT p)
 }
 static BOOL WINAPI HookSetCursorPos(int x, int y)
 {
-    return ShouldMuteDesktopMouse() ? TRUE : g_origSetCursorPos(x, y);
+    return (ShouldMuteDesktopMouse() || OverlayMouseActive()) ? TRUE : g_origSetCursorPos(x, y);
 }
 static BOOL WINAPI HookClipCursor(const RECT* r)
 {
-    return ShouldMuteDesktopMouse() ? TRUE : g_origClipCursor(r);
+    if (ShouldMuteDesktopMouse() || (OverlayMouseActive() && r != nullptr)) return TRUE;
+    return g_origClipCursor(r);
+}
+
+void FocusReleaseClipCursor()
+{
+    if (g_origClipCursor) g_origClipCursor(nullptr);
+    else ClipCursor(nullptr);
 }
 
 static void MuteMouse()
