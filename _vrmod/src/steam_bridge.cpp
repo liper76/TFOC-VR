@@ -18,6 +18,7 @@
 
 #pragma comment(lib, "ws2_32.lib")
 #pragma comment(lib, "winmm.lib")
+#pragma comment(lib, "advapi32.lib")
 
 struct TimerResGuard {
     TimerResGuard() { timeBeginPeriod(1); }
@@ -237,38 +238,231 @@ public:
     virtual bool AllowP2PPacketRelay(bool bAllow) = 0;
 };
 
+#pragma pack(push, 8)
+struct CallbackMsg_t {
+    HSteamUser m_hSteamUser;
+    int m_iCallback;
+    uint8_t* m_pubParam;
+    int m_cubParam;
+};
+#pragma pack(pop)
+
+class ISteamClient012 {
+public:
+    virtual HSteamPipe CreateSteamPipe() = 0;                                                                             // [0]  +0x00
+    virtual bool BReleaseSteamPipe(HSteamPipe hSteamPipe) = 0;                                                            // [1]  +0x04
+    virtual HSteamUser ConnectToGlobalUser(HSteamPipe hSteamPipe) = 0;                                                    // [2]  +0x08
+    virtual HSteamUser CreateLocalUser(HSteamPipe* phSteamPipe, int eAccountType) = 0;                                    // [3]  +0x0C
+    virtual void ReleaseUser(HSteamPipe hSteamPipe, HSteamUser hUser) = 0;                                                // [4]  +0x10
+    virtual ISteamUser016* GetISteamUser(HSteamUser hSteamUser, HSteamPipe hSteamPipe, const char* ver) = 0;              // [5]  +0x14
+    virtual void* GetISteamGameServer(HSteamUser, HSteamPipe, const char*) = 0;                                           // [6]  +0x18
+    virtual void SetLocalIPBinding(uint32_t, uint16_t) = 0;                                                               // [7]  +0x1C
+    virtual ISteamFriends011* GetISteamFriends(HSteamUser hSteamUser, HSteamPipe hSteamPipe, const char* ver) = 0;        // [8]  +0x20
+    virtual ISteamUtils005* GetISteamUtils(HSteamPipe hSteamPipe, const char* ver) = 0;                                   // [9]  +0x24
+    virtual ISteamMatchmaking009* GetISteamMatchmaking(HSteamUser hSteamUser, HSteamPipe hSteamPipe, const char* ver) = 0;// [10] +0x28
+    virtual void* GetISteamMatchmakingServers(HSteamUser, HSteamPipe, const char*) = 0;                                   // [11] +0x2C
+    virtual void* GetISteamGenericInterface(HSteamUser, HSteamPipe, const char*) = 0;                                     // [12] +0x30
+    virtual void* GetISteamUserStats(HSteamUser, HSteamPipe, const char*) = 0;                                            // [13] +0x34
+    virtual void* GetISteamGameServerStats(HSteamUser, HSteamPipe, const char*) = 0;                                      // [14] +0x38
+    virtual void* GetISteamApps(HSteamUser, HSteamPipe, const char*) = 0;                                                 // [15] +0x3C
+    virtual ISteamNetworking005* GetISteamNetworking(HSteamUser hSteamUser, HSteamPipe hSteamPipe, const char* ver) = 0;  // [16] +0x40
+    virtual void* GetISteamRemoteStorage(HSteamUser, HSteamPipe, const char*) = 0;                                        // [17] +0x44
+    virtual void* GetISteamScreenshots(HSteamUser, HSteamPipe, const char*) = 0;                                          // [18] +0x48
+    virtual void RunFrame() = 0;                                                                                          // [19] +0x4C
+    virtual uint32_t GetIPCCallCount() = 0;                                                                               // [20] +0x50
+    virtual void SetWarningMessageHook(void*) = 0;                                                                        // [21] +0x54
+    virtual bool BShutdownIfAllPipesClosed() = 0;                                                                         // [22] +0x58
+};
+
 } // namespace steam_abi
 
 using namespace steam_abi;
 
 struct SteamApiDll {
     HMODULE mod = nullptr;
-    bool(__cdecl* Init)() = nullptr;
-    void(__cdecl* RunCallbacks)() = nullptr;
-    void(__cdecl* Shutdown)() = nullptr;
-    void(__cdecl* RegisterCallback)(CCallbackBase*, int) = nullptr;
-    void(__cdecl* UnregisterCallback)(CCallbackBase*) = nullptr;
-    ISteamMatchmaking009*(__cdecl* Matchmaking)() = nullptr;
-    ISteamNetworking005*(__cdecl* Networking)() = nullptr;
-    ISteamFriends011*(__cdecl* Friends)() = nullptr;
-    ISteamUser016*(__cdecl* User)() = nullptr;
-    ISteamUtils005*(__cdecl* Utils)() = nullptr;
+    bool directMode = false;
+    HMODULE directMod = nullptr;
+    ISteamClient012* directClient = nullptr;
+    HSteamPipe directPipe = 0;
+    HSteamUser directUserH = 0;
+    ISteamMatchmaking009* directMM = nullptr;
+    ISteamNetworking005* directNet = nullptr;
+    ISteamFriends011* directFriends = nullptr;
+    ISteamUser016* directUser = nullptr;
+    ISteamUtils005* directUtils = nullptr;
+    bool(__cdecl* fnBGetCallback)(HSteamPipe, CallbackMsg_t*) = nullptr;
+    void(__cdecl* fnFreeLastCallback)(HSteamPipe) = nullptr;
+    std::vector<std::pair<CCallbackBase*, int>> directCbs;
 
     bool Load(const wchar_t* path) {
         mod = LoadLibraryW(path);
         if (!mod) return false;
-        Init = (decltype(Init))GetProcAddress(mod, "SteamAPI_Init");
-        RunCallbacks = (decltype(RunCallbacks))GetProcAddress(mod, "SteamAPI_RunCallbacks");
-        Shutdown = (decltype(Shutdown))GetProcAddress(mod, "SteamAPI_Shutdown");
-        RegisterCallback = (decltype(RegisterCallback))GetProcAddress(mod, "SteamAPI_RegisterCallback");
-        UnregisterCallback = (decltype(UnregisterCallback))GetProcAddress(mod, "SteamAPI_UnregisterCallback");
-        Matchmaking = (decltype(Matchmaking))GetProcAddress(mod, "SteamMatchmaking");
-        Networking = (decltype(Networking))GetProcAddress(mod, "SteamNetworking");
-        Friends = (decltype(Friends))GetProcAddress(mod, "SteamFriends");
-        User = (decltype(User))GetProcAddress(mod, "SteamUser");
-        Utils = (decltype(Utils))GetProcAddress(mod, "SteamUtils");
-        return Init && RunCallbacks && Shutdown && RegisterCallback && UnregisterCallback &&
-               Matchmaking && Networking && Friends && User && Utils;
+        fnInit = (decltype(fnInit))GetProcAddress(mod, "SteamAPI_Init");
+        fnRunCallbacks = (decltype(fnRunCallbacks))GetProcAddress(mod, "SteamAPI_RunCallbacks");
+        fnShutdown = (decltype(fnShutdown))GetProcAddress(mod, "SteamAPI_Shutdown");
+        fnRegisterCallback = (decltype(fnRegisterCallback))GetProcAddress(mod, "SteamAPI_RegisterCallback");
+        fnUnregisterCallback = (decltype(fnUnregisterCallback))GetProcAddress(mod, "SteamAPI_UnregisterCallback");
+        fnMatchmaking = (decltype(fnMatchmaking))GetProcAddress(mod, "SteamMatchmaking");
+        fnNetworking = (decltype(fnNetworking))GetProcAddress(mod, "SteamNetworking");
+        fnFriends = (decltype(fnFriends))GetProcAddress(mod, "SteamFriends");
+        fnUser = (decltype(fnUser))GetProcAddress(mod, "SteamUser");
+        fnUtils = (decltype(fnUtils))GetProcAddress(mod, "SteamUtils");
+        if (!(fnInit && fnRunCallbacks && fnShutdown && fnRegisterCallback && fnUnregisterCallback &&
+              fnMatchmaking && fnNetworking && fnFriends && fnUser && fnUtils)) {
+            UnloadSteamApi();
+            return false;
+        }
+        return true;
+    }
+
+    void UnloadSteamApi() {
+        if (mod) {
+            FreeLibrary(mod);
+            mod = nullptr;
+        }
+        fnInit = nullptr;
+        fnRunCallbacks = nullptr;
+        fnShutdown = nullptr;
+        fnRegisterCallback = nullptr;
+        fnUnregisterCallback = nullptr;
+        fnMatchmaking = nullptr;
+        fnNetworking = nullptr;
+        fnFriends = nullptr;
+        fnUser = nullptr;
+        fnUtils = nullptr;
+    }
+
+    bool LoadDirect(const wchar_t* steamClientDllPath) {
+        directMod = LoadLibraryExW(steamClientDllPath, nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);
+        if (!directMod) return false;
+        auto createIface = (void*(__cdecl*)(const char*, int*))GetProcAddress(directMod, "CreateInterface");
+        fnBGetCallback = (decltype(fnBGetCallback))GetProcAddress(directMod, "Steam_BGetCallback");
+        fnFreeLastCallback = (decltype(fnFreeLastCallback))GetProcAddress(directMod, "Steam_FreeLastCallback");
+        if (!createIface || !fnBGetCallback || !fnFreeLastCallback) {
+            CleanupDirect();
+            return false;
+        }
+        int rc = 0;
+        directClient = (ISteamClient012*)createIface("SteamClient012", &rc);
+        if (!directClient) {
+            CleanupDirect();
+            return false;
+        }
+        directPipe = directClient->CreateSteamPipe();
+        if (!directPipe) {
+            CleanupDirect();
+            return false;
+        }
+        directUserH = directClient->ConnectToGlobalUser(directPipe);
+        if (!directUserH) {
+            CleanupDirect();
+            return false;
+        }
+        directUser = directClient->GetISteamUser(directUserH, directPipe, "SteamUser016");
+        directFriends = directClient->GetISteamFriends(directUserH, directPipe, "SteamFriends011");
+        directUtils = directClient->GetISteamUtils(directPipe, "SteamUtils005");
+        directMM = directClient->GetISteamMatchmaking(directUserH, directPipe, "SteamMatchMaking009");
+        directNet = directClient->GetISteamNetworking(directUserH, directPipe, "SteamNetworking005");
+        if (!directUser || !directFriends || !directUtils || !directMM || !directNet ||
+            directUser->GetSteamID().ConvertToUint64() == 0) {
+            CleanupDirect();
+            return false;
+        }
+        directMode = true;
+        return true;
+    }
+
+    bool Init() { return fnInit ? fnInit() : false; }
+
+    void RunCallbacks() {
+        if (!directMode) {
+            if (fnRunCallbacks) fnRunCallbacks();
+            return;
+        }
+        if (!directPipe || !fnBGetCallback || !fnFreeLastCallback) return;
+        CallbackMsg_t msg = {};
+        for (int n = 0; n < 256 && fnBGetCallback(directPipe, &msg); ++n) {
+            for (size_t i = 0; i < directCbs.size(); ++i) {
+                if (directCbs[i].first && directCbs[i].second == msg.m_iCallback) {
+                    directCbs[i].first->Run(msg.m_pubParam);
+                }
+            }
+            fnFreeLastCallback(directPipe);
+        }
+    }
+
+    void RegisterCallback(CCallbackBase* cb, int id) {
+        if (!directMode) {
+            if (fnRegisterCallback) fnRegisterCallback(cb, id);
+            return;
+        }
+        if (!cb) return;
+        for (auto& e : directCbs) {
+            if (e.first == cb) { e.second = id; return; }
+        }
+        directCbs.emplace_back(cb, id);
+    }
+
+    void UnregisterCallback(CCallbackBase* cb) {
+        if (!directMode) {
+            if (fnUnregisterCallback) fnUnregisterCallback(cb);
+            return;
+        }
+        directCbs.erase(
+            std::remove_if(directCbs.begin(), directCbs.end(),
+                           [cb](const std::pair<CCallbackBase*, int>& e) { return e.first == cb; }),
+            directCbs.end());
+    }
+
+    void Shutdown() {
+        if (!directMode) {
+            if (fnShutdown) fnShutdown();
+            UnloadSteamApi();
+            return;
+        }
+        CleanupDirect();
+    }
+
+    ISteamMatchmaking009* Matchmaking() { return directMode ? directMM : (fnMatchmaking ? fnMatchmaking() : nullptr); }
+    ISteamNetworking005* Networking() { return directMode ? directNet : (fnNetworking ? fnNetworking() : nullptr); }
+    ISteamFriends011* Friends() { return directMode ? directFriends : (fnFriends ? fnFriends() : nullptr); }
+    ISteamUser016* User() { return directMode ? directUser : (fnUser ? fnUser() : nullptr); }
+    ISteamUtils005* Utils() { return directMode ? directUtils : (fnUtils ? fnUtils() : nullptr); }
+
+private:
+    bool(__cdecl* fnInit)() = nullptr;
+    void(__cdecl* fnRunCallbacks)() = nullptr;
+    void(__cdecl* fnShutdown)() = nullptr;
+    void(__cdecl* fnRegisterCallback)(CCallbackBase*, int) = nullptr;
+    void(__cdecl* fnUnregisterCallback)(CCallbackBase*) = nullptr;
+    ISteamMatchmaking009*(__cdecl* fnMatchmaking)() = nullptr;
+    ISteamNetworking005*(__cdecl* fnNetworking)() = nullptr;
+    ISteamFriends011*(__cdecl* fnFriends)() = nullptr;
+    ISteamUser016*(__cdecl* fnUser)() = nullptr;
+    ISteamUtils005*(__cdecl* fnUtils)() = nullptr;
+
+    void CleanupDirect() {
+        if (directClient) {
+            if (directPipe && directUserH) directClient->ReleaseUser(directPipe, directUserH);
+            if (directPipe) directClient->BReleaseSteamPipe(directPipe);
+            directClient->BShutdownIfAllPipesClosed();
+        }
+        directMode = false;
+        directCbs.clear();
+        directClient = nullptr;
+        directPipe = 0;
+        directUserH = 0;
+        directMM = nullptr;
+        directNet = nullptr;
+        directFriends = nullptr;
+        directUser = nullptr;
+        directUtils = nullptr;
+        fnBGetCallback = nullptr;
+        fnFreeLastCallback = nullptr;
+        if (directMod) {
+            FreeLibrary(directMod);
+            directMod = nullptr;
+        }
     }
 };
 
@@ -676,20 +870,87 @@ static void PumpTunnel()
     }
 }
 
+static std::wstring ReadRegStr(HKEY root, const wchar_t* subkey, const wchar_t* valName)
+{
+    HKEY hKey = nullptr;
+    if (RegOpenKeyExW(root, subkey, 0, KEY_READ, &hKey) != ERROR_SUCCESS) return L"";
+    wchar_t buf[MAX_PATH * 2] = {};
+    DWORD type = 0, sz = sizeof(buf) - sizeof(wchar_t);
+    LSTATUS rc = RegQueryValueExW(hKey, valName, nullptr, &type, (LPBYTE)buf, &sz);
+    RegCloseKey(hKey);
+    if (rc != ERROR_SUCCESS || (type != REG_SZ && type != REG_EXPAND_SZ)) return L"";
+    return buf;
+}
+
+static DWORD ReadRegDword(HKEY root, const wchar_t* subkey, const wchar_t* valName, DWORD defVal)
+{
+    HKEY hKey = nullptr;
+    if (RegOpenKeyExW(root, subkey, 0, KEY_READ, &hKey) != ERROR_SUCCESS) return defVal;
+    DWORD val = defVal, type = 0, sz = sizeof(val);
+    LSTATUS rc = RegQueryValueExW(hKey, valName, nullptr, &type, (LPBYTE)&val, &sz);
+    RegCloseKey(hKey);
+    return (rc == ERROR_SUCCESS && type == REG_DWORD) ? val : defVal;
+}
+
+static bool TryInitDirectSteamClient()
+{
+    std::vector<std::wstring> candidates;
+    auto pushCand = [&](std::wstring p) {
+        if (p.empty()) return;
+        for (wchar_t& c : p) if (c == L'/') c = L'\\';
+        for (const auto& ex : candidates) {
+            if (!_wcsicmp(ex.c_str(), p.c_str())) return;
+        }
+        candidates.push_back(p);
+    };
+    auto appendDll = [](std::wstring dir) -> std::wstring {
+        if (dir.empty()) return L"";
+        for (wchar_t& c : dir) if (c == L'/') c = L'\\';
+        if (dir.back() != L'\\') dir += L'\\';
+        return dir + L"steamclient.dll";
+    };
+
+    pushCand(ReadRegStr(HKEY_CURRENT_USER, L"Software\\Valve\\Steam\\ActiveProcess", L"SteamClientDll"));
+    pushCand(appendDll(ReadRegStr(HKEY_CURRENT_USER, L"Software\\Valve\\Steam", L"SteamPath")));
+    pushCand(appendDll(ReadRegStr(HKEY_LOCAL_MACHINE, L"SOFTWARE\\WOW6432Node\\Valve\\Steam", L"InstallPath")));
+    pushCand(appendDll(ReadRegStr(HKEY_LOCAL_MACHINE, L"SOFTWARE\\Valve\\Steam", L"InstallPath")));
+    pushCand(L"C:\\Program Files (x86)\\Steam\\steamclient.dll");
+    pushCand(L"C:\\Program Files\\Steam\\steamclient.dll");
+
+    for (const auto& cand : candidates) {
+        DWORD attr = GetFileAttributesW(cand.c_str());
+        if (attr == INVALID_FILE_ATTRIBUTES || (attr & FILE_ATTRIBUTE_DIRECTORY)) continue;
+        if (g_api.LoadDirect(cand.c_str())) {
+            BridgeLog("Steam: connected directly via %ls", cand.c_str());
+            return true;
+        }
+    }
+    return false;
+}
+
 static bool InitSteam(const wchar_t* dir)
 {
     wchar_t appTxt[MAX_PATH], dllPath[MAX_PATH];
     swprintf_s(appTxt, L"%lssteam_appid.txt", dir);
     FILE* f = _wfopen(appTxt, L"w");
     if (f) { fprintf(f, "%d\n", g_appId); fclose(f); }
+
+    char appStr[32];
+    _snprintf_s(appStr, _TRUNCATE, "%d", g_appId);
+    SetEnvironmentVariableA("SteamAppId", appStr);
+    SetEnvironmentVariableA("SteamGameId", appStr);
+    SetEnvironmentVariableA("SteamOverlayGameId", appStr);
+
     swprintf_s(dllPath, L"%lsSteam_api.dll", dir);
-    if (!g_api.Load(dllPath)) {
-        BridgeLog("Steam: failed to load %ls (err %lu)", dllPath, GetLastError());
-        return false;
-    }
-    if (!g_api.Init()) {
-        BridgeLog("Steam: SteamAPI_Init failed (is Steam client running?)");
-        return false;
+    if (!g_api.Load(dllPath) || !g_api.Init()) {
+        g_api.UnloadSteamApi();
+        const DWORD regPid = ReadRegDword(HKEY_CURRENT_USER, L"Software\\Valve\\Steam\\ActiveProcess", L"pid", 0);
+        BridgeLog("Steam: SteamAPI_Init failed (ActiveProcess\\pid=%lu) - trying direct steamclient.dll fallback",
+                  (unsigned long)regPid);
+        if (!TryInitDirectSteamClient()) {
+            BridgeLog("Steam: direct steamclient.dll fallback failed (is Steam client running?)");
+            return false;
+        }
     }
     g_st.steamOk = true;
     uint32_t actualApp = g_api.Utils()->GetAppID();
@@ -700,8 +961,9 @@ static bool InitSteam(const wchar_t* dir)
     g_st.myName = pn ? pn : "Player";
     g_api.Networking()->AllowP2PPacketRelay(true);
     g_api.RegisterCallback(&g_p2pReqCb, P2PSessionRequest_t::k_iCallback);
-    BridgeLog("Steam: initialized AppID=%d user=\"%s\" steamid=%llu",
-              g_appId, g_st.myName.c_str(), (unsigned long long)g_st.myId);
+    BridgeLog("Steam: initialized AppID=%d user=\"%s\" steamid=%llu (%s)",
+              g_appId, g_st.myName.c_str(), (unsigned long long)g_st.myId,
+              g_api.directMode ? "direct_steamclient" : "steam_api");
     return true;
 }
 
