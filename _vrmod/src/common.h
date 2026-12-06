@@ -342,6 +342,7 @@ uintptr_t EngineSpawnSkeletalMeshActor(uintptr_t contextActor, uintptr_t skelMes
                                        const int rot[3], float drawScale, uintptr_t& outSkelComp);
 uintptr_t EngineSpawnDebrisProxy(uintptr_t contextActor, const float loc[3], const int rot[3], float drawScale);
 void EngineDestroyActor(uintptr_t actor);
+bool EngineFindOpenSpot(const float extent[3], float inOutLoc[3]);
 
 // net.cpp: Multiplayer & Escalation session manager (IpDrv.TcpNetDriver + Steam Spacewar sidecar)
 void NetStart();
@@ -520,6 +521,14 @@ bool BodyIsArmorChunkActor(uintptr_t actor);
 uint32_t BodyArmorChunkPropId(uintptr_t actor);
 uintptr_t BodyFindArmorChunkByPropId(uint32_t propId);
 bool BodyGetBruticusPlateWorldPos(int plateIdx, int tier, float outWorldPos[3], uintptr_t& outSkelMesh);
+struct BodyBossCapsule {
+    float a[3];
+    float b[3];
+    float r;
+    int8_t zone;   // -2 unarmored limb/back/foot, -1 unarmored head/neck (crit), 0..6 armor plate
+};
+int BodyGetBossHitCapsules(BodyBossCapsule* out, int maxCaps, uintptr_t& outPawn);
+int BodyClassifyBossHitZone(uintptr_t bossPawn, const float hitPos[3], float& outDist);
 
 // registry.cpp: the game reads Fullscreen:0 (windowed); its writes of ScreenResolution are dropped
 void RegistryInstallHooks();

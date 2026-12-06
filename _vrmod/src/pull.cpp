@@ -3101,6 +3101,57 @@ static void ClearDeferredColRestoreAll()
     for (auto& d : g_colRestore) d = {};
 }
 
+static Vec3f ClampHeldMpHunterSafePos(uintptr_t bossPawn, uintptr_t hunterPawn, const Vec3f& wantPos, const Vec3f& palmPos, float safeRad = 44.0f)
+{
+    Vec3f p = wantPos;
+    Vec3f anchor = palmPos;
+    Vec3f bossLoc = {};
+    if (bossPawn && ActorLocation(bossPawn, bossLoc)) {
+        anchor = { bossLoc.x, bossLoc.y, fminf(fmaxf(wantPos.z, bossLoc.z - 80.0f), bossLoc.z + 240.0f) };
+    }
+    float sa[3] = { anchor.x, anchor.y, anchor.z };
+    float sb[3] = { p.x, p.y, p.z };
+    float hitP[3] = {}, hitN[3] = {};
+    float ht = 1.0f;
+    uintptr_t hitA = 0;
+    if (WorldWallSweep(bossPawn ? bossPawn : hunterPawn, sa, sb, safeRad, hitP, hitN, &ht, &hitA) &&
+        hitA != bossPawn && hitA != hunterPawn) {
+        p = { hitP[0] + hitN[0] * 10.0f, hitP[1] + hitN[1] * 10.0f, hitP[2] + hitN[2] * 10.0f };
+    }
+    // Keep away from floor and ceiling geometry
+    float floorTop[3] = { p.x, p.y, p.z + 40.0f }, floorBot[3] = { p.x, p.y, p.z - 85.0f };
+    if (WorldLineHit(hunterPawn ? hunterPawn : bossPawn, floorTop, floorBot, hitP, &hitA, 0x2286u) &&
+        hitA != bossPawn && hitA != hunterPawn) {
+        p.z = fmaxf(p.z, hitP[2] + 54.0f);
+    }
+    float ceilTop[3] = { p.x, p.y, p.z + 85.0f };
+    if (WorldLineHit(hunterPawn ? hunterPawn : bossPawn, floorTop, ceilTop, hitP, &hitA, 0x2286u) &&
+        hitA != bossPawn && hitA != hunterPawn) {
+        p.z = fminf(p.z, hitP[2] - 60.0f);
+    }
+    return p;
+}
+
+static void FinalizeReleaseMpHunterSafe(uintptr_t bossPawn, SavedActorCollision& savedCol,
+                                        uintptr_t hunterPawn, const Vec3f& hintPos, const Vec3f& pushVel)
+{
+    Vec3f safeP = ClampHeldMpHunterSafePos(bossPawn, hunterPawn, hintPos, hintPos, 46.0f);
+    float spot[3] = { safeP.x, safeP.y, safeP.z };
+    const float ext[3] = { 44.0f, 44.0f, 54.0f };
+    if (EngineFindOpenSpot(ext, spot)) {
+        safeP = { spot[0], spot[1], spot[2] };
+    }
+    MoveActor(hunterPawn, safeP, true);
+    EngineRestoreActorPawnCollision(savedCol);
+    savedCol = {};
+    LaunchActor(hunterPawn, pushVel, nullptr);
+    static int s_physOffMp = -2;
+    if (s_physOffMp == -2) s_physOffMp = PropOffset("Engine.Actor.physics");
+    if (s_physOffMp >= 0) {
+        *(volatile uint8_t*)(hunterPawn + s_physOffMp) = 2;   // PHYS_Falling (never leave PHYS_None!)
+    }
+}
+
 static void DeferRestoreCollision(SavedActorCollision& col, DWORD now, DWORD minDelayMs = 160, float safeR = 140.0f)
 {
     if (!col.saved || !col.actor) { col = {}; return; }
@@ -6402,6 +6453,10 @@ static void BruticusAndKickUpdate(uintptr_t pawn, float dt)
                     EngineRBSetLinearVelocity(gr.rbComp, zeroV);
                     EngineRBSetAngularVelocity(gr.rbComp, zeroV);
                 } else {
+                    const bool isMpHunterHeld = (gr.kind == kBrutEnemy && !gr.isRagdoll && isBrut && IsMpBossHunter(pawn, gr.actor));
+                    if (isMpHunterHeld) {
+                        targetP = ClampHeldMpHunterSafePos(pawn, gr.actor, targetP, hp);
+                    }
                     MoveActor(gr.actor, targetP, true);
                     if (gr.hasRot) WriteActorRot(gr.actor, rOut);
                     if (gr.kind != kBrutDestruct) {
@@ -6422,7 +6477,13 @@ static void BruticusAndKickUpdate(uintptr_t pawn, float dt)
                 if (gr.kind == kBrutEnemy && !gr.isRagdoll && isBrut && IsMpBossHunter(pawn, gr.actor)) {
                     BossModeUpdateHeldHunter(&targetP.x, nullptr, true);
                     if (!BossModeIsGrabbingHunterNow() || BossModeConsumeForceReleaseGrab()) {
-                        DeferRestoreCollision(gr.savedCol, now, 160u, 270.0f);
+                        Vec3f bossLoc = {}, pushV = { 0.0f, 0.0f, 220.0f };
+                        if (ActorLocation(pawn, bossLoc)) {
+                            float dx = targetP.x - bossLoc.x, dy = targetP.y - bossLoc.y;
+                            float dxy = sqrtf(dx * dx + dy * dy);
+                            if (dxy > 1.0f) { pushV.x = (dx / dxy) * 440.0f; pushV.y = (dy / dxy) * 440.0f; }
+                        }
+                        FinalizeReleaseMpHunterSafe(pawn, gr.savedCol, gr.actor, targetP, pushV);
                         SetSharedHeldPose(h, false, nullptr, nullptr, 0.0f);
                         gr = {};
                         s_needReGrip[h] = true;
@@ -6657,6 +6718,20 @@ static void BruticusAndKickUpdate(uintptr_t pawn, float dt)
                         else
                             EngineStopSlotAnim(gr.grabAnimSlot, 0.15f);
                     }
+                }
+                const bool isMpHunterRel = (gr.kind == kBrutEnemy && !gr.isRagdoll && isBrut && IsMpBossHunter(pawn, gr.actor));
+                if (isMpHunterRel) {
+                    Vec3f safeRel = targetP;
+                    FinalizeReleaseMpHunterSafe(pawn, gr.savedCol, gr.actor, targetP, throwV);
+                    ActorLocation(gr.actor, safeRel);
+                    SetSharedHeldPose(h, false, nullptr, nullptr, 0.0f);
+                    g_brutHands.smashAt[h] = now + 260;
+                    VRBuzz(h, 0.78f, 0.08f);
+                    BossModeUpdateHeldHunter(&safeRel.x, &throwV.x, false);
+                    Log("pull: Bruticus released/threw MP Hunter %08X cleanly (phys=Falling, |v|=%.0f)",
+                        (unsigned)gr.actor, spd);
+                    gr = {};
+                    continue;
                 }
                 if (gr.isRagdoll && gr.rbComp) {
                     float tv[3] = { throwV.x, throwV.y, throwV.z };
@@ -6945,6 +7020,8 @@ static void BruticusAndKickUpdate(uintptr_t pawn, float dt)
             if (isGiant && t.kind == kBrutEnemy && !t.isRagdoll && d < missEnemyD) { missEnemyD = d; missEnemy = t.actor; missLoc = liveLoc; }
 
             Vec3f enemyPartW = cp;
+            const bool isMpCand = isGiant && t.kind == kBrutEnemy && !t.isRagdoll && IsMpBossHunter(pawn, t.actor);
+            if (isMpCand && !BossModeCanGrabHunters()) continue;
             if (isGiant && t.kind == kBrutEnemy && d <= maxReach) {
                 float ex = liveOrig.x - hp.x, ey = liveOrig.y - hp.y, ez = liveOrig.z - hp.z;
                 float eLen = sqrtf(ex * ex + ey * ey + ez * ez);
@@ -6985,7 +7062,10 @@ static void BruticusAndKickUpdate(uintptr_t pawn, float dt)
                             if (coreFromPalm > (isBrut ? 1.05f : 1.10f) * ws) touch = false;
                         }
                     }
-                    if (touch && mesh && !t.isRagdoll) {
+                    if (isMpCand) {
+                        // Single stable chest/torso anchor on MP Hunters (never flutter across bone subparts)
+                        enemyPartW = { liveOrig.x, liveOrig.y, liveOrig.z + 0.12f * t.bExt.z };
+                    } else if (touch && mesh && !t.isRagdoll) {
                         EnemyGrabPart gp = kPartTorso;
                         PickTargetedEnemyBone(mesh, handPt, hp, Vec3f{ hf.x, hf.y, hf.z }, ws, gp, enemyPartW, nullptr, 0);
                     }

@@ -3807,3 +3807,25 @@ uintptr_t EngineSpawnDebrisProxy(uintptr_t contextActor, const float loc[3], con
     }
     return 0;
 }
+
+typedef int(__thiscall* FindSpotFn)(void* world, const float extent[3], float inOutLoc[3],
+                                     int bCheckComplex, int bAssumeFit, int bIgnoreActors);
+
+static bool SehCallFindSpot(uintptr_t worldPtr, uintptr_t fnAddr, const float extent[3], float inOutLoc[3])
+{
+    __try {
+        return ((FindSpotFn)fnAddr)((void*)worldPtr, extent, inOutLoc, 0, 0, 0) != 0;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+bool EngineFindOpenSpot(const float extent[3], float inOutLoc[3])
+{
+    if (!extent || !inOutLoc || !g_imgLo || g_imgHi <= g_imgLo) return false;
+    uintptr_t worldPtr = 0;
+    if (!Rd(g_imgLo + 0x15FDBD0u, &worldPtr, sizeof(worldPtr)) || worldPtr < 0x10000u) return false;
+    uintptr_t fnAddr = g_imgLo + 0x1BCE10u;
+    if (fnAddr < g_imgLo || fnAddr >= g_imgHi) return false;
+    return SehCallFindSpot(worldPtr, fnAddr, extent, inOutLoc);
+}

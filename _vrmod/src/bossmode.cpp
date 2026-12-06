@@ -24,14 +24,38 @@ static const char* const kPlateNames[kArmorPlateCount] = {
     "BlastOff(R.Shld)", "Vortex(L.Shld)", "Swindle(L.Leg)", "Brawl(R.Leg)"
 };
 
-static uint16_t ComputeArmorStageMask(const float hp[kArmorPlateCount], uint8_t intactMask)
+struct BossScaleSpec {
+    float hpMax;
+    float shieldMax;
+    float plateMax;
+    float regenRate;
+};
+
+static BossScaleSpec ComputeBossScaleForHunters(int hunters)
 {
+    const int n = std::max(1, hunters);
+    if (n == 1) return { 1750.0f, 300.0f, 140.0f, 4.0f };
+    if (n == 2) return { 2750.0f, 450.0f, 210.0f, 7.0f };
+    if (n == 3) return { 3900.0f, 620.0f, 285.0f, 10.0f };
+    if (n == 4) return { 5000.0f, 800.0f, 360.0f, 12.0f };
+    const int extra = n - 4;
+    return {
+        5000.0f + (float)extra * 1100.0f,
+        800.0f  + (float)extra * 175.0f,
+        360.0f  + (float)extra * 75.0f,
+        12.0f   + (float)extra * 2.0f
+    };
+}
+
+static uint16_t ComputeArmorStageMask(const float hp[kArmorPlateCount], uint8_t intactMask, float plateMax = kPlateMaxHp)
+{
+    const float denom = (plateMax > 1.0f) ? plateMax : kPlateMaxHp;
     uint16_t stages = 0;
     for (int i = 0; i < kArmorPlateCount; ++i) {
         uint16_t st = 0;
         if (!(intactMask & (1u << i)) || hp[i] <= 0.0f) st = 3u;
-        else if (hp[i] <= kPlateMaxHp * (1.0f / 3.0f)) st = 2u;
-        else if (hp[i] <= kPlateMaxHp * (2.0f / 3.0f)) st = 1u;
+        else if (hp[i] <= denom * (1.0f / 3.0f)) st = 2u;
+        else if (hp[i] <= denom * (2.0f / 3.0f)) st = 1u;
         stages |= (uint16_t)(st << (2 * i));
     }
     return stages;
@@ -62,6 +86,9 @@ struct BossState {
     uint32_t spawnedChunkMask = 0;
     uint8_t  lastClientRound = 0;
     float    plateHp[kArmorPlateCount] = { kPlateMaxHp, kPlateMaxHp, kPlateMaxHp, kPlateMaxHp, kPlateMaxHp, kPlateMaxHp, kPlateMaxHp };
+    float    curPlateMaxHp = kPlateMaxHp;
+    int      scaledHunters = 0;
+    uintptr_t scaledPawn = 0;
     int      durationSec = 360;
     DWORD    waitStartTick = 0;
     DWORD    matchStartTick = 0;
@@ -114,6 +141,20 @@ struct BossState {
     bool      dbgGrabOverride = false;
     uint32_t  dbgGrabHash = 0;
     float     dbgGrabPos[3] = {};
+
+    // Local Hunter Escape QTE state (left/right mash when grabbed by Bruticus)
+    bool      qteActive = false;
+    float     qteProgress = 0.0f;
+    bool      qteExpectRight = false;
+    int       qteLastDir = 0;
+    bool      qtePrevKeyL = false;
+    bool      qtePrevKeyR = false;
+    float     qteMsgSec = 0.0f;
+    DWORD     qteEscapeCooldownUntil = 0;
+    DWORD     lastQteTick = 0;
+    int       padLx = 0;
+    unsigned  padButtons = 0;
+    DWORD     padTick = 0;
 };
 
 static BossState g_boss;
@@ -201,13 +242,18 @@ static uint32_t LocalPlayerNameHash()
     return 0;
 }
 
-static bool ParseUrlFlag(const std::string& url, const char* key)
+static int ParseUrlInt(const std::string& url, const char* key, int defVal)
 {
-    if (url.empty() || !key || !*key) return false;
+    if (url.empty() || !key || !*key) return defVal;
     std::string needle = std::string("?") + key + "=";
     size_t p = url.find(needle);
-    if (p == std::string::npos) return false;
-    return atoi(url.c_str() + p + needle.size()) != 0;
+    if (p == std::string::npos) return defVal;
+    return atoi(url.c_str() + p + needle.size());
+}
+
+static bool ParseUrlFlag(const std::string& url, const char* key)
+{
+    return ParseUrlInt(url, key, 0) != 0;
 }
 
 static void ReadPriNameAscii(uintptr_t pri, char* out, int cap)
@@ -997,29 +1043,61 @@ static void CallNativeEndGame(uintptr_t gameInfo, uintptr_t winnerPri, const cha
 
 static bool ReadBossHealth(uintptr_t pawn, float& hp, float& hpMax, float& sh, float& shMax)
 {
-    hp = 0.0f; hpMax = 5800.0f; sh = 0.0f; shMax = 800.0f;
+    const BossScaleSpec curSpec = ComputeBossScaleForHunters(g_boss.scaledHunters > 0 ? g_boss.scaledHunters : 4);
+    hp = 0.0f; hpMax = curSpec.hpMax; sh = 0.0f; shMax = curSpec.shieldMax;
     if (!pawn || !IsLiveObject(pawn)) return false;
     static int oHp = -2, oHpMax = -2, oShComp = -2, oCurSh = -2, oHb = -2, oHbSh = -2;
+    static bool hpIsFloat = false, hpMaxIsFloat = false;
     if (oHp == -2) {
-        oHp = PropOffset("Engine.Pawn.health");
-        if (oHp < 0) oHp = PropOffset("Engine.Pawn.Health");
-        oHpMax = PropOffset("Engine.Pawn.HealthMax");
+        uintptr_t p = FindObject("Engine.Pawn.health");
+        if (!p) p = FindObject("Engine.Pawn.Health");
+        oHp = p ? (int)(ReadU32Local(p + 0x30) >> 20) : -1;
+        if (p) {
+            char tc[64] = "";
+            ObjName(ObjClass(p), tc, sizeof tc);
+            hpIsFloat = !strcmp(tc, "FloatProperty");
+        }
+        uintptr_t pm = FindObject("Engine.Pawn.HealthMax");
+        oHpMax = pm ? (int)(ReadU32Local(pm + 0x30) >> 20) : -1;
+        if (pm) {
+            char tc[64] = "";
+            ObjName(ObjClass(pm), tc, sizeof tc);
+            hpMaxIsFloat = !strcmp(tc, "FloatProperty");
+        }
         oShComp = PropOffset("TransGame.TnPlayerPawn._ShieldHealth");
         oCurSh = PropOffset("TransGame.TnShieldHealth.CurrentShieldHealth");
         oHb = PropOffset("TransGame.TnShieldHealth.HealthBlueprint");
         oHbSh = PropOffset("TransGame.TnHealthBlueprint.ShieldHealth");
     }
+    auto decodeNum = [](uint32_t raw, bool isFlt, float& out) -> bool {
+        if (isFlt) {
+            float fv = 0.0f;
+            memcpy(&fv, &raw, 4);
+            if (isfinite(fv) && fabsf(fv) <= 200000.0f) { out = fv; return true; }
+        }
+        int32_t iv = 0;
+        memcpy(&iv, &raw, 4);
+        if (iv >= -10000 && iv <= 200000) { out = (float)iv; return true; }
+        float fv = 0.0f;
+        memcpy(&fv, &raw, 4);
+        if (isfinite(fv) && fabsf(fv) <= 200000.0f) { out = fv; return true; }
+        return false;
+    };
     bool hpValid = false;
     if (oHp >= 0) {
-        float hpf = ReadF32Local(pawn + oHp, -1.0f);
-        if (isfinite(hpf)) {
+        uint32_t rawHp = 0;
+        float hpf = 0.0f;
+        if (ReadMem(pawn + oHp, &rawHp, 4) && decodeNum(rawHp, hpIsFloat, hpf)) {
             hp = std::max(0.0f, hpf);
             hpValid = true;
         }
     }
     if (oHpMax >= 0) {
-        float hpm = ReadF32Local(pawn + oHpMax, 0.0f);
-        if (isfinite(hpm) && hpm > 0.0f) hpMax = hpm;
+        uint32_t rawHm = 0;
+        float hpm = 0.0f;
+        if (ReadMem(pawn + oHpMax, &rawHm, 4) && decodeNum(rawHm, hpMaxIsFloat, hpm) && hpm > 0.0f) {
+            hpMax = hpm;
+        }
     }
     if (oShComp >= 0 && oCurSh >= 0) {
         uintptr_t sc = ReadU32Local(pawn + oShComp);
@@ -1028,13 +1106,86 @@ static bool ReadBossHealth(uintptr_t pawn, float& hp, float& hpMax, float& sh, f
             if (oHb >= 0 && oHbSh >= 0) {
                 uintptr_t hb = ReadU32Local(sc + oHb);
                 if (hb && IsLiveObject(hb)) {
-                    float m = ReadF32Local(hb + oHbSh, 800.0f);
+                    float m = ReadF32Local(hb + oHbSh, curSpec.shieldMax);
                     if (m > 0.0f) shMax = m;
                 }
             }
         }
     }
     return hpValid;
+}
+
+static void ApplyBossHunterScaling(uintptr_t bossPawn, int huntersTotal)
+{
+    const int effHunters = std::max(1, huntersTotal);
+    const BossScaleSpec spec = ComputeBossScaleForHunters(effHunters);
+
+    if (effHunters != g_boss.scaledHunters) {
+        const float oldPlateMax = (g_boss.curPlateMaxHp > 1.0f) ? g_boss.curPlateMaxHp : kPlateMaxHp;
+        const float plateRatio = spec.plateMax / oldPlateMax;
+        for (int i = 0; i < kArmorPlateCount; ++i) {
+            if (!(g_boss.armorIntactMask & (1u << i))) g_boss.plateHp[i] = 0.0f;
+            else g_boss.plateHp[i] = std::max(1.0f, std::min(spec.plateMax, g_boss.plateHp[i] * plateRatio));
+        }
+        g_boss.curPlateMaxHp = spec.plateMax;
+        g_boss.armorStageMask = ComputeArmorStageMask(g_boss.plateHp, g_boss.armorIntactMask, g_boss.curPlateMaxHp);
+    }
+
+    auto wrF = [](uintptr_t addr, float v) {
+        if (addr >= 0x10000) memcpy((void*)addr, &v, 4);
+    };
+    static int oBase = -2, oHbSh = -2, oRegen = -2, oRegRate = -2;
+    static int oHp = -2, oHpMax = -2, oShComp = -2, oCurSh = -2;
+    static bool hpIsFloat = false, hpMaxIsFloat = false;
+    if (oBase == -2) {
+        oBase = PropOffset("TransGame.TnHealthBlueprint.BaseHealth");
+        oHbSh = PropOffset("TransGame.TnHealthBlueprint.ShieldHealth");
+        oRegen = PropOffset("TransGame.TnTransformer.HealthRegenParameters");
+        oRegRate = PropOffset("TransGame.TnHealthRegener.TnHealthRegenParameters.RegenRate");
+        uintptr_t p = FindObject("Engine.Pawn.health");
+        if (!p) p = FindObject("Engine.Pawn.Health");
+        oHp = p ? (int)(ReadU32Local(p + 0x30) >> 20) : -1;
+        if (p) { char tc[64] = ""; ObjName(ObjClass(p), tc, sizeof tc); hpIsFloat = !strcmp(tc, "FloatProperty"); }
+        uintptr_t pm = FindObject("Engine.Pawn.HealthMax");
+        oHpMax = pm ? (int)(ReadU32Local(pm + 0x30) >> 20) : -1;
+        if (pm) { char tc[64] = ""; ObjName(ObjClass(pm), tc, sizeof tc); hpMaxIsFloat = !strcmp(tc, "FloatProperty"); }
+        oShComp = PropOffset("TransGame.TnPlayerPawn._ShieldHealth");
+        oCurSh = PropOffset("TransGame.TnShieldHealth.CurrentShieldHealth");
+    }
+    if (uintptr_t hb = FindObject("TR_Health_p.Bruticus_Health_ES")) {
+        if (oBase >= 0) wrF(hb + oBase, spec.hpMax);
+        if (oHbSh >= 0) wrF(hb + oHbSh, spec.shieldMax);
+    }
+    if (uintptr_t robodef = FindObject("TR_Bruticus_ROBODEF_p.Bruticus_ROBODEF")) {
+        if (oRegen >= 0 && oRegRate >= 0) wrF(robodef + oRegen + oRegRate, spec.regenRate);
+    }
+
+    if (bossPawn && IsLiveObject(bossPawn)) {
+        const float prevShMax = (g_boss.scaledHunters > 0)
+            ? ComputeBossScaleForHunters(g_boss.scaledHunters).shieldMax
+            : 800.0f;
+        float curHp = 0.0f, curHpMax = 0.0f, curSh = 0.0f, curShMax = prevShMax;
+        ReadBossHealth(bossPawn, curHp, curHpMax, curSh, curShMax);
+        const float hpRatio = (curHpMax > 1.0f && curHp > 0.0f) ? std::min(1.0f, curHp / curHpMax) : 1.0f;
+        const float newHp = std::max(1.0f, std::min(spec.hpMax, spec.hpMax * hpRatio));
+        auto writeNum = [](uintptr_t addr, bool isFlt, float val) {
+            if (isFlt) memcpy((void*)addr, &val, 4);
+            else { int32_t iv = (int32_t)lroundf(val); memcpy((void*)addr, &iv, 4); }
+        };
+        if (oHpMax >= 0) writeNum(bossPawn + oHpMax, hpMaxIsFloat, spec.hpMax);
+        if (oHp >= 0 && curHp > 0.0f) writeNum(bossPawn + oHp, hpIsFloat, newHp);
+        if (oShComp >= 0 && oCurSh >= 0) {
+            uintptr_t sc = ReadU32Local(bossPawn + oShComp);
+            if (sc && IsLiveObject(sc)) {
+                const float shRatio = (prevShMax > 1.0f) ? std::min(1.0f, std::max(0.0f, curSh / prevShMax)) : 1.0f;
+                wrF(sc + oCurSh, std::min(spec.shieldMax, spec.shieldMax * shRatio));
+            }
+        }
+        g_boss.scaledPawn = bossPawn;
+    }
+    g_boss.scaledHunters = effHunters;
+    Log("boss: scaled Bruticus for %d hunter(s): HP=%.0f Shield=%.0f Plate=%.0f Regen=%.1f/s (pawn=%08X)",
+        effHunters, spec.hpMax, spec.shieldMax, spec.plateMax, spec.regenRate, (unsigned)bossPawn);
 }
 
 typedef void(__thiscall* BossTakeDamageFn)(
@@ -1054,6 +1205,9 @@ static int ClassifyArmorZone(uintptr_t bossPawn, const float* hitLocation)
     if (!bossPawn || !hitLocation) return 0;
     if (!isfinite(hitLocation[0]) || !isfinite(hitLocation[1]) || !isfinite(hitLocation[2])) return 0;
     if (hitLocation[0] == 0.0f && hitLocation[1] == 0.0f && hitLocation[2] == 0.0f) return 0;
+    float capDist = 1e9f;
+    const int capZone = BodyClassifyBossHitZone(bossPawn, hitLocation, capDist);
+    if (capZone == -1 || capZone == -2 || (capZone >= 0 && capZone < kArmorPlateCount)) return capZone;
     static int oLoc = -2, oRot = -2;
     if (oLoc == -2) {
         oLoc = PropOffset("Engine.Actor.Location");
@@ -1067,18 +1221,41 @@ static int ClassifyArmorZone(uintptr_t bossPawn, const float* hitLocation)
     const float dy = hitLocation[1] - bp[1];
     const float dz = hitLocation[2] - bp[2];
     const float yaw = (float)rot[1] * kUURotToRad;
+    const float localFwd = dx * cosf(yaw) + dy * sinf(yaw);
     const float localRight = -dx * sinf(yaw) + dy * cosf(yaw);
-    if (dz < -40.0f) return (localRight <= 0.0f) ? 5 : 6;   // 5=L.Leg Swindle, 6=R.Leg Brawl
-    if (dz >= 20.0f && localRight > 95.0f) return 3;        // 3=R.Shld Blast Off
-    if (dz >= 20.0f && localRight < -95.0f) return 4;       // 4=L.Shld Vortex
-    if (localRight < -38.0f) return 1;                      // 1=L.Chest Onslaught
-    if (localRight > 38.0f) return 2;                       // 2=R.Chest Onslaught
-    return 0;                                               // 0=Center Chest Onslaught
+    if (dz >= 135.0f && fabsf(localRight) < 60.0f) return -1;   // unarmored Head / Neck fallback
+    if (dz < -40.0f) return (localRight <= 0.0f) ? 5 : 6;        // 5=L.Leg Swindle, 6=R.Leg Brawl
+    if (localFwd < -40.0f && dz >= -30.0f) return -2;            // unarmored back of torso
+    if (dz >= 20.0f && localRight > 95.0f) return 3;             // 3=R.Shld Blast Off
+    if (dz >= 20.0f && localRight < -95.0f) return 4;            // 4=L.Shld Vortex
+    if (localRight < -38.0f) return 1;                           // 1=L.Chest Onslaught
+    if (localRight > 38.0f) return 2;                            // 2=R.Chest Onslaught
+    return 0;                                                    // 0=Center Chest Onslaught
 }
 
 static float ApplyArmorPlateDamage(int plateIdx, float rawDmg)
 {
-    if (plateIdx < 0 || plateIdx >= kArmorPlateCount || rawDmg <= 0.0f) return rawDmg;
+    if (rawDmg <= 0.0f) return rawDmg;
+    if (plateIdx == -1) {
+        const float headDmg = rawDmg * 1.35f;
+        static DWORD s_headLogAt = 0;
+        DWORD t = GetTickCount();
+        if (t - s_headLogAt >= 200u) {
+            s_headLogAt = t;
+            Log("boss: unarmored HEADSHOT 1.35x CRIT (raw=%.0f -> final=%.0f)", rawDmg, headDmg);
+        }
+        return headDmg;
+    }
+    if (plateIdx == -2) {
+        static DWORD s_unarmLogAt = 0;
+        DWORD t = GetTickCount();
+        if (t - s_unarmLogAt >= 200u) {
+            s_unarmLogAt = t;
+            Log("boss: unarmored limb/back direct HIT (raw=%.0f -> final=%.0f)", rawDmg, rawDmg);
+        }
+        return rawDmg;
+    }
+    if (plateIdx < 0 || plateIdx >= kArmorPlateCount) return rawDmg;
     const uint8_t bit = (uint8_t)(1u << plateIdx);
     const bool localBoss = BossModeLocalIsBoss();
     if (g_boss.armorIntactMask & bit) {
@@ -1089,7 +1266,7 @@ static float ApplyArmorPlateDamage(int plateIdx, float rawDmg)
             g_boss.plateHp[plateIdx] = 0.0f;
             g_boss.armorIntactMask &= ~bit;
         }
-        g_boss.armorStageMask = ComputeArmorStageMask(g_boss.plateHp, g_boss.armorIntactMask);
+        g_boss.armorStageMask = ComputeArmorStageMask(g_boss.plateHp, g_boss.armorIntactMask, g_boss.curPlateMaxHp);
         const uint16_t newStage = (g_boss.armorStageMask >> (2 * plateIdx)) & 3u;
         if (newStage == 3u) {
             if (localBoss) {
@@ -1282,7 +1459,7 @@ void BossModeSetHostActive(bool active, int durationSec)
         snprintf(g_boss.lastGameName, sizeof(g_boss.lastGameName), "%s", prevGameNm);
         snprintf(g_boss.lastPcName, sizeof(g_boss.lastPcName), "%s", prevPcNm);
     }
-    g_boss.durationSec = (durationSec > 30 && durationSec <= 3600) ? durationSec : 360;
+    g_boss.durationSec = (durationSec > 30 && durationSec <= 14400) ? durationSec : 360;
     Log("boss: host mode %s (duration=%d s)", active ? "ENABLED" : "DISABLED", g_boss.durationSec);
     if (!active) {
         g_servedBossHashes.clear();
@@ -2257,9 +2434,101 @@ static void BossModeClientTick(uintptr_t pc, DWORD now)
     }
 }
 
+static void UpdateLocalGrabEscapeQte(DWORD now)
+{
+    const float dt = g_boss.lastQteTick
+        ? std::min(std::max((float)(now - g_boss.lastQteTick) * 0.001f, 0.0f), 0.1f)
+        : 0.016f;
+    g_boss.lastQteTick = now;
+
+    if (g_boss.qteMsgSec > 0.0f) g_boss.qteMsgSec = std::max(0.0f, g_boss.qteMsgSec - dt);
+
+    const bool cooldown = (now < g_boss.qteEscapeCooldownUntil);
+    const bool grabbed = !cooldown && BossModeLocalIsGrabbedHunter(nullptr);
+    if (!grabbed) {
+        g_boss.qteActive = false;
+        g_boss.qteProgress = 0.0f;
+        g_boss.qteLastDir = 0;
+        g_boss.qtePrevKeyL = false;
+        g_boss.qtePrevKeyR = false;
+        return;
+    }
+
+    if (!g_boss.qteActive) {
+        g_boss.qteActive = true;
+        g_boss.qteProgress = 0.0f;
+        g_boss.qteLastDir = 0;
+        g_boss.qteExpectRight = false;
+    }
+
+    bool keyL = ((GetAsyncKeyState('A') & 0x8000) != 0) || ((GetAsyncKeyState(VK_LEFT) & 0x8000) != 0);
+    bool keyR = ((GetAsyncKeyState('D') & 0x8000) != 0) || ((GetAsyncKeyState(VK_RIGHT) & 0x8000) != 0);
+
+    XINPUT_GAMEPAD gp = {};
+    if (VRGetPad(gp)) {
+        if (gp.sThumbLX < -14000 || (gp.wButtons & XINPUT_GAMEPAD_DPAD_LEFT)) keyL = true;
+        if (gp.sThumbLX >  14000 || (gp.wButtons & XINPUT_GAMEPAD_DPAD_RIGHT)) keyR = true;
+    }
+    if ((now - g_boss.padTick) <= 250u) {
+        if (g_boss.padLx < -14000 || (g_boss.padButtons & XINPUT_GAMEPAD_DPAD_LEFT)) keyL = true;
+        if (g_boss.padLx >  14000 || (g_boss.padButtons & XINPUT_GAMEPAD_DPAD_RIGHT)) keyR = true;
+    }
+
+    const bool edgeL = keyL && !g_boss.qtePrevKeyL;
+    const bool edgeR = keyR && !g_boss.qtePrevKeyR;
+    g_boss.qtePrevKeyL = keyL;
+    g_boss.qtePrevKeyR = keyR;
+
+    int pressedDir = 0;
+    if (edgeL && !edgeR) pressedDir = -1;
+    else if (edgeR && !edgeL) pressedDir = 1;
+    else if (edgeL && edgeR) pressedDir = g_boss.qteExpectRight ? 1 : -1;
+
+    if (pressedDir != 0) {
+        float gain = 0.0f;
+        if (g_boss.qteLastDir == 0) {
+            gain = 0.12f;
+        } else if (pressedDir != g_boss.qteLastDir) {
+            gain = 0.16f;
+        } else {
+            gain = 0.03f;
+        }
+        g_boss.qteLastDir = pressedDir;
+        g_boss.qteExpectRight = (pressedDir < 0);
+        g_boss.qteProgress = std::min(1.0f, g_boss.qteProgress + gain);
+        if (VRIsRunning()) { VRBuzz(0, 0.35f, 0.04f); VRBuzz(1, 0.35f, 0.04f); }
+        VRSound(kSndBeep);
+    } else {
+        g_boss.qteProgress = std::max(0.0f, g_boss.qteProgress - 0.08f * dt);
+    }
+
+    if (g_boss.qteProgress >= 1.0f) {
+        const uint32_t selfHash = LocalPlayerNameHash();
+        Log("boss: local Hunter QTE break free! (hash=%08X host=%d)", selfHash, g_boss.hostActive ? 1 : 0);
+        g_boss.qteActive = false;
+        g_boss.qteProgress = 0.0f;
+        g_boss.qteLastDir = 0;
+        g_boss.qteMsgSec = 1.6f;
+        g_boss.qteEscapeCooldownUntil = now + 2000u;
+        if (VRIsRunning()) { VRBuzz(0, 0.90f, 0.15f); VRBuzz(1, 0.90f, 0.15f); }
+        VRSound(kSndPop);
+        if (g_boss.hostActive) {
+            if (g_boss.grabVictimHash == selfHash || g_boss.dbgGrabOverride) {
+                g_boss.grabVictimHash = 0;
+                g_boss.grabStaggerDmg = 0.0f;
+                g_boss.forceReleaseGrab = true;
+                g_boss.cdGrab = 5.0f;
+            }
+        } else {
+            NetPublishClientBossEscape(selfHash);
+        }
+    }
+}
+
 void BossModeTick()
 {
     DWORD now = GetTickCount();
+    UpdateLocalGrabEscapeQte(now);
     if (!g_boss.hostActive) {
         uintptr_t cpc = CameraPlayerController();
         if (cpc && IsLiveObject(cpc) && EngineIsNetworkClient(cpc)) BossModeClientTick(cpc, now);
@@ -2368,6 +2637,9 @@ void BossModeTick()
         g_boss.armorStageMask = 0;
         g_boss.spawnedChunkMask = 0;
         BodyClearArmorChunks(false);
+        g_boss.curPlateMaxHp = kPlateMaxHp;
+        g_boss.scaledHunters = 0;
+        g_boss.scaledPawn = 0;
         for (int i = 0; i < kArmorPlateCount; ++i) g_boss.plateHp[i] = kPlateMaxHp;
         g_boss.heldHunterPawn = 0;
         g_boss.grabVictimHash = 0;
@@ -2381,10 +2653,13 @@ void BossModeTick()
         g_boss.dbgForceTimeout = false;
         g_boss.dbgForceUnstuck = false;
         g_roundCount = (g_roundCount < 255) ? (uint8_t)(g_roundCount + 1) : 1;
-        g_boss.rotationMode = (NetGetHostOptions().bossSelection != 0) || ParseUrlFlag(NetGetCurrentHostUrl(), "BossRot");
+        const std::string hostUrl = NetGetCurrentHostUrl();
+        g_boss.rotationMode = (NetGetHostOptions().bossSelection != 0) || ParseUrlFlag(hostUrl, "BossRot");
+        const int urlSec = ParseUrlInt(hostUrl, "TimeLimit", 0);
+        if (urlSec >= 60 && urlSec <= 14400) g_boss.durationSec = urlSec;
         NetClearClientBossGrab();
-        Log("boss: new match instance %08X on %s (round=%u rot=%d)",
-            (unsigned)game, lvlName, (unsigned)g_roundCount, g_boss.rotationMode ? 1 : 0);
+        Log("boss: new match instance %08X on %s (round=%u rot=%d dur=%ds)",
+            (unsigned)game, lvlName, (unsigned)g_roundCount, g_boss.rotationMode ? 1 : 0, g_boss.durationSec);
     }
     if (g_boss.phase == kBossOff) return;
 
@@ -2562,8 +2837,13 @@ void BossModeTick()
             }
             if (bossTeamSettled && g_boss.spawnAttempts < 12 &&
                 (g_boss.lastSpawnAttemptTick == 0 || now - g_boss.lastSpawnAttemptTick >= 1000)) {
+                int initHunters = 0;
+                for (const auto& h : humans) if (h.pc != g_boss.bossPC) ++initHunters;
+                ApplyBossHunterScaling(0, std::max(1, initHunters));
                 int sp = TrySpawnBossAsBruticus(game, wi, g_boss.bossPC);
                 if (sp == 1) {
+                    uintptr_t spPawn = (oPcPawn >= 0) ? ReadU32Local(g_boss.bossPC + oPcPawn) : 0;
+                    ApplyBossHunterScaling(spPawn, std::max(1, initHunters));
                     g_boss.bossSpawnedAsBruticus = true;
                     g_boss.phase = kBossActive;
                     g_boss.matchStartTick = now;
@@ -2722,6 +3002,34 @@ void BossModeTick()
         }
     }
 
+    if (g_boss.phase == kBossActive && g_boss.bossSpawnedAsBruticus && bossPawn) {
+        const int effH = std::max(1, huntersTotal);
+        if (effH != g_boss.scaledHunters || bossPawn != g_boss.scaledPawn) {
+            ApplyBossHunterScaling(bossPawn, effH);
+            ReadBossHealth(bossPawn, hp, hpMax, sh, shMax);
+        }
+    }
+
+    // Consume Hunter QTE break-free packet on Host (local Host-Bruticus or relayed Boss-Rotation)
+    if (g_boss.phase == kBossActive && g_boss.grabVictimHash != 0) {
+        uint32_t escHash = 0;
+        if (NetConsumeClientBossEscape(escHash) && escHash == g_boss.grabVictimHash) {
+            Log("boss: Hunter %08X broke free via QTE!", escHash);
+            g_boss.grabVictimHash = 0;
+            g_boss.grabStaggerDmg = 0.0f;
+            g_boss.grabHoldSec = 0.0f;
+            g_boss.cdGrab = 5.0f;
+            g_boss.forceReleaseGrab = true;
+            if (g_boss.heldHunterPawn) {
+                BossModeUpdateHeldHunter(g_boss.grabPos, nullptr, false);
+            }
+            if (g_boss.bossPC == pc) {
+                if (VRIsRunning()) { VRBuzz(0, 0.90f, 0.20f); VRBuzz(1, 0.90f, 0.20f); }
+                VRSound(kSndPop);
+            }
+        }
+    }
+
     if (g_boss.phase == kBossActive) {
         bool bossDead = false;
         if (g_boss.dbgForceKill) {
@@ -2796,7 +3104,7 @@ void BossModeTick()
                               (BodyIsBruticusFiringFlame() ? kVrBossFiringFlame : 0) |
                               (VRBruticusShieldActive() ? kVrBossShieldActive : 0));
         pkt.kickSeq = BodyBruticusKickSeq();
-        pkt.timeLeftSec = (uint16_t)std::max(0, std::min(timeLeft, 3600));
+        pkt.timeLeftSec = (uint16_t)std::max(0, std::min(timeLeft, 14400));
         pkt.timeTotalSec = (uint16_t)g_boss.durationSec;
         pkt.bossHp = hp;
         pkt.bossHpMax = hpMax;
@@ -2899,8 +3207,8 @@ void BossModeUpdateHeldHunter(const float holdPos[3], const float vel[3], bool s
     float curHp = 0.0f;
     if (valid && EngineReadPawnHealth(hp, curHp) && curHp <= 0.0f) stillHeld = false;
 
-    if (!valid || !stillHeld || g_boss.grabHoldSec >= 2.8f || g_boss.forceReleaseGrab) {
-        if (valid && vel && !g_boss.forceReleaseGrab && g_boss.grabHoldSec < 2.8f) {
+    if (!valid || !stillHeld || g_boss.forceReleaseGrab) {
+        if (valid && vel && !g_boss.forceReleaseGrab) {
             float spd = sqrtf(vel[0] * vel[0] + vel[1] * vel[1] + vel[2] * vel[2]);
             if (spd > 280.0f) {
                 float cap = g_boss.grabVictimMaxHp * 0.65f;
@@ -2914,7 +3222,7 @@ void BossModeUpdateHeldHunter(const float holdPos[3], const float vel[3], bool s
                 Log("boss: VR threw Hunter %08X (spd=%.0f dmg=%.0f cap=%.0f)", (unsigned)hp, spd, dmg, cap);
             }
         } else {
-            Log("boss: VR released Hunter %08X (hold=%.2fs stagger=%d)",
+            Log("boss: VR released Hunter %08X (hold=%.2fs forced=%d)",
                 (unsigned)hp, g_boss.grabHoldSec, g_boss.forceReleaseGrab ? 1 : 0);
         }
         g_boss.heldHunterPawn = 0;
@@ -2983,4 +3291,38 @@ bool BossModeGetRemoteAttackState(bool& firingFlame, bool& shieldActive, uint8_t
     shieldActive = (bp.flags & kVrBossShieldActive) != 0;
     kickSeq = bp.kickSeq;
     return true;
+}
+
+bool BossModeIsPawnGrabbedHunter(uintptr_t pawn)
+{
+    if (!pawn || !BossModeIsMatchActive()) return false;
+    if (g_boss.heldHunterPawn && pawn == g_boss.heldHunterPawn && !g_boss.forceReleaseGrab) return true;
+    uint32_t effHash = 0;
+    if (g_boss.hostActive) {
+        effHash = g_boss.dbgGrabOverride ? g_boss.dbgGrabHash : g_boss.grabVictimHash;
+    } else {
+        VrNetBossPkt bp = {};
+        if (NetGetBossState(bp) && bp.phase == kBossActive && (bp.flags & kVrBossGrabbing)) {
+            effHash = bp.grabVictimHash;
+        }
+    }
+    if (!effHash) return false;
+    const uint32_t ph = EnginePawnPlayerNameHash(pawn);
+    return ph != 0 && ph == effHash;
+}
+
+bool BossModeGetEscapeQteState(bool& outActive, float& outProgress01, bool& outNextRight, float& outMsgSec)
+{
+    outActive = g_boss.qteActive;
+    outProgress01 = g_boss.qteProgress;
+    outNextRight = g_boss.qteExpectRight;
+    outMsgSec = g_boss.qteMsgSec;
+    return g_boss.qteActive || g_boss.qteMsgSec > 0.0f;
+}
+
+void BossModeReportGrabPad(int lx, unsigned buttons)
+{
+    g_boss.padLx = lx;
+    g_boss.padButtons = buttons;
+    g_boss.padTick = GetTickCount();
 }

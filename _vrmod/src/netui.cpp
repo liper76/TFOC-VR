@@ -2120,7 +2120,9 @@ bool OnWriteValue(void* obj, void* func, void* parms, void* result)
     if (timeLimit || !_stricmp(m.c_str(), "<TnGameSettings:PointsToWin>")) {
         // the game's own rows: their number goes into our host URL too (?TimeLimit= / ?PointsToWin=); the game keeps it
         NetHostOptions ho = NetGetHostOptions();
-        const int v = std::max(0, _wtoi(val.c_str()));
+        const wchar_t* wp = val.c_str();
+        while (*wp && (*wp < L'0' || *wp > L'9')) ++wp;
+        const int v = *wp ? std::max(0, _wtoi(wp)) : 0;
         (timeLimit ? ho.timeLimit : ho.pointsToWin) = v;
         NetSetHostOptions(ho);
         Log("netui: host settings: %s \"%s\" -> %d", timeLimit ? "TimeLimit" : "PointsToWin", U8(val).c_str(), v);

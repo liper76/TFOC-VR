@@ -195,6 +195,7 @@ enum VrBossFlags : uint8_t {
     kVrBossClientGrab   = 1 << 2,
     kVrBossFiringFlame  = 1 << 3,
     kVrBossShieldActive = 1 << 4,
+    kVrBossClientEscape = 1 << 5,
 };
 
 #pragma pack(push, 1)
@@ -258,6 +259,8 @@ bool NetIsBossModeHost();
 void NetClearBossState();
 void NetPublishClientBossGrab(uint32_t bossNameHash, uint32_t victimHash, const float grabPos[3], bool active);
 bool NetGetClientBossGrab(uint32_t& outBossHash, uint32_t& outVictimHash, float outPos[3], bool& outActive);
+void NetPublishClientBossEscape(uint32_t victimHash);
+bool NetConsumeClientBossEscape(uint32_t& outVictimHash);
 void NetClearClientBossGrab();
 
 // Networked VR prop physics sync (Channel 2 'TVRO', 68 bytes): matches remote actors by path/home or classHash+home

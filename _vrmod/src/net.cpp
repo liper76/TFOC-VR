@@ -449,6 +449,11 @@ int g_localClientGrabUrgent = 0;
 VrNetBossPkt g_rxClientGrabPkt = {};
 DWORD g_rxClientGrabTick = 0;
 bool g_rxClientGrabValid = false;
+VrNetBossPkt g_localClientEscapePkt = {};
+int g_localClientEscapeUrgent = 0;
+uint32_t g_rxClientEscapeHash = 0;
+DWORD g_rxClientEscapeTick = 0;
+bool g_rxClientEscapePending = false;
 
 // Host migration (net.h): the host's plan to its clients each second (the successor it picked at random among the
 // players whose game sends heartbeats, mode, map, options, the server's token); a client keeps the last plan and acts
@@ -1528,8 +1533,10 @@ std::string BuildTravelUrl(int modeIdx, int mapIdx)
     char buf[1024];
     if (!strcmp(kModes[m].tag, "BRUT")) {
         std::string grOpt = gameRules.empty() ? std::string() : ("?GameRules=" + gameRules);
-        _snprintf_s(buf, _TRUNCATE, "%s?Game=TransContent.TnVersusGame?GameModeTag=TDM?GameTeamStatus=3?MaxPlayers=%d%s?TimeLimit=360?PointsToWin=999%s?listen",
-                    maps[mi].pkg, kModes[m].maxPlayers, grOpt.c_str(), o.bossSelection ? "?BossRot=1" : "");
+        const int limitSec = o.timeLimit > 0 ? std::max(60, std::min(14400, o.timeLimit * 60)) : 360;
+        const int pts = o.pointsToWin > 0 ? o.pointsToWin : 999;
+        _snprintf_s(buf, _TRUNCATE, "%s?Game=TransContent.TnVersusGame?GameModeTag=TDM?GameTeamStatus=3?MaxPlayers=%d%s?TimeLimit=%d?PointsToWin=%d%s?listen",
+                    maps[mi].pkg, kModes[m].maxPlayers, grOpt.c_str(), limitSec, pts, o.bossSelection ? "?BossRot=1" : "");
     } else {
         // TFOC InitGame/GetMapURL passes GameRules + TimeLimit in seconds (PC-TransGame.ini TimeLimits=600,900,1200)
         std::string rules;
@@ -2303,8 +2310,8 @@ static bool ValidateAndSanitizeBossPkt(VrNetBossPkt& b)
     b.bossHp = std::min(b.bossHp, b.bossHpMax * 2.0f);
     b.bossShieldMax = std::min(std::max(b.bossShieldMax, 0.0f), 50000.0f);
     b.bossShield = std::min(b.bossShield, std::max(b.bossShieldMax * 2.0f, 50000.0f));
-    if (b.timeLeftSec > 3600) b.timeLeftSec = 3600;
-    if (b.timeTotalSec > 3600) b.timeTotalSec = 3600;
+    if (b.timeLeftSec > 14400) b.timeLeftSec = 14400;
+    if (b.timeTotalSec > 14400) b.timeTotalSec = 14400;
     if (b.huntersAlive > 16) b.huntersAlive = 16;
     if (b.huntersTotal > 16) b.huntersTotal = 16;
     if (b.version == 1) {
@@ -2318,7 +2325,7 @@ static bool ValidateAndSanitizeBossPkt(VrNetBossPkt& b)
         b.grabPos[0] = b.grabPos[1] = b.grabPos[2] = 0.0f;
         memset(b.reserved, 0, sizeof(b.reserved));
     } else {
-        b.flags &= (kVrBossRotation | kVrBossGrabbing | kVrBossClientGrab);
+        b.flags &= (kVrBossRotation | kVrBossGrabbing | kVrBossClientGrab | kVrBossFiringFlame | kVrBossShieldActive | kVrBossClientEscape);
         b.armorIntactMask &= 0x7Fu;
         b.armorStageMask &= 0x3FFFu;
         uint8_t cnt = 0;
@@ -2575,6 +2582,7 @@ DWORD WINAPI NetPoseThread(LPVOID)
                     memcpy(&bp, rbuf, (size_t)got);
                     if (!ValidateAndSanitizeBossPkt(bp)) continue;
                     const bool isClientGrab = (got == (int)sizeof(VrNetBossPkt) && (bp.flags & kVrBossClientGrab) != 0);
+                    const bool isClientEscape = (got == (int)sizeof(VrNetBossPkt) && (bp.flags & kVrBossClientEscape) != 0);
                     if (hostActive && !loopOk) {
                         if (isClientGrab) {
                             std::lock_guard<std::mutex> lk(g_poseMu);
@@ -2582,7 +2590,13 @@ DWORD WINAPI NetPoseThread(LPVOID)
                             g_rxClientGrabTick = now;
                             g_rxClientGrabValid = true;
                         }
-                        continue;   // Host only accepts client-grab updates into g_rxClientGrabPkt
+                        if (isClientEscape && bp.grabVictimHash != 0) {
+                            std::lock_guard<std::mutex> lk(g_poseMu);
+                            g_rxClientEscapeHash = bp.grabVictimHash;
+                            g_rxClientEscapeTick = now;
+                            g_rxClientEscapePending = true;
+                        }
+                        continue;   // Host only accepts client-grab / escape updates
                     }
                     if (!hostActive && !fromBridge && !loopOk) {
                         in_addr srvIn = {};
@@ -2591,7 +2605,7 @@ DWORD WINAPI NetPoseThread(LPVOID)
                             continue;
                         }
                     }
-                    if (isClientGrab) continue;   // Ignore unauthenticated client-grab on non-host
+                    if (isClientGrab || isClientEscape) continue;   // Ignore unauthenticated client-grab / escape on non-host
                     {
                         std::lock_guard<std::mutex> lk(g_poseMu);
                         g_netBossPkt = bp;
@@ -2699,6 +2713,7 @@ DWORD WINAPI NetPoseThread(LPVOID)
             if (now - lastSendTick >= 16) {
                 static DWORD lastBossSendTick = 0;
                 static DWORD lastClientGrabSendTick = 0;
+                static DWORD lastClientEscapeSendTick = 0;
                 lastSendTick = now;
                 VrNetPosePkt sendPkt;
                 bool doSend = false;
@@ -2706,6 +2721,8 @@ DWORD WINAPI NetPoseThread(LPVOID)
                 bool doSendBoss = false;
                 VrNetBossPkt sendClientGrab = {};
                 bool doSendClientGrab = false;
+                VrNetBossPkt sendClientEscape = {};
+                bool doSendClientEscape = false;
                 {
                     std::lock_guard<std::mutex> lk(g_poseMu);
                     if (g_localPoseFresh && (now - g_localPoseTick) < 250) {
@@ -2723,6 +2740,11 @@ DWORD WINAPI NetPoseThread(LPVOID)
                         doSendClientGrab = true;
                         if (g_localClientGrabUrgent > 0) --g_localClientGrabUrgent;
                     }
+                    if (!hostActive && g_localClientEscapeUrgent > 0 && (now - lastClientEscapeSendTick) >= 24u) {
+                        sendClientEscape = g_localClientEscapePkt;
+                        doSendClientEscape = true;
+                        --g_localClientEscapeUrgent;
+                    }
                 }
                 if (doSendBoss) {
                     lastBossSendTick = now;
@@ -2732,6 +2754,10 @@ DWORD WINAPI NetPoseThread(LPVOID)
                 if (doSendClientGrab) {
                     lastClientGrabSendTick = now;
                     dispatchLocalCh2(&sendClientGrab, sizeof(sendClientGrab));
+                }
+                if (doSendClientEscape) {
+                    lastClientEscapeSendTick = now;
+                    dispatchLocalCh2(&sendClientEscape, sizeof(sendClientEscape));
                 }
                 if (doSend) {
                     sendPkt.magic = kVrPoseMagic;
@@ -3261,9 +3287,11 @@ void NetUiHost()
         NetProtectLobbyEntry(25000);
         SetConnectedServerAddr("");
     }
+    const NetHostOptions o = HostOptions();
     if (!strcmp(md.tag, "BRUT")) {
+        const int limitSec = o.timeLimit > 0 ? std::max(60, std::min(14400, o.timeLimit * 60)) : 360;
         GfxQueueBruticusPreload(true);
-        BossModeSetHostActive(true, 360);
+        BossModeSetHostActive(true, limitSec);
     } else {
         BossModeSetHostActive(false, 0);
         NetClearBossState();
@@ -3271,7 +3299,6 @@ void NetUiHost()
     Log("net: hosting \"%s\"", url.c_str());
     GfxQueueClientTravel(url.c_str());
     if (md.listen) {
-        const NetHostOptions o = HostOptions();
         const int maxP = EffectiveMaxPlayers(mode, o);
         {
             std::lock_guard<std::mutex> lk(g_mu);
@@ -3353,14 +3380,15 @@ void NetUiUpdateServer()
     NetSetTcpDriver(true);
     NetProtectLobbyEntry(25000);
     SetConnectedServerAddr("");
+    const NetHostOptions o = HostOptions();
     if (!strcmp(md.tag, "BRUT")) {
+        const int limitSec = o.timeLimit > 0 ? std::max(60, std::min(14400, o.timeLimit * 60)) : 360;
         GfxQueueBruticusPreload(true);
-        BossModeSetHostActive(true, 360);
+        BossModeSetHostActive(true, limitSec);
     } else {
         BossModeSetHostActive(false, 0);
         NetClearBossState();
     }
-    const NetHostOptions o = HostOptions();
     const int maxP = EffectiveMaxPlayers(mode, o);
     {
         std::lock_guard<std::mutex> lk(g_mu);
@@ -4202,6 +4230,11 @@ void NetClearBossState()
     g_localClientGrabUrgent = 0;
     g_rxClientGrabValid = false;
     g_rxClientGrabPkt = {};
+    g_localClientEscapePkt = {};
+    g_localClientEscapeUrgent = 0;
+    g_rxClientEscapeHash = 0;
+    g_rxClientEscapeTick = 0;
+    g_rxClientEscapePending = false;
 }
 
 void NetPublishClientBossGrab(uint32_t bossNameHash, uint32_t victimHash, const float grabPos[3], bool active)
@@ -4241,6 +4274,37 @@ bool NetGetClientBossGrab(uint32_t& outBossHash, uint32_t& outVictimHash, float 
     return true;
 }
 
+void NetPublishClientBossEscape(uint32_t victimHash)
+{
+    if (!victimHash) return;
+    VrNetBossPkt cp = {};
+    cp.magic = kVrBossMagic;
+    cp.version = 2;
+    cp.phase = kBossActive;
+    cp.flags = kVrBossClientEscape;
+    cp.bossHpMax = 5800.0f;
+    cp.grabVictimHash = victimHash;
+    if (!ValidateAndSanitizeBossPkt(cp)) return;
+    std::lock_guard<std::mutex> lk(g_poseMu);
+    g_localClientEscapePkt = cp;
+    g_localClientEscapeUrgent = 5;
+}
+
+bool NetConsumeClientBossEscape(uint32_t& outVictimHash)
+{
+    DWORD now = GetTickCount();
+    std::lock_guard<std::mutex> lk(g_poseMu);
+    if (!g_rxClientEscapePending || (now - g_rxClientEscapeTick) > 1500) {
+        g_rxClientEscapePending = false;
+        outVictimHash = 0;
+        return false;
+    }
+    outVictimHash = g_rxClientEscapeHash;
+    g_rxClientEscapePending = false;
+    g_rxClientEscapeHash = 0;
+    return outVictimHash != 0;
+}
+
 void NetClearClientBossGrab()
 {
     std::lock_guard<std::mutex> lk(g_poseMu);
@@ -4249,6 +4313,11 @@ void NetClearClientBossGrab()
     g_localClientGrabUrgent = 0;
     g_rxClientGrabValid = false;
     g_rxClientGrabPkt = {};
+    g_localClientEscapePkt = {};
+    g_localClientEscapeUrgent = 0;
+    g_rxClientEscapeHash = 0;
+    g_rxClientEscapeTick = 0;
+    g_rxClientEscapePending = false;
 }
 
 void NetHandleCommand(const char* args)

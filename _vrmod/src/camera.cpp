@@ -1992,6 +1992,98 @@ bool CameraVehicleShotRotation(int& pitch, int& yaw)
     pitch = g_vehicleShot.pitch; yaw = g_vehicleShot.yaw;
     return true;
 }
+static inline float CamDot(const Vec3& u, const Vec3& v) { return u.x * v.x + u.y * v.y + u.z * v.z; }
+static inline Vec3 CamAdd(const Vec3& u, const Vec3& v) { return { u.x + v.x, u.y + v.y, u.z + v.z }; }
+static inline Vec3 CamSub(const Vec3& u, const Vec3& v) { return { u.x - v.x, u.y - v.y, u.z - v.z }; }
+static inline Vec3 CamScl(const Vec3& u, float k) { return { u.x * k, u.y * k, u.z * k }; }
+static inline float CamLen(const Vec3& u) { return sqrtf(CamDot(u, u)); }
+static inline Vec3 CamNrm(const Vec3& u) { float l = CamLen(u); return l > 1e-6f ? CamScl(u, 1.0f / l) : Vec3{ 1.0f, 0.0f, 0.0f }; }
+
+static bool IntersectSegCapsule(const Vec3& S, const Vec3& D, const BodyBossCapsule& cap,
+                                float& outT, Vec3& outP, Vec3& outN)
+{
+    const Vec3 A = { cap.a[0], cap.a[1], cap.a[2] };
+    const Vec3 B = { cap.b[0], cap.b[1], cap.b[2] };
+    const float r = cap.r;
+    const float r2 = r * r;
+    const float dd = CamDot(D, D);
+    if (dd < 1e-8f) return false;
+
+    bool hitAny = false;
+    float bestT = 2.0f;
+    Vec3 bestN = { 0.0f, 0.0f, 1.0f };
+
+    auto testSphere = [&](const Vec3& C) {
+        Vec3 oc = CamSub(S, C);
+        float c_q = CamDot(oc, oc) - r2;
+        float b_q = CamDot(oc, D);
+        if (c_q <= 0.0f) {
+            if (0.0f < bestT) {
+                bestT = 0.0f;
+                bestN = (CamLen(oc) > 1e-4f) ? CamNrm(oc) : CamScl(CamNrm(D), -1.0f);
+                hitAny = true;
+            }
+            return;
+        }
+        float disc = b_q * b_q - dd * c_q;
+        if (disc < 0.0f) return;
+        float t = (-b_q - sqrtf(disc)) / dd;
+        if (t >= 0.0f && t <= 1.0f && t < bestT) {
+            Vec3 hp = CamAdd(S, CamScl(D, t));
+            Vec3 n = CamSub(hp, C);
+            bestT = t;
+            bestN = (CamLen(n) > 1e-4f) ? CamNrm(n) : CamScl(CamNrm(D), -1.0f);
+            hitAny = true;
+        }
+    };
+
+    testSphere(A);
+    testSphere(B);
+
+    Vec3 ab = CamSub(B, A);
+    float ab2 = CamDot(ab, ab);
+    if (ab2 > 1e-4f) {
+        Vec3 m = CamSub(S, A);
+        float nd = CamDot(ab, D);
+        float mn = CamDot(m, ab);
+        float md = CamDot(m, D);
+        float mm = CamDot(m, m);
+        float a_q = ab2 * dd - nd * nd;
+        float b_q = ab2 * md - mn * nd;
+        float c_q = ab2 * (mm - r2) - mn * mn;
+        if (c_q <= 0.0f && mn >= 0.0f && mn <= ab2) {
+            if (0.0f < bestT) {
+                Vec3 axPt = CamAdd(A, CamScl(ab, mn / ab2));
+                Vec3 n = CamSub(S, axPt);
+                bestT = 0.0f;
+                bestN = (CamLen(n) > 1e-4f) ? CamNrm(n) : CamScl(CamNrm(D), -1.0f);
+                hitAny = true;
+            }
+        } else if (a_q > 1e-5f) {
+            float disc = b_q * b_q - a_q * c_q;
+            if (disc >= 0.0f) {
+                float t = (-b_q - sqrtf(disc)) / a_q;
+                if (t >= 0.0f && t <= 1.0f && t < bestT) {
+                    float u = mn + t * nd;
+                    if (u >= 0.0f && u <= ab2) {
+                        Vec3 hp = CamAdd(S, CamScl(D, t));
+                        Vec3 axPt = CamAdd(A, CamScl(ab, u / ab2));
+                        Vec3 n = CamSub(hp, axPt);
+                        bestT = t;
+                        bestN = (CamLen(n) > 1e-4f) ? CamNrm(n) : CamScl(CamNrm(D), -1.0f);
+                        hitAny = true;
+                    }
+                }
+            }
+        }
+    }
+    if (!hitAny) return false;
+    outT = bestT;
+    outP = CamAdd(S, CamScl(D, bestT));
+    outN = bestN;
+    return true;
+}
+
 int g_shotDbg;                           // debug "shotdbg <0|1>"
 int g_shotMove = -1;                     // debug "shotmove <0|1>" (-1: ShotFromHand)
 static int __fastcall HookLineCheck(void* world, void* edx, uint8_t* hit, void* source, void* unused, const float* end,
@@ -2061,6 +2153,69 @@ static int __fastcall HookLineCheck(void* world, void* edx, uint8_t* hit, void* 
                 r = g_origLineCheck(world, edx, hit, source, unused, e2, s2, flags, extent, a, b);
             }
         } __except (EXCEPTION_EXECUTE_HANDLER) {}
+    }
+    if ((flags & 0x0001u) && len > 60.0f && hit && BossModeIsMatchActive() && !BossModeLocalIsBoss()) {
+        bool smallExtent = true;
+        __try {
+            if (extent) smallExtent = (fabsf(extent[0]) <= 8.0f && fabsf(extent[1]) <= 8.0f && fabsf(extent[2]) <= 8.0f);
+        } __except (EXCEPTION_EXECUTE_HANDLER) { smallExtent = false; }
+        if (smallExtent) {
+            BodyBossCapsule caps[24];
+            uintptr_t bossPawn = 0;
+            const int capN = BodyGetBossHitCapsules(caps, 24, bossPawn);
+            if (capN > 0 && bossPawn && bossPawn != pawn && IsLiveObject(bossPawn)) {
+                __try {
+                    const Vec3 S = { start[0], start[1], start[2] };
+                    const Vec3 D = { end[0] - start[0], end[1] - start[1], end[2] - start[2] };
+                    float bestT = 2.0f;
+                    Vec3 bestP = {}, bestN = {};
+                    bool capHit = false;
+                    for (int ci = 0; ci < capN; ++ci) {
+                        float ct = 2.0f;
+                        Vec3 cp = {}, cn = {};
+                        if (IntersectSegCapsule(S, D, caps[ci], ct, cp, cn) && ct < bestT) {
+                            bestT = ct; bestP = cp; bestN = cn; capHit = true;
+                        }
+                    }
+                    // If engine hit Bruticus's big 260-uu cylinder in empty air (between legs/beside head), step through
+                    if (r == 0 && *(uintptr_t*)(hit + 4) == bossPawn && !capHit) {
+                        float dLen = CamLen(D);
+                        Vec3 dir = dLen > 1e-4f ? CamScl(D, 1.0f / dLen) : Vec3{ 1.0f, 0.0f, 0.0f };
+                        float stepS[3] = {}, stepE[3] = { end[0], end[1], end[2] };
+                        for (int step = 0; step < 3 && r == 0 && *(uintptr_t*)(hit + 4) == bossPawn; ++step) {
+                            const float* hp = (const float*)(hit + 8);
+                            for (int k = 0; k < 3; k++) stepS[k] = hp[k] + (&dir.x)[k] * 28.0f;
+                            float rem2 = 0.0f;
+                            for (int k = 0; k < 3; k++) { float df = stepE[k] - stepS[k]; rem2 += df * df; }
+                            if (rem2 < 100.0f) { r = 1; *(uintptr_t*)(hit + 4) = 0; break; }
+                            r = g_origLineCheck(world, edx, hit, source, unused, stepE, stepS, flags, extent, a, b);
+                        }
+                    }
+                    // Apply closer or outstretched-limb/head 3D capsule surface hit
+                    if (capHit) {
+                        const float origT = (r == 0) ? *(float*)(hit + 0x20) : 2.0f;
+                        const bool hitBossCyl = (r == 0 && *(uintptr_t*)(hit + 4) == bossPawn);
+                        if (hitBossCyl || r != 0 || bestT < origT) {
+                            static int oColComp = -2;
+                            if (oColComp == -2) oColComp = PropOffset("Engine.Actor.CollisionComponent");
+                            uintptr_t colComp = (oColComp >= 0) ? ReadU32(bossPawn + oColComp) : 0;
+                            *(uintptr_t*)(hit + 0x04) = bossPawn;
+                            *(float*)(hit + 0x08) = bestP.x;
+                            *(float*)(hit + 0x0C) = bestP.y;
+                            *(float*)(hit + 0x10) = bestP.z;
+                            *(float*)(hit + 0x14) = bestN.x;
+                            *(float*)(hit + 0x18) = bestN.y;
+                            *(float*)(hit + 0x1C) = bestN.z;
+                            *(float*)(hit + 0x20) = bestT;
+                            *(uint32_t*)(hit + 0x24) = 0;
+                            *(uintptr_t*)(hit + 0x2C) = 0;
+                            if (colComp) *(uintptr_t*)(hit + 0x30) = colComp;
+                            r = 0;
+                        }
+                    }
+                } __except (EXCEPTION_EXECUTE_HANDLER) {}
+            }
+        }
     }
     if (!g_shotDbg || len < 1000.0f) return r;
     static struct { unsigned flags; DWORD at; int n; } kinds[8];

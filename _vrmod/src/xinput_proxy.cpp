@@ -103,6 +103,7 @@ static DWORD Merged(PFN_GetState fn, DWORD user, XINPUT_STATE* st)
             return r;
         }
         if (BossModeLocalIsGrabbedHunter(nullptr)) {
+            BossModeReportGrabPad(st->Gamepad.sThumbLX, st->Gamepad.wButtons);
             st->Gamepad.sThumbLX = 0;
             st->Gamepad.sThumbLY = 0;
         }
@@ -135,6 +136,7 @@ static DWORD Merged(PFN_GetState fn, DWORD user, XINPUT_STATE* st)
     }
     RouteTurning(st->Gamepad);
     if (BossModeLocalIsGrabbedHunter(nullptr)) {
+        BossModeReportGrabPad(st->Gamepad.sThumbLX, st->Gamepad.wButtons);
         st->Gamepad.sThumbLX = 0;
         st->Gamepad.sThumbLY = 0;
     }

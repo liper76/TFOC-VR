@@ -10245,37 +10245,47 @@ static int BuildGrabHints(const XrPosef& head, XrCompositionLayerQuad (&out)[2])
 {
     if (!g_cfg.pullMark) return 0;
     DWORD now = GetTickCount();
-    int emitted = 0;
-    for (int h = 0; h < 2; ++h) {
-        bool act = false;
-        int kind = 0;
-        XrVector3f at = {};
-        float rad = 0.05f;
-        {
-            std::lock_guard<std::mutex> lock(g_grabHintMutex);
+    bool act[2] = {};
+    int kind[2] = {};
+    XrVector3f at[2] = {};
+    float rad[2] = { 0.05f, 0.05f };
+    {
+        std::lock_guard<std::mutex> lock(g_grabHintMutex);
+        for (int h = 0; h < 2; ++h) {
             const auto& g = g_grabHints[h];
             if (g.active && g.kind >= 1 && g.kind <= 3 && now - g.tick < 260u) {
-                act = true;
-                kind = g.kind;
-                at = g.at;
-                rad = g.radius;
+                act[h] = true;
+                kind[h] = g.kind;
+                at[h] = g.at;
+                rad[h] = g.radius;
             }
         }
-        if (!act || !MakeGrabHintChain(kind)) continue;
-        float dx = at.x - head.position.x, dy = at.y - head.position.y, dz = at.z - head.position.z;
+    }
+    // Deduplicate identical/same-target enemy grab markers across both hands (show at most 1 clean red reticle)
+    if (act[0] && act[1]) {
+        const float dx = at[0].x - at[1].x, dy = at[0].y - at[1].y, dz = at[0].z - at[1].z;
+        const bool sameEnemy = (kind[0] == 2 && kind[1] == 2);
+        if (sameEnemy || (dx * dx + dy * dy + dz * dz) < 0.35f * 0.35f) {
+            act[0] = false;
+        }
+    }
+    int emitted = 0;
+    for (int h = 0; h < 2; ++h) {
+        if (!act[h] || !MakeGrabHintChain(kind[h])) continue;
+        float dx = at[h].x - head.position.x, dy = at[h].y - head.position.y, dz = at[h].z - head.position.z;
         float dist = sqrtf(dx * dx + dy * dy + dz * dz);
         if (dist < 0.04f) continue;
         // Pull reticle slightly toward camera so it never sinks inside wall/mesh geometry
         float pullM = std::min(dist * 0.14f, 0.16f);
-        XrVector3f pos = { at.x - (dx / dist) * pullM, at.y - (dy / dist) * pullM, at.z - (dz / dist) * pullM };
+        XrVector3f pos = { at[h].x - (dx / dist) * pullM, at[h].y - (dy / dist) * pullM, at[h].z - (dz / dist) * pullM };
         float pulse = 1.0f + 0.08f * sinf(now * 0.0085f + h * 1.57f);
-        float sz = std::max(std::min(rad * 1.10f, 0.22f), std::max(dist * 0.036f, 0.032f)) * pulse;
+        float sz = std::max(std::min(rad[h] * 1.10f, 0.22f), std::max(dist * 0.036f, 0.032f)) * pulse;
         XrCompositionLayerQuad& q = out[emitted++];
         q = { XR_TYPE_COMPOSITION_LAYER_QUAD };
         q.layerFlags = XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT;
         q.space = xr.localSpace;
         q.eyeVisibility = XR_EYE_VISIBILITY_BOTH;
-        q.subImage.swapchain = g_grabHintChains[kind].sc;
+        q.subImage.swapchain = g_grabHintChains[kind[h]].sc;
         q.subImage.imageRect = { { 0, 0 }, { 64, 64 } };
         q.pose.orientation = head.orientation;
         q.pose.position = pos;
@@ -12814,6 +12824,139 @@ static bool BuildKickCooldownHud(const XrPosef& head, XrCompositionLayerQuad& q)
     return true;
 }
 
+static const UINT kQteHudW = 480, kQteHudH = 96;
+static Chain g_qteHudChain;
+
+static bool RenderEscapeQtePixels(std::vector<uint32_t>& px, bool active, float progress01, bool nextRight,
+                                  float msgSec, DWORD now, bool wantRgba)
+{
+    const int W = (int)kQteHudW, H = (int)kQteHudH, cut = 12;
+    BITMAPINFO bi = {};
+    bi.bmiHeader = { sizeof(BITMAPINFOHEADER), W, -H, 1, 32, BI_RGB };
+    void* bits = nullptr;
+    HDC dc = CreateCompatibleDC(nullptr);
+    HBITMAP bmp = CreateDIBSection(dc, &bi, DIB_RGB_COLORS, &bits, nullptr, 0);
+    if (!bmp) { DeleteDC(dc); return false; }
+    HGDIOBJ oldBmp = SelectObject(dc, bmp);
+    memset(bits, 0, (size_t)W * H * 4);
+
+    auto drawChamfer = [&](int x0, int y0, int x1, int y1, int c, COLORREF fill, COLORREF border, int penW) {
+        POINT pts[8] = {
+            { x0 + c, y0 }, { x1 - c, y0 }, { x1, y0 + c }, { x1, y1 - c },
+            { x1 - c, y1 }, { x0 + c, y1 }, { x0, y1 - c }, { x0, y0 + c }
+        };
+        HBRUSH br = CreateSolidBrush(fill);
+        HPEN pn = penW > 0 ? CreatePen(PS_SOLID, penW, border) : (HPEN)GetStockObject(NULL_PEN);
+        HGDIOBJ ob = SelectObject(dc, br), op = SelectObject(dc, pn);
+        Polygon(dc, pts, 8);
+        SelectObject(dc, op); SelectObject(dc, ob);
+        DeleteObject(br); if (penW > 0) DeleteObject(pn);
+    };
+
+    const bool flash = active && (((now / 140u) & 1u) != 0);
+    COLORREF brdCol = active ? (flash ? RGB(255, 118, 56) : RGB(255, 72, 48)) : RGB(78, 240, 255);
+    drawChamfer(2, 2, W - 3, H - 3, cut, RGB(8, 15, 24), brdCol, 2);
+
+    HFONT hdrF = CreateFontW(-20, 0, 0, 0, FW_BOLD, 0, 0, 0, DEFAULT_CHARSET, 0, 0, ANTIALIASED_QUALITY, 0, L"Bahnschrift SemiBold Condensed");
+    HFONT subF = CreateFontW(-16, 0, 0, 0, FW_BOLD, 0, 0, 0, DEFAULT_CHARSET, 0, 0, ANTIALIASED_QUALITY, 0, L"Bahnschrift SemiBold Condensed");
+    HGDIOBJ oldF = SelectObject(dc, hdrF);
+    SetBkMode(dc, TRANSPARENT);
+
+    if (!active && msgSec > 0.0f) {
+        SetTextColor(dc, RGB(120, 248, 255));
+        RECT rMsg = { 12, 8, W - 12, H - 8 };
+        DrawTextW(dc, Tr(L"\x0412\x042B\x0420\x0412\x0410\x041B\x0421\x042F!", L"BROKE FREE!"),
+                  -1, &rMsg, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+    } else {
+        SetTextColor(dc, flash ? RGB(255, 224, 156) : RGB(255, 168, 92));
+        RECT rTop = { 16, 8, W - 16, 36 };
+        DrawTextW(dc, Tr(L"\x0412\x042B\x0420\x042B\x0412\x0410\x0419\x0421\x042F!  \x0416\x041C\x0418  [\x2190 / A]  \x21C4  [D / \x2192]",
+                         L"BREAK FREE!  MASH  [A / \x2190]  \x21C4  [D / \x2192]"),
+                  -1, &rTop, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+
+        SelectObject(dc, subF);
+        const bool hiLeft = !nextRight;
+        const bool hiRight = nextRight;
+        drawChamfer(18, 42, 114, 80, 7, hiLeft ? RGB(255, 118, 42) : RGB(18, 30, 44),
+                    hiLeft ? RGB(255, 232, 172) : RGB(68, 96, 124), 2);
+        SetTextColor(dc, hiLeft ? RGB(14, 18, 24) : RGB(160, 186, 208));
+        RECT rL = { 18, 42, 114, 80 };
+        DrawTextW(dc, L"\x25C0  A / \x2190", -1, &rL, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+
+        drawChamfer(W - 114, 42, W - 18, 80, 7, hiRight ? RGB(255, 118, 42) : RGB(18, 30, 44),
+                    hiRight ? RGB(255, 232, 172) : RGB(68, 96, 124), 2);
+        SetTextColor(dc, hiRight ? RGB(14, 18, 24) : RGB(160, 186, 208));
+        RECT rR = { W - 114, 42, W - 18, 80 };
+        DrawTextW(dc, L"D / \x2192  \x25B6", -1, &rR, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+
+        const int bx0 = 128, bx1 = W - 128, by0 = 48, by1 = 74;
+        drawChamfer(bx0, by0, bx1, by1, 5, RGB(14, 24, 36), RGB(76, 146, 186), 1);
+        const float p01 = fminf(fmaxf(progress01, 0.0f), 1.0f);
+        const int fillW = (int)((bx1 - bx0 - 6) * p01);
+        if (fillW > 2) {
+            RECT rFill = { bx0 + 3, by0 + 3, bx0 + 3 + fillW, by1 - 3 };
+            COLORREF fCol = (p01 > 0.72f) ? RGB(78, 244, 255) : (p01 > 0.35f) ? RGB(255, 194, 64) : RGB(255, 96, 52);
+            HBRUSH fb = CreateSolidBrush(fCol);
+            FillRect(dc, &rFill, fb);
+            DeleteObject(fb);
+        }
+    }
+
+    GdiFlush();
+    const uint32_t* src = (const uint32_t*)bits;
+    px.assign((size_t)W * H, 0);
+    for (int yy = 0; yy < H; ++yy) {
+        const float scan = (yy & 2) ? 0.93f : 1.0f;
+        for (int xx = 0; xx < W; ++xx) {
+            uint32_t c = src[yy * W + xx];
+            if ((c & 0x00FFFFFF) == 0) { px[yy * W + xx] = 0; continue; }
+            const int b0 = (int)(c & 0xFF), g0 = (int)((c >> 8) & 0xFF), r0 = (int)((c >> 16) & 0xFF);
+            const bool isBg = (r0 <= 18 && g0 <= 28 && b0 <= 38);
+            const float a = isBg ? 0.72f : 0.94f;
+            uint32_t bC = (uint32_t)(b0 * a * scan), gC = (uint32_t)(g0 * a * scan), rC = (uint32_t)(r0 * a * scan);
+            px[yy * W + xx] = (wantRgba ? (rC | (gC << 8) | (bC << 16)) : (bC | (gC << 8) | (rC << 16))) | ((uint32_t)(255 * a) << 24);
+        }
+    }
+    SelectObject(dc, oldF); DeleteObject(hdrF); DeleteObject(subF);
+    SelectObject(dc, oldBmp); DeleteObject(bmp); DeleteDC(dc);
+    return true;
+}
+
+static bool BuildEscapeQteHud(const XrPosef& head, XrCompositionLayerQuad& q)
+{
+    bool active = false, nextRight = false;
+    float prog = 0.0f, msgSec = 0.0f;
+    if (!BossModeGetEscapeQteState(active, prog, nextRight, msgSec)) return false;
+
+    DWORD now = GetTickCount();
+    static std::vector<uint32_t> s_px;
+    static int s_lastKey[5] = { -1, -1, -1, -1, -1 };
+    const int progBucket = (int)(fminf(fmaxf(prog, 0.0f), 1.0f) * 64.0f + 0.5f);
+    const int flashBucket = active ? (int)((now / 140u) & 1u) : 0;
+    const int langId = (Tr(L"A", L"B")[0] == L'A') ? 0 : 1;
+    const int key[5] = { active ? 1 : 0, progBucket, nextRight ? 1 : 0, flashBucket, langId };
+    if (s_px.empty() || memcmp(s_lastKey, key, sizeof key) != 0) {
+        bool rgba = xr.format == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB || xr.format == DXGI_FORMAT_R8G8B8A8_UNORM;
+        if (!RenderEscapeQtePixels(s_px, active, prog, nextRight, msgSec, now, rgba)) return false;
+        memcpy(s_lastKey, key, sizeof key);
+    }
+    if (!UploadRectChain(g_qteHudChain, kQteHudW, kQteHudH, s_px)) return false;
+
+    XrPosef hudPose = {};
+    float hudW = 1.4f, hudH = 0.8f;
+    PlaceOnHudPlane(head, 0.0f, -0.22f, 0.05f, hudPose, hudW, hudH);
+    const float w = hudW * 0.44f;
+    q = { XR_TYPE_COMPOSITION_LAYER_QUAD };
+    q.layerFlags = XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT;
+    q.space = xr.localSpace;
+    q.eyeVisibility = XR_EYE_VISIBILITY_BOTH;
+    q.subImage.swapchain = g_qteHudChain.sc;
+    q.subImage.imageRect = { { 0, 0 }, { (int32_t)kQteHudW, (int32_t)kQteHudH } };
+    q.pose = hudPose;
+    q.size = { w, w * (float)kQteHudH / (float)kQteHudW };
+    return true;
+}
+
 static bool BuildSettings(XrCompositionLayerQuad& q)
 {
     if (!g_calib.active && !g_seatCal.active && !g_tpose.active) g_set.hint = false;
@@ -13597,6 +13740,8 @@ static void PresentFrame(ID3D11Texture2D* bb)
         }
         XrCompositionLayerQuad bossHud;
         if (playMarks && BuildBossHud(head, bossHud)) pushLayer((const XrCompositionLayerBaseHeader*)&bossHud);
+        XrCompositionLayerQuad qteHud;
+        if (playMarks && BuildEscapeQteHud(head, qteHud)) pushLayer((const XrCompositionLayerBaseHeader*)&qteHud);
         XrCompositionLayerQuad kickHud;
         if (playMarks && count < 48 && (!g_maxLayers || (count - (marksTo - marksFrom)) < g_maxLayers) && BuildKickCooldownHud(head, kickHud))
             pushLayer((const XrCompositionLayerBaseHeader*)&kickHud);
@@ -13790,6 +13935,8 @@ static void FlatOverlayPresent(IDXGISwapChain* sc)
     static ID3D11ShaderResourceView* fSetSrv = nullptr;
     static ID3D11Texture2D* fBossTex = nullptr;
     static ID3D11ShaderResourceView* fBossSrv = nullptr;
+    static ID3D11Texture2D* fQteTex = nullptr;
+    static ID3D11ShaderResourceView* fQteSrv = nullptr;
     static ID3D11Texture2D* fHintTex = nullptr;
     static ID3D11ShaderResourceView* fHintSrv = nullptr;
     static ID3D11Texture2D* fCurTex = nullptr;
@@ -13803,6 +13950,7 @@ static void FlatOverlayPresent(IDXGISwapChain* sc)
     if (fDev != dev) {
         SafeRelease(fSetSrv); SafeRelease(fSetTex);
         SafeRelease(fBossSrv); SafeRelease(fBossTex);
+        SafeRelease(fQteSrv); SafeRelease(fQteTex);
         SafeRelease(fHintSrv); SafeRelease(fHintTex);
         SafeRelease(fCurSrv); SafeRelease(fCurTex);
         s_hintReady = false;
@@ -13895,6 +14043,33 @@ static void FlatOverlayPresent(IDXGISwapChain* sc)
                 float hh = hw * ((float)kBossHudH / (float)kBossHudW);
                 D3D11_VIEWPORT vp = { ((float)bd.Width - hw) * 0.5f, 12.0f, hw, hh, 0.0f, 1.0f };
                 fBlit.Draw(dev, imm, fBossSrv, rtv, bd.Width, bd.Height, isLinear, true, &vp, true);
+            }
+        }
+
+        // 1.2) Grabbed Hunter Escape QTE Bar (bottom-center on PC flatscreen)
+        bool qteAct = false, qteNextR = false;
+        float qteProg = 0.0f, qteMsg = 0.0f;
+        if (inGameplay && BossModeGetEscapeQteState(qteAct, qteProg, qteNextR, qteMsg)) {
+            static std::vector<uint32_t> qpx;
+            static int lastKey[5] = { -1, -1, -1, -1, -1 };
+            const int progB = (int)(fminf(fmaxf(qteProg, 0.0f), 1.0f) * 64.0f + 0.5f);
+            const int flB = qteAct ? (int)((now / 140u) & 1u) : 0;
+            const int lId = (Tr(L"A", L"B")[0] == L'A') ? 0 : 1;
+            const int kQ[5] = { qteAct ? 1 : 0, progB, qteNextR ? 1 : 0, flB, lId };
+            if (!fQteTex) {
+                D3D11_TEXTURE2D_DESC td = { kQteHudW, kQteHudH, 1, 1, DXGI_FORMAT_B8G8R8A8_UNORM, {1,0}, D3D11_USAGE_DEFAULT, D3D11_BIND_SHADER_RESOURCE, 0, 0 };
+                if (SUCCEEDED(dev->CreateTexture2D(&td, nullptr, &fQteTex)) && fQteTex) dev->CreateShaderResourceView(fQteTex, nullptr, &fQteSrv);
+            }
+            if (fQteTex && fQteSrv && (qpx.empty() || memcmp(lastKey, kQ, sizeof kQ) != 0)) {
+                memcpy(lastKey, kQ, sizeof kQ);
+                if (RenderEscapeQtePixels(qpx, qteAct, qteProg, qteNextR, qteMsg, now, false))
+                    imm->UpdateSubresource(fQteTex, 0, nullptr, qpx.data(), kQteHudW * 4, 0);
+            }
+            if (fQteSrv) {
+                float qw = std::min((float)bd.Width * 0.42f, 560.0f);
+                float qh = qw * ((float)kQteHudH / (float)kQteHudW);
+                D3D11_VIEWPORT vp = { ((float)bd.Width - qw) * 0.5f, (float)bd.Height * 0.72f, qw, qh, 0.0f, 1.0f };
+                fBlit.Draw(dev, imm, fQteSrv, rtv, bd.Width, bd.Height, isLinear, true, &vp, true);
             }
         }
 

@@ -582,6 +582,15 @@ static volatile bool g_grimShieldOk = false;
 static volatile DWORD g_grimShieldComposeAt = 0;
 static volatile bool g_nativeCrouchGeom = false;
 
+constexpr int kMaxBossHitCaps = 24;
+static SRWLOCK g_bossCapLock = SRWLOCK_INIT;
+static BodyBossCapsule g_bossCaps[kMaxBossHitCaps] = {};
+static int g_bossCapCount = 0;
+static uintptr_t g_bossCapPawn = 0;
+static Vec3 g_bossCapFwdW = { 1.0f, 0.0f, 0.0f };
+static Vec3 g_bossCapChestW = { 0.0f, 0.0f, 0.0f };
+static DWORD g_bossCapTick = 0;
+
 uint8_t* g_exe;
 
 bool ResolveSkeleton(uintptr_t mesh)
@@ -6468,6 +6477,122 @@ static void ApplyBruticusFlamethrowerBarrel(float* a, int n, bool liveDrawRefres
     }
 }
 
+static void UpdateBossHitCapsules(
+    uintptr_t comp, uintptr_t bossPawn, const float* a, int n,
+    int head, int hips, int chestBone,
+    const int sh[2], const int elb[2], const int ha[2],
+    const int th[2], const int kn[2], const int ak[2], const int toe[2],
+    bool isLocal1P)
+{
+    if (!comp || !bossPawn || !a || n <= 0 || !g_off.ready || g_off.l2w <= 0) return;
+    if (hips < 0 || hips >= n || chestBone < 0 || chestBone >= n) return;
+    float l2w[16] = {};
+    if (!ReadMem(comp + g_off.l2w, l2w, sizeof l2w)) return;
+    Vec3 rx = V3(l2w), ry = V3(l2w + 4), rz = V3(l2w + 8);
+    float cScale = Len(rx);
+    if (!isfinite(cScale) || cScale < 0.05f || cScale > 20.0f) return;
+    Mat3 cRot = FromCols(Nrm(rx), Nrm(ry), Nrm(rz));
+    Vec3 cPos = V3(l2w + 12);
+    auto boneW = [&](int idx) -> Vec3 {
+        return Add(cPos, Scl(Mul(cRot, V3(a + idx * 8 + 4)), cScale));
+    };
+
+    Vec3 pelvisW = boneW(hips);
+    Vec3 chestW = boneW(chestBone);
+    Vec3 upW = Sub(chestW, pelvisW);
+    float torsoH = Len(upW);
+    if (torsoH < 20.0f) { upW = Vec3{ 0.0f, 0.0f, 1.0f }; torsoH = 160.0f; }
+    else upW = Scl(upW, 1.0f / torsoH);
+
+    Vec3 rawR = Vec3{ cRot.m[0][1], cRot.m[1][1], cRot.m[2][1] };
+    float shSpan = torsoH * 1.15f;
+    if (sh[0] >= 0 && sh[0] < n && sh[1] >= 0 && sh[1] < n) {
+        Vec3 dSh = Sub(boneW(sh[1]), boneW(sh[0]));
+        if (Len(dSh) > 30.0f) { rawR = dSh; shSpan = Len(dSh); }
+    } else if (th[0] >= 0 && th[0] < n && th[1] >= 0 && th[1] < n) {
+        Vec3 dTh = Sub(boneW(th[1]), boneW(th[0]));
+        if (Len(dTh) > 20.0f) rawR = dTh;
+    }
+    Vec3 rightProj = Sub(rawR, Scl(upW, Dot(rawR, upW)));
+    Vec3 rightW = (Len(rightProj) > 1e-3f) ? Nrm(rightProj) : Vec3{ cRot.m[0][1], cRot.m[1][1], cRot.m[2][1] };
+    Vec3 fwdW = Nrm(Cross(rightW, upW));
+
+    BodyBossCapsule caps[kMaxBossHitCaps] = {};
+    int cnt = 0;
+    auto addCap = [&](Vec3 aW, Vec3 bW, float r, int8_t zone) {
+        if (cnt >= kMaxBossHitCaps) return;
+        if (!isfinite(aW.x) || !isfinite(bW.x) || !isfinite(r) || r <= 1.0f) return;
+        BodyBossCapsule& c = caps[cnt++];
+        c.a[0] = aW.x; c.a[1] = aW.y; c.a[2] = aW.z;
+        c.b[0] = bW.x; c.b[1] = bW.y; c.b[2] = bW.z;
+        c.r = r;
+        c.zone = zone;
+    };
+
+    // Head & Neck (-1 = unarmored headshot 1.35x crit)
+    Vec3 neckW = Add(chestW, Scl(upW, torsoH * 0.22f));
+    Vec3 headW = (head >= 0 && head < n) ? Add(boneW(head), Scl(upW, 20.0f)) : Add(chestW, Scl(upW, torsoH * 0.45f));
+    float eyeW[3] = {}, eyeFwdW[3] = {};
+    if (isLocal1P && CameraLiveEyeWorld(eyeW, eyeFwdW)) {
+        Vec3 e = V3(eyeW), ef = V3(eyeFwdW);
+        headW = Sub(e, Scl(ef, 8.0f));
+    }
+    const float headR = fminf(fmaxf(shSpan * 0.16f, 36.0f), 50.0f);
+    addCap(Sub(headW, Scl(upW, 14.0f)), Add(headW, Scl(upW, 24.0f)), headR, -1);
+    addCap(neckW, Sub(headW, Scl(upW, 8.0f)), headR * 0.84f, -1);
+
+    // Chest Armor Plates (0=Center, 1=L.Chest, 2=R.Chest) shifted slightly forward + Unarmored Back (-2)
+    const float chestR = fminf(fmaxf(shSpan * 0.24f, 44.0f), 72.0f);
+    const Vec3 chLow = Add(pelvisW, Scl(upW, torsoH * 0.18f));
+    const Vec3 fwdShift = Scl(fwdW, shSpan * 0.06f);
+    const Vec3 sideOff = Scl(rightW, shSpan * 0.23f);
+    addCap(Add(chLow, fwdShift), Add(chestW, fwdShift), chestR, 0);
+    addCap(Add(Sub(chLow, sideOff), fwdShift), Add(Sub(chestW, sideOff), fwdShift), chestR * 0.88f, 1);
+    addCap(Add(Add(chLow, sideOff), fwdShift), Add(Add(chestW, sideOff), fwdShift), chestR * 0.88f, 2);
+    addCap(pelvisW, Add(pelvisW, Scl(upW, torsoH * 0.22f)), fminf(fmaxf(shSpan * 0.26f, 48.0f), 78.0f), 0);
+    const Vec3 backShift = Scl(fwdW, -shSpan * 0.18f);
+    addCap(Add(chLow, backShift), Add(chestW, backShift), fminf(fmaxf(shSpan * 0.22f, 40.0f), 68.0f), -2);
+
+    // Shoulders (4=Left Vortex, 3=Right Blast Off) + Unarmored Arms & Hands (-2)
+    for (int s = 0; s < 2; ++s) {
+        if (sh[s] < 0 || sh[s] >= n || elb[s] < 0 || elb[s] >= n || ha[s] < 0 || ha[s] >= n) continue;
+        Vec3 S = boneW(sh[s]), E = boneW(elb[s]), H = boneW(ha[s]);
+        float upLen = fmaxf(Len(Sub(E, S)), 60.0f);
+        float foreLen = fmaxf(Len(Sub(H, E)), 60.0f);
+        int8_t shZone = (s == 0) ? 4 : 3;
+        addCap(Add(chestW, Scl(Sub(S, chestW), 0.35f)), Add(S, Scl(Sub(E, S), 0.22f)),
+               fminf(fmaxf(upLen * 0.42f, 46.0f), 74.0f), shZone);
+        addCap(Add(S, Scl(Sub(E, S), 0.28f)), E, fminf(fmaxf(upLen * 0.28f, 32.0f), 54.0f), -2);
+        addCap(E, H, fminf(fmaxf(foreLen * 0.30f, 34.0f), 56.0f), -2);
+        addCap(H, Add(H, Scl(Nrm(Sub(H, E)), 36.0f)), fminf(fmaxf(foreLen * 0.28f, 30.0f), 50.0f), -2);
+    }
+
+    // Armored Legs (5=L.Leg Swindle, 6=R.Leg Brawl) + Unarmored Feet (-2)
+    for (int s = 0; s < 2; ++s) {
+        if (th[s] < 0 || th[s] >= n || kn[s] < 0 || kn[s] >= n || ak[s] < 0 || ak[s] >= n) continue;
+        Vec3 T = boneW(th[s]), K = boneW(kn[s]), A = boneW(ak[s]);
+        float thighLen = fmaxf(Len(Sub(K, T)), 60.0f);
+        float shinLen = fmaxf(Len(Sub(A, K)), 60.0f);
+        int8_t legZone = (s == 0) ? 5 : 6;
+        addCap(T, K, fminf(fmaxf(thighLen * 0.34f, 40.0f), 68.0f), legZone);
+        addCap(K, A, fminf(fmaxf(shinLen * 0.30f, 34.0f), 60.0f), legZone);
+        if (toe[s] >= 0 && toe[s] < n) {
+            addCap(A, boneW(toe[s]), fminf(fmaxf(shinLen * 0.22f, 28.0f), 46.0f), -2);
+        }
+    }
+
+    if (cnt > 0) {
+        AcquireSRWLockExclusive(&g_bossCapLock);
+        g_bossCapPawn = bossPawn;
+        g_bossCapCount = cnt;
+        g_bossCapFwdW = fwdW;
+        g_bossCapChestW = chestW;
+        g_bossCapTick = GetTickCount();
+        memcpy(g_bossCaps, caps, (size_t)cnt * sizeof(BodyBossCapsule));
+        ReleaseSRWLockExclusive(&g_bossCapLock);
+    }
+}
+
 static void RunRobotVRIK(uintptr_t comp, float* a, int n, bool liveDrawRefresh)
 {
     const float bw = WeaponsBodyWeight() * CameraCutsceneGlideBodyWeight();
@@ -6771,6 +6896,19 @@ static void RunRobotVRIK(uintptr_t comp, float* a, int n, bool liveDrawRefresh)
         g_brutShieldWorldOk = false;
     }
     if (!liveDrawRefresh) UpdateBruticusHelibladeFX(comp);
+    if (g_sk.isBruticus && !liveDrawRefresh) {
+        FindLegs();
+        int chestB = g_sk.spine[2] >= 0 ? g_sk.spine[2] : (g_sk.spine[1] >= 0 ? g_sk.spine[1] : g_sk.spine[0]);
+        int sh[2] = { g_arm[0].shoulder, g_arm[1].shoulder };
+        int elb[2] = { g_arm[0].elbow, g_arm[1].elbow };
+        int ha[2] = { g_arm[0].hand, g_arm[1].hand };
+        int th[2] = { g_leg[0].thigh, g_leg[1].thigh };
+        int kn[2] = { g_leg[0].knee, g_leg[1].knee };
+        int ak[2] = { g_leg[0].ankle, g_leg[1].ankle };
+        int toe[2] = { g_leg[0].toes, g_leg[1].toes };
+        UpdateBossHitCapsules(comp, CameraFirstPersonPawn(), a, n, g_sk.head, g_sk.yawBone, chestB,
+                              sh, elb, ha, th, kn, ak, toe, true);
+    }
     if (show < 2) {
         for (int i = 0; i < n; i++)
             if (g_sk.group[i] == 1 && !(brutRotorOn && IsUnder(i, brutRotorBone)))
@@ -8729,8 +8867,92 @@ void __fastcall HookCompose(void* comp, void* edx, float arg)
                 }
             }
         }
+        if (BossModeIsMatchActive() && canCache) {
+            uintptr_t remP = ResolveRemoteRobotPawn((uintptr_t)comp);
+            const RemoteSkel* gRsk = ResolveRemoteSkel(curMeshC);
+            if (remP && gRsk && gRsk->n == curRn) {
+                if (BossModeIsPawnGrabbedHunter(remP)) {
+                    // Procedural SP-Bruticus grabbed struggle pose: kicking legs, writhing spine, bracing arms, thrashing head
+                    const float t = (float)GetTickCount() * 0.001f;
+                    Vec3 hipP = (gRsk->hips >= 0) ? V3(curRa + gRsk->hips * 8 + 4) : V3(curRa + 4);
+                    int chB = (gRsk->spine[2] >= 0) ? gRsk->spine[2]
+                            : (gRsk->spine[1] >= 0 ? gRsk->spine[1] : gRsk->spine[0]);
+                    Vec3 upC = (chB >= 0) ? Nrm(Sub(V3(curRa + chB * 8 + 4), hipP)) : Vec3{ 0.0f, 0.0f, 1.0f };
+                    Vec3 rawR = { 0.0f, 1.0f, 0.0f };
+                    if (gRsk->leg[0].thigh >= 0 && gRsk->leg[1].thigh >= 0) {
+                        rawR = Sub(V3(curRa + gRsk->leg[1].thigh * 8 + 4), V3(curRa + gRsk->leg[0].thigh * 8 + 4));
+                    } else if (gRsk->arm[0].shoulder >= 0 && gRsk->arm[1].shoulder >= 0) {
+                        rawR = Sub(V3(curRa + gRsk->arm[1].shoulder * 8 + 4), V3(curRa + gRsk->arm[0].shoulder * 8 + 4));
+                    }
+                    Vec3 rightC = Nrm(Sub(rawR, Scl(upC, Dot(rawR, upC))));
+                    Vec3 fwdC = Nrm(Cross(rightC, upC));
+
+                    const float yawSquirm = 0.22f * sinf(t * 7.5f);
+                    const float pitchHeave = 0.16f * sinf(t * 9.0f + 0.8f) + 0.10f;
+                    for (int si = 0; si < 3; ++si) {
+                        int sp = gRsk->spine[si];
+                        if (sp < 0 || sp >= curRn) continue;
+                        Mat3 spR = Mul(AxisAngle(upC, yawSquirm * 0.42f), AxisAngle(rightC, pitchHeave * 0.35f));
+                        MoveSubtreeR(curRa, curRn, gRsk->parent, sp, Mul(spR, BoneRot(curRa + sp * 8)), V3(curRa + sp * 8 + 4));
+                    }
+                    if (gRsk->head >= 0 && gRsk->head < curRn) {
+                        float hYaw = 0.32f * sinf(t * 11.5f + 1.2f);
+                        float hPitch = 0.20f * sinf(t * 8.0f + 0.4f);
+                        Mat3 hR = Mul(AxisAngle(upC, hYaw), AxisAngle(rightC, hPitch));
+                        MoveSubtreeR(curRa, curRn, gRsk->parent, gRsk->head, Mul(hR, BoneRot(curRa + gRsk->head * 8)), V3(curRa + gRsk->head * 8 + 4));
+                    }
+                    for (int s = 0; s < 2; ++s) {
+                        const Leg& L = gRsk->leg[s];
+                        const float ph = t * 13.5f + (s ? 3.14159265f : 0.0f);
+                        if (L.thigh >= 0 && L.thigh < curRn) {
+                            float thPitch = 0.55f * sinf(ph) + 0.32f;
+                            float thSplay = (s == 0 ? -0.14f : 0.14f) + 0.08f * cosf(ph);
+                            Mat3 thR = Mul(AxisAngle(rightC, -thPitch), AxisAngle(fwdC, thSplay));
+                            MoveSubtreeR(curRa, curRn, gRsk->parent, L.thigh, Mul(thR, BoneRot(curRa + L.thigh * 8)), V3(curRa + L.thigh * 8 + 4));
+                        }
+                        if (L.knee >= 0 && L.knee < curRn) {
+                            float knBend = 0.55f + 0.45f * sinf(ph - 0.9f);
+                            Mat3 knR = AxisAngle(rightC, knBend);
+                            MoveSubtreeR(curRa, curRn, gRsk->parent, L.knee, Mul(knR, BoneRot(curRa + L.knee * 8)), V3(curRa + L.knee * 8 + 4));
+                        }
+                        const Arm& A = gRsk->arm[s];
+                        const float aph = t * 10.5f + (s ? 2.4f : 0.0f);
+                        if (A.shoulder >= 0 && A.shoulder < curRn) {
+                            float shLift = 0.65f + 0.25f * sinf(aph);
+                            float shOut = (s == 0 ? -0.35f : 0.35f) + 0.14f * cosf(aph);
+                            Mat3 shR = Mul(AxisAngle(rightC, -shLift), AxisAngle(fwdC, shOut));
+                            MoveSubtreeR(curRa, curRn, gRsk->parent, A.shoulder, Mul(shR, BoneRot(curRa + A.shoulder * 8)), V3(curRa + A.shoulder * 8 + 4));
+                        }
+                        if (A.elbow >= 0 && A.elbow < curRn) {
+                            float elBend = -0.75f - 0.30f * sinf(aph + 0.7f);
+                            Mat3 elR = AxisAngle(upC, (s == 0 ? -elBend : elBend) * 0.65f);
+                            MoveSubtreeR(curRa, curRn, gRsk->parent, A.elbow, Mul(elR, BoneRot(curRa + A.elbow * 8)), V3(curRa + A.elbow * 8 + 4));
+                        }
+                    }
+                }
+            }
+        }
         OnRemotePawnSmooth((uintptr_t)comp);
         if (canCache) ApplyBruticusArmorPlates((uintptr_t)comp, curMeshC, curRa, curRn);
+        if (canCache && BossModeIsMatchActive()) {
+            const RemoteSkel* bRsk = ResolveRemoteSkel(curMeshC);
+            if (bRsk && bRsk->isBruticus) {
+                uintptr_t bPawn = ResolveRemoteRobotPawn((uintptr_t)comp);
+                if (bPawn) {
+                    int chB = bRsk->spine[2] >= 0 ? bRsk->spine[2]
+                            : (bRsk->spine[1] >= 0 ? bRsk->spine[1] : bRsk->spine[0]);
+                    int sh[2] = { bRsk->arm[0].shoulder, bRsk->arm[1].shoulder };
+                    int elb[2] = { bRsk->arm[0].elbow, bRsk->arm[1].elbow };
+                    int ha[2] = { bRsk->arm[0].hand, bRsk->arm[1].hand };
+                    int th[2] = { bRsk->leg[0].thigh, bRsk->leg[1].thigh };
+                    int kn[2] = { bRsk->leg[0].knee, bRsk->leg[1].knee };
+                    int ak[2] = { bRsk->leg[0].ankle, bRsk->leg[1].ankle };
+                    int toe[2] = { bRsk->leg[0].toes, bRsk->leg[1].toes };
+                    UpdateBossHitCapsules((uintptr_t)comp, bPawn, curRa, curRn, bRsk->head, bRsk->hips, chB,
+                                          sh, elb, ha, th, kn, ak, toe, false);
+                }
+            }
+        }
         // Remote Bruticus attack visuals (FlamethrowerTorch_FX & Heliblade_Shield_FX) on MP clients
         if (canCache && BossModeIsMatchActive() && !BossModeLocalIsBoss()) {
             const RemoteSkel* bRsk = ResolveRemoteSkel(curMeshC);
@@ -10001,4 +10223,69 @@ bool BodyGrimlockDashOrBashAttack(float& outDamage, uintptr_t& outDamageType, fl
         }
     }
     return true;
+}
+
+int BodyGetBossHitCapsules(BodyBossCapsule* out, int maxCaps, uintptr_t& outPawn)
+{
+    outPawn = 0;
+    if (!out || maxCaps <= 0) return 0;
+    AcquireSRWLockShared(&g_bossCapLock);
+    const bool fresh = (g_bossCapPawn != 0 && g_bossCapCount > 0 && (GetTickCount() - g_bossCapTick) <= 250u);
+    int take = 0;
+    if (fresh) {
+        outPawn = g_bossCapPawn;
+        take = (g_bossCapCount < maxCaps) ? g_bossCapCount : maxCaps;
+        memcpy(out, g_bossCaps, (size_t)take * sizeof(BodyBossCapsule));
+    }
+    ReleaseSRWLockShared(&g_bossCapLock);
+    return take;
+}
+
+int BodyClassifyBossHitZone(uintptr_t bossPawn, const float hitPos[3], float& outDist)
+{
+    outDist = 1e9f;
+    if (!bossPawn || !hitPos) return -99;
+    BodyBossCapsule caps[kMaxBossHitCaps];
+    int cnt = 0;
+    Vec3 fwdW = { 1.0f, 0.0f, 0.0f }, chestW = {};
+    AcquireSRWLockShared(&g_bossCapLock);
+    const bool fresh = (g_bossCapPawn == bossPawn && g_bossCapCount > 0 && (GetTickCount() - g_bossCapTick) <= 350u);
+    if (fresh) {
+        cnt = (g_bossCapCount < kMaxBossHitCaps) ? g_bossCapCount : kMaxBossHitCaps;
+        memcpy(caps, g_bossCaps, (size_t)cnt * sizeof(BodyBossCapsule));
+        fwdW = g_bossCapFwdW;
+        chestW = g_bossCapChestW;
+    }
+    ReleaseSRWLockShared(&g_bossCapLock);
+    if (!fresh || cnt <= 0) return -99;
+
+    const Vec3 P = V3(hitPos);
+    int bestZone = -99;
+    float bestScore = 1e9f;
+    float bestRawDist = 1e9f;
+    for (int i = 0; i < cnt; ++i) {
+        const Vec3 A = V3(caps[i].a), B = V3(caps[i].b);
+        Vec3 ab = Sub(B, A);
+        float ab2 = Dot(ab, ab);
+        float u = (ab2 > 1e-6f) ? Dot(Sub(P, A), ab) / ab2 : 0.0f;
+        u = fminf(fmaxf(u, 0.0f), 1.0f);
+        Vec3 closest = Add(A, Scl(ab, u));
+        float dist = Len(Sub(P, closest));
+        float surfDist = dist - caps[i].r;
+        // Favor unarmored Head (-1) slightly on upper neck/shoulder overlap so clean headshots always register
+        float score = surfDist - (caps[i].zone == -1 && dist <= caps[i].r + 12.0f ? 10.0f : 0.0f);
+        if (score < bestScore) {
+            bestScore = score;
+            bestRawDist = dist;
+            bestZone = caps[i].zone;
+        }
+    }
+    // Check tolerance: within capsule radius + 24 uu margin
+    if (bestScore > 24.0f) return -99;
+    if (bestZone >= 0 && bestZone <= 2) {
+        // Rear torso hit behind spine centerline has no front chest armor plate
+        if (Dot(Sub(P, chestW), fwdW) < -30.0f) bestZone = -2;
+    }
+    outDist = bestRawDist;
+    return bestZone;
 }
