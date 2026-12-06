@@ -7950,6 +7950,10 @@ static void __fastcall HookFillCameraCache(void* self, void* edx, TPOV* pov)
     StepTimed("pull / grenades", st, kPerfPullGren);
     UIScanStep();
     StepTimed("ui scan", st, kPerfUi);
+    if (!g_cfg.vrEnabled) {
+        GfxBeginFrame();
+        EngineFlushPendingCylinderRB();
+    }
     GfxTick();
     StepTimed("gfx", st, kPerfGfx);
     g_origFill(self, edx, pov);

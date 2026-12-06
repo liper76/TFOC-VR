@@ -1325,6 +1325,13 @@ HANDLE BridgeJob()
 
 bool EnsureBridgeStarted()
 {
+    static int s_noBridge = -1;
+    if (s_noBridge < 0) {
+        char env[8] = {};
+        s_noBridge = (GetEnvironmentVariableA("TFOCVR_NO_BRIDGE", env, sizeof env) > 0 && env[0] == '1') ? 1 : 0;
+        if (s_noBridge) Log("net: steam bridge disabled by TFOCVR_NO_BRIDGE=1 (LAN/Direct-IP mode)");
+    }
+    if (s_noBridge) return false;
     {
         std::lock_guard<std::mutex> lk(g_bridgeMu);
         if (g_bridgeProc) {
@@ -2289,13 +2296,18 @@ bool ValidateAndSanitizePosePkt(VrNetPosePkt& p)
 
 bool ValidateAndSanitizePropPkt(VrNetPropPkt& p)
 {
-    if (p.magic != kVrPropMagic || p.version != 1) return false;
-    if (p.state < kVrPropFly || p.state > kVrPropReset || !p.propId) return false;
+    if (p.magic != kVrPropMagic || p.version != 2) return false;
+    if (p.state < kVrPropFly || p.state > kVrPropBreak || !p.propId) return false;
     for (int i = 0; i < 3; ++i) {
         if (!isfinite(p.home[i]) || !isfinite(p.pos[i]) || !isfinite(p.vel[i])) return false;
         if (fabsf(p.home[i]) > 500000.0f || fabsf(p.pos[i]) > 500000.0f) return false;
         p.vel[i] = std::min(std::max(p.vel[i], -5000.0f), 5000.0f);
+        if (!isfinite(p.scale3D[i]) || p.scale3D[i] <= 0.01f) p.scale3D[i] = 1.0f;
+        p.scale3D[i] = std::min(std::max(p.scale3D[i], 0.05f), 50.0f);
     }
+    if (!isfinite(p.boundsRad) || p.boundsRad <= 0.5f) p.boundsRad = 32.0f;
+    p.boundsRad = std::min(std::max(p.boundsRad, 4.0f), 2000.0f);
+    if (p.meshKind > kVrPropMeshFractured) p.meshKind = kVrPropMeshNone;
     p.flags &= 0x07u;
     return true;
 }
@@ -2788,7 +2800,7 @@ DWORD WINAPI NetPoseThread(LPVOID)
                                     (o.dirty && (o.lastSendTick == 0 || now - o.lastSendTick >= 16));
                         if (want) {
                             o.pkt.magic = kVrPropMagic;
-                            o.pkt.version = 1;
+                            o.pkt.version = 2;
                             o.pkt.seq = ++propTxSeq;
                             o.pkt.senderId = myId;
                             toSend.push_back(o.pkt);
@@ -2796,7 +2808,7 @@ DWORD WINAPI NetPoseThread(LPVOID)
                             o.dirty = false;
                             if (o.urgentRepeats > 0) --o.urgentRepeats;
                         }
-                        if (o.urgentRepeats == 0 && !o.dirty && o.pkt.state == kVrPropReset && now - o.lastSendTick > 1000) {
+                        if (o.urgentRepeats == 0 && !o.dirty && (o.pkt.state == kVrPropReset || o.pkt.state == kVrPropBreak) && now - o.lastSendTick > 1000) {
                             it = g_localProps.erase(it);
                         } else {
                             ++it;
@@ -2926,8 +2938,8 @@ DWORD WINAPI NetPoseThread(LPVOID)
                 std::lock_guard<std::mutex> lk(g_propMu);
                 for (auto it = g_remoteProps.begin(); it != g_remoteProps.end();) {
                     const uint32_t age = now - it->currTick;
-                    const bool drop = (it->curr.state == kVrPropReset && age > 4000) ||
-                                      (it->curr.state != kVrPropSettled && it->curr.state != kVrPropReset && age > 5000) ||
+                    const bool drop = ((it->curr.state == kVrPropReset || it->curr.state == kVrPropBreak) && age > 4000) ||
+                                      (it->curr.state != kVrPropSettled && it->curr.state != kVrPropReset && it->curr.state != kVrPropBreak && age > 5000) ||
                                       (age > 120000);
                     if (drop) it = g_remoteProps.erase(it);
                     else ++it;
@@ -3626,6 +3638,7 @@ void NetUiDirectJoin()
     NetSetTcpDriver(true);
     NetProtectLobbyEntry(25000);
     SetConnectedServerAddr(addr.c_str());
+    if (!EngineBruticusLoaded()) GfxQueueBruticusPreload(true);
     NativeUiNoteJoin();   // netui watches the connection: no answer -> cancelled
     GfxQueueClientTravel(addr.c_str());
 }
@@ -4490,6 +4503,17 @@ void NetHandleCommand(const char* args)
         Log("nettrace: armed for %lu ms", dur);
         return;
     }
+    if (!_strnicmp(args, "hostopt ", 8)) {
+        int acc = -1, tl = -1, br = -1;
+        sscanf_s(args + 8, "%d %d %d", &acc, &tl, &br);
+        NetHostOptions ho = HostOptions();
+        if (acc >= 0 && acc <= 2) ho.access = acc;
+        if (tl >= 0 && tl <= 240) ho.timeLimit = tl;
+        if (br == 0 || br == 1) ho.bossSelection = br;
+        NetSetHostOptions(ho);
+        Log("net: hostopt set access=%d timeLimit=%d bossRot=%d", ho.access, ho.timeLimit, ho.bossSelection);
+        return;
+    }
     if (!_strnicmp(args, "host ", 5) || !_strnicmp(args, "serverupdate ", 13)) {
         const bool isUpd = !_strnicmp(args, "serverupdate ", 13);
         const char* pArgs = args + (isUpd ? 13 : 5);
@@ -4679,6 +4703,7 @@ void NetHandleCommand(const char* args)
             NetSetTcpDriver(true);
             NetProtectLobbyEntry(25000);
             SetConnectedServerAddr(addr.c_str());
+            if (!EngineBruticusLoaded()) GfxQueueBruticusPreload(true);
             NativeUiNoteJoin();   // netui watches the connection: no answer -> cancelled
             GfxQueueClientTravel(addr.c_str());
         } else {

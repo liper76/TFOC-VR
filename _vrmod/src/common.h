@@ -341,6 +341,10 @@ bool EngineDisableNetDownloads();
 uintptr_t EngineSpawnSkeletalMeshActor(uintptr_t contextActor, uintptr_t skelMesh, const float loc[3],
                                        const int rot[3], float drawScale, uintptr_t& outSkelComp);
 uintptr_t EngineSpawnDebrisProxy(uintptr_t contextActor, const float loc[3], const int rot[3], float drawScale);
+bool EngineGetActorVisualMesh(uintptr_t actor, uint32_t& outMeshPathHash, uint8_t& outMeshKind, float outScale3D[3]);
+uintptr_t EngineSpawnPropProxyByMesh(uintptr_t contextActor, uint32_t meshPathHash, uint8_t meshKind,
+                                     const float loc[3], const int rot[3], const float scale3D[3], float boundsRad,
+                                     char* outMeshName = nullptr, int outMeshCap = 0);
 void EngineDestroyActor(uintptr_t actor);
 bool EngineFindOpenSpot(const float extent[3], float inOutLoc[3]);
 
@@ -697,6 +701,7 @@ bool CameraCutsceneSkipBlocked();              // the scene skip asked: the play
 bool CameraCutsceneStatus(char* pkgOut, int n, int& modeOut);   // mode: 0=Auto, 1=Force 1P, 2=Force 3P
 int  CameraCycleCutsceneMode();                                 // cycles current/last cutscene package override & saves to ini
 void PullUpdate(uintptr_t pawn);       // game thread, each camera update (0: no first-person pawn)
+bool PullEnsureLevelArrays(uintptr_t anyLevelActor); // pull.cpp: init GWorld->Levels->Actors for flatscreen/client scans
 void PullApplyRemoteProps();           // pull.cpp: apply replicated MP VR pickup / PhysX prop states
 bool PullGrab(int hand);               // VR input: a new squeeze of the hand's grip - true when it pulls something
 bool PullHoldingProp(int hand);        // true while hand is physically holding a map prop / debris / NPC

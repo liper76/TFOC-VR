@@ -346,6 +346,97 @@ static bool PawnIsBruticus(uintptr_t pawn)
     return false;
 }
 
+typedef int(__cdecl* ValidateActorBlueprintsFn)(TArrRaw* arr);
+static ValidateActorBlueprintsFn g_origValidateBlueprints = nullptr;
+typedef int(__fastcall* CanSerializeObjectFn)(void* self, void* edx, uintptr_t obj);
+static CanSerializeObjectFn g_origCanSerializeObject = nullptr;
+static bool g_validateBpHookInstalled = false;
+static int g_validateBpPatchLogs = 0;
+static int g_canSerAllowLogs = 0;
+
+static int __fastcall HookCanSerializeObject(void* self, void* edx, uintptr_t obj)
+{
+    int ok = g_origCanSerializeObject ? g_origCanSerializeObject(self, edx, obj) : 0;
+    if (ok) return ok;
+    if (g_boss.hostActive && obj && IsLiveObject(obj) && EngineBruticusLoaded()) {
+        char path[256] = {};
+        if (ObjPath(obj, path, sizeof path) &&
+            (strstr(path, "Bruticus") || strstr(path, "L09_FinalFight"))) {
+            if (g_canSerAllowLogs < 16) {
+                ++g_canSerAllowLogs;
+                Log("boss: CanSerializeObject allowed Bruticus obj %08X (%s)", (unsigned)obj, path);
+            }
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static int __cdecl HookValidateActorBlueprints(TArrRaw* arr)
+{
+    int ok = g_origValidateBlueprints ? g_origValidateBlueprints(arr) : 0;
+    if (ok) return ok;
+    if (arr && arr->data >= 0x10000u && arr->num > 0 && arr->num <= 16 && EngineBruticusLoaded()) {
+        uintptr_t brutDef = FindObject("TR_Bruticus_ROBODEF_p.Bruticus_ROBODEF");
+        if (brutDef && IsLiveObject(brutDef)) {
+            int patched = 0;
+            uintptr_t* slots = (uintptr_t*)arr->data;
+            for (uint32_t i = 0; i < arr->num; ++i) {
+                if (slots[i] == 0) {
+                    slots[i] = brutDef;
+                    ++patched;
+                }
+            }
+            if (patched > 0) {
+                if (g_validateBpPatchLogs < 8) {
+                    ++g_validateBpPatchLogs;
+                    Log("boss: ValidateActorBlueprints patched %d/%u NULL slot(s) -> Bruticus_ROBODEF (%08X)",
+                        patched, arr->num, (unsigned)brutDef);
+                    for (uint32_t i = 0; i < arr->num; ++i) {
+                        char p[192] = {};
+                        if (slots[i] && IsLiveObject(slots[i])) ObjPath(slots[i], p, sizeof p);
+                        Log("boss:   bp[%u] = %08X (%s)", i, (unsigned)slots[i], p);
+                    }
+                }
+                return 1;
+            }
+        }
+    }
+    return ok;
+}
+
+static void EnsureValidateBlueprintsHook()
+{
+    if (g_validateBpHookInstalled) return;
+    g_validateBpHookInstalled = true;
+    uint8_t* base = (uint8_t*)GetModuleHandleW(nullptr);
+    if (!base) return;
+    auto nt = (IMAGE_NT_HEADERS*)(base + ((IMAGE_DOS_HEADER*)base)->e_lfanew);
+    if (nt->FileHeader.TimeDateStamp != 1347326875u) return;
+    static const uint8_t kSig[16] = {
+        0x8B, 0x54, 0x24, 0x04, 0x8B, 0x4A, 0x04, 0x33,
+        0xC0, 0x85, 0xC9, 0x74, 0x16, 0x7E, 0x0F, 0x8B
+    };
+    uint8_t* fn = base + 0x526BB0u;
+    if (memcmp(fn, kSig, sizeof kSig) != 0) {
+        Log("boss: ValidateActorBlueprints prologue mismatch at +0x526BB0");
+    } else if (MH_CreateHook(fn, (void*)HookValidateActorBlueprints, (void**)&g_origValidateBlueprints) == MH_OK &&
+               MH_EnableHook(fn) == MH_OK) {
+        Log("boss: hooked ValidateActorBlueprints (+0x526BB0)");
+    }
+    static const uint8_t kCanSerSig[16] = {
+        0x8B, 0x01, 0x8B, 0x54, 0x24, 0x04, 0x8B, 0x80,
+        0x3C, 0x01, 0x00, 0x00, 0x52, 0xFF, 0xD0, 0x33
+    };
+    uint8_t* fnCanSer = base + 0x45EA20u;
+    if (memcmp(fnCanSer, kCanSerSig, sizeof kCanSerSig) != 0) {
+        Log("boss: CanSerializeObject prologue mismatch at +0x45EA20");
+    } else if (MH_CreateHook(fnCanSer, (void*)HookCanSerializeObject, (void**)&g_origCanSerializeObject) == MH_OK &&
+               MH_EnableHook(fnCanSer) == MH_OK) {
+        Log("boss: hooked UPackageMap::CanSerializeObject (+0x45EA20)");
+    }
+}
+
 static void EnsureBruticusVisible(uintptr_t pawn)
 {
     if (!pawn || !IsLiveObject(pawn)) return;
@@ -832,6 +923,7 @@ static int TrySpawnBossAsBruticus(uintptr_t gameInfo, uintptr_t worldInfo, uintp
     CachedClassByName(flameCls, "TransContent.TnWeaponBruticusFlameThrower", clsCls);
     CachedClassByName(abilCls, "TransContent.TnAbilityExplosionPathBruticus", clsCls);
     if (!brutDef || !flameCls || !abilCls) { logWait(pri, curChassis, curPawn); return 0; }
+    EnsureValidateBlueprintsHook();
 
     bool hasTfCol = (oTfCol >= 0 && oTfColR >= 0 && oTfColH >= 0);
     float origR = hasTfCol ? ReadF32Local(brutDef + oTfCol + oTfColR, 260.0f) : 260.0f;
@@ -894,6 +986,18 @@ static int TrySpawnBossAsBruticus(uintptr_t gameInfo, uintptr_t worldInfo, uintp
         g_boss.pendingBrutPawn = 0;
         Log("boss: spawned Bruticus for host/boss PC=%08X pawn=%08X ok=1 (col=%.0fx%.0f pos=%.1f,%.1f,%.1f moved=%d)",
             (unsigned)bossPC, (unsigned)pw, origR, origH, targetPos[0], targetPos[1], finalZ, moved ? 1 : 0);
+        {
+            TArrRaw bpArr = {};
+            if (ReadMem(pw + 0x40u, &bpArr, sizeof bpArr) && bpArr.data >= 0x10000u && bpArr.num <= 16) {
+                Log("boss: host pawn ActorBlueprints num=%u", bpArr.num);
+                for (uint32_t bi = 0; bi < bpArr.num; ++bi) {
+                    uintptr_t bo = ReadU32Local(bpArr.data + bi * 4);
+                    char bp[192] = {};
+                    if (bo && IsLiveObject(bo)) ObjPath(bo, bp, sizeof bp);
+                    Log("boss:   host bp[%u] = %08X (%s)", bi, (unsigned)bo, bp);
+                }
+            }
+        }
         return 1;
     };
 
@@ -1437,6 +1541,11 @@ static void UpdateAutoUnstuck(uintptr_t bossPawn, uintptr_t wi, float dt, bool w
 
 }  // namespace
 
+void BossModeInstallClientHooks()
+{
+    EnsureValidateBlueprintsHook();
+}
+
 void BossModeSetHostActive(bool active, int durationSec)
 {
     // Preserve old world pointers when updating settings during active host (avoid spurious round-2 spawn on outgoing world)
@@ -1589,6 +1698,47 @@ void BossModeDebugCommand(const char* sub)
     while (*sub == ' ') ++sub;
     if (!_stricmp(sub, "vis")) {
         DumpBruticusVisibilityDiag();
+        return;
+    }
+    if (!_strnicmp(sub, "bringhunters", 12)) {
+        float dist = 650.0f;
+        if (sub[12] == ' ') sscanf_s(sub + 13, "%f", &dist);
+        if (!isfinite(dist) || dist < 120.0f) dist = 650.0f;
+        if (dist > 3000.0f) dist = 3000.0f;
+        uintptr_t pc = CameraPlayerController();
+        if (!pc || !IsLiveObject(pc) || EngineIsNetworkClient(pc)) {
+            Log("boss: bringhunters requires host");
+            return;
+        }
+        int oWi = PropOffset("Engine.Actor.WorldInfo");
+        int oCL = PropOffset("Engine.WorldInfo.ControllerList");
+        int oNC = PropOffset("Engine.Controller.NextController");
+        int oPP = PropOffset("Engine.Controller.Pawn");
+        int oLoc = PropOffset("Engine.Actor.Location");
+        int oRot = PropOffset("Engine.Actor.Rotation");
+        uintptr_t pcCls = FindObject("Engine.PlayerController");
+        uintptr_t bossPawn = g_boss.lastBossPawn ? g_boss.lastBossPawn : (oPP >= 0 ? ReadU32Local(pc + oPP) : 0);
+        if (!bossPawn || !IsLiveObject(bossPawn) || oWi < 0 || oCL < 0 || oNC < 0 || oPP < 0 || oLoc < 0) return;
+        float bp[3] = {};
+        int brot[3] = {};
+        if (!ReadMem(bossPawn + oLoc, bp, 12)) return;
+        if (oRot >= 0) ReadMem(bossPawn + oRot, brot, 12);
+        const float yawRad = (float)(brot[1] & 0xFFFF) * (6.28318530718f / 65536.0f);
+        const float fx = cosf(yawRad), fy = sinf(yawRad);
+        uintptr_t wi = ReadU32Local(pc + oWi);
+        int moved = 0, guard = 0;
+        for (uintptr_t c = (wi && IsLiveObject(wi)) ? ReadU32Local(wi + oCL) : 0; c && guard < 64; c = ReadU32Local(c + oNC), ++guard) {
+            if (!IsLiveObject(c) || c == g_boss.bossPC || c == pc) continue;
+            if (pcCls && !IsA(c, pcCls)) continue;
+            uintptr_t hp = ReadU32Local(c + oPP);
+            if (!hp || !IsLiveObject(hp) || hp == bossPawn) continue;
+            float dst[3] = { bp[0] + fx * dist, bp[1] + fy * dist, bp[2] - 200.0f };
+            bool ok = ActorMoveChecked(hp, dst);
+            if (!ok) ok = ActorMoveTo(hp, dst);
+            Log("boss: bringhunters moved %08X -> (%.0f %.0f %.0f) ok=%d", (unsigned)hp, dst[0], dst[1], dst[2], ok ? 1 : 0);
+            ++moved;
+        }
+        if (!moved) Log("boss: bringhunters found 0 hunter pawns");
         return;
     }
     if (!_stricmp(sub, "killtest")) {
@@ -2406,6 +2556,33 @@ static void BossModeClientTick(uintptr_t pc, DWORD now)
         if (PawnIsBruticus(p)) { boss = p; isBrut = true; break; }
         if (p != local && !boss && bp.bossNameHash && EnginePawnPlayerNameHash(p) == bp.bossNameHash) boss = p;
     }
+    if (!boss && PullEnsureLevelArrays(pc)) {
+        static uintptr_t s_pawnCls = 0;
+        if (!s_pawnCls || !IsLiveObject(s_pawnCls)) s_pawnCls = FindObject("Engine.Pawn");
+        struct BossScanCtx {
+            uintptr_t pawnCls;
+            uintptr_t local;
+            uint32_t bossNameHash;
+            int oDel;
+            uint32_t mDel;
+            uintptr_t boss;
+            bool isBrut;
+        } ctx = { s_pawnCls, local, bp.bossNameHash, oDel, mDel, 0, false };
+        if (ctx.pawnCls) {
+            ForEachActor([](uintptr_t a, void* ud) -> bool {
+                auto* c = (BossScanCtx*)ud;
+                if (!a || !IsLiveObject(a) || !IsA(a, c->pawnCls)) return true;
+                if (c->oDel >= 0 && c->mDel && (ReadU32Local(a + c->oDel) & c->mDel)) return true;
+                if (PawnIsBruticus(a)) { c->boss = a; c->isBrut = true; return false; }
+                if (a != c->local && !c->boss && c->bossNameHash && EnginePawnPlayerNameHash(a) == c->bossNameHash) {
+                    c->boss = a;
+                }
+                return true;
+            }, &ctx);
+            boss = ctx.boss;
+            isBrut = ctx.isBrut;
+        }
+    }
     if (!boss) return;
     g_boss.lastBossPawn = boss;
     if (boss != local) {
@@ -2550,7 +2727,8 @@ void BossModeTick()
     static int oWorldInfo = -2, oGame = -2, oGri = -2, oNextUrl = -2, oRemTime = -2, oRemMin = -2, oStopCd = -2;
     static int oCurCd = -2, oTeams = -2, oPriArr = -2, oTeamScore = -2, oTeamIdx = -2, oAllowResp = -2;
     static int oPcPawn = -2, oPri = -2, oBot = -2, oDel = -2, oActorOwner = -2, oAccel = -2;
-    static uint32_t mStopCd = 0, mAllowResp = 0, mBot = 0, mDel = 0;
+    static int oCtrlList = -2, oNextCtrl = -2, oRepAllPawns = -2;
+    static uint32_t mStopCd = 0, mAllowResp = 0, mBot = 0, mDel = 0, mRepAllPawns = 0;
     static uintptr_t vsCls = 0, pcCls = 0;
     if (oWorldInfo == -2) {
         oWorldInfo = PropOffset("Engine.Actor.WorldInfo");
@@ -2572,6 +2750,9 @@ void BossModeTick()
         oDel = PropOffset("Engine.Actor.bDeleteMe", &mDel);
         oActorOwner = PropOffset("Engine.Actor.Owner");
         oAccel = PropOffset("Engine.Actor.Acceleration");
+        oCtrlList = PropOffset("Engine.WorldInfo.ControllerList");
+        oNextCtrl = PropOffset("Engine.Controller.NextController");
+        oRepAllPawns = PropOffset("Engine.PlayerController.bReplicateAllPawns", &mRepAllPawns);
     }
     uintptr_t clsCls = FindObject("Class");
     CachedClassByName(vsCls, "TransContent.TnVersusGame", clsCls);
@@ -2633,6 +2814,8 @@ void BossModeTick()
         g_boss.bossPC = 0;
         g_boss.bossNameHash = 0;
         g_boss.lastBossPawn = 0;
+        g_validateBpPatchLogs = 0;
+        g_canSerAllowLogs = 0;
         g_boss.armorIntactMask = kArmorFullMask;
         g_boss.armorStageMask = 0;
         g_boss.spawnedChunkMask = 0;
@@ -2667,9 +2850,28 @@ void BossModeTick()
         if (!EnginePreloadBruticus(true)) return;
     }
 
-    // Collect live human PlayerControllers O(players) via GRI.PRIArray (never scan ObjCount() on the game thread!)
+    // Collect live human PlayerControllers O(players) via WorldInfo.ControllerList -> NextController
+    // (reliable for both local Host and remote Clients; PRI.Owner is often 0 on remote Clients in TFOC).
     struct HumanEntry { uintptr_t pc; uint32_t hash; char name[24]; };
     std::vector<HumanEntry> humans;
+    auto hasHumanPc = [&](uintptr_t cand) -> bool {
+        for (const auto& e : humans) if (e.pc == cand) return true;
+        return false;
+    };
+    if (oCtrlList >= 0 && oNextCtrl >= 0) {
+        int cGuard = 0;
+        for (uintptr_t c = ReadU32Local(wi + oCtrlList); c && cGuard < 64; c = ReadU32Local(c + oNextCtrl), ++cGuard) {
+            if (!IsLiveObject(c)) break;
+            if (oDel >= 0 && mDel && (ReadU32Local(c + oDel) & mDel)) continue;
+            if (pcCls && !IsA(c, pcCls)) continue;
+            uintptr_t pri = (oPri >= 0) ? ReadU32Local(c + oPri) : 0;
+            if (pri && IsLiveObject(pri) && oBot >= 0 && mBot && (ReadU32Local(pri + oBot) & mBot)) continue;
+            if (hasHumanPc(c)) continue;
+            HumanEntry he = { c, HashPriName(pri), "" };
+            ReadPriNameAscii(pri, he.name, sizeof(he.name));
+            humans.push_back(he);
+        }
+    }
     if (oPriArr >= 0 && oActorOwner >= 0) {
         TArrRaw pArr = {};
         if (ReadMem(gri + oPriArr, &pArr, sizeof(pArr)) && pArr.data >= 0x10000 && pArr.num <= 32) {
@@ -2680,6 +2882,7 @@ void BossModeTick()
                 uintptr_t hpc = ReadU32Local(pri + oActorOwner);
                 if (!hpc || !IsLiveObject(hpc)) continue;
                 if (pcCls && !IsA(hpc, pcCls)) continue;
+                if (hasHumanPc(hpc)) continue;
                 HumanEntry he = { hpc, HashPriName(pri), "" };
                 ReadPriNameAscii(pri, he.name, sizeof(he.name));
                 humans.push_back(he);
@@ -2691,6 +2894,17 @@ void BossModeTick()
         HumanEntry he = { pc, HashPriName(selfPri), "" };
         ReadPriNameAscii(selfPri, he.name, sizeof(he.name));
         humans.push_back(he);
+    }
+    // Ensure UE3 ServerReplicateActors always replicates Bruticus and all Hunters to every connected client.
+    if (oRepAllPawns >= 0 && mRepAllPawns) {
+        for (const auto& h : humans) {
+            if (!h.pc || !IsLiveObject(h.pc)) continue;
+            uint32_t rv = ReadU32Local(h.pc + oRepAllPawns);
+            if (!(rv & mRepAllPawns)) {
+                rv |= mRepAllPawns;
+                memcpy((void*)(h.pc + oRepAllPawns), &rv, 4);
+            }
+        }
     }
 
     // Lock Boss PC during Waiting (wait up to 6s in Boss Rotation for clients to finish ServerTravel)
@@ -2839,7 +3053,8 @@ void BossModeTick()
                 (g_boss.lastSpawnAttemptTick == 0 || now - g_boss.lastSpawnAttemptTick >= 1000)) {
                 int initHunters = 0;
                 for (const auto& h : humans) if (h.pc != g_boss.bossPC) ++initHunters;
-                ApplyBossHunterScaling(0, std::max(1, initHunters));
+                const int effInit = std::max(1, initHunters);
+                if (effInit != g_boss.scaledHunters) ApplyBossHunterScaling(0, effInit);
                 int sp = TrySpawnBossAsBruticus(game, wi, g_boss.bossPC);
                 if (sp == 1) {
                     uintptr_t spPawn = (oPcPawn >= 0) ? ReadU32Local(g_boss.bossPC + oPcPawn) : 0;

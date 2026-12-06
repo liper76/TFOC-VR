@@ -2082,9 +2082,11 @@ void GfxTick()
         s_lastAuxSeq = g_gfxFrameSeq;
         BodyTickGameThread();
         BodyTickNativeAnims();
-        if (g_cfg.vrHud) HoldHudPostProcessOff();
-        EnsurePromptHooks();
-        PatchButtonIconTextures();
+        if (g_cfg.vrEnabled) {
+            if (g_cfg.vrHud) HoldHudPostProcessOff();
+            EnsurePromptHooks();
+            PatchButtonIconTextures();
+        }
     }
     static uintptr_t s_lastPc = 0;
     uintptr_t curPcNow = CameraPlayerController();

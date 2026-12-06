@@ -263,7 +263,7 @@ void NetPublishClientBossEscape(uint32_t victimHash);
 bool NetConsumeClientBossEscape(uint32_t& outVictimHash);
 void NetClearClientBossGrab();
 
-// Networked VR prop physics sync (Channel 2 'TVRO', 68 bytes): matches remote actors by path/home or classHash+home
+// Networked VR prop physics sync (Channel 2 'TVRO', 88 bytes): matches remote actors by path/home or spawns exact 3D mesh proxy
 constexpr uint32_t kVrPropMagic = 0x4F525654u; // 'TVRO'
 enum VrPropState : uint8_t {
     kVrPropNone    = 0,
@@ -272,17 +272,24 @@ enum VrPropState : uint8_t {
     kVrPropThrown  = 3,
     kVrPropSettled = 4,
     kVrPropReset   = 5,
+    kVrPropBreak   = 6,
 };
 enum VrPropFlags : uint8_t {
     kVrPropFactory     = 1 << 0,
     kVrPropPhysX       = 1 << 1,
     kVrPropZeroRotRate = 1 << 2,
 };
+enum VrPropMeshKind : uint8_t {
+    kVrPropMeshNone      = 0,
+    kVrPropMeshStatic    = 1,
+    kVrPropMeshSkel      = 2,
+    kVrPropMeshFractured = 3,
+};
 
 #pragma pack(push, 1)
 struct VrNetPropPkt {
     uint32_t magic;        // 'TVRO'
-    uint8_t  version;      // 1
+    uint8_t  version;      // 2
     uint8_t  state;        // VrPropState
     uint16_t seq;
     uint64_t senderId;     // stamped by host bridge / game peer
@@ -293,10 +300,13 @@ struct VrNetPropPkt {
     float    vel[3];       // current velocity (uu/s)
     int16_t  rot[3];       // UE3 FRotator (pitch, yaw, roll) truncated to 16-bit
     uint8_t  flags;        // VrPropFlags
-    uint8_t  pad;
+    uint8_t  meshKind;     // VrPropMeshKind
+    uint32_t meshPathHash; // FNV-1a lowercase hash of exact UStaticMesh / USkeletalMesh ObjPath
+    float    scale3D[3];   // effective world scale (DrawScale * DrawScale3D * Comp.Scale * Comp.Scale3D)
+    float    boundsRad;    // real world bounds radius (uu)
 };
 #pragma pack(pop)
-static_assert(sizeof(VrNetPropPkt) == 68, "VrNetPropPkt must be 68 bytes");
+static_assert(sizeof(VrNetPropPkt) == 88, "VrNetPropPkt must be 88 bytes");
 
 struct NetRemoteProp {
     VrNetPropPkt prev;

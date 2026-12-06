@@ -988,9 +988,43 @@ static void PublishPropState(uintptr_t actor, uint8_t state, const Vec3f& home, 
     uint32_t pid = 0, chash = 0;
     ComputePropIds(actor, pid, chash);
     if (!pid) return;
+
+    struct MeshCacheEnt {
+        uintptr_t actor = 0;
+        uint32_t pid = 0;
+        uint32_t meshHash = 0;
+        uint8_t meshKind = 0;
+        float scale3D[3] = { 1.0f, 1.0f, 1.0f };
+        float boundsRad = 32.0f;
+        DWORD tick = 0;
+    };
+    static MeshCacheEnt s_mc[32] = {};
+    static int s_mcNext = 0;
+    DWORD nowMc = GetTickCount();
+    MeshCacheEnt* mc = nullptr;
+    for (int i = 0; i < 32; ++i) {
+        if (s_mc[i].actor == actor && s_mc[i].pid == pid && (nowMc - s_mc[i].tick) < 10000u) {
+            mc = &s_mc[i];
+            break;
+        }
+    }
+    if (!mc) {
+        mc = &s_mc[s_mcNext++ & 31];
+        mc->actor = actor;
+        mc->pid = pid;
+        mc->meshHash = 0;
+        mc->meshKind = 0;
+        mc->scale3D[0] = mc->scale3D[1] = mc->scale3D[2] = 1.0f;
+        mc->boundsRad = 32.0f;
+        mc->tick = nowMc;
+        EngineGetActorVisualMesh(actor, mc->meshHash, mc->meshKind, mc->scale3D);
+        float maxSc = fmaxf(mc->scale3D[0], fmaxf(mc->scale3D[1], mc->scale3D[2]));
+        mc->boundsRad = fminf(fmaxf(32.0f * maxSc, 8.0f), 2000.0f);
+    }
+
     VrNetPropPkt pkt = {};
     pkt.magic = kVrPropMagic;
-    pkt.version = 1;
+    pkt.version = 2;
     pkt.state = state;
     pkt.propId = pid;
     pkt.classHash = chash;
@@ -1005,6 +1039,12 @@ static void PublishPropState(uintptr_t actor, uint8_t state, const Vec3f& home, 
     }
     for (int k = 0; k < 3; ++k) pkt.rot[k] = (int16_t)(rp[k] & 0xFFFF);
     pkt.flags = flags;
+    pkt.meshKind = mc->meshKind;
+    pkt.meshPathHash = mc->meshHash;
+    pkt.scale3D[0] = mc->scale3D[0];
+    pkt.scale3D[1] = mc->scale3D[1];
+    pkt.scale3D[2] = mc->scale3D[2];
+    pkt.boundsRad = mc->boundsRad;
     NetPublishLocalProp(pkt, important);
 }
 
@@ -2538,7 +2578,7 @@ static bool BruticusApplySmash(uintptr_t pawn, uintptr_t primaryTarget, const fl
         if ((kind & kBrutEnemy) && IsFriendlyPawn(pawn, target)) return;
         for (int k = 0; k < hitCount; k++) if (hitSet[k] == target) return;
         hitSet[hitCount++] = target;
-        if (EngineIsNetworkClient(pawn)) {
+        if (EngineIsNetworkClient(pawn) && !BossModeLocalIsBoss()) {
             if (kind & kBrutEnemy) {
                 static int meleeMgrOff = -2;
                 if (meleeMgrOff == -2) meleeMgrOff = PropOffset("TransGame.TnPawn._MeleeManager");
@@ -2562,6 +2602,9 @@ static bool BruticusApplySmash(uintptr_t pawn, uintptr_t primaryTarget, const fl
             } else {
                 EngineTakeDamage(target, ctrl, pawn, TargetHitComponent(target, kind), hpos, momVec, damage, dtCls);
             }
+            Vec3f dLoc = { hpos[0], hpos[1], hpos[2] };
+            ActorLocation(target, dLoc);
+            PublishPropState(target, kVrPropBreak, dLoc, { hpos[0], hpos[1], hpos[2] }, {}, nullptr, 0, true);
         } else {
             uintptr_t hcomp = TargetHitComponent(target, kind);
             int hpBefore = 0, shBefore = 0, hpMax = 0;
@@ -2579,6 +2622,9 @@ static bool BruticusApplySmash(uintptr_t pawn, uintptr_t primaryTarget, const fl
                 else hpMax = hpBefore > 0 ? hpBefore : 100;
             }
             float sendDmg = damage;
+            if (isTitan && (kind & kBrutEnemy) && IsMpBossHunter(pawn, target)) {
+                sendDmg = fminf(sendDmg, MpHunterDmgCap(target));
+            }
             if (!isTitan && (kind & kBrutEnemy)) {
                 // Ensure the AI pawn can play its native hit reaction (stagger / step-back / flip / knockdown)
                 // when ATnPawn::TakeDamage runs with vanilla TnMeleeSet damage, TnDamageTypeMelee, and ~106k momentum!
@@ -3716,7 +3762,7 @@ static void EndThrown(ThrownObj& th)
                 WriteActorRot(th.actor, r);
             }
         }
-        if (th.netSync && th.kind == kBrutChunk) {
+        if (th.netSync) {
             Vec3f cPos = th.pos;
             ActorLocation(th.actor, cPos);
             PublishPropState(th.actor, kVrPropSettled, th.releasePos, cPos, {}, nullptr, 0, true);
@@ -4481,7 +4527,7 @@ static void UpdateThrownObjects(uintptr_t pawn, float ws, float dt)
                 v[0] = th.vel.x; v[1] = th.vel.y; v[2] = th.vel.z;
             }
             th.pos = cur;
-            if (th.netSync && th.kind == kBrutChunk) {
+            if (th.netSync) {
                 PublishPropState(th.actor, kVrPropThrown, th.releasePos, cur, th.vel, nullptr, 0, false);
             }
         } else {
@@ -4511,6 +4557,7 @@ static void UpdateThrownObjects(uintptr_t pawn, float ws, float dt)
                 if (hitActor && BrutKindOf(hitActor) != 0) {
                     BruticusApplySmash(pawn, hitActor, hitPos, 0.75f * ws, 450.0f, 65000.0f, &dir, 600.0f, th.bruticus);
                 }
+                PublishPropState(th.actor, kVrPropReset, th.releasePos, cur, {}, nullptr, 0, true);
                 th.actor = 0;
                 continue;
             }
@@ -5982,7 +6029,7 @@ static void BruticusAndKickUpdate(uintptr_t pawn, float dt)
             Mat3ToQuat(arM, dst.snapFromQ);
             dst.hasRot = true;
         }
-        if (kind == kBrutChunk || dst.isRigidBody || dst.isExplosive) {
+        if (kind == kBrutChunk || kind == kBrutDestruct || dst.isRigidBody || dst.isExplosive || dst.isRagdoll) {
             PublishPropState(act, kVrPropHeld, dst.netHome, curLoc, {}, dst.hasRot ? aRot : nullptr,
                              dst.isRigidBody ? kVrPropPhysX : 0, true);
         }
@@ -5998,7 +6045,7 @@ static void BruticusAndKickUpdate(uintptr_t pawn, float dt)
             dst.isRigidBody ? 1 : 0, dst.isExplosive ? 1 : 0, handIdx ? "right" : "left");
     };
 
-    if (EngineIsNetworkClient(pawn)) {
+    if (EngineIsNetworkClient(pawn) && !BossModeLocalIsBoss()) {
         for (int h = 0; h < 2; h++) {
             DeferRestoreCollision(g_handGrab[h].savedCol, now, 120u, isBrut ? 270.0f : isGrim ? 140.0f : 75.0f);
             g_handGrab[h] = {};
@@ -6066,6 +6113,9 @@ static void BruticusAndKickUpdate(uintptr_t pawn, float dt)
                 continue;
             }
             if (!Alive(gr.actor) || !haveHand) {
+                if (gr.actor && (gr.kind == kBrutChunk || gr.kind == kBrutDestruct || gr.isRigidBody || gr.isExplosive || gr.isRagdoll)) {
+                    PublishPropState(gr.actor, kVrPropReset, gr.netHome, gr.prevHand, {}, nullptr, 0, true);
+                }
                 DeferRestoreCollision(gr.savedCol, now, 120u, isBrut ? 270.0f : isGrim ? 140.0f : 75.0f);
                 SetSharedHeldPose(h, false, nullptr, nullptr, 0.0f);
                 gr = {};
@@ -6470,7 +6520,7 @@ static void BruticusAndKickUpdate(uintptr_t pawn, float dt)
                         }
                     }
                 }
-                if (gr.kind == kBrutChunk || gr.isRigidBody || gr.isExplosive) {
+                if (gr.kind == kBrutChunk || gr.kind == kBrutDestruct || gr.isRigidBody || gr.isExplosive || gr.isRagdoll) {
                     PublishPropState(gr.actor, kVrPropHeld, gr.netHome, targetP, {}, gr.hasRot ? rOut : nullptr,
                                      gr.isRigidBody ? kVrPropPhysX : 0, false);
                 }
@@ -6769,8 +6819,8 @@ static void BruticusAndKickUpdate(uintptr_t pawn, float dt)
                 if (gr.isRagdoll) ActorLocation(gr.actor, relPos);
                 RegisterThrown(gr.actor, gr.rbComp, gr.kind, isBrut, gr.isRigidBody, gr.isRagdoll,
                                gr.halfExt, gr.boundsOff, relPos, throwV, angV, ws, gr.isExplosive, gr.sourcePedestal,
-                               !gr.isRigidBody && gr.kind == kBrutChunk);
-                if (gr.kind == kBrutChunk || gr.isRigidBody || gr.isExplosive) {
+                               !gr.isRigidBody && (gr.kind == kBrutChunk || gr.kind == kBrutDestruct || gr.isExplosive || gr.isRagdoll));
+                if (gr.kind == kBrutChunk || gr.kind == kBrutDestruct || gr.isRigidBody || gr.isExplosive || gr.isRagdoll) {
                     PublishPropState(gr.actor, spd > 220.0f ? kVrPropThrown : kVrPropSettled, gr.netHome, relPos, throwV, nullptr,
                                      gr.isRigidBody ? kVrPropPhysX : 0, true);
                 }
@@ -7974,11 +8024,19 @@ void PullLaunchArmorChunk(uintptr_t actor, uintptr_t bossPawn, const float pos[3
         if (Read(actor + oScale, &ds, 4) && std::isfinite(ds) && ds > 1.0f && ds < 5.0f) s = ds;
     }
     RegisterThrown(actor, 0, kBrutChunk, false, false, false, { 34.0f * s, 34.0f * s, 22.0f * s }, {},
-                   p, v, av, 205.0f, false, bossPawn, false);
+                   p, v, av, 205.0f, false, bossPawn, true);
     for (auto& th : g_thrown) {
         if (th.actor == actor) { th.bounces = 1; break; }
     }
     g_brutNearDirty = true;
+}
+
+bool PullEnsureLevelArrays(uintptr_t anyLevelActor)
+{
+    if (!anyLevelActor || !IsLiveObject(anyLevelActor)) return false;
+    if (!g_off.ready && !InitOffsets()) return false;
+    if (g_off.worldLevels >= 0 && g_off.levelActors >= 0) return true;
+    return FindLevelArrays(anyLevelActor);
 }
 
 void PullApplyRemoteProps()
@@ -7998,8 +8056,9 @@ void PullApplyRemoteProps()
         // Ensure offsets & level arrays are initialized even in PC -flat mode where CameraFirstPersonPawn() is 0!
         if (!g_off.ready) InitOffsets();
         if (g_off.ready && (g_off.worldLevels < 0 || g_off.levelActors < 0)) {
-            uintptr_t ctxPawn = CameraPlayerPawn();
-            if (ctxPawn && IsLiveObject(ctxPawn)) FindLevelArrays(ctxPawn);
+            uintptr_t ctxObj = CameraPlayerPawn();
+            if (!ctxObj || !IsLiveObject(ctxObj)) ctxObj = CameraPlayerController();
+            if (ctxObj && IsLiveObject(ctxObj)) FindLevelArrays(ctxObj);
         }
         NetRemoteProp list[32];
         int nr = NetGetRemoteProps(list, 32);
@@ -8018,6 +8077,24 @@ void PullApplyRemoteProps()
         for (int i = 0; i < nr; ++i) {
             const NetRemoteProp& rp = list[i];
             const VrNetPropPkt& pkt = rp.curr;
+            if (pkt.state == kVrPropBreak) {
+                static uint32_t s_brokenIds[32] = {};
+                static int s_brokenNext = 0;
+                bool alreadyBroken = false;
+                for (int k = 0; k < 32; ++k) if (s_brokenIds[k] == pkt.propId) { alreadyBroken = true; break; }
+                if (!alreadyBroken) {
+                    s_brokenIds[s_brokenNext++ & 31] = pkt.propId;
+                    uintptr_t targetD = FindLocalActorForRemoteProp(pkt);
+                    if (targetD && IsLiveObject(targetD) && Alive(targetD)) {
+                        uintptr_t ctxPawn = CameraPlayerPawn();
+                        float zeroMom[3] = { 0.0f, 0.0f, 0.0f };
+                        EngineTakeDamage(targetD, ctxPawn ? PawnController(ctxPawn) : 0, ctxPawn,
+                                         TargetHitComponent(targetD, kBrutDestruct), pkt.pos, zeroMom, 2500.0f, 0);
+                        Log("pullnet: synced remote destructible break on %08X (id=%08X)", (unsigned)targetD, pkt.propId);
+                    }
+                }
+                continue;
+            }
             int slot = -1, freeSlot = -1;
             for (int k = 0; k < kMaxRemotePropBinds; ++k) {
                 if (g_remotePropBinds[k].senderId == pkt.senderId && g_remotePropBinds[k].propId == pkt.propId) { slot = k; break; }
@@ -8046,11 +8123,15 @@ void PullApplyRemoteProps()
                     uintptr_t ctxPawn = CameraPlayerPawn();
                     if (ctxPawn && IsLiveObject(ctxPawn)) {
                         int rotInit[3] = { (int)(uint16_t)pkt.rot[0], (int)(uint16_t)pkt.rot[1], (int)(uint16_t)pkt.rot[2] };
-                        a = EngineSpawnDebrisProxy(ctxPawn, pkt.pos, rotInit, 1.0f);
+                        char meshNm[96] = "";
+                        a = EngineSpawnPropProxyByMesh(ctxPawn, pkt.meshPathHash, pkt.meshKind, pkt.pos, rotInit,
+                                                       pkt.scale3D, pkt.boundsRad, meshNm, sizeof meshNm);
                         if (a && IsLiveObject(a)) {
                             spawnedProxy = true;
-                            Log("pullnet: spawned client debris proxy %08X (id=%08X state=%u) at %.0f %.0f %.0f",
-                                (unsigned)a, pkt.propId, pkt.state, pkt.pos[0], pkt.pos[1], pkt.pos[2]);
+                            Log("pullnet: spawned exact-mesh client proxy %08X (id=%08X mesh='%s' hash=%08X kind=%u scale=%.2f,%.2f,%.2f) at %.0f %.0f %.0f",
+                                (unsigned)a, pkt.propId, meshNm[0] ? meshNm : "fallback", pkt.meshPathHash,
+                                (unsigned)pkt.meshKind, pkt.scale3D[0], pkt.scale3D[1], pkt.scale3D[2],
+                                pkt.pos[0], pkt.pos[1], pkt.pos[2]);
                         }
                     }
                 }
@@ -8090,6 +8171,12 @@ void PullApplyRemoteProps()
                     tgtPos.z = rp.prev.pos[2] + (pkt.pos[2] - rp.prev.pos[2]) * alpha;
                 }
             }
+            if (pkt.state == kVrPropThrown && now > rp.currTick) {
+                float extraSec = fminf((float)(now - rp.currTick) * 0.001f, 0.10f);
+                tgtPos.x += pkt.vel[0] * extraSec;
+                tgtPos.y += pkt.vel[1] * extraSec;
+                tgtPos.z += pkt.vel[2] * extraSec;
+            }
 
             if ((pkt.flags & kVrPropPhysX) && !b.isProxy) {
                 uintptr_t rbComp = FindActorRBComp(b.actor);
@@ -8097,6 +8184,10 @@ void PullApplyRemoteProps()
                     EngineRBWake(rbComp);
                     EngineRBSetGravityFactor(rbComp, pkt.state == kVrPropHeld ? 0.0f : 1.0f, false);
                     EngineRBSetPosition(rbComp, &tgtPos.x);
+                    int r32[3] = { (int)(uint16_t)pkt.rot[0], (int)(uint16_t)pkt.rot[1], (int)(uint16_t)pkt.rot[2] };
+                    float qRot[4] = {};
+                    Mat3ToQuat(RotatorToMat(r32[0], r32[1], r32[2]), qRot);
+                    EngineRBSetRotation(rbComp, qRot);
                     if (pkt.state == kVrPropSettled) {
                         float z[3] = { 0, 0, 0 };
                         EngineRBSetLinearVelocity(rbComp, z);

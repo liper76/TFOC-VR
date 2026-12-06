@@ -475,14 +475,21 @@ static void UpdateControllerKind()
 {
     if (!xr.instance || !xr.session) return;
     char prof[256] = "";
-    for (int h = 1; h >= 0; h--) {
-        if (xr.hand[h] == XR_NULL_PATH) continue;
-        XrInteractionProfileState st = { XR_TYPE_INTERACTION_PROFILE_STATE };
-        if (XR_SUCCEEDED(xrGetCurrentInteractionProfile(xr.session, xr.hand[h], &st)) &&
-            st.interactionProfile != XR_NULL_PATH) {
-            uint32_t outLen = 0;
-            if (XR_SUCCEEDED(xrPathToString(xr.instance, st.interactionProfile, sizeof(prof), &outLen, prof)) && prof[0])
-                break;
+    PFN_xrGetCurrentInteractionProfile pGetProf = nullptr;
+    PFN_xrPathToString pPathToStr = nullptr;
+    if (XR_SUCCEEDED(xrGetInstanceProcAddr(xr.instance, "xrGetCurrentInteractionProfile", (PFN_xrVoidFunction*)&pGetProf)) &&
+        pGetProf &&
+        XR_SUCCEEDED(xrGetInstanceProcAddr(xr.instance, "xrPathToString", (PFN_xrVoidFunction*)&pPathToStr)) &&
+        pPathToStr) {
+        for (int h = 1; h >= 0; h--) {
+            if (xr.hand[h] == XR_NULL_PATH) continue;
+            XrInteractionProfileState st = { XR_TYPE_INTERACTION_PROFILE_STATE };
+            if (XR_SUCCEEDED(pGetProf(xr.session, xr.hand[h], &st)) &&
+                st.interactionProfile != XR_NULL_PATH) {
+                uint32_t outLen = 0;
+                if (XR_SUCCEEDED(pPathToStr(xr.instance, st.interactionProfile, sizeof(prof), &outLen, prof)) && prof[0])
+                    break;
+            }
         }
     }
     auto containsCI = [](const char* hay, const char* needle) -> bool {
