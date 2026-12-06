@@ -86,6 +86,7 @@ bool NetSetTcpDriver(bool enable);
 bool NetUiAddSavedServer(const std::string& rawAddr, const std::string& rawName);
 void NetJoinFailed();                        // netui: the server didn't answer a join, the connection was cancelled
 std::string NetConnectedServerIp();          // netui: the server we joined by address ("" none / Steam P2P)
+std::string NetLastJoinTravelUrl();          // last queued join travel URL (for missed-ServerTravel client recovery)
 void NetUiLeave();
 std::wstring NetModeLabel(int modeIdx, bool en);
 std::wstring NetMapLabel(int modeIdx, int mapIdx, bool en);

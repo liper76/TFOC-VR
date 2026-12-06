@@ -5073,6 +5073,7 @@ static bool FirstPerson(uintptr_t cam, TPOV* pov, const VREyeView& eye)
             g_base = want;
         }
         {
+            BossModeUpdateLocalGrabPhysics();
             float grabPos[3];
             if (BossModeLocalIsGrabbedHunter(grabPos)) {
                 g_base = { grabPos[0], grabPos[1], grabPos[2] };
@@ -7910,6 +7911,7 @@ static void __fastcall HookFillCameraCache(void* self, void* edx, TPOV* pov)
             g_headPov = *pov;   // (HookSetFromPOV: the robot faces the head)
         }
         if (!g_cfg.vrEnabled && pov) {
+            BossModeUpdateLocalGrabPhysics();
             float grabPos[3];
             if (BossModeLocalIsGrabbedHunter(grabPos)) {
                 pov->x = grabPos[0]; pov->y = grabPos[1]; pov->z = grabPos[2];

@@ -46,8 +46,12 @@ static HWND WINAPI HookGetFocus() { return (g_cfg.alwaysFocused && OwnThreadOwns
 static bool ShouldMuteDesktopMouse() { return g_cfg.vrEnabled && (VRIsRunning() || g_offscreen); }
 static bool OverlayMouseActive() { return !VRIsRunning() && (VRFlatSettingsOpen() || ServerBrowserIsOpen()); }
 
+static HWND s_extraSubWnd = nullptr;
+static WNDPROC s_extraOrigProc = nullptr;
+
 static LRESULT CALLBACK GameWndProc(HWND h, UINT msg, WPARAM w, LPARAM l)
 {
+    WNDPROC origProc = (h == s_extraSubWnd && s_extraOrigProc) ? s_extraOrigProc : g_origWndProc;
     if (!VRIsRunning() && VRFlatSettingsOpen()) {
         if (msg == WM_SETCURSOR) { SetCursor(nullptr); return TRUE; }
         if (msg == WM_SYSKEYDOWN || msg == WM_SYSKEYUP) return CallWindowProcW(g_origWndProc, h, msg, w, l);
@@ -113,7 +117,20 @@ static LRESULT CALLBACK GameWndProc(HWND h, UINT msg, WPARAM w, LPARAM l)
         }
     }
     if (g_cfg.vrEnabled && msg >= WM_LBUTTONDOWN && msg <= WM_MOUSELAST) Log("focus: mouse message %X at %d,%d", msg, (short)LOWORD(l), (short)HIWORD(l));
-    return CallWindowProcW(g_origWndProc, h, msg, w, l);
+    return CallWindowProcW(origProc, h, msg, w, l);
+}
+
+void FocusEnsureSubclassHwnd(HWND h)
+{
+    if (!h || !IsWindow(h) || h == g_gameWnd || h == s_extraSubWnd) return;
+    DWORD pid = 0;
+    GetWindowThreadProcessId(h, &pid);
+    if (pid != GetCurrentProcessId()) return;
+    WNDPROC cur = (WNDPROC)GetWindowLongPtrW(h, GWLP_WNDPROC);
+    if (!cur || cur == GameWndProc) return;
+    s_extraSubWnd = h;
+    s_extraOrigProc = (WNDPROC)SetWindowLongPtrW(h, GWLP_WNDPROC, (LONG_PTR)GameWndProc);
+    Log("focus: attached secondary WndProc to SwapChain window %p", (void*)h);
 }
 
 static void AttachToGameWindow(HWND h)

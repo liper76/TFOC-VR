@@ -1240,9 +1240,9 @@ bool EngineServerTravel(uintptr_t pc, const char* url, bool bAbsolute, bool bSki
     g_inServerTravel.store(false, std::memory_order_relaxed);
     if (ok && oSwitchCd >= 0 && IsObj(wi)) {
         float cd = 0.0f;
-        if (Rd(wi + oSwitchCd, &cd, 4) && cd > 0.75f && cd < 30.0f) {
-            *(volatile float*)(wi + oSwitchCd) = 0.5f;
-            Log("engine: ServerTravel: clamped NextSwitchCountdown %.2f -> 0.50", cd);
+        if (Rd(wi + oSwitchCd, &cd, 4) && cd > 3.0f && cd < 30.0f) {
+            *(volatile float*)(wi + oSwitchCd) = 2.5f;
+            Log("engine: ServerTravel: clamped NextSwitchCountdown %.2f -> 2.50", cd);
         }
     }
     Log("engine: ServerTravel(\"%s\") on WorldInfo %08X (ok=%d)", url, (unsigned)wi, ok ? 1 : 0);
@@ -2579,6 +2579,44 @@ static void __fastcall HookUnloadOldWorld(void* self, void* edx, void* a1, void*
     g_origUnloadOldWorld(self, edx, a1, a2, a3);
 }
 
+typedef void(__thiscall* Fn593520)(void* self);
+static Fn593520 g_origFn593520 = nullptr;
+
+static bool SehCallNetConnTick(Fn593520 fn, void* self)
+{
+    __try {
+        fn(self);
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+static void __fastcall HookFn593520(void* self, void*)
+{
+    if (!self || (uintptr_t)self < 0x10000 || !g_origFn593520) return;
+    uintptr_t driver = 0;
+    if (!Rd((uintptr_t)self + 0x54u, &driver, 4) || driver < 0x10000) {
+        static DWORD s_lastNullDrvLog = 0;
+        DWORD now = GetTickCount();
+        if (now - s_lastNullDrvLog > 3000) {
+            s_lastNullDrvLog = now;
+            Log("engine: guarded UNetConnection::Tick with null Driver (conn=%08X drv=%08X)",
+                (unsigned)(uintptr_t)self, (unsigned)driver);
+        }
+        return;
+    }
+    if (!SehCallNetConnTick(g_origFn593520, self)) {
+        static DWORD s_lastSehLog = 0;
+        DWORD now = GetTickCount();
+        if (now - s_lastSehLog > 3000) {
+            s_lastSehLog = now;
+            Log("engine: guarded SEH fault inside UNetConnection::Tick (conn=%08X drv=%08X)",
+                (unsigned)(uintptr_t)self, (unsigned)driver);
+        }
+    }
+}
+
 void EngineInstallTravelGuards()
 {
     static bool s_done = false;
@@ -2594,13 +2632,14 @@ void EngineInstallTravelGuards()
     constexpr uint32_t kRvaUnloadOldWorld = 0x952920u;
     constexpr uint32_t kRvaCompDetach620930 = 0x620930u;
     constexpr uint32_t kRvaDetachNotify851CF0 = 0x851CF0u;
+    constexpr uint32_t kRvaNetConnTick593520 = 0x593520u;
     static const uint8_t kSig1[9] = { 0x56, 0x8B, 0xF1, 0x8B, 0x86, 0x94, 0x00, 0x00, 0x00 };
     static const uint8_t kSig2[8] = { 0x8B, 0x81, 0x94, 0x00, 0x00, 0x00, 0x85, 0xC0 };
     static const uint8_t kSig4[12] = { 0x8B, 0x49, 0x30, 0x8B, 0x41, 0x10, 0x8B, 0x50, 0x60, 0x83, 0xC1, 0x10 };
     static const uint8_t kSig5[10] = { 0x56, 0x57, 0x8B, 0x7C, 0x24, 0x0C, 0x8B, 0xF1, 0x85, 0xFF };
 
-    uint8_t got1[9] = {}, got2[8] = {}, got3[9] = {}, got4[12] = {}, got5[10] = {};
-    bool ok1 = false, ok2 = false, ok3 = false, ok4 = false, ok5 = false;
+    uint8_t got1[9] = {}, got2[8] = {}, got3[9] = {}, got4[12] = {}, got5[10] = {}, got6[9] = {};
+    bool ok1 = false, ok2 = false, ok3 = false, ok4 = false, ok5 = false, ok6 = false;
     if (Rd((uintptr_t)(base + kRvaActorCheck872AA0), got1, sizeof got1) && !memcmp(got1, kSig1, sizeof kSig1)) {
         MH_STATUS s = MH_CreateHook(base + kRvaActorCheck872AA0, (void*)HookFn872AA0, (void**)&g_origFn872AA0);
         if (s == MH_OK) s = MH_EnableHook(base + kRvaActorCheck872AA0);
@@ -2631,8 +2670,18 @@ void EngineInstallTravelGuards()
         if (s == MH_OK) s = MH_EnableHook(base + kRvaDetachNotify851CF0);
         ok5 = (s == MH_OK);
     }
-    Log("engine: ServerTravel/Checkpoint crash guards (+0x872AA0=%s, +0x7560B0=%s, +0x952920=%s, +0x620930=%s, +0x851CF0=%s)",
-        ok1 ? "ok" : "skip", ok2 ? "ok" : "skip", ok3 ? "ok" : "skip", ok4 ? "ok" : "skip", ok5 ? "ok" : "skip");
+    uint32_t seh6 = 0;
+    if (Rd((uintptr_t)(base + kRvaNetConnTick593520), got6, sizeof got6) &&
+        got6[0] == 0x6A && got6[1] == 0xFF && got6[2] == 0x68 && got6[7] == 0x64 && got6[8] == 0xA1) {
+        memcpy(&seh6, got6 + 3, 4);
+        if (seh6 == (uint32_t)(uintptr_t)(base + 0xDA2210u)) {
+            MH_STATUS s = MH_CreateHook(base + kRvaNetConnTick593520, (void*)HookFn593520, (void**)&g_origFn593520);
+            if (s == MH_OK) s = MH_EnableHook(base + kRvaNetConnTick593520);
+            ok6 = (s == MH_OK);
+        }
+    }
+    Log("engine: ServerTravel/Checkpoint crash guards (+0x872AA0=%s, +0x7560B0=%s, +0x952920=%s, +0x620930=%s, +0x851CF0=%s, +0x593520=%s)",
+        ok1 ? "ok" : "skip", ok2 ? "ok" : "skip", ok3 ? "ok" : "skip", ok4 ? "ok" : "skip", ok5 ? "ok" : "skip", ok6 ? "ok" : "skip");
 }
 
 int EngineWorldNetMode(uintptr_t actor)
@@ -3452,7 +3501,8 @@ void EngineDestroyActor(uintptr_t actor)
 }
 
 uintptr_t EngineSpawnSkeletalMeshActor(uintptr_t contextActor, uintptr_t skelMesh, const float loc[3],
-                                       const int rot[3], float drawScale, uintptr_t& outSkelComp)
+                                       const int rot[3], float drawScale, uintptr_t& outSkelComp,
+                                       bool startHidden)
 {
     outSkelComp = 0;
     if (!contextActor || !skelMesh || !loc || !IsObj(contextActor) || !IsObj(skelMesh) ||
@@ -3550,7 +3600,7 @@ uintptr_t EngineSpawnSkeletalMeshActor(uintptr_t contextActor, uintptr_t skelMes
             *(volatile uint32_t*)(cdoSmc + oSkelMeshProp) = (uint32_t)skelMesh;
             restoredCdoMesh = true;
         }
-        if (oCompHid >= 0 && mCompHid && Rd(cdoSmc + oCompHid, &origCdoHidWord, 4) && (origCdoHidWord & mCompHid)) {
+        if (!startHidden && oCompHid >= 0 && mCompHid && Rd(cdoSmc + oCompHid, &origCdoHidWord, 4) && (origCdoHidWord & mCompHid)) {
             *(volatile uint32_t*)(cdoSmc + oCompHid) = origCdoHidWord & ~mCompHid;
             restoredCdoHid = true;
         }
@@ -3628,7 +3678,8 @@ uintptr_t EngineSpawnSkeletalMeshActor(uintptr_t contextActor, uintptr_t skelMes
     }
     outSkelComp = smc;
     if (smc && IsObj(smc)) {
-        clearBit(smc, oCompHid, mCompHid);
+        if (startHidden) setBit(smc, oCompHid, mCompHid);
+        else clearBit(smc, oCompHid, mCompHid);
         setBit(smc, oUpdNotRen, mUpdNotRen);
         *(volatile uint32_t*)(smc + 0x38) |= 0x04u; // bNeedsUpdateTransform
         static int oNeedRe = -2; static uint32_t mNeedRe = 0;

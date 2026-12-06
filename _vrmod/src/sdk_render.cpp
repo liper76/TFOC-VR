@@ -134,7 +134,9 @@ void SdkRenderWorld3D(IDirect3DDevice9* dev)
     if (!dev) return;
     static std::vector<SdkRenderInstance> insts;
     SdkCollectRenderInstances(insts);
-    if (insts.empty()) return;
+    float flameOrg[3] = {}, flameDir[3] = {};
+    const bool drawRemoteFlame = BodyGetRemoteBruticusFlamePose(flameOrg, flameDir);
+    if (insts.empty() && !drawRemoteFlame) return;
 
     float eye[3] = {}, fov = 90.0f, zn = 30.0f;
     int rot[3] = {};
@@ -194,6 +196,67 @@ void SdkRenderWorld3D(IDirect3DDevice9* dev)
         dev->SetStreamSource(0, gm->vb, 0, sizeof(SdkVertex));
         dev->DrawPrimitive(D3DPT_TRIANGLELIST, 0, gm->vertCount / 3);
         totalTris += gm->vertCount / 3;
+    }
+
+    if (drawRemoteFlame) {
+        struct FlameVert { float x, y, z; D3DCOLOR col; };
+        constexpr int kSegs = 12;
+        FlameVert fv[2 * kSegs * 3 * 2];
+        int fn = 0;
+        float dl = sqrtf(flameDir[0] * flameDir[0] + flameDir[1] * flameDir[1] + flameDir[2] * flameDir[2]);
+        float fx = dl > 1e-4f ? flameDir[0] / dl : 1.0f;
+        float fy = dl > 1e-4f ? flameDir[1] / dl : 0.0f;
+        float fz = dl > 1e-4f ? flameDir[2] / dl : 0.0f;
+        float ux = (fabsf(fz) < 0.9f) ? 0.0f : 1.0f;
+        float uy = 0.0f;
+        float uz = (fabsf(fz) < 0.9f) ? 1.0f : 0.0f;
+        float rx = fy * uz - fz * uy, ry = fz * ux - fx * uz, rz = fx * uy - fy * ux;
+        float rl = sqrtf(rx * rx + ry * ry + rz * rz);
+        if (rl > 1e-4f) { rx /= rl; ry /= rl; rz /= rl; }
+        float vx = ry * fz - rz * fy, vy = rz * fx - rx * fz, vz = rx * fy - ry * fx;
+
+        const float t = (float)GetTickCount() * 0.018f;
+        auto addCone = [&](float r0, float r1, float len, D3DCOLOR c0, D3DCOLOR c1, float spinOff) {
+            for (int i = 0; i < kSegs; ++i) {
+                float a0 = ((float)i / kSegs) * 6.2831853f + t * 0.45f + spinOff;
+                float a1 = ((float)(i + 1) / kSegs) * 6.2831853f + t * 0.45f + spinOff;
+                float wob0 = 1.0f + 0.16f * sinf(t * 2.3f + (float)i * 1.7f);
+                float wob1 = 1.0f + 0.16f * sinf(t * 2.3f + (float)(i + 1) * 1.7f);
+                float cA0 = cosf(a0), sA0 = sinf(a0), cA1 = cosf(a1), sA1 = sinf(a1);
+                FlameVert p00 = { flameOrg[0] + (rx * cA0 + vx * sA0) * r0,
+                                  flameOrg[1] + (ry * cA0 + vy * sA0) * r0,
+                                  flameOrg[2] + (rz * cA0 + vz * sA0) * r0, c0 };
+                FlameVert p01 = { flameOrg[0] + (rx * cA1 + vx * sA1) * r0,
+                                  flameOrg[1] + (ry * cA1 + vy * sA1) * r0,
+                                  flameOrg[2] + (rz * cA1 + vz * sA1) * r0, c0 };
+                FlameVert p10 = { flameOrg[0] + fx * len + (rx * cA0 + vx * sA0) * (r1 * wob0),
+                                  flameOrg[1] + fy * len + (ry * cA0 + vy * sA0) * (r1 * wob0),
+                                  flameOrg[2] + fz * len + (rz * cA0 + vz * sA0) * (r1 * wob0), c1 };
+                FlameVert p11 = { flameOrg[0] + fx * len + (rx * cA1 + vx * sA1) * (r1 * wob1),
+                                  flameOrg[1] + fy * len + (ry * cA1 + vy * sA1) * (r1 * wob1),
+                                  flameOrg[2] + fz * len + (rz * cA1 + vz * sA1) * (r1 * wob1), c1 };
+                fv[fn++] = p00; fv[fn++] = p01; fv[fn++] = p10;
+                fv[fn++] = p01; fv[fn++] = p11; fv[fn++] = p10;
+            }
+        };
+        addCone(24.0f, 195.0f, 1550.0f, D3DCOLOR_ARGB(170, 255, 95, 15), D3DCOLOR_ARGB(0, 180, 30, 0), 0.0f);
+        addCone(12.0f, 88.0f, 1080.0f, D3DCOLOR_ARGB(235, 255, 235, 145), D3DCOLOR_ARGB(0, 255, 145, 25), 0.25f);
+
+        D3DMATRIX mId = {};
+        mId._11 = mId._22 = mId._33 = mId._44 = 1.0f;
+        dev->SetTransform(D3DTS_WORLD, &mId);
+        dev->SetTexture(0, nullptr);
+        dev->SetRenderState(D3DRS_LIGHTING, FALSE);
+        dev->SetRenderState(D3DRS_ZWRITEENABLE, FALSE);
+        dev->SetRenderState(D3DRS_ALPHABLENDENABLE, TRUE);
+        dev->SetRenderState(D3DRS_SRCBLEND, D3DBLEND_ONE);
+        dev->SetRenderState(D3DRS_DESTBLEND, D3DBLEND_ONE);
+        dev->SetTextureStageState(0, D3DTSS_COLOROP, D3DTOP_SELECTARG1);
+        dev->SetTextureStageState(0, D3DTSS_COLORARG1, D3DTA_DIFFUSE);
+        dev->SetTextureStageState(0, D3DTSS_ALPHAOP, D3DTOP_SELECTARG1);
+        dev->SetTextureStageState(0, D3DTSS_ALPHAARG1, D3DTA_DIFFUSE);
+        dev->SetFVF(D3DFVF_XYZ | D3DFVF_DIFFUSE);
+        dev->DrawPrimitiveUP(D3DPT_TRIANGLELIST, (UINT)(fn / 3), fv, sizeof(FlameVert));
     }
 
     if (!g_loggedDraw && totalTris > 0) {

@@ -38,6 +38,11 @@ static bool IsMpBossHunter(uintptr_t playerPawn, uintptr_t targetActor)
            BossModeIsMatchActive() && EnginePawnPlayerNameHash(targetActor) != 0;
 }
 
+static bool IsTrackedMpBossHunter(uintptr_t playerPawn, uintptr_t targetActor)
+{
+    return targetActor && (BossModeIsPawnGrabbedHunter(targetActor) || IsMpBossHunter(playerPawn, targetActor));
+}
+
 static float MpHunterDmgCap(uintptr_t hunterPawn)
 {
     float cur = 0.0f;
@@ -6047,6 +6052,10 @@ static void BruticusAndKickUpdate(uintptr_t pawn, float dt)
 
     if (EngineIsNetworkClient(pawn) && !BossModeLocalIsBoss()) {
         for (int h = 0; h < 2; h++) {
+            if (g_handGrab[h].kind == kBrutEnemy && !g_handGrab[h].isRagdoll &&
+                BossModeIsPawnGrabbedHunter(g_handGrab[h].actor)) {
+                BossModeUpdateHeldHunter(nullptr, nullptr, false);
+            }
             DeferRestoreCollision(g_handGrab[h].savedCol, now, 120u, isBrut ? 270.0f : isGrim ? 140.0f : 75.0f);
             g_handGrab[h] = {};
             g_canGrabProp[h] = false;
@@ -6113,6 +6122,9 @@ static void BruticusAndKickUpdate(uintptr_t pawn, float dt)
                 continue;
             }
             if (!Alive(gr.actor) || !haveHand) {
+                if (gr.kind == kBrutEnemy && !gr.isRagdoll && BossModeIsPawnGrabbedHunter(gr.actor)) {
+                    BossModeUpdateHeldHunter(nullptr, nullptr, false);
+                }
                 if (gr.actor && (gr.kind == kBrutChunk || gr.kind == kBrutDestruct || gr.isRigidBody || gr.isExplosive || gr.isRagdoll)) {
                     PublishPropState(gr.actor, kVrPropReset, gr.netHome, gr.prevHand, {}, nullptr, 0, true);
                 }
@@ -6171,6 +6183,7 @@ static void BruticusAndKickUpdate(uintptr_t pawn, float dt)
                     VRHapticEx(0, 1.0f, 0.18f, 140.0f);
                     VRHapticEx(1, 1.0f, 0.18f, 140.0f);
                     Log("pull: TWO-HANDED RIP-APART on %08X (stretch=%.2f ws, relSpd=%.1f m/s)", (unsigned)gr.actor, stretchM, relSpdM);
+                    if (BossModeIsPawnGrabbedHunter(gr.actor)) BossModeUpdateHeldHunter(nullptr, nullptr, false);
                     DeferRestoreCollision(g_handGrab[oh].savedCol, now, 180u, isBrut ? 270.0f : 140.0f);
                     g_handGrab[oh] = {};
                     SetSharedHeldPose(oh, false, nullptr, nullptr, 0.0f);
@@ -6254,6 +6267,9 @@ static void BruticusAndKickUpdate(uintptr_t pawn, float dt)
 
             if (gr.kind == kBrutChunk) ProtectChunk(gr.actor, true);
             if (gr.kind == kBrutEnemy && !gr.isRagdoll && PawnIsDead(gr.actor)) {
+                if (BossModeIsPawnGrabbedHunter(gr.actor)) {
+                    BossModeUpdateHeldHunter(nullptr, nullptr, false);
+                }
                 uintptr_t rbc = FindActorRBComp(gr.actor);
                 uint32_t bFN = 0; float bW[3] = {}, bQ[4] = { 0, 0, 0, 1 };
                 if (rbc && EngineFindClosestRBBone(rbc, &hp.x, bFN, bW, bQ)) {
@@ -6503,20 +6519,25 @@ static void BruticusAndKickUpdate(uintptr_t pawn, float dt)
                     EngineRBSetLinearVelocity(gr.rbComp, zeroV);
                     EngineRBSetAngularVelocity(gr.rbComp, zeroV);
                 } else {
-                    const bool isMpHunterHeld = (gr.kind == kBrutEnemy && !gr.isRagdoll && isBrut && IsMpBossHunter(pawn, gr.actor));
+                    const bool isMpHunterHeld = (gr.kind == kBrutEnemy && !gr.isRagdoll && isBrut && IsTrackedMpBossHunter(pawn, gr.actor));
                     if (isMpHunterHeld) {
                         targetP = ClampHeldMpHunterSafePos(pawn, gr.actor, targetP, hp);
                     }
                     MoveActor(gr.actor, targetP, true);
                     if (gr.hasRot) WriteActorRot(gr.actor, rOut);
                     if (gr.kind != kBrutDestruct) {
-                        static int s_physHoldOff = -2, s_velHoldOff = -2;
+                        static int s_physHoldOff = -2, s_velHoldOff = -2, s_accHoldOff = -2;
                         if (s_physHoldOff == -2) s_physHoldOff = PropOffset("Engine.Actor.physics");
                         if (s_velHoldOff == -2) s_velHoldOff = PropOffset("Engine.Actor.Velocity");
+                        if (s_accHoldOff == -2) s_accHoldOff = PropOffset("Engine.Actor.Acceleration");
                         if (s_physHoldOff >= 0) *(volatile uint8_t*)(gr.actor + s_physHoldOff) = 0;   // PHYS_None while held
                         if (s_velHoldOff >= 0) {
                             volatile float* hv = (float*)(gr.actor + s_velHoldOff);
                             hv[0] = 0.0f; hv[1] = 0.0f; hv[2] = 0.0f;
+                        }
+                        if (s_accHoldOff >= 0) {
+                            volatile float* ha = (float*)(gr.actor + s_accHoldOff);
+                            ha[0] = 0.0f; ha[1] = 0.0f; ha[2] = 0.0f;
                         }
                     }
                 }
@@ -6524,7 +6545,7 @@ static void BruticusAndKickUpdate(uintptr_t pawn, float dt)
                     PublishPropState(gr.actor, kVrPropHeld, gr.netHome, targetP, {}, gr.hasRot ? rOut : nullptr,
                                      gr.isRigidBody ? kVrPropPhysX : 0, false);
                 }
-                if (gr.kind == kBrutEnemy && !gr.isRagdoll && isBrut && IsMpBossHunter(pawn, gr.actor)) {
+                if (gr.kind == kBrutEnemy && !gr.isRagdoll && isBrut && IsTrackedMpBossHunter(pawn, gr.actor)) {
                     BossModeUpdateHeldHunter(&targetP.x, nullptr, true);
                     if (!BossModeIsGrabbingHunterNow() || BossModeConsumeForceReleaseGrab()) {
                         Vec3f bossLoc = {}, pushV = { 0.0f, 0.0f, 220.0f };
@@ -6576,11 +6597,13 @@ static void BruticusAndKickUpdate(uintptr_t pawn, float dt)
                             Log("pull: CLAP-EXPLODED two held enemies %08X + %08X (relSpd=%.1f m/s)!",
                                 (unsigned)gr.actor, (unsigned)g_handGrab[1].actor, relSpdM);
                             if (PawnIsDead(gr.actor) || !Alive(gr.actor)) {
+                                if (BossModeIsPawnGrabbedHunter(gr.actor)) BossModeUpdateHeldHunter(nullptr, nullptr, false);
                                 DeferRestoreCollision(gr.savedCol, now, 160u, isBrut ? 270.0f : isGrim ? 140.0f : 75.0f);
                                 SetSharedHeldPose(h, false, nullptr, nullptr, 0.0f);
                                 gr = {}; s_needReGrip[h] = true; continue;
                             }
                             if (PawnIsDead(g_handGrab[1].actor) || !Alive(g_handGrab[1].actor)) {
+                                if (BossModeIsPawnGrabbedHunter(g_handGrab[1].actor)) BossModeUpdateHeldHunter(nullptr, nullptr, false);
                                 DeferRestoreCollision(g_handGrab[1].savedCol, now, 160u, isBrut ? 270.0f : isGrim ? 140.0f : 75.0f);
                                 SetSharedHeldPose(1, false, nullptr, nullptr, 0.0f);
                                 g_handGrab[1] = {}; s_needReGrip[1] = true;
@@ -6609,6 +6632,7 @@ static void BruticusAndKickUpdate(uintptr_t pawn, float dt)
                             VRBuzz(0, 0.95f, 0.10f); VRBuzz(1, 0.95f, 0.10f);
                             Log("pull: other hand %d smashed HELD enemy %08X (spd=%.1f m/s)", oh, (unsigned)gr.actor, fmaxf(oSpdM, relM));
                             if (PawnIsDead(gr.actor) || !Alive(gr.actor)) {
+                                if (BossModeIsPawnGrabbedHunter(gr.actor)) BossModeUpdateHeldHunter(nullptr, nullptr, false);
                                 DeferRestoreCollision(gr.savedCol, now, 160u, isBrut ? 270.0f : isGrim ? 140.0f : 75.0f);
                                 SetSharedHeldPose(h, false, nullptr, nullptr, 0.0f);
                                 gr = {}; s_needReGrip[h] = true; continue;
@@ -6631,6 +6655,7 @@ static void BruticusAndKickUpdate(uintptr_t pawn, float dt)
                             VRBuzz(h, 0.95f, 0.10f);
                             Log("pull: slammed HELD enemy %08X into environment (%.1f m/s)", (unsigned)gr.actor, heldSpdM);
                             if (PawnIsDead(gr.actor) || !Alive(gr.actor)) {
+                                if (BossModeIsPawnGrabbedHunter(gr.actor)) BossModeUpdateHeldHunter(nullptr, nullptr, false);
                                 DeferRestoreCollision(gr.savedCol, now, 160u, isBrut ? 270.0f : isGrim ? 140.0f : 75.0f);
                                 SetSharedHeldPose(h, false, nullptr, nullptr, 0.0f);
                                 gr = {}; s_needReGrip[h] = true; continue;
@@ -6769,7 +6794,7 @@ static void BruticusAndKickUpdate(uintptr_t pawn, float dt)
                             EngineStopSlotAnim(gr.grabAnimSlot, 0.15f);
                     }
                 }
-                const bool isMpHunterRel = (gr.kind == kBrutEnemy && !gr.isRagdoll && isBrut && IsMpBossHunter(pawn, gr.actor));
+                const bool isMpHunterRel = (gr.kind == kBrutEnemy && !gr.isRagdoll && isBrut && IsTrackedMpBossHunter(pawn, gr.actor));
                 if (isMpHunterRel) {
                     Vec3f safeRel = targetP;
                     FinalizeReleaseMpHunterSafe(pawn, gr.savedCol, gr.actor, targetP, throwV);
@@ -6829,7 +6854,7 @@ static void BruticusAndKickUpdate(uintptr_t pawn, float dt)
                 SetSharedHeldPose(h, false, nullptr, nullptr, 0.0f);
                 g_brutHands.smashAt[h] = now + 260;
                 VRBuzz(h, isGiant ? 0.78f : 0.35f, isGiant ? 0.08f : 0.045f);
-                if (gr.kind == kBrutEnemy && !gr.isRagdoll && isBrut && IsMpBossHunter(pawn, gr.actor)) {
+                if (gr.kind == kBrutEnemy && !gr.isRagdoll && isBrut && IsTrackedMpBossHunter(pawn, gr.actor)) {
                     BossModeUpdateHeldHunter(&targetP.x, &throwV.x, false);
                 }
                 Log("pull: %s threw %08X (kind %d rb=%d rag=%d exp=%d) at %.0f %.0f %.0f uu/s (|v|=%.0f)",
@@ -7330,9 +7355,16 @@ void PullUpdate(uintptr_t pawn)
     g_prevT = t;
     long dbg = InterlockedExchange(&g_debugPull, 0);
     if (InterlockedExchange(&g_dbgMove.pending, 0)) DebugMove(pawn);   // debug navigation (tp / step / goto)
+    static uintptr_t s_lastWorld = 0, s_lastPawn = 0;
+    uintptr_t curWorld = InitOffsets() ? World() : 0;
+    const bool worldChanged = (s_lastWorld && curWorld && curWorld != s_lastWorld);
     if (!pawn || !InitOffsets() || !FindLevelArrays(pawn)) {
         g_inEscalation.store(false, std::memory_order_relaxed);
         g_target = 0; g_fly.actor = 0; g_prevValid = false; g_points[0] = g_points[1] = false;
+        if ((g_handGrab[0].actor && BossModeIsPawnGrabbedHunter(g_handGrab[0].actor)) ||
+            (g_handGrab[1].actor && BossModeIsPawnGrabbedHunter(g_handGrab[1].actor))) {
+            BossModeUpdateHeldHunter(nullptr, nullptr, false);
+        }
         g_handGrab[0] = {}; g_handGrab[1] = {}; g_canGrabProp[0] = g_canGrabProp[1] = false;
         SetSharedHeldPose(0, false, nullptr, nullptr, 0.0f);
         SetSharedHeldPose(1, false, nullptr, nullptr, 0.0f);
@@ -7340,7 +7372,21 @@ void PullUpdate(uintptr_t pawn)
         SetSharedHoverHint(1, kHintNone, {}, {}, 0.0f);
         ClearDeferredColRestoreAll();
         g_brutChunkPull = {}; g_brutChunkMarkActor = 0;
-        for (auto& th : g_thrown) th = {};
+        if (worldChanged) {
+            for (auto& th : g_thrown) th = {};
+            BodyClearArmorChunks(false);
+        } else {
+            // Preserve flying armor chunks in -flat / spectator / client frames and keep stepping their ballistics!
+            for (auto& th : g_thrown) {
+                if (th.actor && th.kind != kBrutChunk) th = {};
+            }
+            uintptr_t simPawn = CameraPlayerPawn();
+            if (!simPawn) simPawn = BossModeClientBossPawn();
+            if (simPawn && InitOffsets() && FindLevelArrays(simPawn) && dt > 0.0f) {
+                UpdateThrownObjects(simPawn, 100.0f, dt);
+            }
+        }
+        if (curWorld) s_lastWorld = curWorld;
         for (auto& pp : g_pickupProps) pp = {};
         g_count = 0; g_brutNearN = 0; g_round = {};
         if (dbg) Log("pull: not running (pull %d, pawn %08X)", g_cfg.pull, (unsigned)pawn);
@@ -7349,12 +7395,14 @@ void PullUpdate(uintptr_t pawn)
     // Critical UAF guard across level loads / checkpoint reloads / cutscene pawn swaps (L05 Soundwave crash fix!):
     // Whenever GWorld or the active player pawn changes, immediately clear all tracked actors WITHOUT calling
     // MoveActor or touching freed actors from the previous level!
-    static uintptr_t s_lastWorld = 0, s_lastPawn = 0;
-    uintptr_t curWorld = World();
     if ((s_lastWorld && curWorld != s_lastWorld) || (s_lastPawn && pawn != s_lastPawn)) {
         Log("pull: world/pawn transition (%08X->%08X, %08X->%08X) - clearing tracked pickups & props cleanly",
             (unsigned)s_lastWorld, (unsigned)curWorld, (unsigned)s_lastPawn, (unsigned)pawn);
         g_target = 0; g_fly = {}; g_prevValid = false; g_points[0] = g_points[1] = false;
+        if ((g_handGrab[0].actor && BossModeIsPawnGrabbedHunter(g_handGrab[0].actor)) ||
+            (g_handGrab[1].actor && BossModeIsPawnGrabbedHunter(g_handGrab[1].actor))) {
+            BossModeUpdateHeldHunter(nullptr, nullptr, false);
+        }
         g_handGrab[0] = {}; g_handGrab[1] = {}; g_canGrabProp[0] = g_canGrabProp[1] = false;
         SetSharedHeldPose(0, false, nullptr, nullptr, 0.0f);
         SetSharedHeldPose(1, false, nullptr, nullptr, 0.0f);

@@ -223,10 +223,18 @@ uint32_t g_lastNetVer = 0xFFFFFFFFu;
 uint64_t g_renderHash = 0;
 std::vector<PendingAct> g_acts;
 
-// Gamepad repeat state
+// Gamepad & flatscreen input dedupe state
 WORD g_prevButtons = 0;
 int g_prevStickDir = 0;
 DWORD g_repNext = 0;
+DWORD g_sbLastWmClickTick = 0;
+DWORD g_sbLastPollClickTick = 0;
+DWORD g_sbLastWmKeyTick = 0;
+DWORD g_sbLastPollKeyTick = 0;
+WPARAM g_sbLastWmKey = 0;
+WPARAM g_sbLastPollKey = 0;
+bool g_sbPollPrevLmb = false;
+bool g_sbPollPrevNav[8] = {};
 
 std::wstring Utf8ToW(const std::string& s)
 {
@@ -491,6 +499,9 @@ void HandleClickLocked(int x, int y, bool isDblClick)
 
     int row = -1;
     HitKind hk = HitTest(x, y, (int)rows.size(), g_scroll, row);
+    if (hk != kHitNone) {
+        Log("sb: click (%d,%d) hk=%d row=%d tab=%d rows=%d", x, y, (int)hk, row, g_tab, (int)rows.size());
+    }
     if ((int)hk >= (int)kHitKeypadBase && (int)hk < (int)kHitKeypadBase + kKeypadKeys) {
         static const char* const kPadVal[kKeypadKeys] = {
             "7","8","9","BS",
@@ -1477,32 +1488,129 @@ void ServerBrowserPointer(float u, float v, bool pressed, float wheelDelta, bool
     g_ptrDown = pressed;
 }
 
+static bool HandleNavKeyLocked(WPARAM vk, const std::vector<DisplayRow>& rows)
+{
+    if (vk == VK_ESCAPE) {
+        if (g_keypadOpen || g_ipFocused) { g_keypadOpen = false; g_ipFocused = false; return true; }
+        if (g_demo.load(std::memory_order_relaxed)) { g_demo.store(false); }
+        else { g_closeReq.store(true); }
+        g_open.store(false);
+        FocusReleaseClipCursor();
+        return true;
+    }
+    if (g_ipFocused && vk == VK_RETURN && !g_ipText.empty()) {
+        g_acts.push_back({ kActDirectJoin, g_ipText, Utf8ToW(g_ipText) });
+        return true;
+    }
+    if (vk == VK_UP && !rows.empty()) {
+        g_selIdx = std::max(0, g_selIdx - 1); g_selId = rows[g_selIdx].srv.id; EnsureSelVisibleLocked((int)rows.size()); return true;
+    }
+    if (vk == VK_DOWN && !rows.empty()) {
+        g_selIdx = std::min((int)rows.size() - 1, g_selIdx + 1); g_selId = rows[g_selIdx].srv.id; EnsureSelVisibleLocked((int)rows.size()); return true;
+    }
+    if (vk == VK_PRIOR && !rows.empty()) {
+        g_selIdx = std::max(0, g_selIdx - kVisRows); g_selId = rows[g_selIdx].srv.id; EnsureSelVisibleLocked((int)rows.size()); return true;
+    }
+    if (vk == VK_NEXT && !rows.empty()) {
+        g_selIdx = std::min((int)rows.size() - 1, g_selIdx + kVisRows); g_selId = rows[g_selIdx].srv.id; EnsureSelVisibleLocked((int)rows.size()); return true;
+    }
+    if (vk == VK_F5) { g_acts.push_back({ kActRefresh, "", L"" }); return true; }
+    if (vk == VK_RETURN) {
+        std::wstring jw; bool jf = false;
+        if (NativeUiIsJoinPending(jw, jf) && !jf) { g_acts.push_back({ kActCancelJoin, "", L"" }); }
+        else { QueueConnectSelectedLocked(rows); }
+        return true;
+    }
+    if (vk == VK_TAB) { g_tab = (g_tab + 1) % 4; g_scroll = 0; return true; }
+    return false;
+}
+
 void ServerBrowserPollCursor(float u, float v, bool active)
 {
-    if (!g_open.load(std::memory_order_relaxed)) return;
+    ServerBrowserPollFlatInput(u, v, active, false);
+}
+
+void ServerBrowserPollFlatInput(float u, float v, bool active, bool fgOk)
+{
+    if (!g_open.load(std::memory_order_relaxed)) {
+        g_sbPollPrevLmb = false;
+        memset(g_sbPollPrevNav, 0, sizeof(g_sbPollPrevNav));
+        return;
+    }
     std::lock_guard<std::mutex> lk(g_mu);
+    const DWORD now = GetTickCount();
     g_ptrActive = active;
     // Unified top-most D3D11 arrow cursor is drawn in FlatOverlayPresent; avoid duplicate software cursor.
     g_drawCursor = false;
+    int cx = -1, cy = -1;
+    NetUiState st = GetEffectiveState();
+    int counts[4] = {};
+    auto rows = BuildFilteredSortedRows(st, g_cfg.english != 0, g_tab, g_modeFilter, g_sortCol, g_sortAsc, counts);
+    ClampSelectionLocked(rows);
+
     if (!active || u < 0.0f || v < 0.0f) {
         g_ptrX = g_ptrY = -1;
         g_hoverKind = kHitNone;
         g_hoverRow = -1;
         g_hoverAny.store(false, std::memory_order_relaxed);
+    } else {
+        cx = (int)((u - g_vpU0) / (g_vpU1 - g_vpU0) * (float)W);
+        cy = (int)((v - g_vpV0) / (g_vpV1 - g_vpV0) * (float)H);
+        g_ptrX = cx; g_ptrY = cy;
+        int hr = -1;
+        HitKind hk = HitTest(cx, cy, (int)rows.size(), g_scroll, hr);
+        g_hoverKind = hk;
+        g_hoverRow = hr;
+        g_hoverAny.store(hk != kHitNone, std::memory_order_relaxed);
+    }
+
+    if (!fgOk) {
+        g_sbPollPrevLmb = false;
+        memset(g_sbPollPrevNav, 0, sizeof(g_sbPollPrevNav));
+        g_ptrDown = false;
+        g_scrollDragging = false;
         return;
     }
-    int cx = (int)((u - g_vpU0) / (g_vpU1 - g_vpU0) * (float)W);
-    int cy = (int)((v - g_vpV0) / (g_vpV1 - g_vpV0) * (float)H);
-    g_ptrX = cx; g_ptrY = cy;
-    NetUiState st = GetEffectiveState();
-    int counts[4] = {};
-    auto rows = BuildFilteredSortedRows(st, g_cfg.english != 0, g_tab, g_modeFilter, g_sortCol, g_sortAsc, counts);
-    ClampSelectionLocked(rows);
-    int hr = -1;
-    HitKind hk = HitTest(cx, cy, (int)rows.size(), g_scroll, hr);
-    g_hoverKind = hk;
-    g_hoverRow = hr;
-    g_hoverAny.store(hk != kHitNone, std::memory_order_relaxed);
+
+    const bool lmbDown = (GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0;
+    if (lmbDown && !g_sbPollPrevLmb && active && cx >= 0 && cy >= 0) {
+        if ((now - g_sbLastWmClickTick) >= 120u) {
+            g_sbLastPollClickTick = now;
+            g_ptrDown = true;
+            HandleClickLocked(cx, cy, false);
+        }
+    } else if (lmbDown && g_scrollDragging && active && cy >= 0) {
+        int maxScroll = std::max(0, (int)rows.size() - kVisRows);
+        if (maxScroll > 0) {
+            float t = (float)(cy - kRowY0) / (float)std::max(1, kListY1 - kRowY0);
+            g_scroll = std::max(0, std::min(maxScroll, (int)roundf(t * maxScroll)));
+        }
+    } else if (!lmbDown && g_sbPollPrevLmb) {
+        g_ptrDown = false;
+        g_scrollDragging = false;
+    }
+    g_sbPollPrevLmb = lmbDown;
+
+    static constexpr WPARAM kNavKeys[8] = {
+        VK_UP, VK_DOWN, VK_PRIOR, VK_NEXT, VK_RETURN, VK_ESCAPE, VK_TAB, VK_F5
+    };
+    for (int i = 0; i < 8; ++i) {
+        const WPARAM vk = kNavKeys[i];
+        const bool down = (GetAsyncKeyState((int)vk) & 0x8000) != 0;
+        if (down && !g_sbPollPrevNav[i]) {
+            const bool deduped = (g_sbLastWmKey == vk && (now - g_sbLastWmKeyTick) < 120u);
+            if (!deduped) {
+                g_sbLastPollKey = vk;
+                g_sbLastPollKeyTick = now;
+                HandleNavKeyLocked(vk, rows);
+                if (!g_open.load(std::memory_order_relaxed)) {
+                    g_sbPollPrevNav[i] = true;
+                    break;
+                }
+            }
+        }
+        g_sbPollPrevNav[i] = down;
+    }
 }
 
 bool ServerBrowserPointerHover()
@@ -1517,8 +1625,16 @@ bool ServerBrowserHandleWndMsg(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam
     auto clientToUV = [&](int& outX, int& outY) -> bool {
         RECT cr = {};
         if (!GetClientRect(hwnd, &cr) || cr.right <= 0 || cr.bottom <= 0) return false;
-        float u = (float)(short)LOWORD(lParam) / (float)cr.right;
-        float v = (float)(short)HIWORD(lParam) / (float)cr.bottom;
+        float px = (float)(short)LOWORD(lParam);
+        float py = (float)(short)HIWORD(lParam);
+        POINT pt = {};
+        if (GetCursorPos(&pt) && ScreenToClient(hwnd, &pt) &&
+            pt.x >= 0 && pt.x <= cr.right && pt.y >= 0 && pt.y <= cr.bottom) {
+            px = (float)pt.x;
+            py = (float)pt.y;
+        }
+        float u = px / (float)cr.right;
+        float v = py / (float)cr.bottom;
         float u0, v0, u1, v1;
         { std::lock_guard<std::mutex> lk(g_mu); u0 = g_vpU0; v0 = g_vpV0; u1 = g_vpU1; v1 = g_vpV1; }
         outX = (int)((u - u0) / (u1 - u0) * (float)W);
@@ -1556,8 +1672,12 @@ bool ServerBrowserHandleWndMsg(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam
         int cx = 0, cy = 0;
         if (clientToUV(cx, cy)) {
             std::lock_guard<std::mutex> lk(g_mu);
+            const DWORD now = GetTickCount();
             g_ptrActive = true; g_drawCursor = false; g_ptrX = cx; g_ptrY = cy; g_ptrDown = true;
-            HandleClickLocked(cx, cy, msg == WM_LBUTTONDBLCLK);
+            if (msg == WM_LBUTTONDBLCLK || (now - g_sbLastPollClickTick) >= 120u) {
+                g_sbLastWmClickTick = now;
+                HandleClickLocked(cx, cy, msg == WM_LBUTTONDBLCLK);
+            }
         }
         return true;
     }
@@ -1580,24 +1700,28 @@ bool ServerBrowserHandleWndMsg(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam
     case WM_KEYDOWN: {
         if (wParam == VK_F9) return false;
         std::lock_guard<std::mutex> lk(g_mu);
+        const DWORD now = GetTickCount();
         EnsureIpInitLocked();
         NetUiState st = GetEffectiveState();
         int counts[4] = {};
         auto rows = BuildFilteredSortedRows(st, g_cfg.english != 0, g_tab, g_modeFilter, g_sortCol, g_sortAsc, counts);
         ClampSelectionLocked(rows);
 
-        if (wParam == VK_ESCAPE) {
-            if (g_keypadOpen || g_ipFocused) { g_keypadOpen = false; g_ipFocused = false; return true; }
-            if (g_demo.load(std::memory_order_relaxed)) { g_demo.store(false); }
-            else { g_closeReq.store(true); }
-            g_open.store(false);
-            FocusReleaseClipCursor();
-            return true;
-        }
+        const bool pollDup = (g_sbLastPollKey == wParam && (now - g_sbLastPollKeyTick) < 120u);
         if (g_ipFocused) {
+            if (wParam == VK_ESCAPE) {
+                if (!pollDup) {
+                    g_sbLastWmKey = wParam; g_sbLastWmKeyTick = now;
+                    HandleNavKeyLocked(VK_ESCAPE, rows);
+                }
+                return true;
+            }
             if (wParam == VK_BACK && !g_ipText.empty()) { g_ipText.pop_back(); return true; }
             if (wParam == VK_RETURN && !g_ipText.empty()) {
-                g_acts.push_back({ kActDirectJoin, g_ipText, Utf8ToW(g_ipText) });
+                if (!pollDup) {
+                    g_sbLastWmKey = wParam; g_sbLastWmKeyTick = now;
+                    g_acts.push_back({ kActDirectJoin, g_ipText, Utf8ToW(g_ipText) });
+                }
                 return true;
             }
             if (wParam == 'V' && (GetKeyState(VK_CONTROL) & 0x8000)) {
@@ -1615,26 +1739,10 @@ bool ServerBrowserHandleWndMsg(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam
             }
             return true;
         }
-        if (wParam == VK_UP && !rows.empty()) {
-            g_selIdx = std::max(0, g_selIdx - 1); g_selId = rows[g_selIdx].srv.id; EnsureSelVisibleLocked((int)rows.size()); return true;
+        if (!pollDup) {
+            g_sbLastWmKey = wParam; g_sbLastWmKeyTick = now;
+            HandleNavKeyLocked(wParam, rows);
         }
-        if (wParam == VK_DOWN && !rows.empty()) {
-            g_selIdx = std::min((int)rows.size() - 1, g_selIdx + 1); g_selId = rows[g_selIdx].srv.id; EnsureSelVisibleLocked((int)rows.size()); return true;
-        }
-        if (wParam == VK_PRIOR && !rows.empty()) {
-            g_selIdx = std::max(0, g_selIdx - kVisRows); g_selId = rows[g_selIdx].srv.id; EnsureSelVisibleLocked((int)rows.size()); return true;
-        }
-        if (wParam == VK_NEXT && !rows.empty()) {
-            g_selIdx = std::min((int)rows.size() - 1, g_selIdx + kVisRows); g_selId = rows[g_selIdx].srv.id; EnsureSelVisibleLocked((int)rows.size()); return true;
-        }
-        if (wParam == VK_F5) { g_acts.push_back({ kActRefresh, "", L"" }); return true; }
-        if (wParam == VK_RETURN) {
-            std::wstring jw; bool jf = false;
-            if (NativeUiIsJoinPending(jw, jf) && !jf) { g_acts.push_back({ kActCancelJoin, "", L"" }); }
-            else { QueueConnectSelectedLocked(rows); }
-            return true;
-        }
-        if (wParam == VK_TAB) { g_tab = (g_tab + 1) % 4; g_scroll = 0; return true; }
         return true;
     }
     case WM_CHAR: {

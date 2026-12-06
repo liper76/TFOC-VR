@@ -339,7 +339,8 @@ bool EnginePawnIsRemoteHuman(uintptr_t pawn, uintptr_t localPawn);
 uint32_t EnginePawnPlayerNameHash(uintptr_t pawn);
 bool EngineDisableNetDownloads();
 uintptr_t EngineSpawnSkeletalMeshActor(uintptr_t contextActor, uintptr_t skelMesh, const float loc[3],
-                                       const int rot[3], float drawScale, uintptr_t& outSkelComp);
+                                       const int rot[3], float drawScale, uintptr_t& outSkelComp,
+                                       bool startHidden = false);
 uintptr_t EngineSpawnDebrisProxy(uintptr_t contextActor, const float loc[3], const int rot[3], float drawScale);
 bool EngineGetActorVisualMesh(uintptr_t actor, uint32_t& outMeshPathHash, uint8_t& outMeshKind, float outScale3D[3]);
 uintptr_t EngineSpawnPropProxyByMesh(uintptr_t contextActor, uint32_t meshPathHash, uint8_t meshKind,
@@ -492,6 +493,7 @@ void BodyDebugHideScale(float s);
 void BodyDebugShowBody(int v);
 bool BodyIsBruticus();
 bool BodyIsBruticusFiringFlame(float outOrigin[3] = nullptr, float outDir[3] = nullptr);
+bool BodyGetRemoteBruticusFlamePose(float outOrigin[3], float outDir[3]);
 uint8_t BodyBruticusKickSeq();
 bool VRBruticusShieldActive();
 bool BodyIsGrimlock();
@@ -524,6 +526,7 @@ bool BodyWeaponCollider(WeaponCollider& out);
 bool BodyGrimSwordBlade(float dir[3], float* lenUU);   // Grimlock's sword blade axis in the calibrated right controller frame
 void BodyRegisterArmorChunk(uintptr_t actor, uintptr_t skelComp, int plateIdx, int tier, uint32_t propId);
 void BodyClearArmorChunks(bool destroyActors);
+void BodyPruneArmorChunks();
 bool BodyIsArmorChunkActor(uintptr_t actor);
 uint32_t BodyArmorChunkPropId(uintptr_t actor);
 uintptr_t BodyFindArmorChunkByPropId(uint32_t propId);
@@ -549,6 +552,7 @@ void DebugStart();
 void DebugInstallExitGuards();   // InitThread, once the exe's code is final (after CameraStart)
 void FocusStart();
 void FocusReleaseClipCursor();
+void FocusEnsureSubclassHwnd(HWND h);
 bool DebugGetPad(XINPUT_GAMEPAD& out);   // true while a script drives the pad
 
 // engine.cpp: held/impaled actor pawn-collision suppression & pure VR destructible grab trigger

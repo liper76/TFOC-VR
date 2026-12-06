@@ -2083,6 +2083,7 @@ void GfxTick()
         s_lastAuxSeq = g_gfxFrameSeq;
         BodyTickGameThread();
         BodyTickNativeAnims();
+        if (ServerBrowserIsOpen()) ServerBrowserGameTick();
         if (g_cfg.vrEnabled) {
             if (g_cfg.vrHud) HoldHudPostProcessOff();
             EnsurePromptHooks();

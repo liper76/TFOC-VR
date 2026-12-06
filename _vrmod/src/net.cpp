@@ -413,6 +413,7 @@ static bool IsBridgeRunning()
     return g_bridgeProc != nullptr;
 }
 std::string g_connectedServerIp;
+std::string g_lastJoinTravelUrl;
 uint64_t g_myPoseSenderId = 0;
 VrNetPosePkt g_localPose = {};
 DWORD g_localPoseTick = 0;
@@ -448,6 +449,7 @@ uint64_t g_propTxCount = 0, g_propRxCount = 0;
 VrNetBossPkt g_localBossPkt = {};
 DWORD g_localBossTick = 0;
 bool g_localBossValid = false;
+int g_localBossUrgent = 0;
 VrNetBossPkt g_netBossPkt = {};
 DWORD g_netBossTick = 0;
 bool g_netBossValid = false;
@@ -2207,7 +2209,12 @@ DWORD WINAPI NetThread(LPVOID)
                     std::lock_guard<std::mutex> lk(g_mu);
                     joinMode = g_joinModeTag;
                 }
-                GfxQueueClientTravel((addr + TeamUrlOption(joinMode)).c_str());
+                const std::string travelUrl = addr + TeamUrlOption(joinMode);
+                {
+                    std::lock_guard<std::mutex> lk(g_poseMu);
+                    g_lastJoinTravelUrl = travelUrl;
+                }
+                GfxQueueClientTravel(travelUrl.c_str());
                 Log("net: Steam tunnel ready, queued client travel to %s", addr.c_str());
                 std::lock_guard<std::mutex> lk(g_mu);
                 g_ui.busy = false;
@@ -2796,10 +2803,12 @@ DWORD WINAPI NetPoseThread(LPVOID)
                         sendPkt = g_localPose;
                         doSend = true;
                     }
-                    const DWORD bossInterval = (g_localBossPkt.flags & kVrBossGrabbing) ? 24u : 150u;
-                    if (hostActive && g_localBossValid && (now - g_localBossTick) < 1200 && (now - lastBossSendTick) >= bossInterval) {
+                    const DWORD bossInterval = ((g_localBossPkt.flags & kVrBossGrabbing) || g_localBossUrgent > 0) ? 24u : 150u;
+                    if (hostActive && g_localBossValid && (now - g_localBossTick) < 1200 &&
+                        (g_localBossUrgent > 0 || (now - lastBossSendTick) >= bossInterval)) {
                         sendBoss = g_localBossPkt;
                         doSendBoss = true;
+                        if (g_localBossUrgent > 0) --g_localBossUrgent;
                     }
                     if (!hostActive && (g_localClientGrabUrgent > 0 || (g_localClientGrabValid && (now - g_localClientGrabTick) < 1200)) &&
                         (now - lastClientGrabSendTick) >= 24u) {
@@ -2964,7 +2973,8 @@ DWORD WINAPI NetPoseThread(LPVOID)
                     sendto(ps, (const char*)&mp, sizeof(mp), 0, (const sockaddr*)&bdst, sizeof(bdst));
                 if (leaving) InterlockedIncrement(&g_migLeaveSent);
             }
-            if (!hostActive && (lastBeatTick == 0 || now - lastBeatTick >= 1000) && g_migInMatchTick && now - g_migInMatchTick < 3000) {
+            const DWORD beatPeriod = (!loggedBeatTx || (!g_poseRxCount && !g_netBossValid)) ? 250u : 1000u;
+            if (!hostActive && (lastBeatTick == 0 || now - lastBeatTick >= beatPeriod) && g_migInMatchTick && now - g_migInMatchTick < 3000) {
                 lastBeatTick = now;
                 VrNetMigrPkt mp = {};
                 mp.magic = kVrMigrMagic;
@@ -3040,6 +3050,12 @@ std::string NetConnectedServerIp()
 {
     std::lock_guard<std::mutex> lk(g_poseMu);
     return g_connectedServerIp;
+}
+
+std::string NetLastJoinTravelUrl()
+{
+    std::lock_guard<std::mutex> lk(g_poseMu);
+    return g_lastJoinTravelUrl;
 }
 
 // netui.cpp: the original UObject::ProcessEvent (a handled binding call that still wants the game's own behaviour)
@@ -3614,6 +3630,10 @@ static bool ConnectServerEntry(const NetServerEntry& srv, bool migrating = false
     if (!_stricmp(srv.mode.c_str(), "BRUT")) GfxQueueBruticusPreload(true);
     NativeUiNoteJoin();   // netui watches the connection: no answer -> cancelled
     const std::string url = addr + TeamUrlOption(srv.mode);
+    {
+        std::lock_guard<std::mutex> lk(g_poseMu);
+        g_lastJoinTravelUrl = url;
+    }
     GfxQueueClientTravel(url.c_str());
     Log("net: connecting server id=%s url=%s name=\"%s\"", srv.id.c_str(), url.c_str(), srv.name.c_str());
     return true;
@@ -3718,6 +3738,10 @@ void NetUiDirectJoin()
     SetConnectedServerAddr(addr.c_str());
     if (!EngineBruticusLoaded()) GfxQueueBruticusPreload(true);
     NativeUiNoteJoin();   // netui watches the connection: no answer -> cancelled
+    {
+        std::lock_guard<std::mutex> lk(g_poseMu);
+        g_lastJoinTravelUrl = addr;
+    }
     GfxQueueClientTravel(addr.c_str());
 }
 
@@ -3767,6 +3791,10 @@ void NetUiLeave()
     BossModeSetHostActive(false, 0);
     NetClearBossState();
     QueueBridgeReq("LEAVE");
+    {
+        std::lock_guard<std::mutex> lk(g_poseMu);
+        g_lastJoinTravelUrl.clear();
+    }
     GfxQueueClientTravel("UI_FrontEnd_m");
 }
 
@@ -4333,6 +4361,10 @@ void NetPublishBossState(const VrNetBossPkt& pkt)
     if (!ValidateAndSanitizeBossPkt(cp)) return;
     DWORD now = GetTickCount();
     std::lock_guard<std::mutex> lk(g_poseMu);
+    const bool hadGrab = g_localBossValid && ((g_localBossPkt.flags & kVrBossGrabbing) != 0);
+    const bool hasGrab = ((cp.flags & kVrBossGrabbing) != 0);
+    if (hadGrab != hasGrab || cp.phase != g_localBossPkt.phase || cp.roundCount != g_localBossPkt.roundCount)
+        g_localBossUrgent = 5;
     g_localBossPkt = cp;
     g_localBossTick = now;
     g_localBossValid = (cp.phase != kBossOff);
@@ -4359,6 +4391,7 @@ void NetClearBossState()
 {
     std::lock_guard<std::mutex> lk(g_poseMu);
     g_localBossValid = false;
+    g_localBossUrgent = 0;
     g_localBossPkt = {};
     g_netBossValid = false;
     g_netBossPkt = {};

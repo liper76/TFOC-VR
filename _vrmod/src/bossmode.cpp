@@ -155,6 +155,15 @@ struct BossState {
     int       padLx = 0;
     unsigned  padButtons = 0;
     DWORD     padTick = 0;
+
+    uintptr_t clientGrabbedPawn = 0;
+    uint8_t   clientGrabOrigPhys = 1;
+    bool      clientGrabHadPhys = false;
+    bool      clientGrabStaleUntilClear = false;
+    uintptr_t clientMatchOverWi = 0;
+    DWORD     clientMatchOverAt = 0;
+    uint8_t   clientMatchOverRound = 0;
+    DWORD     clientRejoinSentAt = 0;
 };
 
 static BossState g_boss;
@@ -2168,7 +2177,7 @@ static void SyncDroppedArmorChunks(uintptr_t bossPawn, uint8_t roundCount, uint1
             if (chunkScale > 3.5f) chunkScale = 3.5f;
 
             uintptr_t smc = 0;
-            uintptr_t act = EngineSpawnSkeletalMeshActor(bossPawn, skelMesh, spawnPos, rot, chunkScale, smc);
+            uintptr_t act = EngineSpawnSkeletalMeshActor(bossPawn, skelMesh, spawnPos, rot, chunkScale, smc, true);
             if (act && smc) {
                 BodyRegisterArmorChunk(act, smc, plateIdx, tier, propId);
                 PullLaunchArmorChunk(act, bossPawn, spawnPos, popVel, popAng);
@@ -2486,14 +2495,21 @@ static void BossModeClientTick(uintptr_t pc, DWORD now)
         g_boss.clientActive = false;
         g_boss.clientIsBoss = false;
         g_boss.clientPhase = kBossOff;
+        g_boss.lastBossPawn = 0;
+        g_boss.clientMatchOverAt = 0;
+        g_boss.clientMatchOverWi = 0;
+        g_boss.clientGrabbedPawn = 0;
+        g_boss.clientGrabStaleUntilClear = false;
+        BossModeUpdateLocalGrabPhysics();
         return;
     }
 
     if (bp.roundCount && bp.roundCount != g_boss.lastClientRound) {
         g_boss.lastClientRound = bp.roundCount;
         g_boss.spawnedChunkMask = 0;
-        BodyClearArmorChunks(false);
+        BodyClearArmorChunks(true);
     }
+    BodyPruneArmorChunks();
 
     const float cdDt = g_boss.lastCdTick ? std::min(std::max((float)(now - g_boss.lastCdTick) * 0.001f, 0.0f), 0.1f) : 0.0f;
     g_boss.lastCdTick = now;
@@ -2518,6 +2534,33 @@ static void BossModeClientTick(uintptr_t pc, DWORD now)
     if (!g_boss.dbgGrabOverride) {
         g_boss.grabVictimHash = (bp.flags & kVrBossGrabbing) ? bp.grabVictimHash : 0;
         memcpy(g_boss.grabPos, bp.grabPos, 12);
+    }
+    BossModeUpdateLocalGrabPhysics();
+
+    static int oWiMt = -2;
+    if (oWiMt == -2) oWiMt = PropOffset("Engine.Actor.WorldInfo");
+    uintptr_t curWi = (oWiMt >= 0) ? ReadU32Local(pc + oWiMt) : 0;
+    if (bp.phase >= kBossHuntersWin) {
+        if (curWi && (!g_boss.clientMatchOverAt || g_boss.clientMatchOverWi != curWi)) {
+            g_boss.clientMatchOverWi = curWi;
+            g_boss.clientMatchOverAt = now;
+            g_boss.clientMatchOverRound = bp.roundCount;
+        }
+    } else if (g_boss.clientMatchOverAt) {
+        if (curWi != g_boss.clientMatchOverWi) {
+            g_boss.clientMatchOverAt = 0;
+            g_boss.clientMatchOverWi = 0;
+        } else if (curWi && (now - g_boss.clientMatchOverAt) >= 18000u &&
+                   bp.roundCount != g_boss.clientMatchOverRound &&
+                   !EngineInServerTravel() && (now - g_boss.clientRejoinSentAt) >= 10000u) {
+            std::string rejoin = NetLastJoinTravelUrl();
+            if (!rejoin.empty()) {
+                g_boss.clientRejoinSentAt = now;
+                g_boss.clientMatchOverAt = 0;
+                Log("boss: missed ServerTravel recovery -> rejoining %s", rejoin.c_str());
+                GfxQueueClientTravel(rejoin.c_str());
+            }
+        }
     }
     if (g_boss.lastBossPawn && IsLiveObject(g_boss.lastBossPawn) &&
         g_boss.phase == kBossActive && g_boss.armorStageMask != 0) {
@@ -3110,6 +3153,7 @@ void BossModeTick()
             SyncDroppedArmorChunks(bossPawn, g_roundCount, g_boss.armorStageMask);
         }
     }
+    BodyPruneArmorChunks();
     if (g_boss.bossSpawnedAsBruticus) {
         if (g_boss.bossPC) BlockBruticusEquipmentPickup(g_boss.bossPC);
         if (bossPawn) {
@@ -3226,9 +3270,12 @@ void BossModeTick()
     }
 
     // Consume Hunter QTE break-free packet on Host (local Host-Bruticus or relayed Boss-Rotation)
-    if (g_boss.phase == kBossActive && g_boss.grabVictimHash != 0) {
+    if (g_boss.phase == kBossActive && (g_boss.grabVictimHash != 0 || g_boss.heldHunterPawn != 0)) {
         uint32_t escHash = 0;
-        if (NetConsumeClientBossEscape(escHash) && escHash == g_boss.grabVictimHash) {
+        const uint32_t heldHash = (g_boss.heldHunterPawn && IsLiveObject(g_boss.heldHunterPawn))
+            ? EnginePawnPlayerNameHash(g_boss.heldHunterPawn) : 0;
+        if (NetConsumeClientBossEscape(escHash) &&
+            (escHash == g_boss.grabVictimHash || (heldHash && escHash == heldHash))) {
             Log("boss: Hunter %08X broke free via QTE!", escHash);
             g_boss.grabVictimHash = 0;
             g_boss.grabStaggerDmg = 0.0f;
@@ -3237,11 +3284,36 @@ void BossModeTick()
             g_boss.forceReleaseGrab = true;
             if (g_boss.heldHunterPawn) {
                 BossModeUpdateHeldHunter(g_boss.grabPos, nullptr, false);
+            } else {
+                VrNetBossPkt clr = {};
+                if (NetGetBossState(clr)) {
+                    clr.flags &= ~kVrBossGrabbing;
+                    clr.grabVictimHash = 0;
+                    NetPublishBossState(clr);
+                }
             }
             if (g_boss.bossPC == pc) {
                 if (VRIsRunning()) { VRBuzz(0, 0.90f, 0.20f); VRBuzz(1, 0.90f, 0.20f); }
                 VRSound(kSndPop);
             }
+        }
+    }
+    // Host watchdog: never allow stale/dead heldHunterPawn or grabVictimHash to outlive the actual hold
+    if (g_boss.phase != kBossActive && (g_boss.grabVictimHash != 0 || g_boss.heldHunterPawn != 0)) {
+        g_boss.grabVictimHash = 0;
+        g_boss.forceReleaseGrab = true;
+        if (g_boss.heldHunterPawn) BossModeUpdateHeldHunter(g_boss.grabPos, nullptr, false);
+        else g_boss.forceReleaseGrab = false;
+    } else if (g_boss.phase == kBossActive && g_boss.heldHunterPawn != 0) {
+        float hCur = 0.0f;
+        const bool aliveHeld = IsLiveObject(g_boss.heldHunterPawn) &&
+                               (!EngineReadPawnHealth(g_boss.heldHunterPawn, hCur) || hCur > 0.0f);
+        const bool holdTimedOut = (g_boss.lastGrabStepTick && (now - g_boss.lastGrabStepTick) > 450u);
+        if (!aliveHeld || holdTimedOut) {
+            Log("boss: Host watchdog cleared stale grab (pawn=%08X alive=%d timeout=%d)",
+                (unsigned)g_boss.heldHunterPawn, aliveHeld ? 1 : 0, holdTimedOut ? 1 : 0);
+            g_boss.forceReleaseGrab = true;
+            BossModeUpdateHeldHunter(g_boss.grabPos, nullptr, false);
         }
     }
 
@@ -3298,6 +3370,8 @@ void BossModeTick()
         if (NetIsHostingServer()) {
             std::string url = NetGetCurrentHostUrl();
             if (!url.empty()) {
+                BodyClearArmorChunks(true);
+                g_boss.spawnedChunkMask = 0;
                 g_boss.autoTravelSent = true;
                 Log("boss: MatchOver auto-ServerTravel -> %s", url.c_str());
                 GfxQueueServerTravel(url.c_str());
@@ -3409,7 +3483,26 @@ bool BossModeTryGrabHunter(uintptr_t hunterPawn, const float grabPos[3])
 
 void BossModeUpdateHeldHunter(const float holdPos[3], const float vel[3], bool stillHeld)
 {
-    if (!g_boss.heldHunterPawn) return;
+    if (!g_boss.heldHunterPawn) {
+        if (!stillHeld && g_boss.grabVictimHash != 0) {
+            g_boss.grabVictimHash = 0;
+            g_boss.grabHoldSec = 0.0f;
+            g_boss.grabStaggerDmg = 0.0f;
+            g_boss.forceReleaseGrab = false;
+            if (g_boss.hostActive) {
+                VrNetBossPkt clr = {};
+                if (NetGetBossState(clr)) {
+                    clr.flags &= ~kVrBossGrabbing;
+                    clr.grabVictimHash = 0;
+                    NetPublishBossState(clr);
+                }
+            } else {
+                float z[3] = {};
+                NetPublishClientBossGrab(LocalPlayerNameHash(), 0, z, false);
+            }
+        }
+        return;
+    }
     DWORD now = GetTickCount();
     const float dt = g_boss.lastGrabStepTick
         ? std::min(std::max((float)(now - g_boss.lastGrabStepTick) * 0.001f, 0.0f), 0.1f)
@@ -3446,7 +3539,14 @@ void BossModeUpdateHeldHunter(const float holdPos[3], const float vel[3], bool s
         g_boss.grabStaggerDmg = 0.0f;
         g_boss.forceReleaseGrab = false;
         g_boss.cdGrab = 5.0f;
-        if (!g_boss.hostActive) {
+        if (g_boss.hostActive) {
+            VrNetBossPkt clr = {};
+            if (NetGetBossState(clr)) {
+                clr.flags &= ~kVrBossGrabbing;
+                clr.grabVictimHash = 0;
+                NetPublishBossState(clr);
+            }
+        } else {
             float z[3] = {};
             NetPublishClientBossGrab(LocalPlayerNameHash(), 0, z, false);
         }
@@ -3470,15 +3570,88 @@ bool BossModeLocalIsGrabbedHunter(float outPos[3])
             return true;
         }
     }
-    if (BossModeLocalIsBoss()) return false;
+    if (BossModeLocalIsBoss()) {
+        g_boss.clientGrabbedPawn = 0;
+        g_boss.clientGrabStaleUntilClear = false;
+        return false;
+    }
     VrNetBossPkt bp = {};
     if (!NetGetBossState(bp) || bp.phase != kBossActive || !(bp.flags & kVrBossGrabbing) || !bp.grabVictimHash) {
+        g_boss.clientGrabbedPawn = 0;
+        g_boss.clientGrabStaleUntilClear = false;
         return false;
     }
     uint32_t lh = LocalPlayerNameHash();
-    if (!lh || lh != bp.grabVictimHash) return false;
+    if (!lh || lh != bp.grabVictimHash) {
+        g_boss.clientGrabbedPawn = 0;
+        g_boss.clientGrabStaleUntilClear = false;
+        return false;
+    }
+    if (GetTickCount() < g_boss.qteEscapeCooldownUntil) {
+        return false;
+    }
+    uintptr_t lp = CameraFirstPersonPawn();
+    if (!lp) lp = CameraPlayerPawn();
+    if (!lp || !IsLiveObject(lp)) {
+        return false;
+    }
+    float curHp = 0.0f;
+    if (EngineReadPawnHealth(lp, curHp) && curHp <= 0.0f) {
+        g_boss.clientGrabStaleUntilClear = true;
+        return false;
+    }
+    if (g_boss.clientGrabbedPawn == 0) {
+        g_boss.clientGrabbedPawn = lp;
+    } else if (g_boss.clientGrabbedPawn != lp) {
+        g_boss.clientGrabStaleUntilClear = true;
+        return false;
+    }
+    if (g_boss.clientGrabStaleUntilClear) {
+        return false;
+    }
     if (outPos) memcpy(outPos, bp.grabPos, 12);
     return true;
+}
+
+uintptr_t BossModeClientBossPawn()
+{
+    return (g_boss.lastBossPawn && IsLiveObject(g_boss.lastBossPawn)) ? g_boss.lastBossPawn : 0;
+}
+
+void BossModeUpdateLocalGrabPhysics()
+{
+    static int oLoc = -2, oVel = -2, oAccel = -2, oPhys = -2;
+    if (oLoc == -2) {
+        oLoc = PropOffset("Engine.Actor.Location");
+        oVel = PropOffset("Engine.Actor.Velocity");
+        oAccel = PropOffset("Engine.Actor.Acceleration");
+        oPhys = PropOffset("Engine.Actor.physics");
+    }
+    float grabPos[3] = {};
+    const bool grabbed = BossModeLocalIsGrabbedHunter(grabPos);
+    uintptr_t lp = CameraFirstPersonPawn();
+    if (!lp) lp = CameraPlayerPawn();
+    if (grabbed && lp && IsLiveObject(lp)) {
+        if (oPhys >= 0) {
+            uint8_t curPhys = *(volatile uint8_t*)(lp + oPhys);
+            if (!g_boss.clientGrabHadPhys) {
+                g_boss.clientGrabOrigPhys = (curPhys == 0) ? 1 : curPhys;
+                g_boss.clientGrabHadPhys = true;
+            }
+            if (curPhys != 0) *(volatile uint8_t*)(lp + oPhys) = 0; // PHYS_None
+        }
+        float z[3] = { 0.0f, 0.0f, 0.0f };
+        if (oVel >= 0) memcpy((void*)(lp + oVel), z, 12);
+        if (oAccel >= 0) memcpy((void*)(lp + oAccel), z, 12);
+        if (oLoc >= 0 && isfinite(grabPos[0]) && isfinite(grabPos[1]) && isfinite(grabPos[2])) {
+            memcpy((void*)(lp + oLoc), grabPos, 12);
+        }
+    } else if (g_boss.clientGrabHadPhys) {
+        if (lp && IsLiveObject(lp) && oPhys >= 0 && *(volatile uint8_t*)(lp + oPhys) == 0) {
+            *(volatile uint8_t*)(lp + oPhys) = (g_boss.clientGrabOrigPhys ? g_boss.clientGrabOrigPhys : 2);
+        }
+        g_boss.clientGrabHadPhys = false;
+    }
 }
 
 bool BossModeIsGrabbingHunterNow()

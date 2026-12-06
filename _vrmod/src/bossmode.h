@@ -21,3 +21,5 @@ bool BossModeGetRemoteAttackState(bool& firingFlame, bool& shieldActive, uint8_t
 bool BossModeIsPawnGrabbedHunter(uintptr_t pawn);
 bool BossModeGetEscapeQteState(bool& outActive, float& outProgress01, bool& outNextRight, float& outMsgSec);
 void BossModeReportGrabPad(int lx, unsigned buttons);
+uintptr_t BossModeClientBossPawn();
+void BossModeUpdateLocalGrabPhysics();

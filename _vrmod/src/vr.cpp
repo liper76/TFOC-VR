@@ -14077,6 +14077,11 @@ static void FlatOverlayPresent(IDXGISwapChain* sc)
     bool curValid = false;
     float curSx = 0.0f, curSy = 0.0f, curNormU = -1.0f, curNormV = -1.0f;
     if ((g_set.open || sbOpen) && sd.OutputWindow) {
+        FocusEnsureSubclassHwnd(sd.OutputWindow);
+        HWND fg = GetForegroundWindow();
+        DWORD fgPid = 0;
+        if (fg) GetWindowThreadProcessId(fg, &fgPid);
+        const bool fgOk = (fgPid == GetCurrentProcessId());
         POINT cur = {};
         RECT cr = {};
         if (GetCursorPos(&cur) && ScreenToClient(sd.OutputWindow, &cur) &&
@@ -14090,7 +14095,7 @@ static void FlatOverlayPresent(IDXGISwapChain* sc)
             curValid = (curNormU >= 0.0f && curNormU <= 1.0f && curNormV >= 0.0f && curNormV <= 1.0f);
         }
         if (sbOpen && !g_set.open) {
-            ServerBrowserPollCursor(curNormU, curNormV, curValid);
+            ServerBrowserPollFlatInput(curNormU, curNormV, curValid, fgOk);
         }
     }
 

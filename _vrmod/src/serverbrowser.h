@@ -30,6 +30,7 @@ void ServerBrowserGameTick();
 void ServerBrowserSetViewportNorm(float u0, float v0, float u1, float v1);
 void ServerBrowserPointer(float u, float v, bool pressed, float wheelDelta, bool active, bool drawCursor);
 void ServerBrowserPollCursor(float u, float v, bool active);
+void ServerBrowserPollFlatInput(float u, float v, bool active, bool fgOk);
 bool ServerBrowserPointerHover();
 bool ServerBrowserHandleWndMsg(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam);
 bool ServerBrowserHandleGamepad(XINPUT_GAMEPAD& pad);

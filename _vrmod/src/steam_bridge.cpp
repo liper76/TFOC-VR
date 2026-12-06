@@ -588,7 +588,7 @@ static void PumpTunnel()
             const uint32_t magic = (msgSz >= 4) ? *(uint32_t*)buf : 0u;
             const bool isPose = ((msgSz == 124 || msgSz == 136) && magic == 0x50525654u);
             const bool isBoss = ((msgSz == 64  || msgSz == 88)  && magic == 0x42525654u);
-            const bool isBossClientGrab = (msgSz == 88 && magic == 0x42525654u && (buf[14] & 0x04u) != 0);
+            const bool isBossClientGrab = (msgSz == 88 && magic == 0x42525654u && (buf[14] & 0x24u) != 0);
             const bool isMigr = (msgSz == 96  && magic == 0x4D525654u);
             const bool isProp = ((msgSz == 68 || msgSz == 88) && magic == 0x4F525654u);
             const bool isSdk  = (msgSz == 96  && magic == 0x53525654u);
@@ -619,7 +619,7 @@ static void PumpTunnel()
             const uint32_t magic = (r >= 4) ? *(uint32_t*)buf : 0u;
             const bool isPose = ((r == 124 || r == 136) && magic == 0x50525654u);
             const bool isBossHost = ((r == 64 || r == 88) && magic == 0x42525654u && g_st.role == kHost);
-            const bool isBossClientGrab = (r == 88 && magic == 0x42525654u && g_st.role == kClient && (buf[14] & 0x04u) != 0);
+            const bool isBossClientGrab = (r == 88 && magic == 0x42525654u && g_st.role == kClient && (buf[14] & 0x24u) != 0);
             const bool isBoss = isBossHost || isBossClientGrab;
             const bool isMigr = (r == 96  && magic == 0x4D525654u);
             const bool isProp = ((r == 68 || r == 88) && magic == 0x4F525654u);
@@ -631,7 +631,8 @@ static void PumpTunnel()
                     net->SendP2PPacket(CSteamID(g_st.hostId), buf, (uint32_t)r, k_EP2PSendReliable, 2);
                 }
             } else if (isPose || isBoss || isProp || isSdk) {
-                const EP2PSend how = (isSdk || (isProp && (buf[5] == 4 || buf[5] == 5))) ? k_EP2PSendReliable : k_EP2PSendUnreliableNoDelay;
+                const bool reliableBoss = isBoss && (((buf[14] & 0x20u) != 0) || ((buf[14] & 0x02u) == 0));
+                const EP2PSend how = (isSdk || reliableBoss || (isProp && (buf[5] == 4 || buf[5] == 5))) ? k_EP2PSendReliable : k_EP2PSendUnreliableNoDelay;
                 if (g_st.role == kHost) {
                     RelayCh2ToLobbyMembers(net, now, buf, (uint32_t)r, how, 0, true);
                 } else if (g_st.role == kClient && g_st.hostId && (isPose || isProp || isSdk || isBossClientGrab)) {

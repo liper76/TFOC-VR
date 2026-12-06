@@ -7102,6 +7102,32 @@ static void ApplyArmorChunkPose(ArmorChunkRec& rec, uintptr_t mesh, float* a, in
         Log("body: armor chunk %08X isolated plate=%d tier=%d (%d bones centered at 0,0,0)",
             (unsigned)rec.actor, rec.plateIdx, rec.tier, matchCount);
     }
+    static int oActHid = -2, oCompHid = -2, oNeedRe = -2;
+    static uint32_t mActHid = 0, mCompHid = 0, mNeedRe = 0;
+    if (oActHid == -2) {
+        oActHid = PropOffset("Engine.Actor.bHidden", &mActHid);
+        oCompHid = PropOffset("Engine.PrimitiveComponent.HiddenGame", &mCompHid);
+        oNeedRe = PropOffset("Engine.ActorComponent.bNeedsReattach", &mNeedRe);
+    }
+    bool dirtyComp = false;
+    if (rec.actor && IsLiveObject(rec.actor) && oActHid >= 0 && mActHid) {
+        uint32_t w = ReadU32(rec.actor + oActHid);
+        if (w & mActHid) *(volatile uint32_t*)(rec.actor + oActHid) = w & ~mActHid;
+    }
+    if (rec.skelComp && IsLiveObject(rec.skelComp) && oCompHid >= 0 && mCompHid) {
+        uint32_t w = ReadU32(rec.skelComp + oCompHid);
+        if (w & mCompHid) {
+            *(volatile uint32_t*)(rec.skelComp + oCompHid) = w & ~mCompHid;
+            dirtyComp = true;
+        }
+    }
+    if (dirtyComp && rec.skelComp && IsLiveObject(rec.skelComp)) {
+        *(volatile uint32_t*)(rec.skelComp + 0x38) |= 0x04u;
+        if (oNeedRe >= 0 && mNeedRe) {
+            uint32_t rw = ReadU32(rec.skelComp + oNeedRe);
+            *(volatile uint32_t*)(rec.skelComp + oNeedRe) = rw | mNeedRe;
+        }
+    }
 }
 
 static void ApplyBruticusArmorPlates(uintptr_t comp, uintptr_t mesh, float* a, int n)
@@ -7869,21 +7895,72 @@ static uintptr_t ResolveRemoteRobotPawn(uintptr_t comp)
     struct RemCompCache { uintptr_t pawn = 0; DWORD tick = 0; };
     static std::unordered_map<uintptr_t, RemCompCache> s_compMap;
     DWORD now = GetTickCount();
+    const bool havePoses = (NetHasRemotePoses() || NetRemoteIkSimMode() != 0);
     auto it = s_compMap.find(comp);
-    if (it != s_compMap.end() && (now - it->second.tick) < 500) {
-        uintptr_t p = it->second.pawn;
-        return (p && IsLiveObject(p)) ? p : 0;
+    if (it != s_compMap.end()) {
+        const DWORD ttl = (it->second.pawn == 0 && havePoses) ? 100u : 500u;
+        if ((now - it->second.tick) < ttl) {
+            uintptr_t p = it->second.pawn;
+            return (p && IsLiveObject(p)) ? p : 0;
+        }
     }
     if (s_compMap.size() >= 64) s_compMap.clear();
-    static int oOwner = -2;
-    if (oOwner == -2) oOwner = PropOffset("Engine.Actor.Owner");
+    static int oOwner = -2, oRf = -2, oFormMesh = -2, oWi = -2, oPawnList = -2, oNextPawn = -2;
+    static uintptr_t clsPawn = 0;
+    if (oOwner == -2) {
+        oOwner = PropOffset("Engine.Actor.Owner");
+        oRf = PropOffset("TransGame.TnPawn._RobotForm");
+        oFormMesh = PropOffset("TransGame.TnTransformerForm._MeshComponent");
+        oWi = PropOffset("Engine.Actor.WorldInfo");
+        oPawnList = PropOffset("Engine.WorldInfo.PawnList");
+        oNextPawn = PropOffset("Engine.Pawn.NextPawn");
+        clsPawn = FindObject("Engine.Pawn");
+    }
     uintptr_t localPawn = CameraFirstPersonPawn();
     if (!localPawn) localPawn = CameraPlayerPawn();
     uintptr_t pawn = 0;
-    if (oOwner >= 0) {
-        uintptr_t form = ObjOuter(comp);
-        uintptr_t own = (form && IsObject(form)) ? ReadU32(form + oOwner) : 0;
-        if (own && EnginePawnIsRemoteHuman(own, localPawn)) pawn = own;
+    uintptr_t form = ObjOuter(comp);
+    if (form && IsObject(form)) {
+        if (oOwner >= 0) {
+            uintptr_t own = ReadU32(form + oOwner);
+            if (own && EnginePawnIsRemoteHuman(own, localPawn)) pawn = own;
+        }
+        if (!pawn && clsPawn && IsA(form, clsPawn) && EnginePawnIsRemoteHuman(form, localPawn)) {
+            pawn = form;
+        }
+        if (!pawn && clsPawn) {
+            uintptr_t formOuter = ObjOuter(form);
+            if (formOuter && IsObject(formOuter) && IsA(formOuter, clsPawn) &&
+                EnginePawnIsRemoteHuman(formOuter, localPawn)) {
+                pawn = formOuter;
+            }
+        }
+    }
+    const uintptr_t clientBoss = BossModeClientBossPawn();
+    if (!pawn && clientBoss && clientBoss != localPawn && IsLiveObject(clientBoss)) {
+        uintptr_t pm = (g_off.mesh >= 0) ? ReadU32(clientBoss + g_off.mesh) : 0;
+        uintptr_t rf = (oRf >= 0) ? ReadU32(clientBoss + oRf) : 0;
+        uintptr_t fm = (rf && IsLiveObject(rf) && oFormMesh >= 0) ? ReadU32(rf + oFormMesh) : 0;
+        if (pm == comp || fm == comp) pawn = clientBoss;
+    }
+    if (!pawn && oWi >= 0 && oPawnList >= 0 && oNextPawn >= 0) {
+        uintptr_t ctxAct = localPawn ? localPawn : CameraPlayerController();
+        uintptr_t wi = (ctxAct && IsLiveObject(ctxAct)) ? ReadU32(ctxAct + oWi) : 0;
+        uintptr_t p = (wi && IsLiveObject(wi)) ? ReadU32(wi + oPawnList) : 0;
+        for (int guard = 0; p && IsLiveObject(p) && guard < 128; ++guard) {
+            if (p != localPawn) {
+                uintptr_t pm = (g_off.mesh >= 0) ? ReadU32(p + g_off.mesh) : 0;
+                uintptr_t rf = (oRf >= 0) ? ReadU32(p + oRf) : 0;
+                uintptr_t fm = (rf && IsLiveObject(rf) && oFormMesh >= 0) ? ReadU32(rf + oFormMesh) : 0;
+                if (pm == comp || fm == comp) {
+                    if (EnginePawnIsRemoteHuman(p, localPawn) || p == clientBoss) {
+                        pawn = p;
+                        break;
+                    }
+                }
+            }
+            p = ReadU32(p + oNextPawn);
+        }
     }
     s_compMap[comp] = { pawn, now };
     return pawn;
@@ -8381,6 +8458,10 @@ static bool TRexEyeOffsetImpl(float out[3])
     return ok;
 }
 
+static float g_remBrutFlameOrg[3] = {};
+static float g_remBrutFlameDir[3] = { 1, 0, 0 };
+static DWORD g_remBrutFlameTick = 0;
+
 void __fastcall HookCompose(void* comp, void* edx, float arg)
 {
     g_origCompose(comp, edx, arg);
@@ -8827,9 +8908,11 @@ void __fastcall HookCompose(void* comp, void* edx, float arg)
                             float pLoc[3] = {}; int pyaw = 0;
                             if (ReadPawnPlace(remPawn, pLoc, &pyaw)) {
                                 uint32_t pHash = EnginePawnPlayerNameHash(remPawn);
-                                int bestName = -1, bestDist = -1;
-                                float bestNameD2 = 900.0f * 900.0f;
-                                float bestD2 = 650.0f * 650.0f;
+                                const bool wantBrut = rsk->isBruticus || (remPawn == BossModeClientBossPawn());
+                                int bestName = -1, bestDist = -1, bestBrut = -1;
+                                float bestNameD2 = 1e18f;
+                                float bestD2 = wantBrut ? (2800.0f * 2800.0f) : (1200.0f * 1200.0f);
+                                float bestBrutD2 = 1e18f;
                                 for (int k = 0; k < np; ++k) {
                                     float dx = rps[k].curr.pawnLoc[0] - pLoc[0];
                                     float dy = rps[k].curr.pawnLoc[1] - pLoc[1];
@@ -8839,9 +8922,17 @@ void __fastcall HookCompose(void* comp, void* edx, float arg)
                                         bestNameD2 = d2;
                                         bestName = k;
                                     }
+                                    if (wantBrut && (rps[k].curr.flags & kVrPoseBruticus) && d2 < bestBrutD2) {
+                                        bestBrutD2 = d2;
+                                        bestBrut = k;
+                                    }
                                     if (d2 < bestD2) { bestD2 = d2; bestDist = k; }
                                 }
-                                const int bestIdx = bestName >= 0 ? bestName : bestDist;
+                                int bestIdx = bestName >= 0 ? bestName : (bestBrut >= 0 ? bestBrut : bestDist);
+                                if (bestIdx < 0 && np == 1 && (pHash == 0 || rps[0].curr.nameHash == 0) &&
+                                    (((rps[0].curr.flags & kVrPoseBruticus) != 0) == wantBrut)) {
+                                    bestIdx = 0;
+                                }
                                 if (bestIdx >= 0) {
                                     VrNetPosePkt ipkt;
                                     ComputeSmoothedVrPose(rps[bestIdx], ipkt);
@@ -8857,8 +8948,18 @@ void __fastcall HookCompose(void* comp, void* edx, float arg)
                                     if (!s_remOnce || (g_cfg.logFps && nowMs - s_remLogAt >= 3000)) {
                                         s_remOnce = true;
                                         s_remLogAt = nowMs;
-                                        Log("body: remote VR IK applied on %p (sender=%llu crouch=%.2f)",
-                                            (void*)remPawn, (unsigned long long)ipkt.senderId, ipkt.crouchFrac);
+                                        Log("body: remote VR IK applied on %p (sender=%llu hash=%08X/%08X brut=%d crouch=%.2f)",
+                                            (void*)remPawn, (unsigned long long)ipkt.senderId, pHash, ipkt.nameHash,
+                                            wantBrut ? 1 : 0, ipkt.crouchFrac);
+                                    }
+                                } else {
+                                    static DWORD s_missAt = 0;
+                                    if (nowPrune - s_missAt >= 5000u) {
+                                        s_missAt = nowPrune;
+                                        Log("body: remote IK match miss pawn=%08X hash=%08X brut=%d np=%d r0hash=%08X r0loc=(%.0f,%.0f,%.0f) p=(%.0f,%.0f,%.0f)",
+                                            (unsigned)remPawn, pHash, wantBrut ? 1 : 0, np, rps[0].curr.nameHash,
+                                            rps[0].curr.pawnLoc[0], rps[0].curr.pawnLoc[1], rps[0].curr.pawnLoc[2],
+                                            pLoc[0], pLoc[1], pLoc[2]);
                                     }
                                 }
                             }
@@ -8872,6 +8973,11 @@ void __fastcall HookCompose(void* comp, void* edx, float arg)
             const RemoteSkel* gRsk = ResolveRemoteSkel(curMeshC);
             if (remP && gRsk && gRsk->n == curRn) {
                 if (BossModeIsPawnGrabbedHunter(remP)) {
+                    static uintptr_t s_lastStrugglePawn = 0;
+                    if (s_lastStrugglePawn != remP) {
+                        s_lastStrugglePawn = remP;
+                        Log("body: applying grabbed hunter struggle pose on %08X", (unsigned)remP);
+                    }
                     // Procedural SP-Bruticus grabbed struggle pose: kicking legs, writhing spine, bracing arms, thrashing head
                     const float t = (float)GetTickCount() * 0.001f;
                     Vec3 hipP = (gRsk->hips >= 0) ? V3(curRa + gRsk->hips * 8 + 4) : V3(curRa + 4);
@@ -8963,11 +9069,13 @@ void __fastcall HookCompose(void* comp, void* edx, float arg)
                     static int s_rfInit = 0, s_rfAtt = -1, s_rfTmpl = -1, s_rfAct = -1, s_rfHid = -1, s_rfReatt = -1;
                     static int s_rfWep = -1, s_rfComps = -1;
                     static uint32_t s_rfActM = 0, s_rfHidM = 0, s_rfReattM = 0;
-                    static uintptr_t s_rfPsc = 0;
+                    static uintptr_t s_rfPsc = 0, s_fnActSys = 0, s_fnDeactSys = 0;
                     static bool s_prevRFlame = false, s_prevRShield = false;
                     if (!s_rfInit) {
                         s_rfInit = 1;
                         s_rfPsc  = FindObject("Engine.ParticleSystemComponent");
+                        s_fnActSys = FindObject("Engine.ParticleSystemComponent.ActivateSystem");
+                        s_fnDeactSys = FindObject("Engine.ParticleSystemComponent.DeactivateSystem");
                         s_rfAtt  = PropOffset("Engine.SkeletalMeshComponent.Attachments");
                         s_rfTmpl = PropOffset("Engine.ParticleSystemComponent.Template");
                         s_rfAct  = PropOffset("Engine.ParticleSystemComponent.bIsActive", &s_rfActM);
@@ -8975,6 +9083,30 @@ void __fastcall HookCompose(void* comp, void* edx, float arg)
                         s_rfReatt = PropOffset("Engine.ActorComponent.bNeedsReattach", &s_rfReattM);
                         s_rfWep  = PropOffset("Engine.Pawn.weapon");
                         s_rfComps = PropOffset("Engine.Actor.Components");
+                    }
+                    // Publish remote Bruticus right-arm flamethrower muzzle origin & direction for 3D volumetric FX fallback
+                    if (rFlame && bRsk->arm[1].hand >= 0 && bRsk->arm[1].hand < curRn && g_off.l2w > 0) {
+                        float fl2w[16] = {};
+                        if (ReadMem((uintptr_t)comp + g_off.l2w, fl2w, sizeof fl2w)) {
+                            Vec3 rx = V3(fl2w), ry = V3(fl2w + 4), rz = V3(fl2w + 8);
+                            float sc = Len(rx);
+                            if (sc > 1e-4f) {
+                                Mat3 cfRot = FromCols(Nrm(rx), Nrm(ry), Nrm(rz));
+                                Vec3 cfPos = V3(fl2w + 12);
+                                int bi = (bRsk->arm[1].weapon >= 0 && bRsk->arm[1].weapon < curRn)
+                                    ? bRsk->arm[1].weapon : bRsk->arm[1].hand;
+                                Vec3 hpC = V3(curRa + bi * 8 + 4);
+                                Vec3 hpW = Add(cfPos, Scl(Mul(cfRot, hpC), sc));
+                                Vec3 elW = (bRsk->arm[1].elbow >= 0 && bRsk->arm[1].elbow < curRn)
+                                    ? Add(cfPos, Scl(Mul(cfRot, V3(curRa + bRsk->arm[1].elbow * 8 + 4)), sc))
+                                    : Add(hpW, Scl(cfRot.col(0), -50.0f));
+                                Vec3 dirW = Nrm(Sub(hpW, elW));
+                                Vec3 muzzleW = Add(hpW, Scl(dirW, 55.0f));
+                                memcpy(g_remBrutFlameOrg, &muzzleW.x, 12);
+                                memcpy(g_remBrutFlameDir, &dirW.x, 12);
+                                g_remBrutFlameTick = GetTickCount();
+                            }
+                        }
                     }
                     int toggledFlame = 0, toggledShield = 0;
                     auto applyPsc = [&](uintptr_t psc) {
@@ -8987,8 +9119,10 @@ void __fastcall HookCompose(void* comp, void* edx, float arg)
                         if (!isFlameFx && !isShieldFx) return;
                         bool wantOn = isFlameFx ? rFlame : rShield;
                         bool dirty = false;
+                        bool wasActive = false;
                         if (s_rfAct > 0 && s_rfActM) {
                             uint32_t w = ReadU32(psc + s_rfAct);
+                            wasActive = (w & s_rfActM) != 0;
                             uint32_t nw = wantOn ? (w | s_rfActM) : (w & ~s_rfActM);
                             if (nw != w) { *(volatile uint32_t*)(psc + s_rfAct) = nw; dirty = true; }
                         }
@@ -8996,6 +9130,14 @@ void __fastcall HookCompose(void* comp, void* edx, float arg)
                             uint32_t w = ReadU32(psc + s_rfHid);
                             uint32_t nw = wantOn ? (w & ~s_rfHidM) : (w | s_rfHidM);
                             if (nw != w) { *(volatile uint32_t*)(psc + s_rfHid) = nw; dirty = true; }
+                        }
+                        if (wantOn && !wasActive && s_fnActSys && IsLiveObject(s_fnActSys)) {
+                            uint32_t pArg = 0;
+                            EngineProcessEvent(psc, s_fnActSys, &pArg);
+                            dirty = true;
+                        } else if (!wantOn && wasActive && s_fnDeactSys && IsLiveObject(s_fnDeactSys)) {
+                            EngineProcessEvent(psc, s_fnDeactSys, nullptr);
+                            dirty = true;
                         }
                         if (dirty && s_rfReatt > 0 && s_rfReattM) {
                             uint32_t rw = ReadU32(psc + s_rfReatt);
@@ -9130,6 +9272,52 @@ void BodyRegisterArmorChunk(uintptr_t actor, uintptr_t skelComp, int plateIdx, i
         }
     }
     g_armorChunks[slot] = { actor, skelComp, plateIdx, tier, propId, GetTickCount(), false };
+    *(volatile uint32_t*)(skelComp + 0x38) |= 0x04u;
+    static int oNeedRe = -2, oUpdNotRen = -2;
+    static uint32_t mNeedRe = 0, mUpdNotRen = 0;
+    if (oNeedRe == -2) {
+        oNeedRe = PropOffset("Engine.ActorComponent.bNeedsReattach", &mNeedRe);
+        oUpdNotRen = PropOffset("Engine.SkeletalMeshComponent.bUpdateSkelWhenNotRendered", &mUpdNotRen);
+    }
+    if (oUpdNotRen >= 0 && mUpdNotRen) {
+        uint32_t w = ReadU32(skelComp + oUpdNotRen);
+        *(volatile uint32_t*)(skelComp + oUpdNotRen) = w | mUpdNotRen;
+    }
+    if (oNeedRe >= 0 && mNeedRe) {
+        uint32_t w = ReadU32(skelComp + oNeedRe);
+        *(volatile uint32_t*)(skelComp + oNeedRe) = w | mNeedRe;
+    }
+    if (g_off.ready) {
+        uintptr_t cMesh = ReadU32(skelComp + g_off.skelMesh);
+        float* ca = (float*)ReadU32(skelComp + g_off.spaceBases);
+        int cn = (int)ReadU32(skelComp + g_off.spaceBases + 4);
+        if (cMesh && ca && cn > 0 && cn <= kMaxBones) {
+            ApplyArmorChunkPose(g_armorChunks[slot], cMesh, ca, cn);
+        }
+    }
+}
+
+void BodyPruneArmorChunks()
+{
+    const DWORD now = GetTickCount();
+    for (int i = 0; i < 16; ++i) {
+        if (!g_armorChunks[i].actor) continue;
+        if (!IsLiveObject(g_armorChunks[i].actor) || (now - g_armorChunks[i].spawnAt) >= 10000u) {
+            if (IsLiveObject(g_armorChunks[i].actor)) EngineDestroyActor(g_armorChunks[i].actor);
+            g_armorChunks[i] = {};
+        }
+    }
+}
+
+bool BodyGetRemoteBruticusFlamePose(float outOrigin[3], float outDir[3])
+{
+    if (!g_remBrutFlameTick || (GetTickCount() - g_remBrutFlameTick) > 350u) return false;
+    if (!BossModeIsMatchActive() || BossModeLocalIsBoss()) return false;
+    bool rFlame = false, rShield = false; uint8_t rKick = 0;
+    if (!BossModeGetRemoteAttackState(rFlame, rShield, rKick) || !rFlame) return false;
+    if (outOrigin) memcpy(outOrigin, g_remBrutFlameOrg, 12);
+    if (outDir) memcpy(outDir, g_remBrutFlameDir, 12);
+    return true;
 }
 
 void BodyClearArmorChunks(bool destroyActors)
