@@ -50,9 +50,28 @@ constexpr uint32_t kRvaOnlineErr              = 0x01FC260u;   // ATnPlayerContro
 // registrants, with no check that it was found - offline there is none, it read [0+0x10] and the game crashed
 constexpr uint32_t kRvaSessionRegistrantFlag  = 0x039A630u;
 constexpr uint32_t kRvaGEngine                = 0x15D1FDCu;   // UEngine* GEngine
+// UWorld::Tick (VA 0x0079BD84..0x0079BDA7): High Moon hardcoded 30 Hz network tick gate
+//   comiss xmm0, dword ptr ds:[01639774h]  (0F 2F 05 74 97 63 01, float 0.03333334f = 1/30 s)
+// Skips TickDispatch + ServerReplicateActors + TickFlush and zeroes the accumulator, locking
+// host & client networking to 20-24 Hz at 60-90 fps. Patch only the 4-byte ptr operand at +3
+// (0x01639774 in .rdata is shared by 3 other unrelated callers).
+constexpr uint32_t kRvaNetTickGateComiss      = 0x039BD92u;
+constexpr uint32_t kRvaNetTickOrigConst       = 0x1239774u;
 constexpr uint32_t kRvaProcessEvent           = 0x0328C60u;
 constexpr uint32_t kRvaFn4923B0               = 0x04923B0u;
 constexpr uint32_t kRvaFn71C710               = 0x071C710u;
+
+static float g_netTickMinInterval = 0.0065f;  // ~154 Hz ceiling (60/72/90/120/144 fps tick net every frame)
+static bool  g_netTickGatePatched = false;
+
+static double NetNowSec()
+{
+    static LARGE_INTEGER s_freq = {};
+    if (!s_freq.QuadPart) QueryPerformanceFrequency(&s_freq);
+    LARGE_INTEGER now = {};
+    QueryPerformanceCounter(&now);
+    return (s_freq.QuadPart > 0) ? ((double)now.QuadPart / (double)s_freq.QuadPart) : 0.0;
+}
 
 static const wchar_t kTcpNetDriverW[] = L"IpDrv.TcpNetDriver";
 
@@ -2453,7 +2472,9 @@ DWORD WINAPI NetPoseThread(LPVOID)
         lastBeatTick = 0;
     };
 
+    double lastSendSec = 0.0;
     while (!g_stop) {
+        const double nowSec = NetNowSec();
         bool hostActive = false, bridgeOnline = false;
         std::string role;
         uint64_t steamId = 0;
@@ -2760,12 +2781,15 @@ DWORD WINAPI NetPoseThread(LPVOID)
                     if (ent.currTick == 0) {
                         ent.prev = pkt;
                         ent.prevTick = now;
+                        ent.prevSec = nowSec;
                     } else {
                         ent.prev = ent.curr;
                         ent.prevTick = ent.currTick;
+                        ent.prevSec = (ent.currSec > 0.0) ? ent.currSec : nowSec;
                     }
                     ent.curr = pkt;
                     ent.currTick = now;
+                    ent.currSec = nowSec;
                     ++g_poseRxCount;
                     InterlockedExchange(&g_remotePoseCount, (long)g_remotePoses.size());
                 }
@@ -2790,10 +2814,11 @@ DWORD WINAPI NetPoseThread(LPVOID)
                 }
             }
 
-            if (now - lastSendTick >= 16) {
+            if (lastSendSec <= 0.0 || (nowSec - lastSendSec) >= 0.011) {
                 static DWORD lastBossSendTick = 0;
                 static DWORD lastClientGrabSendTick = 0;
                 static DWORD lastClientEscapeSendTick = 0;
+                lastSendSec = nowSec;
                 lastSendTick = now;
                 VrNetPosePkt sendPkt;
                 bool doSend = false;
@@ -3043,7 +3068,7 @@ DWORD WINAPI NetPoseThread(LPVOID)
                 InterlockedExchange(&g_remotePropCount, (long)g_remoteProps.size());
             }
         }
-        Sleep((hostActive || !curSrvIp.empty() || bridgeOnline) ? 4 : 15);
+        Sleep((hostActive || !curSrvIp.empty() || bridgeOnline) ? 2 : 15);
     }
 
     if (ps != INVALID_SOCKET) closesocket(ps);
@@ -3103,6 +3128,47 @@ static void PatchDemonwarePort(bool useAltPort)
     FlushInstructionCache(GetCurrentProcess(), p, 5);
     Log("net: Demonware bdNet port %s",
         useAltPort ? "redirected 7777 -> 3074 (frees UDP 7777 for TcpNetDriver)" : "restored to URL.Port");
+}
+
+static bool PatchWorldNetTickGate(bool enable)
+{
+    uint8_t* base = (uint8_t*)GetModuleHandleW(nullptr);
+    if (!base) return false;
+    auto nt = (IMAGE_NT_HEADERS*)(base + ((IMAGE_DOS_HEADER*)base)->e_lfanew);
+    if (nt->FileHeader.TimeDateStamp != kExpectedTimestamp) return false;
+
+    uint8_t* insn = base + kRvaNetTickGateComiss;
+    if (insn[0] != 0x0F || insn[1] != 0x2F || insn[2] != 0x05) {
+        Log("net: UWorld::Tick net-tick gate skipped (unexpected opcode %02X %02X %02X at RVA +0x%X)",
+            insn[0], insn[1], insn[2], kRvaNetTickGateComiss);
+        return false;
+    }
+    const uint32_t origPtr = (uint32_t)(uintptr_t)(base + kRvaNetTickOrigConst);
+    const uint32_t newPtr  = (uint32_t)(uintptr_t)&g_netTickMinInterval;
+    const uint32_t wantPtr = enable ? newPtr : origPtr;
+    const uint32_t curPtr  = *(uint32_t*)(insn + 3);
+    if (curPtr != origPtr && curPtr != newPtr) {
+        Log("net: UWorld::Tick net-tick gate skipped (unexpected operand %08X, expected %08X)", curPtr, origPtr);
+        return false;
+    }
+    if (curPtr != wantPtr) {
+        DWORD old = 0;
+        if (!VirtualProtect(insn + 3, 4, PAGE_EXECUTE_READWRITE, &old)) return false;
+        *(uint32_t*)(insn + 3) = wantPtr;
+        VirtualProtect(insn + 3, 4, old, &old);
+        FlushInstructionCache(GetCurrentProcess(), insn + 3, 4);
+    }
+    const bool wasPatched = g_netTickGatePatched;
+    g_netTickGatePatched = enable;
+    if (wasPatched != enable) {
+        if (enable) {
+            Log("net: UWorld::Tick net-tick gate patched (30 Hz -> %.0f Hz ceiling, min=%.4fs)",
+                1.0f / g_netTickMinInterval, g_netTickMinInterval);
+        } else {
+            Log("net: UWorld::Tick net-tick gate restored to 30 Hz");
+        }
+    }
+    return true;
 }
 
 void NetEarlyPatches()
@@ -3210,6 +3276,7 @@ bool NetSetTcpDriver(bool enable)
     }
     g_tcpPatched = enable;
     PatchDemonwarePort(enable);
+    PatchWorldNetTickGate(enable);
     if (enable) EngineDisableNetDownloads();
     Log("net: NetworkDevice switched to %s (Listen+Pending+CharLoad patched)", enable ? "IpDrv.TcpNetDriver (UDP 7777)" : "engine-ini Demonware/Warehouse");
     {
@@ -5088,25 +5155,28 @@ void NetTuneEngineRates(bool includeCdos)
     const bool newDrv = (netDrv && netDrv != s_lastNetDrv);
     s_lastNetDrv = netDrv;
 
-    constexpr int   kWantNetSpeed         = 100000;
-    constexpr int   kWantServerTick       = 120;
-    constexpr int   kWantTotalBw          = 500000;
-    constexpr int   kWantMinDynBw         = 50000;
-    constexpr float kWantPlayerNetFreq    = 100.0f;
-    constexpr float kWantPlayerMinNetFreq = 60.0f;
-    constexpr float kWantAiNetFreq        = 60.0f;
-    constexpr float kWantAiMinNetFreq     = 30.0f;
+    if (g_tcpPatched && !g_netTickGatePatched) PatchWorldNetTickGate(true);
+
+    constexpr int   kWantNetSpeed          = 100000;
+    constexpr int   kWantServerTick        = 144;
+    constexpr float kWantClientTicksPerSec = 2000.0f;
+    constexpr int   kWantTotalBw           = 1200000;
+    constexpr int   kWantMinDynBw          = 50000;
+    constexpr float kWantPlayerNetFreq     = 500.0f;
+    constexpr float kWantPlayerMinNetFreq  = 60.0f;
+    constexpr float kWantAiNetFreq         = 120.0f;
+    constexpr float kWantAiMinNetFreq      = 30.0f;
 
     static bool s_offInit = false;
     static int oCurNetSpeed = -1, oCfgInetSpeed = -1, oCfgLanSpeed = -1;
-    static int oPcPlayer = -1, oWiGame = -1;
+    static int oPcPlayer = -1, oWiGame = -1, oWiPawnList = -1, oPawnNext = -1;
     static int oTotalBw = -1, oMaxDynBw = -1, oMinDynBw = -1;
     static int oNetFreq = -1, oMinNetFreq = -1, oPawnPri = -1;
-    static int oLanTick = -1;
-    // Verified in TFOC.exe UNetDriver::StaticConstructor (0x9a853a..0x9a866f):
-    static int oNetMaxClient = 0x64, oNetMaxInet = 0x68, oNetSrvTick = 0x6C, oClampTick = 0x70;
+    static int oLanTick = -1, oNetClientTicks = 0x510;
+    // Verified via live UE3 reflection on IpDrv.Default__TcpNetDriver:
+    static int oNetMaxClient = 0x68, oNetMaxInet = 0x6C, oNetSrvTick = 0x70, oClampTick = 0x74;
     static uint32_t mClampTick = 1u;
-    static uintptr_t clsNetDrv = 0, clsPlayer = 0, clsNetConn = 0, clsPawn = 0;
+    static uintptr_t clsNetDrv = 0, clsPlayer = 0, clsNetConn = 0, clsPawn = 0, clsEngine = 0, clsGameInfo = 0;
     if (!s_offInit) {
         s_offInit = true;
         int o = -1;
@@ -5115,6 +5185,8 @@ void NetTuneEngineRates(bool includeCdos)
         if ((o = PropOffset("Engine.Player.ConfiguredLanSpeed")) >= 0) oCfgLanSpeed = o;
         oPcPlayer = PropOffset("Engine.PlayerController.Player");
         oWiGame = PropOffset("Engine.WorldInfo.Game");
+        oWiPawnList = PropOffset("Engine.WorldInfo.PawnList");
+        oPawnNext = PropOffset("Engine.Pawn.NextPawn");
         oTotalBw = PropOffset("Engine.GameInfo.TotalNetBandwidth");
         oMaxDynBw = PropOffset("Engine.GameInfo.MaxDynamicBandwidth");
         oMinDynBw = PropOffset("Engine.GameInfo.MinDynamicBandwidth");
@@ -5122,6 +5194,7 @@ void NetTuneEngineRates(bool includeCdos)
         oMinNetFreq = PropOffset("Engine.Actor.MinNetUpdateFrequency");
         oPawnPri = PropOffset("Engine.Pawn.PlayerReplicationInfo");
         oLanTick = PropOffset("IpDrv.TcpNetDriver.LanServerMaxTickRate");
+        if ((o = PropOffset("Engine.Engine.NetClientTicksPerSecond")) >= 0) oNetClientTicks = o;
         if ((o = PropOffset("Engine.NetDriver.MaxClientRate")) >= 0) oNetMaxClient = o;
         if ((o = PropOffset("Engine.NetDriver.MaxInternetClientRate")) >= 0) oNetMaxInet = o;
         if ((o = PropOffset("Engine.NetDriver.NetServerMaxTickRate")) >= 0) oNetSrvTick = o;
@@ -5131,16 +5204,19 @@ void NetTuneEngineRates(bool includeCdos)
             mClampTick = m;
         }
         uintptr_t cc = FindObject("Class");
-        clsNetDrv  = cc ? FindObject("Engine.NetDriver", cc) : FindObject("Engine.NetDriver");
-        clsPlayer  = cc ? FindObject("Engine.Player", cc) : FindObject("Engine.Player");
-        clsNetConn = cc ? FindObject("Engine.NetConnection", cc) : FindObject("Engine.NetConnection");
-        clsPawn    = cc ? FindObject("Engine.Pawn", cc) : FindObject("Engine.Pawn");
+        clsNetDrv   = cc ? FindObject("Engine.NetDriver", cc) : FindObject("Engine.NetDriver");
+        clsPlayer   = cc ? FindObject("Engine.Player", cc) : FindObject("Engine.Player");
+        clsNetConn  = cc ? FindObject("Engine.NetConnection", cc) : FindObject("Engine.NetConnection");
+        clsPawn     = cc ? FindObject("Engine.Pawn", cc) : FindObject("Engine.Pawn");
+        clsEngine   = cc ? FindObject("Engine.Engine", cc) : FindObject("Engine.Engine");
+        clsGameInfo = cc ? FindObject("Engine.GameInfo", cc) : FindObject("Engine.GameInfo");
     }
 
     int oldDrvTick = 0, newDrvTick = 0;
     int oldMaxRate = 0, newMaxRate = 0;
     int oldInetRate = 0, newInetRate = 0;
     int clampVal = -1, dynBwVal = 0;
+    float cliTicksVal = 0.0f;
     int connsTuned = 0, pawnsTuned = 0;
     bool anyChanged = false;
 
@@ -5203,9 +5279,47 @@ void NetTuneEngineRates(bool includeCdos)
         }
     };
 
+    auto tuneEngineObj = [&](uintptr_t eng) {
+        if (!eng || oNetClientTicks < 0 || !IsLiveObject(eng)) return;
+        float fv = 0.0f;
+        if (TuneReadF32(eng + oNetClientTicks, fv)) {
+            if (fv < kWantClientTicksPerSec && TuneWriteF32(eng + oNetClientTicks, kWantClientTicksPerSec)) {
+                fv = kWantClientTicksPerSec;
+                anyChanged = true;
+            }
+            cliTicksVal = fv;
+        }
+    };
+
+    auto tuneGameInfoObj = [&](uintptr_t game) {
+        if (!game || !IsLiveObject(game)) return;
+        int bw = 0;
+        if (oTotalBw >= 0 && TuneReadI32(game + oTotalBw, bw) && bw < kWantTotalBw) {
+            if (TuneWriteI32(game + oTotalBw, kWantTotalBw)) anyChanged = true;
+        }
+        if (oMaxDynBw >= 0 && TuneReadI32(game + oMaxDynBw, bw)) {
+            if (bw < kWantNetSpeed && TuneWriteI32(game + oMaxDynBw, kWantNetSpeed)) {
+                bw = kWantNetSpeed;
+                anyChanged = true;
+            }
+            dynBwVal = bw;
+        }
+        if (oMinDynBw >= 0 && TuneReadI32(game + oMinDynBw, bw) && bw < kWantMinDynBw) {
+            if (TuneWriteI32(game + oMinDynBw, kWantMinDynBw)) anyChanged = true;
+        }
+    };
+
+    auto readLiveGEngine = [&]() -> uintptr_t {
+        const uintptr_t base = (uintptr_t)GetModuleHandleW(nullptr);
+        if (!base) return 0;
+        uint32_t ge = 0;
+        if (!TuneReadU32(base + kRvaGEngine, ge) || ge < 0x10000u) return 0;
+        return (uintptr_t)ge;
+    };
+
     if (wantCdo) {
         s_cdoDone = true;
-        int cdoDrv = 0, cdoPl = 0;
+        int cdoDrv = 0, cdoPl = 0, cdoEng = 0, cdoGm = 0;
         const uint32_t cnt = ObjCount();
         std::vector<int8_t> cidKind(0x2000, -1);
         for (uint32_t base = 0; base < cnt; base += 256) {
@@ -5221,56 +5335,58 @@ void NetTuneEngineRates(bool includeCdos)
                     if (cidKind[cid] < 0) {
                         if (clsNetDrv && IsA(o, clsNetDrv)) cidKind[cid] = 1;
                         else if (clsPlayer && IsA(o, clsPlayer)) cidKind[cid] = 2;
+                        else if (clsEngine && IsA(o, clsEngine)) cidKind[cid] = 3;
+                        else if (clsGameInfo && IsA(o, clsGameInfo)) cidKind[cid] = 4;
                         else cidKind[cid] = 0;
                     }
                     kind = cidKind[cid];
                 } else {
                     if (clsNetDrv && IsA(o, clsNetDrv)) kind = 1;
                     else if (clsPlayer && IsA(o, clsPlayer)) kind = 2;
+                    else if (clsEngine && IsA(o, clsEngine)) kind = 3;
+                    else if (clsGameInfo && IsA(o, clsGameInfo)) kind = 4;
                 }
                 if (kind == 1) { tuneNetDriver(o); ++cdoDrv; }
                 else if (kind == 2) { tunePlayerObj(o); ++cdoPl; }
+                else if (kind == 3) { tuneEngineObj(o); ++cdoEng; }
+                else if (kind == 4) { tuneGameInfoObj(o); ++cdoGm; }
             }
         }
-        Log("net: CDO high-rate init (drivers=%d players=%d cur=%d inet=%d lan=%d tick=%d rate=%d)",
-            cdoDrv, cdoPl, oCurNetSpeed, oCfgInetSpeed, oCfgLanSpeed, kWantServerTick, kWantNetSpeed);
+        if (uintptr_t ge = readLiveGEngine()) tuneEngineObj(ge);
+        Log("net: CDO high-rate init (drivers=%d players=%d eng=%d games=%d cur=%d inet=%d lan=%d tick=%d rate=%d cliTicks=%.0f)",
+            cdoDrv, cdoPl, cdoEng, cdoGm, oCurNetSpeed, oCfgInetSpeed, oCfgLanSpeed,
+            kWantServerTick, kWantNetSpeed, cliTicksVal);
     }
 
     if (nm < 2 && !netDrv) return;
 
+    if (uintptr_t ge = readLiveGEngine()) {
+        tuneEngineObj(ge);
+    }
     if (netDrv && IsLiveObject(netDrv)) {
         tuneNetDriver(netDrv);
-    }
-    if (oCurNetSpeed >= 0 || oCfgInetSpeed >= 0 || oCfgLanSpeed >= 0) {
-        static DWORD s_lastConnScan = 0;
-        if (clsNetConn && (newDrv || s_lastConnScan == 0 || (now - s_lastConnScan) >= 10000u)) {
-            s_lastConnScan = now;
-            static std::vector<int8_t> s_cidConn(0x2000, -1);
-            static uintptr_t s_lastNetConnCls = 0;
-            if (s_lastNetConnCls != clsNetConn) {
-                std::fill(s_cidConn.begin(), s_cidConn.end(), (int8_t)-1);
-                s_lastNetConnCls = clsNetConn;
+        // Direct O(N_clients) connection tuning via UNetDriver::ServerConnection (+0x3C)
+        // and ClientConnections TArray (+0x30 data, +0x34 num) - avoids 140 ms GObjects scans.
+        if (oCurNetSpeed >= 0 || oCfgInetSpeed >= 0 || oCfgLanSpeed >= 0) {
+            uint32_t srvConn = 0;
+            if (TuneReadU32(netDrv + 0x3Cu, srvConn) && srvConn >= 0x10000u) {
+                tunePlayerObj((uintptr_t)srvConn);
             }
-            const uint32_t cnt = ObjCount();
-            for (uint32_t base = 0; base < cnt; base += 256) {
-                uintptr_t objs[256];
-                uint16_t cids[256];
-                const uint32_t got = ObjRun(base, 256, objs, cids);
-                for (uint32_t k = 0; k < got; ++k) {
-                    const uint16_t cid = cids[k];
-                    if (cid < 0x2000) {
-                        if (s_cidConn[cid] == 0) continue;
-                        const uintptr_t o = objs[k];
-                        if (!o || !IsLiveObject(o)) continue;
-                        if (s_cidConn[cid] < 0) s_cidConn[cid] = IsA(o, clsNetConn) ? 1 : 0;
-                        if (s_cidConn[cid] == 1) tunePlayerObj(o);
-                    } else {
-                        const uintptr_t o = objs[k];
-                        if (o && IsLiveObject(o) && IsA(o, clsNetConn)) tunePlayerObj(o);
+            uint32_t ccData = 0;
+            int ccNum = 0;
+            if (TuneReadU32(netDrv + 0x30u, ccData) && TuneReadI32(netDrv + 0x34u, ccNum) &&
+                ccData >= 0x10000u && ccNum > 0) {
+                const int lim = std::min(ccNum, 64);
+                for (int i = 0; i < lim; ++i) {
+                    uint32_t conn = 0;
+                    if (TuneReadU32((uintptr_t)ccData + (uintptr_t)i * 4u, conn) && conn >= 0x10000u) {
+                        tunePlayerObj((uintptr_t)conn);
                     }
                 }
             }
         }
+    }
+    if (oCurNetSpeed >= 0 || oCfgInetSpeed >= 0 || oCfgLanSpeed >= 0) {
         const uintptr_t pc = CameraPlayerController();
         if (pc && oPcPlayer >= 0 && IsLiveObject(pc)) {
             const uintptr_t lp = ReadU32(pc + oPcPlayer);
@@ -5280,55 +5396,59 @@ void NetTuneEngineRates(bool includeCdos)
 
     if (nm == 2 && worldInfo && IsLiveObject(worldInfo)) {
         const uintptr_t game = (oWiGame >= 0) ? ReadU32(worldInfo + oWiGame) : 0;
-        if (game && IsLiveObject(game)) {
-            int bw = 0;
-            if (oTotalBw >= 0 && TuneReadI32(game + oTotalBw, bw) && bw < kWantTotalBw) {
-                if (TuneWriteI32(game + oTotalBw, kWantTotalBw)) anyChanged = true;
+        if (game) tuneGameInfoObj(game);
+
+        auto tunePawnObj = [&](uintptr_t a) {
+            if (!a || !IsLiveObject(a)) return;
+            if (clsPawn && !IsA(a, clsPawn)) return;
+            bool isPlayer = (oPawnPri >= 0 && ReadU32(a + oPawnPri) != 0);
+            if (!isPlayer) {
+                char nmBuf[96] = "";
+                if (ObjName(a, nmBuf, sizeof nmBuf) && strstr(nmBuf, "Player")) isPlayer = true;
             }
-            if (oMaxDynBw >= 0 && TuneReadI32(game + oMaxDynBw, bw)) {
-                if (bw < kWantNetSpeed && TuneWriteI32(game + oMaxDynBw, kWantNetSpeed)) {
-                    bw = kWantNetSpeed;
-                    anyChanged = true;
-                }
-                dynBwVal = bw;
+            const float wantFreq = isPlayer ? kWantPlayerNetFreq : kWantAiNetFreq;
+            const float wantMin  = isPlayer ? kWantPlayerMinNetFreq : kWantAiMinNetFreq;
+            bool pChanged = false;
+            float fv = 0.0f;
+            if (TuneReadF32(a + oNetFreq, fv) && fv < wantFreq) {
+                if (TuneWriteF32(a + oNetFreq, wantFreq)) pChanged = true;
             }
-            if (oMinDynBw >= 0 && TuneReadI32(game + oMinDynBw, bw) && bw < kWantMinDynBw) {
-                if (TuneWriteI32(game + oMinDynBw, kWantMinDynBw)) anyChanged = true;
+            if (oMinNetFreq >= 0 && TuneReadF32(a + oMinNetFreq, fv) && fv < wantMin) {
+                if (TuneWriteF32(a + oMinNetFreq, wantMin)) pChanged = true;
             }
-        }
-        if (clsPawn && oNetFreq >= 0 && actorsData >= 0x10000u && actorsNum > 0) {
-            const int lim = std::min(actorsNum, 16384);
-            for (int i = 0; i < lim; ++i) {
-                uint32_t av = 0;
-                if (!TuneReadU32(actorsData + (uintptr_t)i * 4u, av) || av < 0x10000u) continue;
-                const uintptr_t a = (uintptr_t)av;
-                if (!IsLiveObject(a) || !IsA(a, clsPawn)) continue;
-                bool isPlayer = (oPawnPri >= 0 && ReadU32(a + oPawnPri) != 0);
-                if (!isPlayer) {
-                    char nmBuf[96] = "";
-                    if (ObjName(a, nmBuf, sizeof nmBuf) && strstr(nmBuf, "Player")) isPlayer = true;
+            if (pChanged) {
+                ++pawnsTuned;
+                anyChanged = true;
+            }
+        };
+
+        if (oNetFreq >= 0) {
+            if (oWiPawnList >= 0 && oPawnNext >= 0) {
+                uint32_t pv = 0;
+                if (TuneReadU32(worldInfo + oWiPawnList, pv)) {
+                    for (int guard = 0; pv >= 0x10000u && guard < 256; ++guard) {
+                        const uintptr_t p = (uintptr_t)pv;
+                        if (!IsLiveObject(p)) break;
+                        tunePawnObj(p);
+                        uint32_t nxt = 0;
+                        if (!TuneReadU32(p + oPawnNext, nxt) || nxt == pv) break;
+                        pv = nxt;
+                    }
                 }
-                const float wantFreq = isPlayer ? kWantPlayerNetFreq : kWantAiNetFreq;
-                const float wantMin  = isPlayer ? kWantPlayerMinNetFreq : kWantAiMinNetFreq;
-                bool pChanged = false;
-                float fv = 0.0f;
-                if (TuneReadF32(a + oNetFreq, fv) && fv < wantFreq) {
-                    if (TuneWriteF32(a + oNetFreq, wantFreq)) pChanged = true;
-                }
-                if (oMinNetFreq >= 0 && TuneReadF32(a + oMinNetFreq, fv) && fv < wantMin) {
-                    if (TuneWriteF32(a + oMinNetFreq, wantMin)) pChanged = true;
-                }
-                if (pChanged) {
-                    ++pawnsTuned;
-                    anyChanged = true;
+            } else if (clsPawn && actorsData >= 0x10000u && actorsNum > 0) {
+                const int lim = std::min(actorsNum, 16384);
+                for (int i = 0; i < lim; ++i) {
+                    uint32_t av = 0;
+                    if (!TuneReadU32(actorsData + (uintptr_t)i * 4u, av) || av < 0x10000u) continue;
+                    tunePawnObj((uintptr_t)av);
                 }
             }
         }
     }
 
     if (anyChanged || newDrv) {
-        Log("net: high-rate tuning (drvTick %d->%d maxRate %d->%d inet %d->%d clamp=%d dynBW=%d conns=%d pawns=%d)",
+        Log("net: high-rate tuning (drvTick %d->%d maxRate %d->%d inet %d->%d clamp=%d dynBW=%d cliTicks=%.0f netGate=%d conns=%d pawns=%d)",
             oldDrvTick, newDrvTick, oldMaxRate, newMaxRate, oldInetRate, newInetRate,
-            clampVal, dynBwVal, connsTuned, pawnsTuned);
+            clampVal, dynBwVal, cliTicksVal, g_netTickGatePatched ? 1 : 0, connsTuned, pawnsTuned);
     }
 }

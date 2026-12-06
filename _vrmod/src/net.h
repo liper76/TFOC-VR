@@ -181,6 +181,8 @@ struct NetRemotePose {
     VrNetPosePkt curr;
     unsigned long prevTick = 0;
     unsigned long currTick = 0;
+    double prevSec = 0.0;
+    double currSec = 0.0;
 };
 
 void NetPublishLocalVRPose(const VrNetPosePkt& pkt);

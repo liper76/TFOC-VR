@@ -1834,7 +1834,7 @@ static void GripRefresh()
         memcpy(g_wg.gunGrip, g, sizeof g);
         g_wg.grip = true;
     }
-    if (ReadIniFloats(sec.c_str(), L"Foregrip", f, 3) == 3 && f[0] * f[0] + f[1] * f[1] + f[2] * f[2] > 0.0025f) {
+    if (loadGripAndAim && ReadIniFloats(sec.c_str(), L"Foregrip", f, 3) == 3 && f[0] * f[0] + f[1] * f[1] + f[2] * f[2] > 0.0025f) {
         memcpy(g_wg.foregrip, f, sizeof f);
         g_wg.fore = true;
     }
