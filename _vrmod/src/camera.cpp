@@ -391,6 +391,17 @@ static bool g_lastPairFirst;
 static volatile int g_singleEye = -1;   // AFR: the eye of this frame (the viewport draw and the HUD split need it)
 static volatile bool g_drawPovOn;     // the viewport drawing under way: the render's view point is g_drawPov
 static TPOV g_drawPov;
+
+bool CameraGetDrawPov(float pos[3], int rot[3], float& fov, float& nearClip)
+{
+    const TPOV& p = g_drawPovOn ? g_drawPov : g_headPov;
+    if (!isfinite(p.x) || !isfinite(p.y) || !isfinite(p.z) || p.fov < 10.0f) return false;
+    pos[0] = p.x; pos[1] = p.y; pos[2] = p.z;
+    rot[0] = p.pitch; rot[1] = p.yaw; rot[2] = p.roll;
+    fov = p.fov;
+    nearClip = g_cfg.vrEnabled ? g_cfg.nearClip : 100.0f;
+    return true;
+}
 float CameraDrawRollDegrees()
 {
     return (short)(uint16_t)(g_drawPovOn ? g_drawPov.roll : g_headPov.roll) * (360.0f / 65536.0f);

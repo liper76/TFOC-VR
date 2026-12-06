@@ -1,6 +1,7 @@
 // The game only accepts a resolution that is in the adapter's display mode list. The VR render size (square, e.g.
 // 2560x2560) is appended to the list D3D9 (dgVoodoo) reports, so the registry's answer (registry.cpp) is accepted.
 #include "common.h"
+#include "sdk_render.h"
 #include <d3d9.h>
 #include "MinHook.h"
 #include <mutex>
@@ -46,12 +47,14 @@ static HRESULT STDMETHODCALLTYPE HookCreateDevice(IDirect3D9* d, UINT adapter, D
 
 void D3D9BeforeReset()
 {
+    SdkRenderBeforeReset();
     std::lock_guard<std::mutex> lk(g_flushMu);
     if (g_flushQuery) { g_flushQuery->Release(); g_flushQuery = nullptr; }
 }
 
 void D3D9AfterReset()
 {
+    SdkRenderAfterReset();
     std::lock_guard<std::mutex> lk(g_flushMu);
     if (g_dev && !g_flushQuery) g_dev->CreateQuery(D3DQUERYTYPE_EVENT, &g_flushQuery);
 }

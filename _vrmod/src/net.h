@@ -12,6 +12,8 @@ struct NetLobbyInfo {
     std::string map;
     std::string host;
     uint32_t migr = 0;      // the server's hand-over token (a successor's lobby), 0 none
+    std::string modId;      // active SDK mod ID (empty = vanilla)
+    uint32_t modHash = 0;   // active SDK mod content hash
 };
 
 enum NetServerSource { kSrvSteam = 0, kSrvLan = 1, kSrvSaved = 2 };
@@ -30,6 +32,8 @@ struct NetServerEntry {
     bool online = true;     // false for unprobed saved IP (still 1-click joinable)
     bool isLocalSelf = false;
     uint32_t migr = 0;      // the server's hand-over token once a successor's map is up (host migration), 0 none
+    std::string modId;      // active SDK mod ID (empty = vanilla)
+    uint32_t modHash = 0;   // active SDK mod content hash
 };
 
 struct NetUiState {
@@ -101,6 +105,7 @@ struct NetHostOptions {
     int timeLimit = 0;     // minutes (?TimeLimit=), versus modes but Bruticus
     int pointsToWin = 0;   // ?PointsToWin=, versus modes but Bruticus
     int bossSelection = 0; // BRUT mode: 0 = Always Host, 1 = Boss Rotation
+    std::string modId;     // active SDK mod ID (empty = vanilla)
 };
 void NetSetHostOptions(const NetHostOptions& o);
 NetHostOptions NetGetHostOptions();
@@ -113,6 +118,8 @@ struct NetHostInfo {                          // the server this game runs (NetI
     int maxPlayers = 0, access = 0, gamePort = 0, queryPort = 0;
     bool steamLobby = false;                  // a Steam lobby of ours lists it
     uint64_t lobbyId = 0;
+    std::string modId;
+    uint32_t modHash = 0;
 };
 NetHostInfo NetGetHostInfo();
 void NetSetHostPlayerCount(int n);            // netui: the match's players (the GRI's PRIArray), for the LAN beacon
@@ -318,5 +325,28 @@ struct NetRemoteProp {
 void NetPublishLocalProp(const VrNetPropPkt& pkt, bool important = false);
 bool NetHasRemoteProps();
 int  NetGetRemoteProps(NetRemoteProp* out, int maxCount);
+
+// Networked SDK Mod Sync (Channel 2 'TVRS', 96 bytes): active map/mode/character mod IDs & content hash
+constexpr uint32_t kVrSdkMagic = 0x53525654u; // 'TVRS'
+#pragma pack(push, 1)
+struct VrNetSdkPkt {
+    uint32_t magic;        // 'TVRS'
+    uint8_t  version;      // 1
+    uint8_t  flags;        // bit0 = fromHost, bit1 = hasCharMod
+    uint16_t seq;
+    uint64_t senderId;     // stamped by host bridge / game peer
+    uint32_t modHash;      // FNV-1a content hash of host's active mod
+    char     modId[20];    // primary active mod ID (null-terminated)
+    char     mapMod[20];   // active custom map mod ID
+    char     modeMod[18];  // active custom mode mod ID
+    char     charMod[18];  // sender's active character/attachment mod ID
+};
+#pragma pack(pop)
+static_assert(sizeof(VrNetSdkPkt) == 96, "VrNetSdkPkt must be 96 bytes");
+
+void NetPublishSdkState(const VrNetSdkPkt& pkt);
+bool NetGetLatestHostSdkPkt(VrNetSdkPkt& out);
+int  NetGetRemoteSdkPkts(VrNetSdkPkt* out, int maxCount);
+void NetSetLobbySdkMod(const std::string& modId, uint32_t modHash);
 void NetClearRemoteProps();
 void NetTuneEngineRates(bool includeCdos = false);

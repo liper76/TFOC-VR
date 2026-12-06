@@ -371,6 +371,8 @@ bool EnginePreloadBruticus(bool applyBossBalance);
 bool EngineBruticusLoaded();
 void GfxQueueBruticusPreload(bool applyBossBalance);
 bool VRFlatSettingsOpen();
+bool VRFlatSettingsWndMsg(UINT msg, WPARAM w, LPARAM l);
+bool VRFlatSettingsHandleGamepad(XINPUT_GAMEPAD& pad);
 void VRCloseOverlaysOnTravel();
 void VRDebugFlatShot(const char* path);
 
@@ -452,6 +454,7 @@ void VRFingerCurls(int hand, float out[4]); // index, middle, ring, thumb bend (
 uintptr_t CameraPlayerController();      // the player's controller the aim was last set for (0: none yet)
 uintptr_t CameraCurrentActor();          // the current ACamera actor in FillCameraCache (0: none yet)
 uintptr_t CameraPlayerPawn();            // the player's pawn while the game camera runs (any view)
+bool CameraGetDrawPov(float pos[3], int rot[3], float& fov, float& nearClip);
 bool BodyHeadWorld(float out[3]);       // body.cpp: the robot's head bone in the world (fresh: true)
 bool BodyHeadRot(float out[9]);         // body.cpp: full 3x3 world rotation of robot's head (cols = fwd, right, up; row-major m[row*3+col])
 bool BodyPuppetHeadRot(float out[9]);   // body.cpp: full 3x3 world rotation of active cinematic puppet's head

@@ -2560,9 +2560,9 @@ std::string PmHostMenu(void* view, const std::string& A, uintptr_t pc)
     if (bans) PmItem(view, A, m, Fmt(NuTr(kTxtPmUnbanRu, kTxtPmUnbanEn), bans), "unban");
 
     const std::string st = PmSub(view, A, m, NuTr(kTxtPmSettingsRu, kTxtPmSettingsEn));
-    if (mode >= 2 && mode <= 7) {   // the versus modes + Bruticus 1v4 (Escalation keeps its own)
+    if (mode >= 2 && mode < NetUiModeCount()) {   // versus modes + Bruticus 1v4 + custom modes
         const std::string s = PmSub(view, A, st, NuTr(kTxtPmModeRu, kTxtPmModeEn) + NetModeLabel(mode, en));
-        for (int i = 2; i <= 7; i++) PmItem(view, A, s, Mark(i == mode, NetModeLabel(i, en)), "mode " + std::to_string(i));
+        for (int i = 2; i < NetUiModeCount(); i++) PmItem(view, A, s, Mark(i == mode, NetModeLabel(i, en)), "mode " + std::to_string(i));
     }
     if (mode >= 0 && NetUiMapCount(mode) > 1) {
         const std::string s = PmSub(view, A, st, NuTr(kTxtPmMapRu, kTxtPmMapEn) + (map >= 0 ? NetMapLabel(mode, map, en) : W(hi.mapPkg)));
@@ -2768,7 +2768,7 @@ bool SrvRun(const std::string& cmd, uintptr_t cur)
         Log("netui: srv: map %s", NetMapPackage(mode, arg).c_str());
         NetUiSelect(mode, arg);
         NetUiUpdateServer();
-    } else if (!_stricmp(c, "mode") && arg >= 2 && arg <= 7) {
+    } else if (!_stricmp(c, "mode") && arg >= 2 && arg < NetUiModeCount()) {
         o.maxPlayers = o.timeLimit = o.pointsToWin = 0;   // the new mode's own (as the host settings' mode row)
         NetSetHostOptions(o);
         int nmap = 0;
@@ -2953,7 +2953,7 @@ void NativeUiBeginJoinWatch(const std::wstring& who)
 
 void NativeUiCancelJoin()
 {
-    EngineConsoleCommand(CameraPlayerController(), "cancel");
+    EngineDebugConsoleCommand("cancel");
     NetJoinFailed();
     g_joinFailUntil = 0;
     g_pendSince = 0;

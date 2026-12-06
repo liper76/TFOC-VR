@@ -39,5 +39,6 @@ bool ServerBrowserRenderPixels(std::vector<uint32_t>& outBgra, int& outW, int& o
 
 // Debug helpers ("mp sb ...")
 void ServerBrowserSetTab(int tab);
+void ServerBrowserToggleKeypad();
 void ServerBrowserSetSort(int col);
 bool ServerBrowserDumpBmp(const char* path);

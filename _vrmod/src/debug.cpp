@@ -26,6 +26,8 @@
 //                                           (or the one an ability class name finds; "-": its own item's again)
 // The exe is ASLR-relocated: hex addresses are absolute; "exe+<hex>" is accepted too.
 #include "common.h"
+#include "sdk_mods.h"
+#include "serverbrowser.h"
 #include <stdio.h>
 #include <string.h>
 #include <ctype.h>
@@ -1633,6 +1635,12 @@ static void RunLine(const char* line)
         if (n == 3 && a) VRDebugSettingsTabView(b, c);
         else if (n == 2 && a) VRDebugSettingsTab(b);
         else if (n >= 1) VRDebugSettings(a);
+    } else if (!strncmp(line, "sdk ", 4)) {
+        SdkDebugCommand(line + 4);
+    } else if (!strcmp(line, "sdk")) {
+        SdkDebugCommand("status");
+    } else if (!strcmp(line, "sbkeypad")) {
+        ServerBrowserToggleKeypad();
     } else if (!strncmp(line, "flatshot ", 9)) {
         const char* p = line + 9;
         while (*p == ' ') ++p;

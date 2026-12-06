@@ -590,19 +590,20 @@ static void PumpTunnel()
             const bool isBoss = ((msgSz == 64  || msgSz == 88)  && magic == 0x42525654u);
             const bool isBossClientGrab = (msgSz == 88 && magic == 0x42525654u && (buf[14] & 0x04u) != 0);
             const bool isMigr = (msgSz == 96  && magic == 0x4D525654u);
-            const bool isProp = (msgSz == 68  && magic == 0x4F525654u);
-            if (!isPose && !isBoss && !isMigr && !isProp) continue;
+            const bool isProp = ((msgSz == 68 || msgSz == 88) && magic == 0x4F525654u);
+            const bool isSdk  = (msgSz == 96  && magic == 0x53525654u);
+            if (!isPose && !isBoss && !isMigr && !isProp && !isSdk) continue;
             uint64_t sid = sender.ConvertToUint64();
             if (g_st.role == kHost && (!IsLobbyMember(sid) || (isBoss && !isBossClientGrab))) continue;   // host accepts only client-boss grab packets from clients
             if (g_st.role == kClient && sid != g_st.hostId) continue;
-            if (g_st.role == kHost && (isPose || isMigr || isProp)) memcpy(buf + 8, &sid, sizeof(sid));   // stamp authoritative Steam senderId
+            if (g_st.role == kHost && (isPose || isMigr || isProp || isSdk)) memcpy(buf + 8, &sid, sizeof(sid));   // stamp authoritative Steam senderId
             g_st.poseRx++;
             if (g_st.poseSock != INVALID_SOCKET && g_st.poseClientKnown) {
                 sendto(g_st.poseSock, (const char*)buf, (int)msgSz, 0,
                        (const sockaddr*)&g_st.poseClientAddr, sizeof(g_st.poseClientAddr));
             }
-            if (g_st.role == kHost && (isPose || isProp)) {
-                const EP2PSend how = (isProp && (buf[5] == 4 || buf[5] == 5)) ? k_EP2PSendReliable : k_EP2PSendUnreliableNoDelay;
+            if (g_st.role == kHost && (isPose || isProp || isSdk)) {
+                const EP2PSend how = (isSdk || (isProp && (buf[5] == 4 || buf[5] == 5))) ? k_EP2PSendReliable : k_EP2PSendUnreliableNoDelay;
                 RelayCh2ToLobbyMembers(net, now, buf, msgSz, how, sid, true);
             }
         }
@@ -621,18 +622,19 @@ static void PumpTunnel()
             const bool isBossClientGrab = (r == 88 && magic == 0x42525654u && g_st.role == kClient && (buf[14] & 0x04u) != 0);
             const bool isBoss = isBossHost || isBossClientGrab;
             const bool isMigr = (r == 96  && magic == 0x4D525654u);
-            const bool isProp = (r == 68  && magic == 0x4F525654u);
+            const bool isProp = ((r == 68 || r == 88) && magic == 0x4F525654u);
+            const bool isSdk  = (r == 96  && magic == 0x53525654u);
             if (isMigr) {   // reliable: the host's last plan when it leaves must get through
                 if (g_st.role == kHost) {
                     RelayCh2ToLobbyMembers(net, now, buf, (uint32_t)r, k_EP2PSendReliable, 0, false);
                 } else if (g_st.role == kClient && g_st.hostId) {
                     net->SendP2PPacket(CSteamID(g_st.hostId), buf, (uint32_t)r, k_EP2PSendReliable, 2);
                 }
-            } else if (isPose || isBoss || isProp) {
-                const EP2PSend how = (isProp && (buf[5] == 4 || buf[5] == 5)) ? k_EP2PSendReliable : k_EP2PSendUnreliableNoDelay;
+            } else if (isPose || isBoss || isProp || isSdk) {
+                const EP2PSend how = (isSdk || (isProp && (buf[5] == 4 || buf[5] == 5))) ? k_EP2PSendReliable : k_EP2PSendUnreliableNoDelay;
                 if (g_st.role == kHost) {
                     RelayCh2ToLobbyMembers(net, now, buf, (uint32_t)r, how, 0, true);
-                } else if (g_st.role == kClient && g_st.hostId && (isPose || isProp || isBossClientGrab)) {
+                } else if (g_st.role == kClient && g_st.hostId && (isPose || isProp || isSdk || isBossClientGrab)) {
                     net->SendP2PPacket(CSteamID(g_st.hostId), buf, (uint32_t)r, how, 2);
                     g_st.poseTx++;
                 }
@@ -738,12 +740,16 @@ static std::string CmdList()
         const char* map  = mm->GetLobbyData(lid, "map");
         const char* host = mm->GetLobbyData(lid, "host");
         const char* migr = mm->GetLobbyData(lid, "migr");   // the server's hand-over token (a successor's lobby)
-        char ln[352];
-        _snprintf_s(ln, _TRUNCATE, "L id=%llu members=%d/%d mode=%s map=%s migr=%lu host=\"%s\"\n",
+        const char* mod  = mm->GetLobbyData(lid, "mod");
+        const char* mhsh = mm->GetLobbyData(lid, "mhash");
+        char ln[448];
+        _snprintf_s(ln, _TRUNCATE, "L id=%llu members=%d/%d mode=%s map=%s migr=%lu mod=%s mhash=%s host=\"%s\"\n",
                     (unsigned long long)id, mem, maxM,
                     SanitizeToken(mode && *mode ? mode : "?").c_str(),
                     SanitizeToken(map  && *map  ? map  : "?").c_str(),
                     migr && *migr ? strtoul(migr, nullptr, 10) : 0ul,
+                    SanitizeToken(mod  && *mod  ? mod  : "-").c_str(),
+                    SanitizeToken(mhsh && *mhsh ? mhsh : "0").c_str(),
                     SanitizeToken(host && *host ? host : "?").c_str());
         out += ln;
     }
@@ -939,6 +945,17 @@ int wmain(int argc, wchar_t** argv)
                     _snprintf_s(tok, _TRUNCATE, "%lu", strtoul(cmdPtr + 5, nullptr, 10));
                     g_api.Matchmaking()->SetLobbyData(CSteamID(g_st.lobbyId), "migr", tok);
                     BridgeLog("Lobby: %llu hand-over token %s", (unsigned long long)g_st.lobbyId, tok);
+                    resp = BuildStatusLine("OK");
+                } else {
+                    resp = BuildStatusLine("ERR reason=not_host");
+                }
+            } else if (!strncmp(cmdPtr, "MOD ", 4)) {
+                if (g_st.steamOk && g_st.role == kHost && g_st.lobbyId) {
+                    char mid[32] = "-", mh[16] = "0";
+                    sscanf_s(cmdPtr + 4, "%31s %15s", mid, (unsigned)sizeof(mid), mh, (unsigned)sizeof(mh));
+                    g_api.Matchmaking()->SetLobbyData(CSteamID(g_st.lobbyId), "mod", !strcmp(mid, "-") ? "" : mid);
+                    g_api.Matchmaking()->SetLobbyData(CSteamID(g_st.lobbyId), "mhash", mh);
+                    BridgeLog("Lobby: %llu sdk mod=%s hash=%s", (unsigned long long)g_st.lobbyId, mid, mh);
                     resp = BuildStatusLine("OK");
                 } else {
                     resp = BuildStatusLine("ERR reason=not_host");

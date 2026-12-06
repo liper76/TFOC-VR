@@ -425,6 +425,15 @@ uint64_t g_poseTxCount = 0, g_poseRxCount = 0;
 HANDLE g_poseThread = nullptr;
 
 std::mutex g_propMu;
+std::mutex g_sdkMu;
+VrNetSdkPkt g_localSdkPkt = {};
+bool g_hasLocalSdkPkt = false;
+bool g_localSdkDirty = false;
+VrNetSdkPkt g_hostSdkPkt = {};
+bool g_hasHostSdkPkt = false;
+std::unordered_map<uint64_t, VrNetSdkPkt> g_remoteSdkPkts;
+uint32_t g_hostModHash = 0;
+std::string g_hostModId;
 struct LocalPropOut {
     VrNetPropPkt pkt = {};
     DWORD lastSendTick = 0;
@@ -1465,6 +1474,11 @@ void ApplyStatusResponse(const std::string& resp)
                 info.mode = ExtractField(ln, "mode");
                 info.map = ExtractField(ln, "map");
                 info.migr = (uint32_t)strtoul(ExtractField(ln, "migr").c_str(), nullptr, 10);
+                {
+                    std::string m = ExtractField(ln, "mod");
+                    if (!m.empty() && m != "-" && m != "?") info.modId = m;
+                    info.modHash = (uint32_t)strtoul(ExtractField(ln, "mhash").c_str(), nullptr, 16);
+                }
                 info.host = ExtractField(ln, "host");
                 if (info.lobbyId) g_ui.lobbies.push_back(info);
             }
@@ -1773,10 +1787,17 @@ void PumpHostBeacon()
         if (access >= 2 && !(migTok && migReady && askTok == migTok)) continue;
         char migField[24] = "";
         if (migTok && migReady) _snprintf_s(migField, _TRUNCATE, " migr=%u", migTok);
+        char modField[64] = "";
+        {
+            std::lock_guard<std::mutex> lk(g_mu);
+            if (!g_hostModId.empty()) {
+                _snprintf_s(modField, _TRUNCATE, " mod=%s mhash=%08X", g_hostModId.c_str(), (unsigned)g_hostModHash);
+            }
+        }
         char reply[512];
         int rlen = _snprintf_s(reply, _TRUNCATE,
-            "TFOCVR_A tok=%s sid=%u%s name=\"%s\" mode=%s map=%s players=%d max=%d port=%d",
-            tok.c_str(), g_hostInstanceId, migField, hostName.c_str(),
+            "TFOCVR_A tok=%s sid=%u%s%s name=\"%s\" mode=%s map=%s players=%d max=%d port=%d",
+            tok.c_str(), g_hostInstanceId, migField, modField, hostName.c_str(),
             modeTag.empty() ? "SV" : modeTag.c_str(),
             mapPkg.empty() ? "ESC_Ark_BASE_m" : mapPkg.c_str(),
             players, std::max(1, maxPlayers), g_cfg.netGamePort);
@@ -1817,6 +1838,8 @@ struct LanReply {
     int maxPlayers = 4;
     int pingMs = 0;
     uint32_t migr = 0;
+    std::string modId;
+    uint32_t modHash = 0;
 };
 
 // extraIps: a migrating client's probes (the successor's address); migrTok: the server's token in the query, so a
@@ -1952,6 +1975,11 @@ void RunUnifiedRefresh(const std::vector<std::string>* extraIps = nullptr, uint3
                 rep.maxPlayers = std::max(rep.players, atoi(ExtractField(ln, "max").c_str()));
                 rep.pingMs = std::max(0, (int)(GetTickCount() - tSent));
                 rep.migr = (uint32_t)strtoul(ExtractField(ln, "migr").c_str(), nullptr, 10);
+                {
+                    std::string m = SanitizeTokenField(ExtractField(ln, "mod"), 24, true);
+                    if (m != "-" && m != "?") rep.modId = m;
+                    rep.modHash = (uint32_t)strtoul(ExtractField(ln, "mhash").c_str(), nullptr, 16);
+                }
 
                 replyByIpPort[rep.addr] = rep;
                 replyByIp[rep.ip] = rep;
@@ -1989,6 +2017,8 @@ void RunUnifiedRefresh(const std::vector<std::string>* extraIps = nullptr, uint3
             e.online = true;
             e.isLocalSelf = (g_ui.role == "HOST" && g_ui.lobbyId != 0 && lb.lobbyId == g_ui.lobbyId);
             e.migr = lb.migr;
+            e.modId = lb.modId;
+            e.modHash = lb.modHash;
             merged.push_back(std::move(e));
             ++cSteam;
         }
@@ -2006,6 +2036,8 @@ void RunUnifiedRefresh(const std::vector<std::string>* extraIps = nullptr, uint3
             e.online = true;
             e.isLocalSelf = (r.sid != 0 && r.sid == g_hostInstanceId);
             e.migr = r.migr;
+            e.modId = r.modId;
+            e.modHash = r.modHash;
             merged.push_back(std::move(e));
             ++cLan;
         }
@@ -2628,6 +2660,29 @@ DWORD WINAPI NetPoseThread(LPVOID)
                     continue;
                 }
 
+                if (got == (int)sizeof(VrNetSdkPkt) && *(const uint32_t*)rbuf == kVrSdkMagic) {
+                    VrNetSdkPkt pkt = {};
+                    memcpy(&pkt, rbuf, sizeof(pkt));
+                    pkt.modId[19] = 0; pkt.mapMod[19] = 0; pkt.modeMod[17] = 0; pkt.charMod[17] = 0;
+                    if (pkt.senderId == myId) continue;
+                    if (!acceptClientSrc(from, fromBridge)) continue;
+                    const uint64_t pKey = ((uint64_t)from.sin_addr.s_addr << 16) | (uint64_t)from.sin_port;
+                    if (hostActive && !fromBridge && !registerLanPeer(pKey, from, pkt.senderId, false)) continue;
+                    {
+                        std::lock_guard<std::mutex> lk(g_sdkMu);
+                        if ((pkt.flags & 1u) != 0 && !hostActive) {
+                            g_hostSdkPkt = pkt;
+                            g_hasHostSdkPkt = true;
+                        }
+                        g_remoteSdkPkts[pkt.senderId] = pkt;
+                    }
+                    if (hostActive) {
+                        sendToLanPeers(rbuf, got, !fromBridge, pKey);
+                        if (!fromBridge && role == "HOST") sendToBridgePose(rbuf, got);
+                    }
+                    continue;
+                }
+
                 if (got == (int)sizeof(VrNetPropPkt) && *(const uint32_t*)rbuf == kVrPropMagic) {
                     VrNetPropPkt pkt;
                     memcpy(&pkt, rbuf, sizeof(pkt));
@@ -2828,6 +2883,29 @@ DWORD WINAPI NetPoseThread(LPVOID)
                         }
                     }
                 }
+            }
+
+            // Outbound SDK mod state packet ('TVRS', 96 B, 200 ms throttle)
+            {
+                static DWORD lastSdkSend = 0;
+                static uint16_t sdkTxSeq = 0;
+                VrNetSdkPkt sp = {};
+                bool sendSdk = false;
+                {
+                    std::lock_guard<std::mutex> lk(g_sdkMu);
+                    if (g_hasLocalSdkPkt && (g_localSdkDirty || (now - lastSdkSend >= 500))) {
+                        sp = g_localSdkPkt;
+                        sp.magic = kVrSdkMagic;
+                        sp.version = 1;
+                        sp.seq = ++sdkTxSeq;
+                        sp.senderId = myId;
+                        if (hostActive) sp.flags |= 1u;
+                        g_localSdkDirty = false;
+                        lastSdkSend = now;
+                        sendSdk = true;
+                    }
+                }
+                if (sendSdk) dispatchLocalCh2(&sp, sizeof(sp));
             }
         }
 
@@ -4155,6 +4233,47 @@ int NetRemoteIkSimMode()
     return (int)InterlockedCompareExchange(&g_ikSimMode, 0, 0);
 }
 
+void NetPublishSdkState(const VrNetSdkPkt& pkt)
+{
+    std::lock_guard<std::mutex> lk(g_sdkMu);
+    g_localSdkPkt = pkt;
+    g_hasLocalSdkPkt = true;
+    g_localSdkDirty = true;
+}
+
+bool NetGetLatestHostSdkPkt(VrNetSdkPkt& out)
+{
+    std::lock_guard<std::mutex> lk(g_sdkMu);
+    if (!g_hasHostSdkPkt) return false;
+    out = g_hostSdkPkt;
+    return true;
+}
+
+int NetGetRemoteSdkPkts(VrNetSdkPkt* out, int maxCount)
+{
+    if (!out || maxCount <= 0) return 0;
+    std::lock_guard<std::mutex> lk(g_sdkMu);
+    int n = 0;
+    for (const auto& kv : g_remoteSdkPkts) {
+        if (n >= maxCount) break;
+        out[n++] = kv.second;
+    }
+    return n;
+}
+
+void NetSetLobbySdkMod(const std::string& modId, uint32_t modHash)
+{
+    {
+        std::lock_guard<std::mutex> lk(g_mu);
+        g_hostModId = modId;
+        g_hostModHash = modHash;
+    }
+    char cmd[96];
+    _snprintf_s(cmd, _TRUNCATE, "MOD %s %08X", modId.empty() ? "-" : modId.c_str(), (unsigned)modHash);
+    std::string resp;
+    SendBridgeCmd(cmd, resp, 800);
+}
+
 void NetPublishLocalProp(const VrNetPropPkt& pkt, bool important)
 {
     if (!pkt.propId) return;
@@ -4195,6 +4314,11 @@ void NetClearRemoteProps()
         g_localProps.clear();
         g_remoteProps.clear();
         InterlockedExchange(&g_remotePropCount, 0);
+    }
+    {
+        std::lock_guard<std::mutex> lk(g_sdkMu);
+        g_hasHostSdkPkt = false;
+        g_remoteSdkPkts.clear();
     }
     {
         std::lock_guard<std::mutex> lk(g_poseMu);

@@ -98,6 +98,10 @@ static DWORD Merged(PFN_GetState fn, DWORD user, XINPUT_STATE* st)
         if (!realOk && !hasDbg) return r;
         if (!realOk) { ZeroMemory(st, sizeof *st); r = ERROR_SUCCESS; }
         if (hasDbg) { MergePad(st->Gamepad, v); st->dwPacketNumber += ++packet; }
+        if (VRFlatSettingsOpen() && VRFlatSettingsHandleGamepad(st->Gamepad)) {
+            st->Gamepad = {};
+            return r;
+        }
         if (ServerBrowserIsOpen() && ServerBrowserHandleGamepad(st->Gamepad)) {
             st->Gamepad = {};
             return r;

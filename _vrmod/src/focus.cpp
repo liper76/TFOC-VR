@@ -50,8 +50,13 @@ static LRESULT CALLBACK GameWndProc(HWND h, UINT msg, WPARAM w, LPARAM l)
 {
     if (!VRIsRunning() && VRFlatSettingsOpen()) {
         if (msg == WM_SETCURSOR) { SetCursor(nullptr); return TRUE; }
+        if (msg == WM_SYSKEYDOWN || msg == WM_SYSKEYUP) return CallWindowProcW(g_origWndProc, h, msg, w, l);
+        if (msg == WM_MOUSEWHEEL || msg == WM_KEYDOWN || msg == WM_LBUTTONDOWN || msg == WM_LBUTTONUP) {
+            VRFlatSettingsWndMsg(msg, w, l);
+            return 0;
+        }
         if (msg == WM_INPUT || (msg >= WM_MOUSEFIRST && msg <= WM_MOUSELAST) ||
-            msg == WM_KEYDOWN || msg == WM_KEYUP || msg == WM_CHAR || msg == WM_SYSKEYDOWN || msg == WM_SYSKEYUP) {
+            msg == WM_KEYUP || msg == WM_CHAR) {
             return 0;
         }
     } else if (ServerBrowserIsOpen() && ServerBrowserHandleWndMsg(h, msg, w, l)) {

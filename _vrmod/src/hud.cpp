@@ -9,6 +9,7 @@
 // gfx.cpp draws the HUD movie in passes (HudSetLayer): the markers into the eye image (the frame's target), the rest
 // into the panel layer, the crosshair into a reticle layer of its own (the VR reticle).
 #include "common.h"
+#include "sdk_render.h"
 #include <d3d9.h>
 #include <d3d11.h>
 #include "MinHook.h"
@@ -324,6 +325,22 @@ static void __fastcall HookSetRT(void* self, void* edx, void* rt, void* depth)
     g_origSetRT(self, edx, rt, depth);
     int eye = VRDrawEye();
     IDirect3DDevice9* dev = D3D9Device();
+    if (dev) {
+        if (depth != nullptr) {
+            IDirect3DSurface9* sRT = nullptr;
+            IDirect3DSurface9* sDS = nullptr;
+            if (SUCCEEDED(dev->GetRenderTarget(0, &sRT)) && sRT) {
+                if (SUCCEEDED(dev->GetDepthStencilSurface(&sDS)) && sDS) {
+                    SdkRenderNoteSceneSurfaces(sRT, sDS);
+                    sDS->Release();
+                }
+                sRT->Release();
+            }
+        }
+        if (CalledFrom(_AddressOfReturnAddress(), kHudBindCallerRva)) {
+            SdkRenderWorld3D(dev);
+        }
+    }
     if (trace && dev) {   // the target's size: which of the game's targets it is
         IDirect3DSurface9* s = nullptr;
         D3DSURFACE_DESC d = {};

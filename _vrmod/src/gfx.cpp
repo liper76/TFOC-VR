@@ -4,6 +4,7 @@
 #include "common.h"
 #include "serverbrowser.h"
 #include "bossmode.h"
+#include "sdk_mods.h"
 #include "vricons.h"
 #include "vrprompts.h"
 #include "MinHook.h"
@@ -2144,7 +2145,7 @@ void GfxTick()
             for (const auto& cc : consoleCmds) Log("gfx: console \"%s\" failed (no PlayerController)", cc.c_str());
         }
     }
-    if (!travelPending) BossModeTick();
+    if (!travelPending) { BossModeTick(); SdkTick(); }
     MenuMouseTick(pointer);
     for (auto& l : q) Run(l);
 }

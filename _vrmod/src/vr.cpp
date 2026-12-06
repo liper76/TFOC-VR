@@ -3246,7 +3246,7 @@ static void UpdateInput()
     long dbgTab = InterlockedExchange(&g_dbgSetTab, -1);
     long dbgSub = InterlockedExchange(&g_dbgSetSubView, -1);
     if (!SettingsIsOpen() &&
-        (((gameMenu || loadingMenu) && (vrBtnAction || (yBtnNow && !s_yMenuWas))) ||
+        (((gameMenu || loadingMenu) && (vrBtnAction || (yBtnNow && !s_yMenuWas && !ServerBrowserIsOpen()))) ||
          ((gameplay || loadingMenu) && menuBtn && GetBool(xr.btn[kA]) && !g_in.menuCombo) ||
          ((gameplay || gameMenu || loadingMenu) && dbgSet == 1))) {
         SettingsOpen();
@@ -3333,7 +3333,7 @@ static void UpdateInput()
     }
     if (GetBool(xr.btn[kA]) && !g_in.afterMenu && !hoveringVrBtn) p.wButtons |= XINPUT_GAMEPAD_A;
     if (GetBool(xr.btn[kX])) p.wButtons |= XINPUT_GAMEPAD_X;
-    bool b = bBtnNow && !(g_in.afterMenu && gameMenu), y = yBtnNow && !gameMenu;
+    bool b = bBtnNow && !(g_in.afterMenu && gameMenu), y = yBtnNow && (!gameMenu || ServerBrowserIsOpen());
     bool lClick = GetBool(xr.btn[kLClick]), rClick = GetBool(xr.btn[kRClick]);
     // L3 click recenters the world-locked Main/Pause Menu screen in front of the player
     {
@@ -3355,7 +3355,7 @@ static void UpdateInput()
         }
         if (!gL) g_in.menuGripLock[0] = false;
         if (!gR) g_in.menuGripLock[1] = false;
-        bool menuUp = UIMenuCapturesInput() || StoreInUse();
+        bool menuUp = UIMenuCapturesInput() || StoreInUse() || ServerBrowserIsOpen();
         if (b && (menuUp || !CameraCutsceneSkipBlocked())) p.wButtons |= XINPUT_GAMEPAD_B;
         if (y) p.wButtons |= XINPUT_GAMEPAD_Y;
         // Only pass grips as LB/RB inside an actual menu (and only on a fresh squeeze, NEVER a grip carried over from gameplay!)
@@ -3366,7 +3366,7 @@ static void UpdateInput()
         if (!movie && !menuUp && CameraInCutscene() && TransformGesture(gL && !g_in.menuGripLock[0], gR && !g_in.menuGripLock[1]))
             s_cutXformPulse = 8;
         if (s_cutXformPulse > 0) { p.wButtons |= XINPUT_GAMEPAD_LEFT_THUMB; s_cutXformPulse--; }
-        if (rClick) p.wButtons |= (XINPUT_GAMEPAD_RIGHT_THUMB | XINPUT_GAMEPAD_B);
+        if (rClick && !ServerBrowserIsOpen()) p.wButtons |= (XINPUT_GAMEPAD_RIGHT_THUMB | XINPUT_GAMEPAD_B);
         if (!movie && !menuUp && CameraCutsceneAllowsQTE()) {
             if (gR && !g_in.menuGripLock[1] && !g_in.grip1Was && now - g_in.meleeAt > 280) {
                 g_in.meleeAt = g_in.punchAt = now;
@@ -10977,6 +10977,75 @@ static std::mutex g_flatShotMu;
 static std::string g_flatShotPath;
 
 bool VRFlatSettingsOpen() { return !xr.running && g_set.open; }
+static int TabItems(int tab, int outIdx[kSettingCount]);
+static void SettingChange(int i, int dir);
+
+bool VRFlatSettingsWndMsg(UINT msg, WPARAM w, LPARAM l)
+{
+    (void)l;
+    if (xr.running || !g_set.open) return false;
+    auto& m = g_set;
+    if (msg == WM_MOUSEWHEEL) {
+        short delta = GET_WHEEL_DELTA_WPARAM(w);
+        int dir = (delta > 0) ? -1 : 1;
+        if (m.tab == kVRMenuNetTab && m.netView == 0) {
+            NetUiState ns = NetGetUiState();
+            int maxScr = std::max(0, (int)ns.servers.size() - 7);
+            m.srvFirst = std::max(0, std::min(maxScr, m.srvFirst + dir));
+        } else {
+            int idxs[kSettingCount]; int tabN = TabItems(m.tab, idxs);
+            int maxScr = std::max(0, tabN - 10);
+            m.first = std::max(0, std::min(maxScr, m.first + dir));
+        }
+        m.dirty = true;
+        return true;
+    }
+    if (msg == WM_KEYDOWN) {
+        if (w == VK_ESCAPE) { SettingsClose(); return true; }
+        if (w == VK_TAB) { SettingsSetTab((m.tab + 1) % kMenuTabCount); return true; }
+        int idxs[kSettingCount]; int tabN = TabItems(m.tab, idxs);
+        if (w == VK_UP || w == VK_DOWN) {
+            int dir = (w == VK_UP) ? -1 : 1;
+            m.sel = std::max(0, std::min(std::max(0, tabN - 1), m.sel + dir));
+            if (m.sel < m.first) m.first = m.sel;
+            if (m.sel >= m.first + 10) m.first = m.sel - 9;
+            m.dirty = true;
+            return true;
+        }
+        if (w == VK_PRIOR || w == VK_NEXT) {
+            int dir = (w == VK_PRIOR) ? -5 : 5;
+            int maxScr = std::max(0, tabN - 10);
+            m.first = std::max(0, std::min(maxScr, m.first + dir));
+            m.dirty = true;
+            return true;
+        }
+        if ((w == VK_LEFT || w == VK_RIGHT || w == VK_RETURN) && m.sel >= 0 && m.sel < tabN) {
+            int dir = (w == VK_LEFT) ? -1 : 1;
+            SettingChange(idxs[m.sel], dir);
+            m.dirty = true;
+            return true;
+        }
+    }
+    return true;
+}
+
+bool VRFlatSettingsHandleGamepad(XINPUT_GAMEPAD& pad)
+{
+    if (xr.running || !g_set.open) return false;
+    static WORD prevBtn = 0;
+    WORD pressed = pad.wButtons & ~prevBtn;
+    prevBtn = pad.wButtons;
+    if (pressed & XINPUT_GAMEPAD_B) { SettingsClose(); }
+    else if (pressed & XINPUT_GAMEPAD_LEFT_SHOULDER) { SettingsSetTab((g_set.tab + kMenuTabCount - 1) % kMenuTabCount); }
+    else if (pressed & XINPUT_GAMEPAD_RIGHT_SHOULDER) { SettingsSetTab((g_set.tab + 1) % kMenuTabCount); }
+    else if (pressed & XINPUT_GAMEPAD_DPAD_UP) { VRFlatSettingsWndMsg(WM_KEYDOWN, VK_UP, 0); }
+    else if (pressed & XINPUT_GAMEPAD_DPAD_DOWN) { VRFlatSettingsWndMsg(WM_KEYDOWN, VK_DOWN, 0); }
+    else if (pressed & XINPUT_GAMEPAD_DPAD_LEFT) { VRFlatSettingsWndMsg(WM_KEYDOWN, VK_LEFT, 0); }
+    else if (pressed & XINPUT_GAMEPAD_DPAD_RIGHT) { VRFlatSettingsWndMsg(WM_KEYDOWN, VK_RIGHT, 0); }
+    else if (pressed & XINPUT_GAMEPAD_A) { VRFlatSettingsWndMsg(WM_KEYDOWN, VK_RETURN, 0); }
+    pad = {};
+    return true;
+}
 void VRDebugFlatShot(const char* path)
 {
     if (!path || !*path) return;
@@ -11380,14 +11449,16 @@ static void SettingsUpdatePointerAndClick(DWORD now, bool ptrValid, float u, flo
                 else if (px >= 590 && px <= 632) srvHoverCtrl = 8;
                 else if (px >= 640 && px <= 740) srvHoverCtrl = 9;
             }
-        } else {
+        } else if (px >= 18 && px <= kSetW - 24) {
             int row = (int)floorf((py - rowTop) / (float)kMenuRowH);
             if (row >= 0 && row < visRows && m.first + row < tabN && !IsHeader(kSettings[idxs[m.first + row]]))
                 hover = m.first + row;
         }
     }
+    if (m.noteAt && now - m.noteAt > 4000u) { m.noteAt = 0; m.note = nullptr; m.noteEn = nullptr; m.dirty = true; }
     if (hover != m.hover || hoverTab != m.hoverTab || hoverClose != m.hoverClose ||
-        srvHover != m.srvHover || srvHoverJoin != m.srvHoverJoin || srvHoverCtrl != m.srvHoverCtrl || m.ptr || was) {
+        srvHover != m.srvHover || srvHoverJoin != m.srvHoverJoin || srvHoverCtrl != m.srvHoverCtrl ||
+        (xr.running && (m.ptr || was))) {
         m.hover = hover; m.hoverTab = hoverTab; m.hoverClose = hoverClose;
         m.srvHover = srvHover; m.srvHoverJoin = srvHoverJoin; m.srvHoverCtrl = srvHoverCtrl;
         m.dirty = true;
@@ -11648,20 +11719,20 @@ static bool RenderSettingsPixels(std::vector<uint32_t>& px, bool wantRgba)
             SelectObject(dc, op); SelectObject(dc, ob);
             DeleteObject(br); if (penW > 0) DeleteObject(pn);
         };
-        // Outer Cybertronian dark-slate holo shell + neon cyan border
-        drawChamfer(2, 2, W - 3, H - 3, cut, RGB(8, 17, 26), RGB(40, 200, 255), 3);
-        drawChamfer(7, 7, W - 8, H - 8, cut - 4, RGB(10, 20, 30), RGB(22, 72, 98), 1);
-        // Subtle header banner + amber tech corner brackets
+        // Outer Cybertronian Teletraan-1 petrol-teal holo shell + mint-aqua border (1:1 TFOC palette)
+        drawChamfer(2, 2, W - 3, H - 3, cut, RGB(10, 26, 30), RGB(84, 232, 224), 3);
+        drawChamfer(7, 7, W - 8, H - 8, cut - 4, RGB(13, 33, 38), RGB(38, 108, 114), 1);
+        // Subtle header banner + glowing mint-aqua Teletraan-1 tech corner brackets
         {
             RECT hdr = { 12, 10, W - 12, 50 };
-            HBRUSH hb = CreateSolidBrush(RGB(14, 30, 44));
+            HBRUSH hb = CreateSolidBrush(RGB(16, 42, 48));
             FillRect(dc, &hdr, hb); DeleteObject(hb);
-            HPEN ap = CreatePen(PS_SOLID, 3, RGB(255, 145, 35));
+            HPEN ap = CreatePen(PS_SOLID, 3, RGB(136, 248, 242));
             HGDIOBJ op = SelectObject(dc, ap);
-            MoveToEx(dc, cut + 4, 4, nullptr); LineTo(dc, cut + 68, 4);
-            MoveToEx(dc, W - cut - 68, 4, nullptr); LineTo(dc, W - cut - 4, 4);
-            MoveToEx(dc, cut + 4, H - 5, nullptr); LineTo(dc, cut + 68, H - 5);
-            MoveToEx(dc, W - cut - 68, H - 5, nullptr); LineTo(dc, W - cut - 4, H - 5);
+            MoveToEx(dc, cut + 4, 4, nullptr); LineTo(dc, cut + 74, 4);
+            MoveToEx(dc, W - cut - 74, 4, nullptr); LineTo(dc, W - cut - 4, 4);
+            MoveToEx(dc, cut + 4, H - 5, nullptr); LineTo(dc, cut + 74, H - 5);
+            MoveToEx(dc, W - cut - 74, H - 5, nullptr); LineTo(dc, W - cut - 4, H - 5);
             SelectObject(dc, op); DeleteObject(ap);
         }
 
@@ -11672,7 +11743,7 @@ static bool RenderSettingsPixels(std::vector<uint32_t>& px, bool wantRgba)
         HFONT tinyF = CreateFontW(-17, 0, 0, 0, FW_BOLD, 0, 0, 0, DEFAULT_CHARSET, 0, 0, ANTIALIASED_QUALITY, 0, L"Bahnschrift SemiBold Condensed");
         HGDIOBJ oldFont = SelectObject(dc, title);
         SetBkMode(dc, TRANSPARENT);
-        SetTextColor(dc, RGB(255, 165, 50));
+        SetTextColor(dc, RGB(234, 255, 252));
         RECT rt = { 24, 13, W - 135, 48 };
         wchar_t setTitle[96];
         {
@@ -12346,7 +12417,7 @@ static bool RenderSettingsPixels(std::vector<uint32_t>& px, bool wantRgba)
                 DrawTextW(dc, Tr(L"\x041B\x0443\x0447 + \x043A\x0443\x0440\x043E\x043A \x2014 \x0432\x044B\x0431\x043E\x0440/\x0432\x043A\x043B\x0430\x0434\x043A\x0438  \x00B7  \x041F\x0440\x0430\x0432\x044B\x0439 \x0441\x0442\x0438\x043A \x2014 \x0432\x043A\x043B\x0430\x0434\x043A\x0438/\x043F\x0440\x043E\x043A\x0440\x0443\x0442\x043A\x0430  \x00B7  \x041C\x0435\x043D\x044E \x2014 \x0437\x0430\x043A\x0440\x044B\x0442\x044C", L"Ray + trigger \x2014 pick/tabs  \x00B7  Right stick \x2014 tabs/scroll  \x00B7  Menu \x2014 close"), -1, &rh, DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS);
             }
             }
-            if (m.ptr) {   // glowing cyan pointer reticle
+            if (m.ptr && xr.running) {   // glowing cyan pointer reticle (VR only; flatscreen uses crisp D3D11 arrow cursor)
                 int cx = (int)(m.u * W), cy = (int)(m.v * H);
                 HPEN cp = CreatePen(PS_SOLID, 2, RGB(64, 235, 255));
                 HBRUSH cb = CreateSolidBrush(RGB(255, 255, 255));
@@ -14099,7 +14170,7 @@ static void FlatOverlayPresent(IDXGISwapChain* sc)
                 mv = (curSy - py0) / ph;
                 ptrIn = (mu >= -0.03f && mu <= 1.03f && mv >= -0.03f && mv <= 1.03f);
             }
-            bool lbtn = (GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0;
+            bool lbtn = fgOk && ((GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0);
             SettingsUpdatePointerAndClick(now, ptrIn, mu, mv, lbtn, false);
 
             if (g_set.open) {
@@ -14130,13 +14201,13 @@ static void FlatOverlayPresent(IDXGISwapChain* sc)
                         HGDIOBJ ob = SelectObject(dc, bmp);
                         memset(bits, 0, 280 * 34 * 4);
                         RECT rBg = { 1, 1, 279, 33 };
-                        HBRUSH hb = CreateSolidBrush(RGB(12, 24, 36));
+                        HBRUSH hb = CreateSolidBrush(RGB(12, 34, 40));
                         FillRect(dc, &rBg, hb); DeleteObject(hb);
                         HFONT fnt = CreateFontW(-17, 0, 0, 0, FW_BOLD, 0, 0, 0, DEFAULT_CHARSET, 0, 0, ANTIALIASED_QUALITY, 0, L"Bahnschrift SemiBold Condensed");
                         HGDIOBJ of = SelectObject(dc, fnt);
                         SetBkMode(dc, TRANSPARENT);
-                        SetTextColor(dc, RGB(90, 228, 255));
-                        DrawTextW(dc, L"[F9] \x0421\x0415\x0420\x0412\x0415\x0420\x042B / \x0411\x0420\x0423\x0422\x0418\x041A\x0423\x0421 1v4", -1, &rBg, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+                        SetTextColor(dc, RGB(128, 246, 240));
+                        DrawTextW(dc, g_cfg.english ? L"[F9] SERVERS / BRUTICUS 1v4" : L"[F9] \x0421\x0415\x0420\x0412\x0415\x0420\x042B / \x0411\x0420\x0423\x0422\x0418\x041A\x0423\x0421 1v4", -1, &rBg, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
                         GdiFlush();
                         std::vector<uint32_t> hpx(280 * 34, 0);
                         const uint32_t* src = (const uint32_t*)bits;

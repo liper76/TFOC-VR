@@ -4,6 +4,7 @@
 #include "net.h"
 #include "netui.h"
 #include "serverbrowser.h"
+#include "sdk_mods.h"
 #include "vricons.h"
 #include "vrprompts.h"
 #include <algorithm>
@@ -142,6 +143,7 @@ enum HitKind {
     kHitNone = 0,
     kHitTcpPill,
     kHitTab0, kHitTab1, kHitTab2, kHitTab3,
+    kHitModFilter,
     kHitModeFilter,
     kHitCol0, kHitCol1, kHitCol2, kHitCol3, kHitCol4, kHitCol5,
     kHitRow,
@@ -152,7 +154,9 @@ enum HitKind {
     kHitBtnRefresh,
     kHitBtnConnect,
     kHitBtnBack,
+    kHitKeypadBase, // 16 keys: 0..15
 };
+constexpr int kKeypadKeys = 16;
 
 enum PendingActKind {
     kActNone = 0,
@@ -176,7 +180,8 @@ struct DisplayRow {
     std::wstring modeW;
     std::wstring mapW;
     bool missingMap = false;
-    int modeGroup = 0; // 1=Esc, 2=Coop, 3=PvP, 4=Boss
+    bool missingMod = false;
+    int modeGroup = 0; // 1=Esc, 2=PvP, 3=Boss
 };
 
 std::mutex g_mu;
@@ -187,13 +192,15 @@ std::atomic<bool> g_hoverAny{ false };
 
 // Browser state (guarded by g_mu)
 int g_tab = 0;          // 0=All, 1=Steam, 2=LAN, 3=Saved
-int g_modeFilter = 0;   // 0=All, 1=Escalation, 2=Co-op, 3=PvP, 4=Destroyer
+int g_modFilter = 0;    // 0=All, 1=Vanilla, 2=Modded
+int g_modeFilter = 0;   // 0=All, 1=Escalation, 2=PvP, 3=Bruticus 1v4
 int g_sortCol = 4;      // 0=Src, 1=Name, 2=Mode, 3=Map, 4=Players, 5=Ping
 bool g_sortAsc = false; // default: Players desc (online first)
 int g_selIdx = 0;
 std::string g_selId;
 int g_scroll = 0;
 bool g_ipFocused = false;
+bool g_keypadOpen = false;
 std::string g_ipText;
 bool g_ipInited = false;
 DWORD g_lastClickTick = 0;
@@ -274,8 +281,9 @@ std::wstring FormatMapShort(const std::string& modeTag, const std::string& mapPk
                 return StripParens(NetMapLabel(midx, i, en));
         }
     }
-    // Search all modes if tag didn't match (TFOC has 8 modes: 0..7)
-    for (int m = 0; m < 8; m++) {
+    // Search all modes if tag didn't match (including custom SDK modes)
+    const int modeCount = NetUiModeCount();
+    for (int m = 0; m < modeCount; m++) {
         int mc = NetUiMapCount(m);
         for (int i = 0; i < mc; i++) {
             if (!_stricmp(NetMapPackage(m, i).c_str(), mapPkg.c_str()))
@@ -318,6 +326,7 @@ NetUiState GetEffectiveState()
     };
     add(kSrvSteam, "steam:1001", "Cybertron Escalation EU", "SV",   "ESC_Ark_BASE_m",       "", 3, 4, 28, true, false);
     add(kSrvSteam, "steam:1002", "Bruticus 1v4 Boss Arena", "BRUT", "MP_Array_BASE_m",      "", 4, 5, 44, true, false);
+    st.servers.back().modId = "cybertron_sky_arena";
     add(kSrvLan,   "lan:192.168.1.42:7777", "Local LAN Escalation", "SV", "ESC_Temple_BASE_m", "192.168.1.42:7777", 2, 4, 4, true, true);
     add(kSrvSteam, "steam:1003", "Iacon TDM 24/7 [RU/EN]", "TDM",  "MP_Convoy_BASE_m",     "", 10, 10, 92, true, false);
     add(kSrvLan,   "lan:192.168.1.55:7777", "Conquest Cybertron", "DOM", "MP_Bowels_BASE_m", "192.168.1.55:7777", 4, 10, 12, true, false);
@@ -333,6 +342,8 @@ std::vector<DisplayRow> BuildFilteredSortedRows(const NetUiState& st, bool en, i
     for (const NetServerEntry& s : st.servers) {
         int mg = ClassifyModeGroup(s.mode);
         if (modeFilter != 0 && mg != modeFilter) continue;
+        if (g_modFilter == 1 && !s.modId.empty()) continue;
+        if (g_modFilter == 2 && s.modId.empty()) continue;
         outCounts[0]++;
         if (s.source == kSrvSteam) outCounts[1]++;
         else if (s.source == kSrvLan) outCounts[2]++;
@@ -348,10 +359,13 @@ std::vector<DisplayRow> BuildFilteredSortedRows(const NetUiState& st, bool en, i
         r.hostW = Utf8ToW(s.name.empty() ? s.address : s.name);
         r.modeW = FormatModeShort(s.mode, en);
         r.mapW = FormatMapShort(s.mode, s.map, s.address, en);
-        if (demo)
+        if (demo) {
             r.missingMap = (s.map == "MP_Custom_Missing_m");
-        else
+            r.missingMod = false;
+        } else {
             r.missingMap = !s.map.empty() && s.map != "?" && !NetHasMapPackage(s.map.c_str());
+            r.missingMod = !s.modId.empty() && !SdkHasMod(s.modId, s.modHash);
+        }
         out.push_back(std::move(r));
     }
 
@@ -381,7 +395,15 @@ std::vector<DisplayRow> BuildFilteredSortedRows(const NetUiState& st, bool en, i
 // Button rects
 RectI RcTcpPill()    { return { 968, 12, 1098, 42 }; }
 RectI RcTab(int i)   { return { 20 + i * 168, kTabY0, 20 + i * 168 + 160, kTabY1 }; }
+RectI RcModFilter()  { return { 694, kTabY0 + 2, 836, kTabY1 - 2 }; }
 RectI RcModeFilter() { return { 844, kTabY0 + 2, 1098, kTabY1 - 2 }; }
+RectI RcKeypadBox()  { return { 56, kFootY0 - 224, 396, kFootY0 - 8 }; }
+RectI RcKeypadKey(int idx) {
+    int col = idx % 4, row = idx / 4;
+    int x0 = 66 + col * 81;
+    int y0 = (kFootY0 - 214) + row * 49;
+    return { x0, y0, x0 + 75, y0 + 43 };
+}
 RectI RcCol(int i)   { return { kColX[i], kColY0, kColX[i + 1], kColY1 }; }
 RectI RcScroll()     { return { kScrollX0, kRowY0, kScrollX1, kListY1 }; }
 RectI RcIpBox()      { return { 56, kFootY0 + 10, 316, kFootY1 - 10 }; }
@@ -395,8 +417,14 @@ HitKind HitTest(int x, int y, int rowCount, int scroll, int& outRow)
 {
     outRow = -1;
     if (x < 0 || y < 0 || x >= W || y >= H) return kHitNone;
+    if (g_keypadOpen && RcKeypadBox().Hit(x, y)) {
+        for (int i = 0; i < kKeypadKeys; ++i)
+            if (RcKeypadKey(i).Hit(x, y)) return (HitKind)((int)kHitKeypadBase + i);
+        return kHitNone;
+    }
     if (RcTcpPill().Hit(x, y)) return kHitTcpPill;
     for (int i = 0; i < 4; i++) if (RcTab(i).Hit(x, y)) return (HitKind)(kHitTab0 + i);
+    if (RcModFilter().Hit(x, y)) return kHitModFilter;
     if (RcModeFilter().Hit(x, y)) return kHitModeFilter;
     for (int i = 0; i < 6; i++) if (RcCol(i).Hit(x, y)) return (HitKind)(kHitCol0 + i);
     if (RcScroll().Hit(x, y)) return kHitScroll;
@@ -448,7 +476,7 @@ void QueueConnectSelectedLocked(const std::vector<DisplayRow>& rows)
 {
     if (g_selIdx < 0 || g_selIdx >= (int)rows.size()) return;
     const DisplayRow& r = rows[g_selIdx];
-    if (r.missingMap) { VRSound(kSndBeep); return; }
+    if (r.missingMap || r.missingMod || r.srv.isLocalSelf) { VRSound(kSndBeep); return; }
     VRSound(kSndTake);
     g_acts.push_back({ kActConnectId, r.srv.id, r.hostW });
 }
@@ -463,7 +491,30 @@ void HandleClickLocked(int x, int y, bool isDblClick)
 
     int row = -1;
     HitKind hk = HitTest(x, y, (int)rows.size(), g_scroll, row);
-    g_ipFocused = (hk == kHitIpBox);
+    if ((int)hk >= (int)kHitKeypadBase && (int)hk < (int)kHitKeypadBase + kKeypadKeys) {
+        static const char* const kPadVal[kKeypadKeys] = {
+            "7","8","9","BS",
+            "4","5","6","CLR",
+            "1","2","3","LOC",
+            "0",".",":","OK"
+        };
+        const char* v = kPadVal[(int)hk - (int)kHitKeypadBase];
+        EnsureIpInitLocked();
+        VRSound(kSndPop);
+        if (!strcmp(v, "BS")) { if (!g_ipText.empty()) g_ipText.pop_back(); }
+        else if (!strcmp(v, "CLR")) { g_ipText.clear(); }
+        else if (!strcmp(v, "LOC")) { g_ipText = "127.0.0.1:7777"; }
+        else if (!strcmp(v, "OK")) { g_keypadOpen = false; g_ipFocused = false; }
+        else if (g_ipText.size() < 48) { g_ipText.push_back(v[0]); }
+        return;
+    }
+    if (hk == kHitIpBox) {
+        g_ipFocused = true;
+        g_keypadOpen = !g_keypadOpen;
+    } else {
+        g_ipFocused = false;
+        g_keypadOpen = false;
+    }
 
     std::wstring jWho; bool jFail = false;
     const bool joining = NativeUiIsJoinPending(jWho, jFail) && !jFail;
@@ -475,6 +526,11 @@ void HandleClickLocked(int x, int y, bool isDblClick)
         break;
     case kHitTab0: case kHitTab1: case kHitTab2: case kHitTab3:
         g_tab = (int)(hk - kHitTab0);
+        g_scroll = 0;
+        VRSound(kSndBeep);
+        break;
+    case kHitModFilter:
+        g_modFilter = (g_modFilter + 1) % 3;
         g_scroll = 0;
         VRSound(kSndBeep);
         break;
@@ -911,6 +967,21 @@ void RenderCanvas(std::vector<uint32_t>& out)
                        act ? 10 : (hov ? 208 : 98), act ? 26 : (hov ? 252 : 228), act ? 30 : (hov ? 248 : 216));
     }
 
+    const wchar_t* kModFiltRu[3] = {
+        L"\x041C\x041E\x0414\x042B: \x0412\x0421\x0415",
+        L"\x041C\x041E\x0414\x042B: \x041D\x0415\x0422",
+        L"\x041C\x041E\x0414\x042B: \x0414\x0410"
+    };
+    const wchar_t* kModFiltEn[3] = { L"MODS: ALL", L"MODS: VANILLA", L"MODS: MODDED" };
+    RectI rcModF = RcModFilter();
+    bool modHov = (hoverKind == kHitModFilter);
+    FillRectGrad(buf, rcModF.x0, rcModF.y0, rcModF.x1, rcModF.y1, modHov ? 28 : 18, modHov ? 70 : 46, modHov ? 78 : 54, 12, 32, 38, 235, 2);
+    DrawRectBorder(buf, rcModF.x0, rcModF.y0, rcModF.x1, rcModF.y1,
+                   g_modFilter ? 240 : (modHov ? 78 : 48), g_modFilter ? 196 : (modHov ? 216 : 108), g_modFilter ? 84 : (modHov ? 212 : 116), 225, 2);
+    DrawTextMasked(dc, mask, buf, fCol, en ? kModFiltEn[g_modFilter] : kModFiltRu[g_modFilter],
+                   rcModF.x0 + 6, rcModF.y0, rcModF.x1 - 6, rcModF.y1, DT_CENTER | DT_VCENTER,
+                   g_modFilter ? 255 : 154, g_modFilter ? 228 : 234, g_modFilter ? 132 : 228);
+
     const wchar_t* kModeFiltRu[4] = {
         L"\u0420\u0415\u0416\u0418\u041C: \u0412\u0421\u0415",
         L"\u0420\u0415\u0416\u0418\u041C: \u042D\u0421\u041A\u0410\u041B\u0410\u0426\u0418\u042F",
@@ -1007,10 +1078,16 @@ void RenderCanvas(std::vector<uint32_t>& out)
             // Col 1: Server / Host name + tags
             std::wstring nm = r.hostW;
             if (r.srv.isLocalSelf) nm += en ? L" (you)" : L" (\u0432\u044B)";
+            if (!r.srv.modId.empty()) {
+                nm += r.missingMod
+                    ? (en ? L" [NO MOD]" : L" [\x041D\x0415\x0422 \x041C\x041E\x0414\x0410]")
+                    : (L" [MOD:" + Utf8ToW(r.srv.modId) + L"]");
+            }
             if (r.missingMap) nm += en ? L" [NO MAP]" : L" [\u041D\u0415\u0422 \u041A\u0410\u0420\u0422\u042B]";
-            uint8_t nr = isSel ? (r.missingMap ? 148 : 10) : (r.missingMap ? 246 : 234);
-            uint8_t ng = isSel ? (r.missingMap ? 22 : 26) : (r.missingMap ? 112 : 252);
-            uint8_t nb = isSel ? (r.missingMap ? 22 : 30) : (r.missingMap ? 106 : 250);
+            const bool badEntry = r.missingMap || r.missingMod;
+            uint8_t nr = isSel ? (badEntry ? 148 : 10) : (badEntry ? 246 : (!r.srv.modId.empty() ? 255 : 234));
+            uint8_t ng = isSel ? (badEntry ? 22 : 26) : (badEntry ? 112 : (!r.srv.modId.empty() ? 228 : 252));
+            uint8_t nb = isSel ? (badEntry ? 22 : 30) : (badEntry ? 106 : (!r.srv.modId.empty() ? 132 : 250));
             DrawTextMasked(dc, mask, buf, fRow, nm.c_str(), kColX[1] + 8, y0, kColX[2] - 8, y1,
                            DT_LEFT | DT_VCENTER | DT_END_ELLIPSIS, nr, ng, nb);
 
@@ -1197,7 +1274,7 @@ void RenderCanvas(std::vector<uint32_t>& out)
                        disabled ? 132 : (brightBar ? 30 : (danger ? 248 : 242)));
     };
 
-    const bool canConnect = !joiningNow && selIdx >= 0 && selIdx < (int)rows.size() && !rows[selIdx].missingMap;
+    const bool canConnect = !joiningNow && selIdx >= 0 && selIdx < (int)rows.size() && !rows[selIdx].missingMap && !rows[selIdx].missingMod && !rows[selIdx].srv.isLocalSelf;
     drawMainBtn(RcBtnRefresh(), en ? L"REFRESH" : L"\u041E\u0411\u041D\u041E\u0412\u0418\u0422\u042C", L"F5", "btn_x",
                 hoverKind == kHitBtnRefresh, false, false, false);
     drawMainBtn(RcBtnConnect(),
@@ -1206,6 +1283,33 @@ void RenderCanvas(std::vector<uint32_t>& out)
                 L"ENT", "btn_a", hoverKind == kHitBtnConnect, !joiningNow, joiningNow, !joiningNow && !canConnect);
     drawMainBtn(RcBtnBack(), en ? L"BACK" : L"\u041D\u0410\u0417\u0410\u0414", L"ESC", "btn_b",
                 hoverKind == kHitBtnBack, false, false, false);
+
+    // 8. Virtual IP Keypad Popup (VR laser + Flatscreen click)
+    if (g_keypadOpen) {
+        RectI kp = RcKeypadBox();
+        FillRectGrad(buf, kp.x0, kp.y0, kp.x1, kp.y1, 14, 38, 44, 8, 22, 26, 250, 6);
+        DrawRectBorder(buf, kp.x0, kp.y0, kp.x1, kp.y1, 112, 246, 240, 245, 6);
+        static const wchar_t* const kPadLbl[kKeypadKeys] = {
+            L"7", L"8", L"9", L"\x232B",
+            L"4", L"5", L"6", L"CLR",
+            L"1", L"2", L"3", L"127..",
+            L"0", L".", L":", L"OK"
+        };
+        for (int ki = 0; ki < kKeypadKeys; ++ki) {
+            RectI kr = RcKeypadKey(ki);
+            bool kh = (hoverKind == (HitKind)((int)kHitKeypadBase + ki));
+            bool isOk = (ki == 15);
+            if (isOk) {
+                FillRectGradH(buf, kr.x0, kr.y0, kr.x1, kr.y1, kh ? 248 : 228, 255, kh ? 255 : 252, 245, 138, 236, 228, 238, 2);
+                DrawRectBorder(buf, kr.x0, kr.y0, kr.x1, kr.y1, 186, 255, 250, 240, 2);
+            } else {
+                FillRectGrad(buf, kr.x0, kr.y0, kr.x1, kr.y1, kh ? 36 : 20, kh ? 96 : 52, kh ? 106 : 60, 14, 34, 40, 242, 2);
+                DrawRectBorder(buf, kr.x0, kr.y0, kr.x1, kr.y1, kh ? 120 : 56, kh ? 248 : 138, kh ? 242 : 146, 230, 2);
+            }
+            DrawTextMasked(dc, mask, buf, fTab, kPadLbl[ki], kr.x0, kr.y0, kr.x1, kr.y1, DT_CENTER | DT_VCENTER,
+                           isOk ? 10 : (kh ? 248 : 206), isOk ? 28 : (kh ? 255 : 246), isOk ? 32 : (kh ? 254 : 242));
+        }
+    }
 
     if (drawCursor) DrawFlatCursor(buf, ptrX, ptrY);
 
@@ -1223,8 +1327,8 @@ uint64_t ComputeRenderHash()
     uint64_t h = 1469598103934665603ULL;
     auto mix = [&](uint64_t v) { h ^= v; h *= 1099511628211ULL; };
     mix(st.version); mix(st.busy ? 1 : 0); mix(st.tcpDriver ? 1 : 0);
-    mix((uint64_t)g_tab); mix((uint64_t)g_modeFilter); mix((uint64_t)g_sortCol); mix(g_sortAsc ? 1 : 0);
-    mix((uint64_t)(g_selIdx + 2)); mix((uint64_t)g_scroll); mix(g_ipFocused ? 1 : 0);
+    mix((uint64_t)g_tab); mix((uint64_t)g_modFilter); mix((uint64_t)g_modeFilter); mix((uint64_t)g_sortCol); mix(g_sortAsc ? 1 : 0);
+    mix((uint64_t)(g_selIdx + 2)); mix((uint64_t)g_scroll); mix(g_ipFocused ? 1 : 0); mix(g_keypadOpen ? 1 : 0);
     mix((uint64_t)g_hoverKind); mix((uint64_t)(g_hoverRow + 2));
     mix(g_cfg.english ? 1 : 0); mix((uint64_t)VRControllerType());
     mix(ja ? 1 : 0); mix(jf ? 1 : 0);
@@ -1434,9 +1538,10 @@ bool ServerBrowserHandleWndMsg(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam
     case WM_MBUTTONUP:
     case WM_MBUTTONDBLCLK:
     case WM_KEYUP:
+        return true;
     case WM_SYSKEYDOWN:
     case WM_SYSKEYUP:
-        return true;
+        return false;
     case WM_MOUSEMOVE: {
         RECT cr = {};
         if (GetClientRect(hwnd, &cr) && cr.right > 0 && cr.bottom > 0) {
@@ -1482,7 +1587,7 @@ bool ServerBrowserHandleWndMsg(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam
         ClampSelectionLocked(rows);
 
         if (wParam == VK_ESCAPE) {
-            if (g_ipFocused) { g_ipFocused = false; return true; }
+            if (g_keypadOpen || g_ipFocused) { g_keypadOpen = false; g_ipFocused = false; return true; }
             if (g_demo.load(std::memory_order_relaxed)) { g_demo.store(false); }
             else { g_closeReq.store(true); }
             g_open.store(false);
@@ -1523,7 +1628,12 @@ bool ServerBrowserHandleWndMsg(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam
             g_selIdx = std::min((int)rows.size() - 1, g_selIdx + kVisRows); g_selId = rows[g_selIdx].srv.id; EnsureSelVisibleLocked((int)rows.size()); return true;
         }
         if (wParam == VK_F5) { g_acts.push_back({ kActRefresh, "", L"" }); return true; }
-        if (wParam == VK_RETURN) { QueueConnectSelectedLocked(rows); return true; }
+        if (wParam == VK_RETURN) {
+            std::wstring jw; bool jf = false;
+            if (NativeUiIsJoinPending(jw, jf) && !jf) { g_acts.push_back({ kActCancelJoin, "", L"" }); }
+            else { QueueConnectSelectedLocked(rows); }
+            return true;
+        }
         if (wParam == VK_TAB) { g_tab = (g_tab + 1) % 4; g_scroll = 0; return true; }
         return true;
     }
@@ -1579,13 +1689,20 @@ bool ServerBrowserHandleGamepad(XINPUT_GAMEPAD& pad)
         if (pressed & XINPUT_GAMEPAD_RIGHT_SHOULDER) { g_tab = (g_tab + 1) % 4; g_scroll = 0; VRSound(kSndBeep); }
         if (pressed & XINPUT_GAMEPAD_Y) { g_modeFilter = (g_modeFilter + 1) % 4; g_scroll = 0; VRSound(kSndBeep); }
         if (pressed & XINPUT_GAMEPAD_X) { g_acts.push_back({ kActRefresh, "", L"" }); VRSound(kSndBeep); }
-        if (pressed & XINPUT_GAMEPAD_A) { QueueConnectSelectedLocked(rows); }
+        if (pressed & XINPUT_GAMEPAD_A) {
+            std::wstring jw; bool jf = false;
+            if (NativeUiIsJoinPending(jw, jf) && !jf) { g_acts.push_back({ kActCancelJoin, "", L"" }); VRSound(kSndBeep); }
+            else { QueueConnectSelectedLocked(rows); }
+        }
         if (pressed & XINPUT_GAMEPAD_B) {
             VRSound(kSndBeep);
-            if (g_demo.load(std::memory_order_relaxed)) { g_demo.store(false); }
-            else { g_closeReq.store(true); }
-            g_open.store(false);
-            FocusReleaseClipCursor();
+            if (g_keypadOpen || g_ipFocused) { g_keypadOpen = false; g_ipFocused = false; }
+            else {
+                if (g_demo.load(std::memory_order_relaxed)) { g_demo.store(false); }
+                else { g_closeReq.store(true); }
+                g_open.store(false);
+                FocusReleaseClipCursor();
+            }
         }
     }
 
@@ -1663,4 +1780,11 @@ bool ServerBrowserDumpBmp(const char* path)
     }
     fclose(f);
     return true;
+}
+
+void ServerBrowserToggleKeypad()
+{
+    std::lock_guard<std::mutex> lk(g_mu);
+    g_keypadOpen = !g_keypadOpen;
+    g_ipFocused = g_keypadOpen;
 }
