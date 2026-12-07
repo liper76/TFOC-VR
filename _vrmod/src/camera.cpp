@@ -382,6 +382,7 @@ static float g_pawnCollHeight = 0.0f; // live CylinderComponent.CollisionHeight 
 static volatile DWORD g_fpTick;       // last first-person view
 static TPOV g_aimPov;                 // the aim for this frame (game thread)
 volatile float g_turretStickX, g_turretStickY;   // a mounted turret: the look stick computed from the aim (vr.cpp)
+static SRWLOCK g_povLock = SRWLOCK_INIT;
 static TPOV g_headPov;                // the view drawn this frame
 static TPOV g_pairPov[2];             // stereo pair: both eyes' views for this tick's double drawing
 static volatile bool g_pairReady;     // a pair was located this tick (the viewport draw takes it)
@@ -394,7 +395,9 @@ static TPOV g_drawPov;
 
 bool CameraGetDrawPov(float pos[3], int rot[3], float& fov, float& nearClip)
 {
-    const TPOV& p = g_drawPovOn ? g_drawPov : g_headPov;
+    AcquireSRWLockShared(&g_povLock);
+    const TPOV p = g_drawPovOn ? g_drawPov : g_headPov;
+    ReleaseSRWLockShared(&g_povLock);
     if (!isfinite(p.x) || !isfinite(p.y) || !isfinite(p.z) || p.fov < 10.0f) return false;
     pos[0] = p.x; pos[1] = p.y; pos[2] = p.z;
     rot[0] = p.pitch; rot[1] = p.yaw; rot[2] = p.roll;
@@ -404,7 +407,10 @@ bool CameraGetDrawPov(float pos[3], int rot[3], float& fov, float& nearClip)
 }
 float CameraDrawRollDegrees()
 {
-    return (short)(uint16_t)(g_drawPovOn ? g_drawPov.roll : g_headPov.roll) * (360.0f / 65536.0f);
+    AcquireSRWLockShared(&g_povLock);
+    const int roll = g_drawPovOn ? g_drawPov.roll : g_headPov.roll;
+    ReleaseSRWLockShared(&g_povLock);
+    return (short)(uint16_t)roll * (360.0f / 65536.0f);
 }
 static int g_debugPairSame;           // debug "pairsame 1": both drawings get the left eye's view
 void CameraDebugPairSame(int on) { g_debugPairSame = on; Log("camera: pairsame %d", on); }
@@ -5418,7 +5424,9 @@ static bool FirstPerson(uintptr_t cam, TPOV* pov, const VREyeView& eye)
         pov->x = base.x + w.x; pov->y = base.y + w.y; pov->z = base.z + w.z;
     }
     pov->fov = eye.renderFovDeg;
+    AcquireSRWLockExclusive(&g_povLock);
     g_headPov = *pov;
+    ReleaseSRWLockExclusive(&g_povLock);
     if (eye.eye == 0) {
         Vec3 liveMid = lockHead ? base : CAdd(base, headWorldOff);
         g_lastEyeMidWorld = liveMid;
@@ -7708,7 +7716,9 @@ static bool TryLiveFrontEndHangar(void* self, uintptr_t cam, TPOV* pov)
     HeldPov(eye, l);
     HeldPov(eye2, r);
     *pov = l;
+    AcquireSRWLockExclusive(&g_povLock);
     g_headPov = l;
+    ReleaseSRWLockExclusive(&g_povLock);
     g_pairPov[0] = l;
     g_pairPov[1] = r;
     g_pairCam = self;
@@ -7736,7 +7746,9 @@ static void LogDeepStack(const char* tag, const void* spv);
 // Matinee lens; collapse stereo disparity while visible so the insignia never causes double vision.
 static bool CutsceneFactionLogoActive(const TPOV& rawPov)
 {
-    static uintptr_t s_logoMesh = 0, s_smCls = 0;
+    if (BossModeIsMatchActive()) return false;
+    static uintptr_t s_logoMesh = 0, s_smCls = 0, s_logoWorld = 0;
+    static uint32_t s_logoObjs = 0;
     static int s_compsOff = -2, s_smOff = -2, s_bHidOff = -2, s_cHidOff = -2;
     static uint32_t s_bHidMask = 0, s_cHidMask = 0;
     static DWORD s_meshTryAt = 0, s_scanAt = 0;
@@ -7754,7 +7766,11 @@ static bool CutsceneFactionLogoActive(const TPOV& rawPov)
     }
     if (s_logoMesh && !IsLiveObject(s_logoMesh)) { s_logoMesh = 0; s_logoN = 0; }
     if (!s_logoMesh) {
-        if (now - s_meshTryAt >= 1000u) {
+        const uintptr_t curWorld = PullWorld();
+        const uint32_t curObjs = ObjCount();
+        if (curWorld != s_logoWorld || (curObjs != s_logoObjs && now - s_meshTryAt >= 4000u)) {
+            s_logoWorld = curWorld;
+            s_logoObjs = curObjs;
             s_meshTryAt = now;
             s_logoMesh = FindObject("TR_CharacterLogo_p.RB_Logo_STAT");
             s_logoN = 0;
@@ -7887,7 +7903,9 @@ static void __fastcall HookFillCameraCache(void* self, void* edx, TPOV* pov)
                     g_pauseBase = { l.x - w.x, l.y - w.y, l.z - w.z };
                     g_hasPauseAnchor = true;
                 }
+                AcquireSRWLockExclusive(&g_povLock);
                 g_headPov = l;
+                ReleaseSRWLockExclusive(&g_povLock);
                 *pov = l;
                 g_pairPov[0] = l;
                 g_pairPov[1] = r;
@@ -7908,15 +7926,15 @@ static void __fastcall HookFillCameraCache(void* self, void* edx, TPOV* pov)
                 ApplyHead(pov, eye, calmYaw, logoWipe);
                 if (eye.eye == 0 && calmYaw >= 0) NoteCutscene3PFrame(rawP, eye, calmYaw);
             }
+            AcquireSRWLockExclusive(&g_povLock);
             g_headPov = *pov;   // (HookSetFromPOV: the robot faces the head)
+            ReleaseSRWLockExclusive(&g_povLock);
         }
         if (!g_cfg.vrEnabled && pov) {
             BossModeUpdateLocalGrabPhysics();
-            float grabPos[3];
-            if (BossModeLocalIsGrabbedHunter(grabPos)) {
-                pov->x = grabPos[0]; pov->y = grabPos[1]; pov->z = grabPos[2];
-            }
+            AcquireSRWLockExclusive(&g_povLock);
             g_headPov = *pov;
+            ReleaseSRWLockExclusive(&g_povLock);
         }
     } else {
         InterlockedExchange(&g_sceneSkipAsk, 0);
@@ -8635,11 +8653,15 @@ static void __fastcall HookViewportDraw(void* viewport, void* edx)
     GfxBeginFrame();
     EngineFlushPendingCylinderRB();   // Havok is 100% idle after UWorld::Tick/FinishPhysics!
     if (g_panoCap.captureDraw) {
+        AcquireSRWLockExclusive(&g_povLock);
         g_drawPov = g_panoCap.drawPov;
         g_drawPovOn = true;
+        ReleaseSRWLockExclusive(&g_povLock);
         VRSetDrawEye(-1);
         g_origViewportDraw(viewport, edx);
-        g_drawPovOn = false;
+        AcquireSRWLockExclusive(&g_povLock);
+    g_drawPovOn = false;
+    ReleaseSRWLockExclusive(&g_povLock);
         g_panoCap.captureDraw = false;
         return;
     }
@@ -8654,7 +8676,9 @@ static void __fastcall HookViewportDraw(void* viewport, void* edx)
         if (VRBeginStereoPair(l, r)) {
             HeldPov(l, g_pairPov[0]);
             HeldPov(r, g_pairPov[1]);
+            AcquireSRWLockExclusive(&g_povLock);
             g_headPov = g_pairPov[0];
+            ReleaseSRWLockExclusive(&g_povLock);
             g_pairMotionPawn = 0;
             held = true;
         }
@@ -8694,7 +8718,9 @@ static void __fastcall HookViewportDraw(void* viewport, void* edx)
             if (isfinite(delta.x) && isfinite(delta.y) && isfinite(delta.z) &&
                 delta.x * delta.x + delta.y * delta.y + delta.z * delta.z < kWorldScale * kWorldScale) {
                 for (auto& view : g_pairPov) { view.x += delta.x; view.y += delta.y; view.z += delta.z; }
+                AcquireSRWLockExclusive(&g_povLock);
                 g_headPov = g_pairPov[0];
+                ReleaseSRWLockExclusive(&g_povLock);
                 latch[0] = delta.x; latch[1] = delta.y; latch[2] = delta.z;
                 latched = true;
             }
@@ -8718,8 +8744,10 @@ static void __fastcall HookViewportDraw(void* viewport, void* edx)
     long calls[2];
     for (int eye = 0; eye < 2; eye++) {
         PerfScope eyeScope(eye == 0 ? kPerfEye0 : kPerfEye1);
+        AcquireSRWLockExclusive(&g_povLock);
         g_drawPov = g_pairPov[g_debugPairSame ? 0 : eye];
         g_drawPovOn = true;
+        ReleaseSRWLockExclusive(&g_povLock);
         // the scene is drawn from the camera's cached POV (CameraCache.POV, read via GetCameraViewPoint): this eye's
         // (FillCameraCache only stores the time stamp and the POV)
         if (g_pairCam && IsLiveObject((uintptr_t)g_pairCam - 0x10)) g_origFill(g_pairCam, nullptr, &g_drawPov);
@@ -8759,7 +8787,9 @@ static void __fastcall HookViewportDraw(void* viewport, void* edx)
             pairs, g_fillsInDraw[0], g_fillsInDraw[1], g_fillsInDraw[2], calls[0], calls[1], g_pairPov[0].x, g_pairPov[0].y, g_pairPov[0].z, g_pairPov[0].yaw,
             g_pairPov[1].x, g_pairPov[1].y, g_pairPov[1].z, g_pairPov[1].yaw);
     VRSetDrawEye(-1);
+    AcquireSRWLockExclusive(&g_povLock);
     g_drawPovOn = false;
+    ReleaseSRWLockExclusive(&g_povLock);
     if (g_pairCam) g_origFill(g_pairCam, nullptr, &g_pairPov[0]);   // the game goes on with the left eye's view
     PerfEndFrame();
 }

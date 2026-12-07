@@ -18,6 +18,7 @@
 #include <vector>
 #include <algorithm>
 #include <mutex>
+#include <atomic>
 #include <math.h>
 
 typedef HRESULT(STDMETHODCALLTYPE* PFN_CreateTex2D)(ID3D11Device*, const D3D11_TEXTURE2D_DESC*, const D3D11_SUBRESOURCE_DATA*,
@@ -231,17 +232,37 @@ static void UnbindLayer(IDirect3DDevice9* dev)
 // dgVoodoo stops presenting while a texture of ours is the bound target, and a reset needs our D3DPOOL_DEFAULT texture gone
 typedef HRESULT(STDMETHODCALLTYPE* PFN_Present9)(IDirect3DDevice9*, const RECT*, const RECT*, HWND, const RGNDATA*);
 typedef HRESULT(STDMETHODCALLTYPE* PFN_Reset9)(IDirect3DDevice9*, D3DPRESENT_PARAMETERS*);
+typedef HRESULT(STDMETHODCALLTYPE* PFN_EndScene9)(IDirect3DDevice9*);
 static PFN_Present9 g_oPresent9;
 static PFN_Reset9 g_oReset9;
+static PFN_EndScene9 g_oEndScene9;
+static std::atomic<bool> g_sdkDrewThisFrame{ false };
+
+static HRESULT STDMETHODCALLTYPE HEndScene9(IDirect3DDevice9* d)
+{
+    if (d && !g_cfg.vrEnabled && !g_sdkDrewThisFrame.load(std::memory_order_relaxed)) {
+        IDirect3DSurface9* curRT = nullptr;
+        D3DSURFACE_DESC cd = {};
+        const bool gotRT = SUCCEEDED(d->GetRenderTarget(0, &curRT)) && curRT && SUCCEEDED(curRT->GetDesc(&cd));
+        if (curRT) curRT->Release();
+        if (gotRT && cd.Width >= 640 && cd.Height >= 480) {
+            g_sdkDrewThisFrame.store(true, std::memory_order_relaxed);
+            SdkRenderWorld3D(d);
+        }
+    }
+    return g_oEndScene9(d);
+}
 
 static HRESULT STDMETHODCALLTYPE HPresent9(IDirect3DDevice9* d, const RECT* a, const RECT* b, HWND w, const RGNDATA* r)
 {
+    g_sdkDrewThisFrame.store(false, std::memory_order_relaxed);
     UnbindLayer(d);
     return g_oPresent9(d, a, b, w, r);
 }
 
 static HRESULT STDMETHODCALLTYPE HReset9(IDirect3DDevice9* d, D3DPRESENT_PARAMETERS* pp)
 {
+    g_sdkDrewThisFrame.store(false, std::memory_order_relaxed);
     UnbindLayer(d);
     g_onLayer = false;
     D3D9BeforeReset();
@@ -276,9 +297,11 @@ static void HookDevice9(IDirect3DDevice9* dev)
     void** vt = *(void***)dev;
     MH_CreateHook(vt[17], (void*)HPresent9, (void**)&g_oPresent9);   // IDirect3DDevice9::Present
     MH_CreateHook(vt[16], (void*)HReset9, (void**)&g_oReset9);       // IDirect3DDevice9::Reset
+    MH_CreateHook(vt[42], (void*)HEndScene9, (void**)&g_oEndScene9); // IDirect3DDevice9::EndScene
     MH_CreateHook(vt[57], (void*)HSetRS9, (void**)&g_oSetRS9);       // IDirect3DDevice9::SetRenderState
     MH_EnableHook(vt[17]);
     MH_EnableHook(vt[16]);
+    MH_EnableHook(vt[42]);
     if (MH_EnableHook(vt[57]) != MH_OK) g_oSetRS9 = nullptr;
     Log("hud: SetRenderState %s: the layers' alpha %s", g_oSetRS9 ? "hooked" : "NOT hooked",
         g_oSetRS9 ? "blends on its own" : "stays a*a");
@@ -350,7 +373,7 @@ static void __fastcall HookSetRT(void* self, void* edx, void* rt, void* depth)
                 sRT->Release();
             }
         }
-        if (CalledFrom(_AddressOfReturnAddress(), kHudBindCallerRva)) {
+        if (g_cfg.vrEnabled && CalledFrom(_AddressOfReturnAddress(), kHudBindCallerRva)) {
             SdkRenderWorld3D(dev);
         }
     }

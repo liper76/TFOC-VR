@@ -107,9 +107,10 @@ static DWORD Merged(PFN_GetState fn, DWORD user, XINPUT_STATE* st)
             return r;
         }
         if (BossModeLocalIsGrabbedHunter(nullptr)) {
-            BossModeReportGrabPad(st->Gamepad.sThumbLX, st->Gamepad.wButtons);
+            BossModeReportGrabPad(st->Gamepad.sThumbLX, st->Gamepad.sThumbLY, st->Gamepad.wButtons);
             st->Gamepad.sThumbLX = 0;
             st->Gamepad.sThumbLY = 0;
+            st->Gamepad.wButtons &= ~XINPUT_GAMEPAD_A;
         }
         return r;
     }
@@ -140,9 +141,10 @@ static DWORD Merged(PFN_GetState fn, DWORD user, XINPUT_STATE* st)
     }
     RouteTurning(st->Gamepad);
     if (BossModeLocalIsGrabbedHunter(nullptr)) {
-        BossModeReportGrabPad(st->Gamepad.sThumbLX, st->Gamepad.wButtons);
+        BossModeReportGrabPad(st->Gamepad.sThumbLX, st->Gamepad.sThumbLY, st->Gamepad.wButtons);
         st->Gamepad.sThumbLX = 0;
         st->Gamepad.sThumbLY = 0;
+        st->Gamepad.wButtons &= ~XINPUT_GAMEPAD_A;
     }
     // The store is a PC menu here (mouse-click hint buttons, mouse and keys blocked in VR; of the pad it takes only
     // the d-pad / stick and A = next page): the buttons press its own functions (gfx.cpp). The item list: A = buy /

@@ -20,7 +20,9 @@ bool BossModeConsumeForceReleaseGrab();
 bool BossModeGetRemoteAttackState(bool& firingFlame, bool& shieldActive, uint8_t& kickSeq);
 bool BossModeGetRemoteFlameRay(float outOrigin[3], float outDir[3]);
 bool BossModeIsPawnGrabbedHunter(uintptr_t pawn);
-bool BossModeGetEscapeQteState(bool& outActive, float& outProgress01, bool& outNextRight, float& outMsgSec);
-void BossModeReportGrabPad(int lx, unsigned buttons);
+bool BossModeShouldSuppressServerMove(uintptr_t controllerObj, uintptr_t funcObj);
+bool BossModeGetEscapeQteState(bool& outActive, float& outProgress01, int& outTargetKey,
+                               float& outPromptTime01, float& outWrongFlashSec, int& outWrongKey, float& outMsgSec);
+void BossModeReportGrabPad(int lx, int ly, unsigned buttons);
 uintptr_t BossModeClientBossPawn();
 void BossModeUpdateLocalGrabPhysics();

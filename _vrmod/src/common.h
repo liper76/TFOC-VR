@@ -572,6 +572,9 @@ struct SavedActorCollision {
 };
 bool EngineSuppressActorPawnCollision(uintptr_t actor, uintptr_t pawn, SavedActorCollision& outSaved);
 void EngineRestoreActorPawnCollision(SavedActorCollision& saved);
+bool EngineIsPawnInVehicleForm(uintptr_t pawn);
+bool EngineSetActorPhysics(uintptr_t actor, uint8_t newPhysics);
+bool EngineWakePawnVehicle(uintptr_t pawn);
 bool EngineTriggerDestructibleGrab(uintptr_t pedestalActor, uintptr_t pawn, uintptr_t hitComp,
                                    const float pos[3], uintptr_t& outSpawned);
 
@@ -708,6 +711,7 @@ void CameraAskSceneSkip();
 bool CameraCutsceneSkipBlocked();              // the scene skip asked: the playing scenes made skippable (ForceSkipScenes)
 bool CameraCutsceneStatus(char* pkgOut, int n, int& modeOut);   // mode: 0=Auto, 1=Force 1P, 2=Force 3P
 int  CameraCycleCutsceneMode();                                 // cycles current/last cutscene package override & saves to ini
+uintptr_t PullWorld();                 // pull.cpp: current GWorld pointer (0 if unavailable)
 void PullUpdate(uintptr_t pawn);       // game thread, each camera update (0: no first-person pawn)
 bool PullEnsureLevelArrays(uintptr_t anyLevelActor); // pull.cpp: init GWorld->Levels->Actors for flatscreen/client scans
 void PullApplyRemoteProps();           // pull.cpp: apply replicated MP VR pickup / PhysX prop states
@@ -737,7 +741,7 @@ void VRSetGrabHint(int hand, const VRGrabHint& h);
 void PlantResetSites(bool forceIfActive = false);
 bool PullMeleeCooldown(int hand, float& progress01, bool& earlySwing);
 void PullBodyShoveProps(uintptr_t pawn, const float pawnLoc[3], const float pawnVel[3], float radiusUU, float massScale);
-void PullLaunchArmorChunk(uintptr_t actor, uintptr_t bossPawn, const float pos[3], const float vel[3], const float angVel[3]);
+void PullLaunchArmorChunk(uintptr_t actor, uintptr_t bossPawn, const float pos[3], const float vel[3], const float angVel[3], bool publishNet = true);
 bool PullIsActorHeldLiveEnemy(uintptr_t actor);
 // Boneworks / Bonelab physical locomotion cross-module bridges (vr.cpp <-> camera.cpp <-> body.cpp)
 float VRBonelabSprint01();

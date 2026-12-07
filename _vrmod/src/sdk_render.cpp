@@ -167,14 +167,15 @@ void SdkRenderWorld3D(IDirect3DDevice9* dev)
     if (!g_stateBlock) dev->CreateStateBlock(D3DSBT_ALL, &g_stateBlock);
     if (g_stateBlock) g_stateBlock->Capture();
 
+    D3DVIEWPORT9 fullVp = { 0, 0, curDesc.Width, curDesc.Height, 0.0f, 1.0f };
+    dev->SetViewport(&fullVp);
+
     IDirect3DSurface9* prevDS = nullptr;
     HRESULT hrPrevDS = dev->GetDepthStencilSurface(&prevDS);
     const bool haveMatchDepth = (g_sceneDS && curDesc.Width == g_sceneDSW && curDesc.Height == g_sceneDSH);
     if (haveMatchDepth) dev->SetDepthStencilSurface(g_sceneDS);
 
-    D3DVIEWPORT9 vp = {};
-    dev->GetViewport(&vp);
-    float aspect = (vp.Height > 0) ? ((float)vp.Width / (float)vp.Height) : 1.7777f;
+    float aspect = (curDesc.Height > 0) ? ((float)curDesc.Width / (float)curDesc.Height) : 1.7777f;
 
     D3DMATRIX mView, mProj;
     BuildUe3ViewProj(eye, rot, fov, aspect, zn > 5.0f ? zn : 30.0f, 100000.0f, mView, mProj);

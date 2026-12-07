@@ -142,24 +142,39 @@ struct BossState {
     uint32_t  dbgGrabHash = 0;
     float     dbgGrabPos[3] = {};
 
-    // Local Hunter Escape QTE state (left/right mash when grabbed by Bruticus)
+    // Local Hunter Escape QTE state (randomized 5-key sequence when grabbed by Bruticus)
     bool      qteActive = false;
     float     qteProgress = 0.0f;
-    bool      qteExpectRight = false;
-    int       qteLastDir = 0;
-    bool      qtePrevKeyL = false;
-    bool      qtePrevKeyR = false;
+    int       qteTargetKey = 0;        // 0=W/Up, 1=A/Left, 2=S/Down, 3=D/Right, 4=Space/A
+    uint32_t  qteRng = 0;
+    uint32_t  qteGrabSeq = 0;
+    bool      qtePrevDown[5] = {};
+    bool      qteStickActive[4] = {};
+    float     qtePromptRemain = 1.35f;
+    float     qtePromptMax = 1.35f;
+    float     qteWrongFlashSec = 0.0f;
+    int       qteWrongKey = -1;
+    float     qteIdleSec = 0.0f;
     float     qteMsgSec = 0.0f;
     DWORD     qteEscapeCooldownUntil = 0;
     DWORD     lastQteTick = 0;
     int       padLx = 0;
+    int       padLy = 0;
     unsigned  padButtons = 0;
     DWORD     padTick = 0;
 
     uintptr_t clientGrabbedPawn = 0;
     uint8_t   clientGrabOrigPhys = 1;
+    uint8_t   clientLastValidVehPhys = 10;
     bool      clientGrabHadPhys = false;
+    bool      clientGrabWasVehicle = false;
     bool      clientGrabStaleUntilClear = false;
+    DWORD     clientGrabRestoreUntil = 0;
+    bool      clientGrabIgnMoveSaved = false;
+    uint8_t   clientGrabOrigIgnMove = 0;
+    bool      clientGrabSmoothValid = false;
+    float     clientGrabSmoothPos[3] = {};
+    DWORD     clientGrabSmoothTick = 0;
     uintptr_t clientMatchOverWi = 0;
     DWORD     clientMatchOverAt = 0;
     uint8_t   clientMatchOverRound = 0;
@@ -182,13 +197,88 @@ static uintptr_t OutermostPkg(uintptr_t o)
     return o;
 }
 
-static uintptr_t CachedClassByName(uintptr_t& cache, const char* fullName, uintptr_t clsCls)
+static SRWLOCK g_bossFindMissLock = SRWLOCK_INIT;
+struct BossFindMissEntry {
+    char name[160] = "";
+    uintptr_t world = 0;
+    uint32_t objCnt = 0;
+    DWORD lastTryAt = 0;
+};
+static BossFindMissEntry g_bossFindMiss[32] = {};
+static uint32_t g_bossFindMissCursor = 0;
+
+static uintptr_t BossCachedClassCls()
 {
-    if (!clsCls || !IsLiveObject(clsCls)) clsCls = FindObject("Class");
+    static uintptr_t s_clsCls = 0;
+    if (!s_clsCls || !IsLiveObject(s_clsCls)) s_clsCls = FindObject("Class");
+    return s_clsCls;
+}
+
+static uintptr_t BossCachedFuncCls()
+{
+    static uintptr_t s_fnCls = 0;
+    if (!s_fnCls || !IsLiveObject(s_fnCls)) {
+        uintptr_t clsCls = BossCachedClassCls();
+        s_fnCls = clsCls ? FindObject("Function", clsCls) : FindObject("Function");
+    }
+    return s_fnCls;
+}
+
+static bool BossSkipMissingFind(const char* fullName, uintptr_t world, uint32_t objs, DWORD now)
+{
+    if (!fullName || !*fullName) return true;
+    AcquireSRWLockShared(&g_bossFindMissLock);
+    for (int i = 0; i < 32; ++i) {
+        const auto& e = g_bossFindMiss[i];
+        if (e.name[0] && _stricmp(e.name, fullName) == 0) {
+            bool skip = (e.world == world) && (objs == e.objCnt || (now - e.lastTryAt) < 2500u);
+            ReleaseSRWLockShared(&g_bossFindMissLock);
+            return skip;
+        }
+    }
+    ReleaseSRWLockShared(&g_bossFindMissLock);
+    return false;
+}
+
+static void BossNoteMissingFindResult(const char* fullName, uintptr_t found, uintptr_t world, uint32_t objs, DWORD now)
+{
+    if (!fullName || !*fullName) return;
+    AcquireSRWLockExclusive(&g_bossFindMissLock);
+    int slot = -1;
+    for (int i = 0; i < 32; ++i) {
+        if (g_bossFindMiss[i].name[0] && _stricmp(g_bossFindMiss[i].name, fullName) == 0) {
+            slot = i;
+            break;
+        }
+        if (slot < 0 && !g_bossFindMiss[i].name[0]) slot = i;
+    }
+    if (found) {
+        if (slot >= 0 && g_bossFindMiss[slot].name[0]) g_bossFindMiss[slot] = {};
+        ReleaseSRWLockExclusive(&g_bossFindMissLock);
+        return;
+    }
+    if (slot < 0) slot = (int)(g_bossFindMissCursor++ & 31u);
+    auto& e = g_bossFindMiss[slot];
+    snprintf(e.name, sizeof(e.name), "%s", fullName);
+    e.world = world;
+    e.objCnt = objs;
+    e.lastTryAt = now;
+    ReleaseSRWLockExclusive(&g_bossFindMissLock);
+}
+
+static uintptr_t CachedClassByName(uintptr_t& cache, const char* fullName, uintptr_t clsCls = 0)
+{
+    if (!clsCls || !IsLiveObject(clsCls)) clsCls = BossCachedClassCls();
     char path[160] = "";
     if (!cache || !IsLiveObject(cache) || ObjClass(cache) != clsCls ||
-        !ObjPath(cache, path, sizeof path) || _stricmp(path, fullName) != 0)
+        !ObjPath(cache, path, sizeof path) || _stricmp(path, fullName) != 0) {
+        const uintptr_t w = PullWorld();
+        const uint32_t objs = ObjCount();
+        const DWORD now = GetTickCount();
+        if (BossSkipMissingFind(fullName, w, objs, now)) { cache = 0; return 0; }
         cache = clsCls ? FindObject(fullName, clsCls) : FindObject(fullName);
+        BossNoteMissingFindResult(fullName, cache, w, objs, now);
+    }
     return cache;
 }
 
@@ -196,8 +286,14 @@ static uintptr_t CachedObjByName(uintptr_t& cache, const char* fullName, uintptr
 {
     char path[160] = "";
     if (!cache || !IsLiveObject(cache) || (expectedClass && ObjClass(cache) != expectedClass) ||
-        !ObjPath(cache, path, sizeof path) || _stricmp(path, fullName) != 0)
+        !ObjPath(cache, path, sizeof path) || _stricmp(path, fullName) != 0) {
+        const uintptr_t w = PullWorld();
+        const uint32_t objs = ObjCount();
+        const DWORD now = GetTickCount();
+        if (BossSkipMissingFind(fullName, w, objs, now)) { cache = 0; return 0; }
         cache = expectedClass ? FindObject(fullName, expectedClass) : FindObject(fullName);
+        BossNoteMissingFindResult(fullName, cache, w, objs, now);
+    }
     return cache;
 }
 
@@ -298,7 +394,7 @@ static int ForceTeam(uintptr_t pc, int wantTeam)
         oTeamIdx = PropOffset("Engine.TeamInfo.TeamIndex");
     }
     uintptr_t prevFn = fnSrvChgTeam;
-    uintptr_t fnCls = FindObject("Function", FindObject("Class"));
+    uintptr_t fnCls = BossCachedFuncCls();
     if (CachedObjByName(fnSrvChgTeam, "Engine.PlayerController.ServerChangeTeam", fnCls) && fnSrvChgTeam != prevFn) {
         parmsSz = EngineFuncParmsSize(fnSrvChgTeam);
         oN = EngineFuncParamOffset(fnSrvChgTeam, "N");
@@ -370,7 +466,7 @@ static int __fastcall HookCanSerializeObject(void* self, void* edx, uintptr_t ob
     if (g_boss.hostActive && obj && IsLiveObject(obj) && EngineBruticusLoaded()) {
         char path[256] = {};
         if (ObjPath(obj, path, sizeof path) &&
-            (strstr(path, "Bruticus") || strstr(path, "L09_FinalFight"))) {
+            (strstr(path, "Bruticus") || strstr(path, "L09_FinalFight") || strstr(path, "WEP_Shield_p"))) {
             if (g_canSerAllowLogs < 16) {
                 ++g_canSerAllowLogs;
                 Log("boss: CanSerializeObject allowed Bruticus obj %08X (%s)", (unsigned)obj, path);
@@ -386,7 +482,8 @@ static int __cdecl HookValidateActorBlueprints(TArrRaw* arr)
     int ok = g_origValidateBlueprints ? g_origValidateBlueprints(arr) : 0;
     if (ok) return ok;
     if (arr && arr->data >= 0x10000u && arr->num > 0 && arr->num <= 16 && EngineBruticusLoaded()) {
-        uintptr_t brutDef = FindObject("TR_Bruticus_ROBODEF_p.Bruticus_ROBODEF");
+        static uintptr_t s_brutDef = 0;
+        uintptr_t brutDef = CachedObjByName(s_brutDef, "TR_Bruticus_ROBODEF_p.Bruticus_ROBODEF");
         if (brutDef && IsLiveObject(brutDef)) {
             int patched = 0;
             uintptr_t* slots = (uintptr_t*)arr->data;
@@ -694,7 +791,7 @@ static bool FindOpenBossSpawnSpot(uintptr_t newPawn, uintptr_t worldInfo, float 
         oDel = PropOffset("Engine.Actor.bDeleteMe", &mDel);
     }
     if (oLoc < 0) return false;
-    uintptr_t clsCls = FindObject("Class");
+    uintptr_t clsCls = BossCachedClassCls();
     CachedClassByName(clsDom, "TransContent.TnDominationPoint", clsCls);
     CachedClassByName(clsFlag, "TransContent.TnFlagPoint", clsCls);
     CachedClassByName(clsHH, "TransContent.TnHeadHunterReturnPoint", clsCls);
@@ -895,14 +992,14 @@ static int TrySpawnBossAsBruticus(uintptr_t gameInfo, uintptr_t worldInfo, uintp
         oTfCol = PropOffset("TransGame.TnTransformer.collision");
         oTfColR = PropOffset("TransGame.TnTransformer.CollisionParams.CollisionRadius");
         oTfColH = PropOffset("TransGame.TnTransformer.CollisionParams.CollisionHeight");
-        defMpPawn = FindObject("TransContent.Default__TnPlayerPawnMultiplayer");
-        uintptr_t fnCls = FindObject("Function", FindObject("Class"));
-        fnDestroy = FindObject("Engine.Actor.DestroyActor", fnCls);
+        defMpPawn = CachedObjByName(defMpPawn, "TransContent.Default__TnPlayerPawnMultiplayer");
+        uintptr_t fnCls = BossCachedFuncCls();
+        CachedObjByName(fnDestroy, "Engine.Actor.DestroyActor", fnCls);
         if (fnDestroy) szDestroy = EngineFuncParmsSize(fnDestroy);
     }
     {
         uintptr_t prevFn = fnDestroy;
-        uintptr_t fnCls = FindObject("Function", FindObject("Class"));
+        uintptr_t fnCls = BossCachedFuncCls();
         if (CachedObjByName(fnDestroy, "Engine.Actor.DestroyActor", fnCls) && fnDestroy != prevFn) {
             szDestroy = EngineFuncParmsSize(fnDestroy);
         }
@@ -927,7 +1024,7 @@ static int TrySpawnBossAsBruticus(uintptr_t gameInfo, uintptr_t worldInfo, uintp
     if (!curChassis && (!curPawn || !IsLiveObject(curPawn))) { logWait(pri, curChassis, curPawn); return 0; }
 
     static uintptr_t brutDef = 0, flameCls = 0, abilCls = 0;
-    uintptr_t clsCls = FindObject("Class");
+    uintptr_t clsCls = BossCachedClassCls();
     CachedObjByName(brutDef, "TR_Bruticus_ROBODEF_p.Bruticus_ROBODEF");
     CachedClassByName(flameCls, "TransContent.TnWeaponBruticusFlameThrower", clsCls);
     CachedClassByName(abilCls, "TransContent.TnAbilityExplosionPathBruticus", clsCls);
@@ -1265,11 +1362,12 @@ static void ApplyBossHunterScaling(uintptr_t bossPawn, int huntersTotal)
         oShComp = PropOffset("TransGame.TnPlayerPawn._ShieldHealth");
         oCurSh = PropOffset("TransGame.TnShieldHealth.CurrentShieldHealth");
     }
-    if (uintptr_t hb = FindObject("TR_Health_p.Bruticus_Health_ES")) {
+    static uintptr_t s_hb = 0, s_robodef = 0;
+    if (uintptr_t hb = CachedObjByName(s_hb, "TR_Health_p.Bruticus_Health_ES")) {
         if (oBase >= 0) wrF(hb + oBase, spec.hpMax);
         if (oHbSh >= 0) wrF(hb + oHbSh, spec.shieldMax);
     }
-    if (uintptr_t robodef = FindObject("TR_Bruticus_ROBODEF_p.Bruticus_ROBODEF")) {
+    if (uintptr_t robodef = CachedObjByName(s_robodef, "TR_Bruticus_ROBODEF_p.Bruticus_ROBODEF")) {
         if (oRegen >= 0 && oRegRate >= 0) wrF(robodef + oRegen + oRegRate, spec.regenRate);
     }
 
@@ -1674,7 +1772,8 @@ static void DumpBruticusVisibilityDiag()
             }
         }
     }
-    uintptr_t dbgCls = FindObject("TransGame.TnDebugManager");
+    static uintptr_t s_dbgCls = 0;
+    uintptr_t dbgCls = CachedClassByName(s_dbgCls, "TransGame.TnDebugManager");
     int oActWi = PropOffset("Engine.Actor.WorldInfo");
     int oWiDbg = PropOffset("Engine.WorldInfo.DebugManager");
     if (oWiDbg < 0) oWiDbg = PropOffset("TransGame.TnWorldInfo.DebugManager");
@@ -1725,7 +1824,8 @@ void BossModeDebugCommand(const char* sub)
         int oPP = PropOffset("Engine.Controller.Pawn");
         int oLoc = PropOffset("Engine.Actor.Location");
         int oRot = PropOffset("Engine.Actor.Rotation");
-        uintptr_t pcCls = FindObject("Engine.PlayerController");
+        static uintptr_t s_pcCls = 0;
+        uintptr_t pcCls = CachedClassByName(s_pcCls, "Engine.PlayerController");
         uintptr_t bossPawn = g_boss.lastBossPawn ? g_boss.lastBossPawn : (oPP >= 0 ? ReadU32Local(pc + oPP) : 0);
         if (!bossPawn || !IsLiveObject(bossPawn) || oWi < 0 || oCL < 0 || oNC < 0 || oPP < 0 || oLoc < 0) return;
         float bp[3] = {};
@@ -1800,8 +1900,9 @@ void BossModeDebugCommand(const char* sub)
                 const float zOff = kZOff[idx];
                 float hitPos[3] = { bp[0] - sinf(yaw) * rOff, bp[1] + cosf(yaw) * rOff, bp[2] + zOff };
                 float mom[3] = {};
-                uintptr_t dt = FindObject("TransGame.TnDamageTypeBullet");
-                if (!dt) dt = FindObject("Engine.DamageType");
+                static uintptr_t s_dtBullet = 0, s_dtDmg = 0;
+                uintptr_t dt = CachedClassByName(s_dtBullet, "TransGame.TnDamageTypeBullet");
+                if (!dt) dt = CachedClassByName(s_dtDmg, "Engine.DamageType");
                 EngineTakeDamage(g_boss.lastBossPawn, g_boss.bossPC, g_boss.lastBossPawn, 0, hitPos, mom, dmg, dt);
                 return;
             }
@@ -1902,8 +2003,9 @@ void BossModeDebugCommand(const char* sub)
         bool liveGame = game && IsLiveObject(game);
         char gameClsName[96] = "-";
         if (liveGame && ObjClass(game)) ObjName(ObjClass(game), gameClsName, sizeof(gameClsName));
-        uintptr_t clsCls = FindObject("Class");
-        uintptr_t vsCls = clsCls ? FindObject("TransContent.TnVersusGame", clsCls) : FindObject("TransContent.TnVersusGame");
+        static uintptr_t s_vsCls = 0;
+        uintptr_t clsCls = BossCachedClassCls();
+        uintptr_t vsCls = CachedClassByName(s_vsCls, "TransContent.TnVersusGame", clsCls);
         bool vsClsLive = vsCls && IsLiveObject(vsCls);
         int isVs = (liveGame && vsClsLive) ? (IsA(game, vsCls) ? 1 : 0) : -1;
 
@@ -2130,7 +2232,7 @@ static void SyncDroppedArmorChunks(uintptr_t bossPawn, uint8_t roundCount, uint1
             uintptr_t act = EngineSpawnDebrisProxy(bossPawn, spawnPos, rot, debrisScale);
             if (act) {
                 BodyRegisterArmorChunk(act, 0, plateIdx, tier, propId);
-                PullLaunchArmorChunk(act, bossPawn, spawnPos, popVel, popAng);
+                PullLaunchArmorChunk(act, bossPawn, spawnPos, popVel, popAng, g_boss.hostActive);
                 Log("boss: dropped static armor debris %08X plate=%d(%s) tier=%d propId=%08X at %.0f %.0f %.0f",
                     (unsigned)act, plateIdx, kPlateNames[plateIdx], tier, propId,
                     spawnPos[0], spawnPos[1], spawnPos[2]);
@@ -2332,7 +2434,7 @@ static void RepairClientBruticusPawn(uintptr_t boss, DWORD now)
         } else {
             Log("boss: client OnRepReplicatedCharacterData prologue MISMATCH at %08X", (unsigned)fn);
         }
-        uintptr_t fnCls = FindObject("Function", FindObject("Class"));
+        uintptr_t fnCls = BossCachedFuncCls();
         fnSetSkelMesh = FindObject("Engine.SkeletalMeshComponent.SetSkeletalMesh", fnCls);
         if (fnSetSkelMesh) {
             szSetMesh = EngineFuncParmsSize(fnSetSkelMesh);
@@ -2348,10 +2450,12 @@ static void RepairClientBruticusPawn(uintptr_t boss, DWORD now)
     }
 
     if (!EngineBruticusLoaded() && !EnginePreloadBruticus(true)) return;
-    uintptr_t brutDef = FindObject("TR_Bruticus_ROBODEF_p.Bruticus_ROBODEF");
-    uintptr_t brutSkel = FindObject("TR_Bruticus_ROBO_p.SkelMesh.RB_Bruticus_SKEL");
-    uintptr_t flameCls = FindObject("TransContent.TnWeaponBruticusFlameThrower");
-    uintptr_t abilCls = FindObject("TransContent.TnAbilityExplosionPathBruticus");
+    static uintptr_t s_brutDef = 0, s_brutSkel = 0, s_flameCls = 0, s_abilCls = 0;
+    uintptr_t clsCls = BossCachedClassCls();
+    uintptr_t brutDef = CachedObjByName(s_brutDef, "TR_Bruticus_ROBODEF_p.Bruticus_ROBODEF");
+    uintptr_t brutSkel = CachedObjByName(s_brutSkel, "TR_Bruticus_ROBO_p.SkelMesh.RB_Bruticus_SKEL");
+    uintptr_t flameCls = CachedClassByName(s_flameCls, "TransContent.TnWeaponBruticusFlameThrower", clsCls);
+    uintptr_t abilCls = CachedClassByName(s_abilCls, "TransContent.TnAbilityExplosionPathBruticus", clsCls);
     if (!brutDef || !IsLiveObject(brutDef)) return;
 
     uintptr_t bpBefore = (oBp >= 0) ? ReadU32Local(boss + oBp) : 0;
@@ -2551,7 +2655,7 @@ static void BossModeClientTick(uintptr_t pc, DWORD now)
     }
     if (!boss && PullEnsureLevelArrays(pc)) {
         static uintptr_t s_pawnCls = 0;
-        if (!s_pawnCls || !IsLiveObject(s_pawnCls)) s_pawnCls = FindObject("Engine.Pawn");
+        CachedClassByName(s_pawnCls, "Engine.Pawn");
         struct BossScanCtx {
             uintptr_t pawnCls;
             uintptr_t local;
@@ -2582,7 +2686,8 @@ static void BossModeClientTick(uintptr_t pc, DWORD now)
         uintptr_t rf = (oRf >= 0) ? ReadU32Local(boss + oRf) : 0;
         uintptr_t fm = (rf && IsLiveObject(rf) && oFormMesh >= 0) ? ReadU32Local(rf + oFormMesh) : 0;
         uintptr_t sk = (fm && IsLiveObject(fm) && oSkel >= 0) ? ReadU32Local(fm + oSkel) : 0;
-        uintptr_t brutSkel = FindObject("TR_Bruticus_ROBO_p.SkelMesh.RB_Bruticus_SKEL");
+        static uintptr_t s_brutSkel = 0;
+        uintptr_t brutSkel = CachedObjByName(s_brutSkel, "TR_Bruticus_ROBO_p.SkelMesh.RB_Bruticus_SKEL");
         bool hasBrutMesh = (sk && brutSkel && sk == brutSkel);
         if (!isBrut || !hasBrutMesh) {
             RepairClientBruticusPawn(boss, now);
@@ -2604,6 +2709,26 @@ static void BossModeClientTick(uintptr_t pc, DWORD now)
     }
 }
 
+static uint32_t QteNextRand(uint32_t& s)
+{
+    if (!s) s = 0x6D2B79F5u;
+    s ^= s << 13;
+    s ^= s >> 17;
+    s ^= s << 5;
+    return s;
+}
+
+static void QteRollNextPrompt(BossState& b, int avoidKey)
+{
+    int k = (int)(QteNextRand(b.qteRng) % 5u);
+    if (k == avoidKey) {
+        k = (k + 1 + (int)(QteNextRand(b.qteRng) % 4u)) % 5;
+    }
+    b.qteTargetKey = k;
+    b.qtePromptMax = 1.15f + (float)(QteNextRand(b.qteRng) % 41u) * 0.01f;
+    b.qtePromptRemain = b.qtePromptMax;
+}
+
 static void UpdateLocalGrabEscapeQte(DWORD now)
 {
     const float dt = g_boss.lastQteTick
@@ -2612,64 +2737,107 @@ static void UpdateLocalGrabEscapeQte(DWORD now)
     g_boss.lastQteTick = now;
 
     if (g_boss.qteMsgSec > 0.0f) g_boss.qteMsgSec = std::max(0.0f, g_boss.qteMsgSec - dt);
+    if (g_boss.qteWrongFlashSec > 0.0f) g_boss.qteWrongFlashSec = std::max(0.0f, g_boss.qteWrongFlashSec - dt);
 
     const bool cooldown = (now < g_boss.qteEscapeCooldownUntil);
     const bool grabbed = !cooldown && BossModeLocalIsGrabbedHunter(nullptr);
     if (!grabbed) {
         g_boss.qteActive = false;
         g_boss.qteProgress = 0.0f;
-        g_boss.qteLastDir = 0;
-        g_boss.qtePrevKeyL = false;
-        g_boss.qtePrevKeyR = false;
+        g_boss.qteWrongFlashSec = 0.0f;
+        g_boss.qteWrongKey = -1;
+        g_boss.qteIdleSec = 0.0f;
+        for (int i = 0; i < 5; ++i) g_boss.qtePrevDown[i] = false;
+        for (int i = 0; i < 4; ++i) g_boss.qteStickActive[i] = false;
         return;
     }
+
+    int effLx = 0, effLy = 0;
+    unsigned effBtns = 0;
+    XINPUT_GAMEPAD gp = {};
+    if (VRGetPad(gp)) {
+        effLx = gp.sThumbLX;
+        effLy = gp.sThumbLY;
+        effBtns |= gp.wButtons;
+    }
+    if ((now - g_boss.padTick) <= 250u) {
+        if (abs(g_boss.padLx) > abs(effLx)) effLx = g_boss.padLx;
+        if (abs(g_boss.padLy) > abs(effLy)) effLy = g_boss.padLy;
+        effBtns |= g_boss.padButtons;
+    }
+
+    if (effLy > 17000 && abs(effLy) * 4 > abs(effLx) * 5) g_boss.qteStickActive[0] = true;
+    else if (effLy < 9000) g_boss.qteStickActive[0] = false;
+
+    if (effLx < -17000 && abs(effLx) * 4 > abs(effLy) * 5) g_boss.qteStickActive[1] = true;
+    else if (effLx > -9000) g_boss.qteStickActive[1] = false;
+
+    if (effLy < -17000 && abs(effLy) * 4 > abs(effLx) * 5) g_boss.qteStickActive[2] = true;
+    else if (effLy > -9000) g_boss.qteStickActive[2] = false;
+
+    if (effLx > 17000 && abs(effLx) * 4 > abs(effLy) * 5) g_boss.qteStickActive[3] = true;
+    else if (effLx < 9000) g_boss.qteStickActive[3] = false;
+
+    bool down[5] = {};
+    down[0] = ((GetAsyncKeyState('W') & 0x8000) != 0) || ((GetAsyncKeyState(VK_UP) & 0x8000) != 0) ||
+              ((effBtns & XINPUT_GAMEPAD_DPAD_UP) != 0) || g_boss.qteStickActive[0];
+    down[1] = ((GetAsyncKeyState('A') & 0x8000) != 0) || ((GetAsyncKeyState(VK_LEFT) & 0x8000) != 0) ||
+              ((effBtns & XINPUT_GAMEPAD_DPAD_LEFT) != 0) || g_boss.qteStickActive[1];
+    down[2] = ((GetAsyncKeyState('S') & 0x8000) != 0) || ((GetAsyncKeyState(VK_DOWN) & 0x8000) != 0) ||
+              ((effBtns & XINPUT_GAMEPAD_DPAD_DOWN) != 0) || g_boss.qteStickActive[2];
+    down[3] = ((GetAsyncKeyState('D') & 0x8000) != 0) || ((GetAsyncKeyState(VK_RIGHT) & 0x8000) != 0) ||
+              ((effBtns & XINPUT_GAMEPAD_DPAD_RIGHT) != 0) || g_boss.qteStickActive[3];
+    down[4] = ((GetAsyncKeyState(VK_SPACE) & 0x8000) != 0) || ((effBtns & XINPUT_GAMEPAD_A) != 0);
 
     if (!g_boss.qteActive) {
         g_boss.qteActive = true;
         g_boss.qteProgress = 0.0f;
-        g_boss.qteLastDir = 0;
-        g_boss.qteExpectRight = false;
+        g_boss.qteWrongFlashSec = 0.0f;
+        g_boss.qteWrongKey = -1;
+        g_boss.qteIdleSec = 0.0f;
+        g_boss.qteRng = now ^ (GetCurrentProcessId() * 2654435761u) ^ (++g_boss.qteGrabSeq * 0x9E3779B9u) ^
+                        (uint32_t)g_boss.grabVictimHash;
+        QteRollNextPrompt(g_boss, -1);
+        for (int i = 0; i < 5; ++i) g_boss.qtePrevDown[i] = down[i];
+        return;
     }
 
-    bool keyL = ((GetAsyncKeyState('A') & 0x8000) != 0) || ((GetAsyncKeyState(VK_LEFT) & 0x8000) != 0);
-    bool keyR = ((GetAsyncKeyState('D') & 0x8000) != 0) || ((GetAsyncKeyState(VK_RIGHT) & 0x8000) != 0);
-
-    XINPUT_GAMEPAD gp = {};
-    if (VRGetPad(gp)) {
-        if (gp.sThumbLX < -14000 || (gp.wButtons & XINPUT_GAMEPAD_DPAD_LEFT)) keyL = true;
-        if (gp.sThumbLX >  14000 || (gp.wButtons & XINPUT_GAMEPAD_DPAD_RIGHT)) keyR = true;
-    }
-    if ((now - g_boss.padTick) <= 250u) {
-        if (g_boss.padLx < -14000 || (g_boss.padButtons & XINPUT_GAMEPAD_DPAD_LEFT)) keyL = true;
-        if (g_boss.padLx >  14000 || (g_boss.padButtons & XINPUT_GAMEPAD_DPAD_RIGHT)) keyR = true;
-    }
-
-    const bool edgeL = keyL && !g_boss.qtePrevKeyL;
-    const bool edgeR = keyR && !g_boss.qtePrevKeyR;
-    g_boss.qtePrevKeyL = keyL;
-    g_boss.qtePrevKeyR = keyR;
-
-    int pressedDir = 0;
-    if (edgeL && !edgeR) pressedDir = -1;
-    else if (edgeR && !edgeL) pressedDir = 1;
-    else if (edgeL && edgeR) pressedDir = g_boss.qteExpectRight ? 1 : -1;
-
-    if (pressedDir != 0) {
-        float gain = 0.0f;
-        if (g_boss.qteLastDir == 0) {
-            gain = 0.12f;
-        } else if (pressedDir != g_boss.qteLastDir) {
-            gain = 0.16f;
-        } else {
-            gain = 0.03f;
+    int edgeCount = 0;
+    int firstEdgeKey = -1;
+    for (int i = 0; i < 5; ++i) {
+        const bool edge = down[i] && !g_boss.qtePrevDown[i];
+        g_boss.qtePrevDown[i] = down[i];
+        if (edge) {
+            if (firstEdgeKey < 0) firstEdgeKey = i;
+            ++edgeCount;
         }
-        g_boss.qteLastDir = pressedDir;
-        g_boss.qteExpectRight = (pressedDir < 0);
-        g_boss.qteProgress = std::min(1.0f, g_boss.qteProgress + gain);
+    }
+
+    if (edgeCount == 1 && firstEdgeKey == g_boss.qteTargetKey) {
+        g_boss.qteProgress = std::min(1.0f, g_boss.qteProgress + 0.085f);
+        g_boss.qteIdleSec = 0.0f;
+        g_boss.qteWrongFlashSec = 0.0f;
+        g_boss.qteWrongKey = -1;
+        QteRollNextPrompt(g_boss, g_boss.qteTargetKey);
         if (VRIsRunning()) { VRBuzz(0, 0.35f, 0.04f); VRBuzz(1, 0.35f, 0.04f); }
         VRSound(kSndBeep);
+    } else if (edgeCount >= 1) {
+        g_boss.qteProgress = std::max(0.0f, g_boss.qteProgress - 0.12f);
+        g_boss.qteWrongFlashSec = 0.30f;
+        g_boss.qteWrongKey = (edgeCount == 1) ? firstEdgeKey : -1;
+        g_boss.qteIdleSec = 0.0f;
+        QteRollNextPrompt(g_boss, g_boss.qteTargetKey);
+        if (VRIsRunning()) { VRBuzz(0, 0.60f, 0.07f); VRBuzz(1, 0.60f, 0.07f); }
+        VRSound(kSndBack);
     } else {
-        g_boss.qteProgress = std::max(0.0f, g_boss.qteProgress - 0.08f * dt);
+        g_boss.qteIdleSec += dt;
+        const float decay = (g_boss.qteIdleSec > 0.60f) ? 0.115f : 0.075f;
+        g_boss.qteProgress = std::max(0.0f, g_boss.qteProgress - decay * dt);
+        g_boss.qtePromptRemain -= dt;
+        if (g_boss.qtePromptRemain <= 0.0f) {
+            g_boss.qteProgress = std::max(0.0f, g_boss.qteProgress - 0.05f);
+            QteRollNextPrompt(g_boss, g_boss.qteTargetKey);
+        }
     }
 
     if (g_boss.qteProgress >= 1.0f) {
@@ -2677,7 +2845,8 @@ static void UpdateLocalGrabEscapeQte(DWORD now)
         Log("boss: local Hunter QTE break free! (hash=%08X host=%d)", selfHash, g_boss.hostActive ? 1 : 0);
         g_boss.qteActive = false;
         g_boss.qteProgress = 0.0f;
-        g_boss.qteLastDir = 0;
+        g_boss.qteWrongFlashSec = 0.0f;
+        g_boss.qteWrongKey = -1;
         g_boss.qteMsgSec = 1.6f;
         g_boss.qteEscapeCooldownUntil = now + 2000u;
         if (VRIsRunning()) { VRBuzz(0, 0.90f, 0.15f); VRBuzz(1, 0.90f, 0.15f); }
@@ -2747,7 +2916,7 @@ void BossModeTick()
         oNextCtrl = PropOffset("Engine.Controller.NextController");
         oRepAllPawns = PropOffset("Engine.PlayerController.bReplicateAllPawns", &mRepAllPawns);
     }
-    uintptr_t clsCls = FindObject("Class");
+    uintptr_t clsCls = BossCachedClassCls();
     CachedClassByName(vsCls, "TransContent.TnVersusGame", clsCls);
     CachedClassByName(pcCls, "Engine.PlayerController", clsCls);
     if (oWorldInfo < 0 || oGame < 0 || oGri < 0) return;
@@ -3492,8 +3661,9 @@ void BossModeUpdateHeldHunter(const float holdPos[3], const float vel[3], bool s
                 float mom[3] = { vel[0] * 35.0f, vel[1] * 35.0f, vel[2] * 35.0f };
                 uintptr_t bossCtrl = CameraPlayerController();
                 uintptr_t bossPawn = CameraFirstPersonPawn();
-                uintptr_t dtCls = FindObject("TransGame.TnDamageTypeMelee");
-                if (!dtCls) dtCls = FindObject("Engine.DamageType");
+                static uintptr_t s_dtMelee = 0, s_dtDmg = 0;
+                uintptr_t dtCls = CachedClassByName(s_dtMelee, "TransGame.TnDamageTypeMelee");
+                if (!dtCls) dtCls = CachedClassByName(s_dtDmg, "Engine.DamageType");
                 EngineTakeDamage(hp, bossCtrl, bossPawn, 0, g_boss.grabPos, mom, dmg, dtCls);
                 Log("boss: VR threw Hunter %08X (spd=%.0f dmg=%.0f cap=%.0f)", (unsigned)hp, spd, dmg, cap);
             }
@@ -3541,43 +3711,76 @@ bool BossModeLocalIsGrabbedHunter(float outPos[3])
     if (BossModeLocalIsBoss()) {
         g_boss.clientGrabbedPawn = 0;
         g_boss.clientGrabStaleUntilClear = false;
+        g_boss.clientGrabSmoothValid = false;
         return false;
     }
     VrNetBossPkt bp = {};
     if (!NetGetBossState(bp) || bp.phase != kBossActive || !(bp.flags & kVrBossGrabbing) || !bp.grabVictimHash) {
         g_boss.clientGrabbedPawn = 0;
         g_boss.clientGrabStaleUntilClear = false;
+        g_boss.clientGrabSmoothValid = false;
         return false;
     }
     uint32_t lh = LocalPlayerNameHash();
     if (!lh || lh != bp.grabVictimHash) {
         g_boss.clientGrabbedPawn = 0;
         g_boss.clientGrabStaleUntilClear = false;
+        g_boss.clientGrabSmoothValid = false;
         return false;
     }
     if (GetTickCount() < g_boss.qteEscapeCooldownUntil) {
+        g_boss.clientGrabSmoothValid = false;
         return false;
     }
     uintptr_t lp = CameraFirstPersonPawn();
     if (!lp) lp = CameraPlayerPawn();
     if (!lp || !IsLiveObject(lp)) {
+        g_boss.clientGrabSmoothValid = false;
         return false;
     }
     float curHp = 0.0f;
     if (EngineReadPawnHealth(lp, curHp) && curHp <= 0.0f) {
         g_boss.clientGrabStaleUntilClear = true;
+        g_boss.clientGrabSmoothValid = false;
         return false;
     }
     if (g_boss.clientGrabbedPawn == 0) {
         g_boss.clientGrabbedPawn = lp;
     } else if (g_boss.clientGrabbedPawn != lp) {
         g_boss.clientGrabStaleUntilClear = true;
+        g_boss.clientGrabSmoothValid = false;
         return false;
     }
     if (g_boss.clientGrabStaleUntilClear) {
+        g_boss.clientGrabSmoothValid = false;
         return false;
     }
-    if (outPos) memcpy(outPos, bp.grabPos, 12);
+    if (isfinite(bp.grabPos[0]) && isfinite(bp.grabPos[1]) && isfinite(bp.grabPos[2])) {
+        const DWORD now = GetTickCount();
+        if (!g_boss.clientGrabSmoothValid) {
+            memcpy(g_boss.clientGrabSmoothPos, bp.grabPos, 12);
+            g_boss.clientGrabSmoothValid = true;
+            g_boss.clientGrabSmoothTick = now;
+        } else if (now > g_boss.clientGrabSmoothTick) {
+            const float dt = std::min((float)(now - g_boss.clientGrabSmoothTick) * 0.001f, 0.1f);
+            g_boss.clientGrabSmoothTick = now;
+            const float dx = bp.grabPos[0] - g_boss.clientGrabSmoothPos[0];
+            const float dy = bp.grabPos[1] - g_boss.clientGrabSmoothPos[1];
+            const float dz = bp.grabPos[2] - g_boss.clientGrabSmoothPos[2];
+            const float d2 = dx * dx + dy * dy + dz * dz;
+            if (d2 > 240.0f * 240.0f) {
+                memcpy(g_boss.clientGrabSmoothPos, bp.grabPos, 12);
+            } else {
+                const float alpha = std::min(1.0f, dt / 0.028f);
+                g_boss.clientGrabSmoothPos[0] += dx * alpha;
+                g_boss.clientGrabSmoothPos[1] += dy * alpha;
+                g_boss.clientGrabSmoothPos[2] += dz * alpha;
+            }
+        }
+        if (outPos) memcpy(outPos, g_boss.clientGrabSmoothPos, 12);
+    } else if (outPos) {
+        memcpy(outPos, bp.grabPos, 12);
+    }
     return true;
 }
 
@@ -3589,24 +3792,70 @@ uintptr_t BossModeClientBossPawn()
 void BossModeUpdateLocalGrabPhysics()
 {
     static int oLoc = -2, oVel = -2, oAccel = -2, oPhys = -2;
+    static int oIgnMove = -2, oPlIn = -2, oAFwd = -2, oAStr = -2;
     if (oLoc == -2) {
         oLoc = PropOffset("Engine.Actor.Location");
         oVel = PropOffset("Engine.Actor.Velocity");
         oAccel = PropOffset("Engine.Actor.Acceleration");
         oPhys = PropOffset("Engine.Actor.physics");
+        oIgnMove = PropOffset("Engine.PlayerController.bIgnoreMoveInput");
+        if (oIgnMove < 0) oIgnMove = PropOffset("Engine.Controller.bIgnoreMoveInput");
+        oPlIn = PropOffset("Engine.PlayerController.PlayerInput");
+        oAFwd = PropOffset("Engine.PlayerInput.aForward");
+        oAStr = PropOffset("Engine.PlayerInput.aStrafe");
     }
     float grabPos[3] = {};
     const bool grabbed = BossModeLocalIsGrabbedHunter(grabPos);
     uintptr_t lp = CameraFirstPersonPawn();
     if (!lp) lp = CameraPlayerPawn();
+    const DWORD now = GetTickCount();
+    auto restoreIgnMove = [&]() {
+        if (!g_boss.clientGrabIgnMoveSaved) return;
+        uintptr_t pc = CameraPlayerController();
+        if (pc && IsLiveObject(pc) && oIgnMove >= 0) {
+            *(volatile uint8_t*)(pc + oIgnMove) = g_boss.clientGrabOrigIgnMove;
+        }
+        g_boss.clientGrabIgnMoveSaved = false;
+    };
+    if (g_boss.clientGrabbedPawn && lp != g_boss.clientGrabbedPawn && !grabbed) {
+        g_boss.clientGrabHadPhys = false;
+        g_boss.clientGrabWasVehicle = false;
+        g_boss.clientGrabRestoreUntil = 0;
+        restoreIgnMove();
+    }
     if (grabbed && lp && IsLiveObject(lp)) {
-        if (oPhys >= 0) {
-            uint8_t curPhys = *(volatile uint8_t*)(lp + oPhys);
-            if (!g_boss.clientGrabHadPhys) {
-                g_boss.clientGrabOrigPhys = (curPhys == 0) ? 1 : curPhys;
-                g_boss.clientGrabHadPhys = true;
+        const bool isVeh = EngineIsPawnInVehicleForm(lp);
+        g_boss.clientGrabRestoreUntil = 0;
+        if (!g_boss.clientGrabHadPhys) {
+            g_boss.clientGrabbedPawn = lp;
+            g_boss.clientGrabWasVehicle = isVeh;
+            uint8_t curPhys = (oPhys >= 0) ? *(volatile uint8_t*)(lp + oPhys) : 0;
+            g_boss.clientGrabOrigPhys = isVeh
+                ? ((g_boss.clientLastValidVehPhys != 0 && g_boss.clientLastValidVehPhys != 2) ? g_boss.clientLastValidVehPhys : 10)
+                : ((curPhys == 0) ? 1 : curPhys);
+            g_boss.clientGrabHadPhys = true;
+        } else if (isVeh) {
+            g_boss.clientGrabWasVehicle = true;
+        }
+        uintptr_t pc = CameraPlayerController();
+        if (pc && IsLiveObject(pc)) {
+            if (oIgnMove >= 0) {
+                if (!g_boss.clientGrabIgnMoveSaved) {
+                    g_boss.clientGrabOrigIgnMove = *(volatile uint8_t*)(pc + oIgnMove);
+                    g_boss.clientGrabIgnMoveSaved = true;
+                }
+                *(volatile uint8_t*)(pc + oIgnMove) = 1;
             }
-            if (curPhys != 0) *(volatile uint8_t*)(lp + oPhys) = 0; // PHYS_None
+            if (oPlIn >= 0) {
+                uintptr_t plIn = ReadU32Local(pc + oPlIn);
+                if (plIn && IsLiveObject(plIn)) {
+                    if (oAFwd >= 0) *(volatile float*)(plIn + oAFwd) = 0.0f;
+                    if (oAStr >= 0) *(volatile float*)(plIn + oAStr) = 0.0f;
+                }
+            }
+        }
+        if (oPhys >= 0 && *(volatile uint8_t*)(lp + oPhys) != 0) {
+            EngineSetActorPhysics(lp, 0); // PHYS_None while held
         }
         float z[3] = { 0.0f, 0.0f, 0.0f };
         if (oVel >= 0) memcpy((void*)(lp + oVel), z, 12);
@@ -3614,11 +3863,43 @@ void BossModeUpdateLocalGrabPhysics()
         if (oLoc >= 0 && isfinite(grabPos[0]) && isfinite(grabPos[1]) && isfinite(grabPos[2])) {
             memcpy((void*)(lp + oLoc), grabPos, 12);
         }
-    } else if (g_boss.clientGrabHadPhys) {
-        if (lp && IsLiveObject(lp) && oPhys >= 0 && *(volatile uint8_t*)(lp + oPhys) == 0) {
-            *(volatile uint8_t*)(lp + oPhys) = (g_boss.clientGrabOrigPhys ? g_boss.clientGrabOrigPhys : 2);
+    } else if (g_boss.clientGrabHadPhys || (g_boss.clientGrabRestoreUntil != 0 && (int32_t)(now - g_boss.clientGrabRestoreUntil) < 0)) {
+        const bool justReleased = g_boss.clientGrabHadPhys;
+        if (justReleased) {
+            g_boss.clientGrabHadPhys = false;
+            g_boss.clientGrabRestoreUntil = now + 500u;
+            restoreIgnMove();
         }
-        g_boss.clientGrabHadPhys = false;
+        if (lp && IsLiveObject(lp) && (!g_boss.clientGrabbedPawn || lp == g_boss.clientGrabbedPawn)) {
+            const bool isVehNow = EngineIsPawnInVehicleForm(lp);
+            if (isVehNow) {
+                uint8_t curPhys = (oPhys >= 0) ? *(volatile uint8_t*)(lp + oPhys) : 0;
+                uint8_t wantVehPhys = (g_boss.clientLastValidVehPhys != 0 && g_boss.clientLastValidVehPhys != 2)
+                                          ? g_boss.clientLastValidVehPhys : 10;
+                if (justReleased || curPhys == 0 || curPhys == 2) {
+                    EngineSetActorPhysics(lp, wantVehPhys);
+                    EngineWakePawnVehicle(lp);
+                }
+            } else if (oPhys >= 0) {
+                uint8_t curPhys = *(volatile uint8_t*)(lp + oPhys);
+                if (curPhys == 0 || (justReleased && curPhys == 10)) {
+                    uint8_t robotPhys = (g_boss.clientGrabOrigPhys == 0 || g_boss.clientGrabOrigPhys == 10)
+                                            ? 2 : g_boss.clientGrabOrigPhys;
+                    EngineSetActorPhysics(lp, robotPhys);
+                }
+            }
+        }
+    } else {
+        g_boss.clientGrabRestoreUntil = 0;
+        g_boss.clientGrabWasVehicle = false;
+        restoreIgnMove();
+        if (lp && IsLiveObject(lp) && oPhys >= 0) {
+            g_boss.clientGrabbedPawn = lp;
+            if (EngineIsPawnInVehicleForm(lp)) {
+                uint8_t curP = *(volatile uint8_t*)(lp + oPhys);
+                if (curP != 0 && curP != 2) g_boss.clientLastValidVehPhys = curP;
+            }
+        }
     }
 }
 
@@ -3671,6 +3952,27 @@ bool BossModeGetRemoteFlameRay(float outOrigin[3], float outDir[3])
     return true;
 }
 
+bool BossModeShouldSuppressServerMove(uintptr_t controllerObj, uintptr_t funcObj)
+{
+    if (!g_boss.hostActive || !g_boss.heldHunterPawn || g_boss.forceReleaseGrab || !controllerObj || !funcObj) {
+        return false;
+    }
+    static int oPcPawn = -2;
+    if (oPcPawn == -2) oPcPawn = PropOffset("Engine.Controller.Pawn");
+    if (oPcPawn < 0) return false;
+
+    static uintptr_t s_fnSM1 = 0, s_fnSM2 = 0, s_fnSM3 = 0, s_fnSDrive = 0;
+    uintptr_t fnCls = BossCachedFuncCls();
+    CachedObjByName(s_fnSM1, "Engine.PlayerController.ServerMove1", fnCls);
+    CachedObjByName(s_fnSM2, "Engine.PlayerController.ServerMove2", fnCls);
+    CachedObjByName(s_fnSM3, "Engine.PlayerController.ServerMove3", fnCls);
+    CachedObjByName(s_fnSDrive, "Engine.PlayerController.ServerDrive", fnCls);
+    if (funcObj != s_fnSM1 && funcObj != s_fnSM2 && funcObj != s_fnSM3 && funcObj != s_fnSDrive) {
+        return false;
+    }
+    return ReadU32Local(controllerObj + oPcPawn) == g_boss.heldHunterPawn;
+}
+
 bool BossModeIsPawnGrabbedHunter(uintptr_t pawn)
 {
     if (!pawn || !BossModeIsMatchActive()) return false;
@@ -3689,18 +3991,24 @@ bool BossModeIsPawnGrabbedHunter(uintptr_t pawn)
     return ph != 0 && ph == effHash;
 }
 
-bool BossModeGetEscapeQteState(bool& outActive, float& outProgress01, bool& outNextRight, float& outMsgSec)
+bool BossModeGetEscapeQteState(bool& outActive, float& outProgress01, int& outTargetKey,
+                               float& outPromptTime01, float& outWrongFlashSec, int& outWrongKey, float& outMsgSec)
 {
     outActive = g_boss.qteActive;
     outProgress01 = g_boss.qteProgress;
-    outNextRight = g_boss.qteExpectRight;
+    outTargetKey = g_boss.qteTargetKey;
+    outPromptTime01 = (g_boss.qtePromptMax > 0.01f)
+        ? std::min(std::max(g_boss.qtePromptRemain / g_boss.qtePromptMax, 0.0f), 1.0f) : 0.0f;
+    outWrongFlashSec = g_boss.qteWrongFlashSec;
+    outWrongKey = g_boss.qteWrongKey;
     outMsgSec = g_boss.qteMsgSec;
     return g_boss.qteActive || g_boss.qteMsgSec > 0.0f;
 }
 
-void BossModeReportGrabPad(int lx, unsigned buttons)
+void BossModeReportGrabPad(int lx, int ly, unsigned buttons)
 {
     g_boss.padLx = lx;
+    g_boss.padLy = ly;
     g_boss.padButtons = buttons;
     g_boss.padTick = GetTickCount();
 }

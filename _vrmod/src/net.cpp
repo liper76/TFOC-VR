@@ -1178,6 +1178,7 @@ bool AsTraceCall(void* obj, void* func, void* parms, void* result)
 void __fastcall HookProcessEvent(void* obj, void*, void* func, void* parms, void* result)
 {
     NativeUiPump(obj, func);
+    if (BossModeShouldSuppressServerMove((uintptr_t)obj, (uintptr_t)func)) return;
     if (g_asTraceActive) {
         if (GetTickCount() > g_asTraceUntil) g_asTraceActive = false;
         else if (AsTraceCall(obj, func, parms, result)) return;
@@ -1560,7 +1561,7 @@ static std::string GameRulesForModeTag(const char* tag)
     if (!_stricmp(tag, "HH"))
         return "TransGame.TnGameRules_ScoreHH,TransGame.TnGameRules_TrackKillsMP,TransGame.TnGameRules_ReportGameProgressTime,TransGame.TnGameRules_ReportGameProgressPointsHigh";
     if (!_stricmp(tag, "SV"))
-        return "TransGame.TnGameRules_ScoreKillsSV";
+        return "TransGame.TnGameRules_CompetitiveScoring,TransGame.TnGameRules_TrackKills";
     return "";
 }
 

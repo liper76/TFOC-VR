@@ -4390,8 +4390,10 @@ static void UpdateInput()
         p.sThumbLY = AxisToShort(pullY);
     }
     if (gameplay && BossModeLocalIsGrabbedHunter(nullptr)) {
+        BossModeReportGrabPad(p.sThumbLX, p.sThumbLY, p.wButtons);
         p.sThumbLX = 0;
         p.sThumbLY = 0;
+        p.wButtons &= ~XINPUT_GAMEPAD_A;
     }
     const bool suppressBrutWalkRumble = gameplay && BodyIsBruticus() && !CameraSceneOn() &&
                                         p.bRightTrigger < 40 && VRKickPhase() <= 0.01f &&
@@ -12902,10 +12904,11 @@ static bool BuildKickCooldownHud(const XrPosef& head, XrCompositionLayerQuad& q)
     return true;
 }
 
-static const UINT kQteHudW = 480, kQteHudH = 96;
+static const UINT kQteHudW = 520, kQteHudH = 124;
 static Chain g_qteHudChain;
 
-static bool RenderEscapeQtePixels(std::vector<uint32_t>& px, bool active, float progress01, bool nextRight,
+static bool RenderEscapeQtePixels(std::vector<uint32_t>& px, bool active, float progress01, int targetKey,
+                                  float promptTime01, float wrongFlashSec, int wrongKey,
                                   float msgSec, DWORD now, bool wantRgba)
 {
     const int W = (int)kQteHudW, H = (int)kQteHudH, cut = 12;
@@ -12932,10 +12935,13 @@ static bool RenderEscapeQtePixels(std::vector<uint32_t>& px, bool active, float 
     };
 
     const bool flash = active && (((now / 140u) & 1u) != 0);
-    COLORREF brdCol = active ? (flash ? RGB(255, 118, 56) : RGB(255, 72, 48)) : RGB(78, 240, 255);
+    const bool wrongOn = active && wrongFlashSec > 0.0f;
+    COLORREF brdCol = wrongOn ? RGB(255, 42, 42)
+                    : active ? (flash ? RGB(255, 118, 56) : RGB(255, 72, 48))
+                    : RGB(78, 240, 255);
     drawChamfer(2, 2, W - 3, H - 3, cut, RGB(8, 15, 24), brdCol, 2);
 
-    HFONT hdrF = CreateFontW(-20, 0, 0, 0, FW_BOLD, 0, 0, 0, DEFAULT_CHARSET, 0, 0, ANTIALIASED_QUALITY, 0, L"Bahnschrift SemiBold Condensed");
+    HFONT hdrF = CreateFontW(-19, 0, 0, 0, FW_BOLD, 0, 0, 0, DEFAULT_CHARSET, 0, 0, ANTIALIASED_QUALITY, 0, L"Bahnschrift SemiBold Condensed");
     HFONT subF = CreateFontW(-16, 0, 0, 0, FW_BOLD, 0, 0, 0, DEFAULT_CHARSET, 0, 0, ANTIALIASED_QUALITY, 0, L"Bahnschrift SemiBold Condensed");
     HGDIOBJ oldF = SelectObject(dc, hdrF);
     SetBkMode(dc, TRANSPARENT);
@@ -12946,37 +12952,74 @@ static bool RenderEscapeQtePixels(std::vector<uint32_t>& px, bool active, float 
         DrawTextW(dc, Tr(L"\x0412\x042B\x0420\x0412\x0410\x041B\x0421\x042F!", L"BROKE FREE!"),
                   -1, &rMsg, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
     } else {
-        SetTextColor(dc, flash ? RGB(255, 224, 156) : RGB(255, 168, 92));
-        RECT rTop = { 16, 8, W - 16, 36 };
-        DrawTextW(dc, Tr(L"\x0412\x042B\x0420\x042B\x0412\x0410\x0419\x0421\x042F!  \x0416\x041C\x0418  [\x2190 / A]  \x21C4  [D / \x2192]",
-                         L"BREAK FREE!  MASH  [A / \x2190]  \x21C4  [D / \x2192]"),
-                  -1, &rTop, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+        RECT rTop = { 16, 6, W - 16, 32 };
+        if (wrongOn) {
+            SetTextColor(dc, RGB(255, 92, 92));
+            DrawTextW(dc, Tr(L"\x041E\x0428\x0418\x0411\x041A\x0410!  \x0425\x0412\x0410\x0422\x041A\x0410 \x0423\x0421\x0418\x041B\x0418\x041B\x0410\x0421\x042C!",
+                             L"MISS!  GRIP TIGHTENED!"),
+                      -1, &rTop, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+        } else {
+            SetTextColor(dc, flash ? RGB(255, 224, 156) : RGB(255, 168, 92));
+            DrawTextW(dc, Tr(L"\x0412\x042B\x0420\x042B\x0412\x0410\x0419\x0421\x042F!  \x0416\x041C\x0418 \x041F\x041E\x0414\x0421\x0412\x0415\x0427\x0415\x041D\x041D\x0423\x042E \x041A\x041B\x0410\x0412\x0418\x0428\x0423",
+                             L"BREAK FREE!  PRESS HIGHLIGHTED KEY"),
+                      -1, &rTop, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+        }
 
         SelectObject(dc, subF);
-        const bool hiLeft = !nextRight;
-        const bool hiRight = nextRight;
-        drawChamfer(18, 42, 114, 80, 7, hiLeft ? RGB(255, 118, 42) : RGB(18, 30, 44),
-                    hiLeft ? RGB(255, 232, 172) : RGB(68, 96, 124), 2);
-        SetTextColor(dc, hiLeft ? RGB(14, 18, 24) : RGB(160, 186, 208));
-        RECT rL = { 18, 42, 114, 80 };
-        DrawTextW(dc, L"\x25C0  A / \x2190", -1, &rL, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+        static const wchar_t* kLabels[5] = {
+            L"W / \x2191", L"A / \x2190", L"S / \x2193", L"D / \x2192", L"SPACE / A"
+        };
+        const int padX = 18, gap = 8;
+        const int tileW = (W - padX * 2 - gap * 4) / 5;
+        for (int k = 0; k < 5; ++k) {
+            const int x0 = padX + k * (tileW + gap);
+            const int x1 = x0 + tileW;
+            const bool isTgt = (k == targetKey);
+            const bool isErr = wrongOn && (k == wrongKey || wrongKey < 0);
+            COLORREF fillC = isErr ? RGB(170, 28, 36)
+                           : isTgt ? (flash ? RGB(255, 174, 52) : RGB(255, 122, 38))
+                           : RGB(18, 30, 44);
+            COLORREF brdC  = isErr ? RGB(255, 96, 96)
+                           : isTgt ? RGB(255, 240, 188)
+                           : RGB(64, 92, 118);
+            COLORREF txtC  = isErr ? RGB(255, 224, 224)
+                           : isTgt ? RGB(14, 18, 24)
+                           : RGB(150, 176, 198);
+            drawChamfer(x0, 36, x1, 76, 6, fillC, brdC, isTgt || isErr ? 2 : 1);
+            SetTextColor(dc, txtC);
+            RECT rK = { x0, 36, x1, 76 };
+            DrawTextW(dc, kLabels[k], -1, &rK, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+        }
 
-        drawChamfer(W - 114, 42, W - 18, 80, 7, hiRight ? RGB(255, 118, 42) : RGB(18, 30, 44),
-                    hiRight ? RGB(255, 232, 172) : RGB(68, 96, 124), 2);
-        SetTextColor(dc, hiRight ? RGB(14, 18, 24) : RGB(160, 186, 208));
-        RECT rR = { W - 114, 42, W - 18, 80 };
-        DrawTextW(dc, L"D / \x2192  \x25B6", -1, &rR, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-
-        const int bx0 = 128, bx1 = W - 128, by0 = 48, by1 = 74;
-        drawChamfer(bx0, by0, bx1, by1, 5, RGB(14, 24, 36), RGB(76, 146, 186), 1);
+        const int bx0 = 18, bx1 = W - 18, by0 = 84, by1 = 106;
+        drawChamfer(bx0, by0, bx1, by1, 5, RGB(14, 24, 36), wrongOn ? RGB(255, 84, 84) : RGB(76, 146, 186), 1);
         const float p01 = fminf(fmaxf(progress01, 0.0f), 1.0f);
         const int fillW = (int)((bx1 - bx0 - 6) * p01);
         if (fillW > 2) {
             RECT rFill = { bx0 + 3, by0 + 3, bx0 + 3 + fillW, by1 - 3 };
-            COLORREF fCol = (p01 > 0.72f) ? RGB(78, 244, 255) : (p01 > 0.35f) ? RGB(255, 194, 64) : RGB(255, 96, 52);
+            COLORREF fCol = wrongOn ? RGB(255, 64, 64)
+                          : (p01 > 0.72f) ? RGB(78, 244, 255)
+                          : (p01 > 0.35f) ? RGB(255, 194, 64)
+                          : RGB(255, 96, 52);
             HBRUSH fb = CreateSolidBrush(fCol);
             FillRect(dc, &rFill, fb);
             DeleteObject(fb);
+        }
+
+        // Thin per-prompt reaction timer bar underneath progress bar
+        const int ty0 = 110, ty1 = 117;
+        RECT rTrack = { bx0, ty0, bx1, ty1 };
+        HBRUSH tb = CreateSolidBrush(RGB(14, 24, 36));
+        FillRect(dc, &rTrack, tb);
+        DeleteObject(tb);
+        const float t01 = fminf(fmaxf(promptTime01, 0.0f), 1.0f);
+        const int tw = (int)((bx1 - bx0) * t01);
+        if (tw > 1) {
+            RECT rTime = { bx0, ty0, bx0 + tw, ty1 };
+            COLORREF tCol = (t01 < 0.30f) ? RGB(255, 68, 68) : RGB(92, 224, 255);
+            HBRUSH tfb = CreateSolidBrush(tCol);
+            FillRect(dc, &rTime, tfb);
+            DeleteObject(tfb);
         }
     }
 
@@ -13002,20 +13045,23 @@ static bool RenderEscapeQtePixels(std::vector<uint32_t>& px, bool active, float 
 
 static bool BuildEscapeQteHud(const XrPosef& head, XrCompositionLayerQuad& q)
 {
-    bool active = false, nextRight = false;
-    float prog = 0.0f, msgSec = 0.0f;
-    if (!BossModeGetEscapeQteState(active, prog, nextRight, msgSec)) return false;
+    bool active = false;
+    int targetKey = 0, wrongKey = -1;
+    float prog = 0.0f, promptT = 0.0f, wrongSec = 0.0f, msgSec = 0.0f;
+    if (!BossModeGetEscapeQteState(active, prog, targetKey, promptT, wrongSec, wrongKey, msgSec)) return false;
 
     DWORD now = GetTickCount();
     static std::vector<uint32_t> s_px;
-    static int s_lastKey[5] = { -1, -1, -1, -1, -1 };
+    static int s_lastKey[8] = { -1, -1, -1, -1, -1, -1, -1, -1 };
     const int progBucket = (int)(fminf(fmaxf(prog, 0.0f), 1.0f) * 64.0f + 0.5f);
+    const int promptBucket = (int)(fminf(fmaxf(promptT, 0.0f), 1.0f) * 24.0f + 0.5f);
+    const int wrongBucket = (wrongSec > 0.0f) ? 1 : 0;
     const int flashBucket = active ? (int)((now / 140u) & 1u) : 0;
     const int langId = (Tr(L"A", L"B")[0] == L'A') ? 0 : 1;
-    const int key[5] = { active ? 1 : 0, progBucket, nextRight ? 1 : 0, flashBucket, langId };
+    const int key[8] = { active ? 1 : 0, progBucket, targetKey, promptBucket, wrongBucket, wrongKey, flashBucket, langId };
     if (s_px.empty() || memcmp(s_lastKey, key, sizeof key) != 0) {
         bool rgba = xr.format == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB || xr.format == DXGI_FORMAT_R8G8B8A8_UNORM;
-        if (!RenderEscapeQtePixels(s_px, active, prog, nextRight, msgSec, now, rgba)) return false;
+        if (!RenderEscapeQtePixels(s_px, active, prog, targetKey, promptT, wrongSec, wrongKey, msgSec, now, rgba)) return false;
         memcpy(s_lastKey, key, sizeof key);
     }
     if (!UploadRectChain(g_qteHudChain, kQteHudW, kQteHudH, s_px)) return false;
@@ -14130,22 +14176,25 @@ static void FlatOverlayPresent(IDXGISwapChain* sc)
         }
 
         // 1.2) Grabbed Hunter Escape QTE Bar (bottom-center on PC flatscreen)
-        bool qteAct = false, qteNextR = false;
-        float qteProg = 0.0f, qteMsg = 0.0f;
-        if (inGameplay && BossModeGetEscapeQteState(qteAct, qteProg, qteNextR, qteMsg)) {
+        bool qteAct = false;
+        int qteTgt = 0, qteWrongKey = -1;
+        float qteProg = 0.0f, qtePromptT = 0.0f, qteWrongSec = 0.0f, qteMsg = 0.0f;
+        if (inGameplay && BossModeGetEscapeQteState(qteAct, qteProg, qteTgt, qtePromptT, qteWrongSec, qteWrongKey, qteMsg)) {
             static std::vector<uint32_t> qpx;
-            static int lastKey[5] = { -1, -1, -1, -1, -1 };
+            static int lastKey[8] = { -1, -1, -1, -1, -1, -1, -1, -1 };
             const int progB = (int)(fminf(fmaxf(qteProg, 0.0f), 1.0f) * 64.0f + 0.5f);
+            const int promptB = (int)(fminf(fmaxf(qtePromptT, 0.0f), 1.0f) * 24.0f + 0.5f);
+            const int wrongB = (qteWrongSec > 0.0f) ? 1 : 0;
             const int flB = qteAct ? (int)((now / 140u) & 1u) : 0;
             const int lId = (Tr(L"A", L"B")[0] == L'A') ? 0 : 1;
-            const int kQ[5] = { qteAct ? 1 : 0, progB, qteNextR ? 1 : 0, flB, lId };
+            const int kQ[8] = { qteAct ? 1 : 0, progB, qteTgt, promptB, wrongB, qteWrongKey, flB, lId };
             if (!fQteTex) {
                 D3D11_TEXTURE2D_DESC td = { kQteHudW, kQteHudH, 1, 1, DXGI_FORMAT_B8G8R8A8_UNORM, {1,0}, D3D11_USAGE_DEFAULT, D3D11_BIND_SHADER_RESOURCE, 0, 0 };
                 if (SUCCEEDED(dev->CreateTexture2D(&td, nullptr, &fQteTex)) && fQteTex) dev->CreateShaderResourceView(fQteTex, nullptr, &fQteSrv);
             }
             if (fQteTex && fQteSrv && (qpx.empty() || memcmp(lastKey, kQ, sizeof kQ) != 0)) {
                 memcpy(lastKey, kQ, sizeof kQ);
-                if (RenderEscapeQtePixels(qpx, qteAct, qteProg, qteNextR, qteMsg, now, false))
+                if (RenderEscapeQtePixels(qpx, qteAct, qteProg, qteTgt, qtePromptT, qteWrongSec, qteWrongKey, qteMsg, now, false))
                     imm->UpdateSubresource(fQteTex, 0, nullptr, qpx.data(), kQteHudW * 4, 0);
             }
             if (fQteSrv) {

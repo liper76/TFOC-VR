@@ -7351,6 +7351,11 @@ struct RemoteSkel {
     bool fingersOk[2] = {};
     Vec3 fingerPalm[2] = {}, fingerStraight[2] = {};
     float bindEyeH = 200.0f;
+    int brutRotorBone = -1;
+    int brutBlades[4] = { -1, -1, -1, -1 };
+    bool brutHasBlades = false;
+    Mat3 brutBladeInHubR[4] = {};
+    Vec3 brutBladeInHubP[4] = {};
 };
 static std::unordered_map<uintptr_t, RemoteSkel> g_remoteSkelCache;
 
@@ -7410,6 +7415,32 @@ static const RemoteSkel* ResolveRemoteSkel(uintptr_t mesh)
     char meshNm[128] = "";
     ObjPath(mesh, meshNm, sizeof meshNm);
     sk.isBruticus = (strstr(meshNm, "Bruticus") != nullptr);
+    if (sk.isBruticus) {
+        sk.brutRotorBone = findB("L_ClavRobo01_XT");
+        sk.brutBlades[0] = findB("L_CloudA_PadRobo01_XT");
+        sk.brutBlades[1] = findB("L_CloudA_PadRobo02_XT");
+        sk.brutBlades[2] = findB("L_CloudA_PadRobo04_XT");
+        sk.brutBlades[3] = findB("L_CloudA_PadRobo05_XT");
+        if (sk.brutRotorBone >= 0 && sk.brutBlades[0] >= 0 && sk.brutBlades[1] >= 0 &&
+            sk.brutBlades[2] >= 0 && sk.brutBlades[3] >= 0) {
+            const Vec3 kHubCenterRo = { 52.0f, -4.2f, 15.0f };
+            const Vec3 kHubXRo = Nrm(Vec3{ 0.775f, 0.0f, 0.632f });
+            const Vec3 kHubYRo = { 0.0f, 1.0f, 0.0f };
+            const Vec3 kHubZRo = Cross(kHubXRo, kHubYRo);
+            const Mat3 kHubInRo = FromCols(kHubXRo, kHubYRo, kHubZRo);
+            Mat3 natRotorR; Vec3 natRotorP;
+            RemoteBindPose(sk, sk.brutRotorBone, natRotorR, natRotorP);
+            Mat3 natHubR = Mul(natRotorR, kHubInRo);
+            Vec3 natHubP = Add(natRotorP, Mul(natRotorR, kHubCenterRo));
+            for (int k = 0; k < 4; ++k) {
+                Mat3 bR0; Vec3 bP0;
+                RemoteBindPose(sk, sk.brutBlades[k], bR0, bP0);
+                sk.brutBladeInHubR[k] = Mul(Tr(natHubR), bR0);
+                sk.brutBladeInHubP[k] = Mul(Tr(natHubR), Sub(bP0, natHubP));
+            }
+            sk.brutHasBlades = true;
+        }
+    }
 
     const char* sideName[2] = { "L", "R" };
     Vec3 shBindP[2] = {}; bool shBindOk[2] = {};
@@ -8301,7 +8332,7 @@ static void ApplyRemoteSmoothToBases(uintptr_t comp, const Vec3 u[3], float sc, 
     }
 }
 
-static void OnRemotePawnSmooth(uintptr_t comp)
+static void OnRemotePawnSmooth(uintptr_t comp, bool resetOnly = false)
 {
     if (!comp || !g_off.ready || ObjCount() == 0 || EngineInServerTravel()) return;
 
@@ -8311,10 +8342,15 @@ static void OnRemotePawnSmooth(uintptr_t comp)
     float actualYaw = 0.0f, sc = 1.0f;
     if (!ReadRemoteSmoothInputs(comp, owner, role, remRole, actualPos, actualYaw, u, sc)) return;
 
+    static std::unordered_map<uintptr_t, RemoteSmoothState> s_smooth;
+    if (resetOnly) {
+        s_smooth.erase(owner);
+        return;
+    }
+
     const double nowSec = SmoothNowSec();
     if (nowSec <= 0.0) return;
 
-    static std::unordered_map<uintptr_t, RemoteSmoothState> s_smooth;
     static double s_lastPruneSec = 0.0;
     if (nowSec - s_lastPruneSec >= 1.0) {
         s_lastPruneSec = nowSec;
@@ -9202,7 +9238,7 @@ void __fastcall HookCompose(void* comp, void* edx, float arg)
                 }
             }
         }
-        OnRemotePawnSmooth((uintptr_t)comp);
+        OnRemotePawnSmooth((uintptr_t)comp, isGrabbedStruggle);
         if (canCache) ApplyBruticusArmorPlates((uintptr_t)comp, curMeshC, curRa, curRn);
         if (canCache && BossModeIsMatchActive()) {
             const RemoteSkel* bRsk = ResolveRemoteSkel(curMeshC);
@@ -9223,31 +9259,14 @@ void __fastcall HookCompose(void* comp, void* edx, float arg)
                 }
             }
         }
-        // Remote Bruticus attack visuals (FlamethrowerTorch_FX & Heliblade_Shield_FX) on MP clients
+        // Remote Bruticus attack visuals (FlamethrowerTorch_FX & procedural rotor shield spin) on MP clients
         if (canCache && BossModeIsMatchActive() && !BossModeLocalIsBoss()) {
             const RemoteSkel* bRsk = ResolveRemoteSkel(curMeshC);
             if (bRsk && bRsk->isBruticus) {
                 bool rFlame = false, rShield = false;
                 uint8_t rKick = 0;
                 if (BossModeGetRemoteAttackState(rFlame, rShield, rKick)) {
-                    static int s_rfInit = 0, s_rfAtt = -1, s_rfTmpl = -1, s_rfAct = -1, s_rfHid = -1, s_rfReatt = -1;
-                    static int s_rfWep = -1, s_rfComps = -1;
-                    static uint32_t s_rfActM = 0, s_rfHidM = 0, s_rfReattM = 0;
-                    static uintptr_t s_rfPsc = 0, s_fnActSys = 0, s_fnDeactSys = 0;
                     static bool s_prevRFlame = false, s_prevRShield = false;
-                    if (!s_rfInit) {
-                        s_rfInit = 1;
-                        s_rfPsc  = FindObject("Engine.ParticleSystemComponent");
-                        s_fnActSys = FindObject("Engine.ParticleSystemComponent.ActivateSystem");
-                        s_fnDeactSys = FindObject("Engine.ParticleSystemComponent.DeactivateSystem");
-                        s_rfAtt  = PropOffset("Engine.SkeletalMeshComponent.Attachments");
-                        s_rfTmpl = PropOffset("Engine.ParticleSystemComponent.Template");
-                        s_rfAct  = PropOffset("Engine.ParticleSystemComponent.bIsActive", &s_rfActM);
-                        s_rfHid  = PropOffset("Engine.PrimitiveComponent.HiddenGame", &s_rfHidM);
-                        s_rfReatt = PropOffset("Engine.ActorComponent.bNeedsReattach", &s_rfReattM);
-                        s_rfWep  = PropOffset("Engine.Pawn.weapon");
-                        s_rfComps = PropOffset("Engine.Actor.Components");
-                    }
                     // Publish remote Bruticus right-arm flamethrower muzzle origin & direction for 3D volumetric FX fallback
                     if (rFlame && bRsk->arm[1].hand >= 0 && bRsk->arm[1].hand < curRn && g_off.l2w > 0) {
                         float fl2w[16] = {};
@@ -9272,67 +9291,50 @@ void __fastcall HookCompose(void* comp, void* edx, float arg)
                             }
                         }
                     }
-                    int toggledFlame = 0, toggledShield = 0;
-                    auto applyPsc = [&](uintptr_t psc) {
-                        if (!psc || !IsLiveObject(psc) || !IsA(psc, s_rfPsc)) return;
-                        uintptr_t tm = ReadU32(psc + s_rfTmpl);
-                        char tn[96] = "";
-                        if (!tm || !IsLiveObject(tm) || !ObjName(tm, tn, sizeof tn)) return;
-                        bool isFlameFx = ContainsCI(tn, "FlamethrowerTorch");
-                        bool isShieldFx = ContainsCI(tn, "Heliblade_Shield");
-                        if (!isFlameFx && !isShieldFx) return;
-                        bool wantOn = isFlameFx ? rFlame : rShield;
-                        bool dirty = false;
-                        bool wasActive = false;
-                        if (s_rfAct > 0 && s_rfActM) {
-                            uint32_t w = ReadU32(psc + s_rfAct);
-                            wasActive = (w & s_rfActM) != 0;
-                            uint32_t nw = wantOn ? (w | s_rfActM) : (w & ~s_rfActM);
-                            if (nw != w) { *(volatile uint32_t*)(psc + s_rfAct) = nw; dirty = true; }
+                    // Safe bone-only procedural Vortex rotor shield spin in curRa (no UE3 ProcessEvent / Attachments deref inside HookCompose)
+                    int spunBlades = 0;
+                    if (rShield && bRsk->brutHasBlades && bRsk->brutRotorBone >= 0 && bRsk->brutRotorBone < curRn &&
+                        bRsk->brutBlades[0] < curRn && bRsk->brutBlades[1] < curRn &&
+                        bRsk->brutBlades[2] < curRn && bRsk->brutBlades[3] < curRn &&
+                        bRsk->arm[0].elbow >= 0 && bRsk->arm[0].elbow < curRn &&
+                        bRsk->arm[0].hand >= 0 && bRsk->arm[0].hand < curRn) {
+                        static float s_remRotorAng = 0.0f;
+                        static DWORD s_remRotorTick = 0;
+                        DWORD nowR = GetTickCount();
+                        float dtR = s_remRotorTick ? fminf(fmaxf((float)(nowR - s_remRotorTick) * 0.001f, 0.001f), 0.05f) : 0.016f;
+                        s_remRotorTick = nowR;
+                        s_remRotorAng += dtR * 22.0f;
+                        if (s_remRotorAng > 6.2831853f) s_remRotorAng -= 6.2831853f;
+                        Vec3 foreP = V3(curRa + bRsk->arm[0].elbow * 8 + 4);
+                        Vec3 handP = V3(curRa + bRsk->arm[0].hand * 8 + 4);
+                        Vec3 foreVec = Sub(handP, foreP);
+                        Vec3 foreDir = Len(foreVec) > 1.0f ? Nrm(foreVec) : Vec3{ 1.0f, 0.0f, 0.0f };
+                        const float fScale = (bRsk->arm[0].l2Ref > 1.0f) ? fminf(fmaxf(Len(foreVec) / bRsk->arm[0].l2Ref, 0.35f), 2.0f) : 1.0f;
+                        Mat3 rR = BoneRot(curRa + bRsk->brutRotorBone * 8);
+                        Vec3 hubX = rR.col(0);
+                        Vec3 outProj = Sub(hubX, Scl(foreDir, Dot(hubX, foreDir)));
+                        hubX = (Len(outProj) > 0.15f) ? Nrm(outProj) : Nrm(Cross(foreDir, Vec3{ 0.0f, 0.0f, 1.0f }));
+                        Vec3 hubY = Nrm(Cross(foreDir, hubX));
+                        Vec3 hubZ = Nrm(Cross(hubX, hubY));
+                        float ca = cosf(s_remRotorAng), sa = sinf(s_remRotorAng);
+                        Mat3 spinHubR = FromCols(hubX, Add(Scl(hubY, ca), Scl(hubZ, sa)), Sub(Scl(hubZ, ca), Scl(hubY, sa)));
+                        Vec3 hubP = Add(Add(foreP, Scl(foreVec, 0.54f)), Scl(hubX, 46.0f * fScale));
+                        for (int k = 0; k < 4; ++k) {
+                            int bi = bRsk->brutBlades[k];
+                            Mat3 bR = Mul(spinHubR, bRsk->brutBladeInHubR[k]);
+                            Vec3 bP = Add(hubP, Scl(Mul(spinHubR, bRsk->brutBladeInHubP[k]), fScale));
+                            float* bb = curRa + bi * 8;
+                            SetBoneRot(bb, bR);
+                            bb[4] = bP.x; bb[5] = bP.y; bb[6] = bP.z;
+                            bb[7] = fScale;
                         }
-                        if (s_rfHid > 0 && s_rfHidM) {
-                            uint32_t w = ReadU32(psc + s_rfHid);
-                            uint32_t nw = wantOn ? (w & ~s_rfHidM) : (w | s_rfHidM);
-                            if (nw != w) { *(volatile uint32_t*)(psc + s_rfHid) = nw; dirty = true; }
-                        }
-                        if (wantOn && !wasActive && s_fnActSys && IsLiveObject(s_fnActSys)) {
-                            uint32_t pArg = 0;
-                            EngineProcessEvent(psc, s_fnActSys, &pArg);
-                            dirty = true;
-                        } else if (!wantOn && wasActive && s_fnDeactSys && IsLiveObject(s_fnDeactSys)) {
-                            EngineProcessEvent(psc, s_fnDeactSys, nullptr);
-                            dirty = true;
-                        }
-                        if (dirty && s_rfReatt > 0 && s_rfReattM) {
-                            uint32_t rw = ReadU32(psc + s_rfReatt);
-                            *(volatile uint32_t*)(psc + s_rfReatt) = rw | s_rfReattM;
-                        }
-                        if (isFlameFx) ++toggledFlame;
-                        if (isShieldFx) ++toggledShield;
-                    };
-                    if (s_rfPsc && s_rfAtt > 0 && s_rfTmpl > 0) {
-                        uintptr_t ad = ReadU32((uintptr_t)comp + s_rfAtt);
-                        uint32_t an = ReadU32((uintptr_t)comp + s_rfAtt + 4);
-                        for (uint32_t i = 0; ad >= 0x10000 && i < an && i < 64; ++i) {
-                            applyPsc(ReadU32(ad + i * 0x30));
-                        }
-                        if (toggledFlame == 0 && s_rfWep > 0 && s_rfComps > 0) {
-                            uintptr_t bp = ResolveRemoteRobotPawn((uintptr_t)comp);
-                            uintptr_t bw = (bp && IsLiveObject(bp)) ? ReadU32(bp + s_rfWep) : 0;
-                            if (bw && IsLiveObject(bw)) {
-                                uintptr_t cd = ReadU32(bw + s_rfComps);
-                                uint32_t cn = ReadU32(bw + s_rfComps + 4);
-                                for (uint32_t i = 0; cd >= 0x10000 && i < cn && i < 32; ++i) {
-                                    applyPsc(ReadU32(cd + i * 4));
-                                }
-                            }
-                        }
+                        spunBlades = 4;
                     }
                     if (rFlame != s_prevRFlame || rShield != s_prevRShield) {
                         s_prevRFlame = rFlame;
                         s_prevRShield = rShield;
-                        Log("body: remote Bruticus FX flame=%d(psc=%d) shield=%d(psc=%d)",
-                            rFlame ? 1 : 0, toggledFlame, rShield ? 1 : 0, toggledShield);
+                        Log("body: remote Bruticus FX flame=%d shield=%d(blades=%d)",
+                            rFlame ? 1 : 0, rShield ? 1 : 0, spunBlades);
                     }
                 }
             }
