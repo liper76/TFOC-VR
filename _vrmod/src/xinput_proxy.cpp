@@ -110,7 +110,10 @@ static DWORD Merged(PFN_GetState fn, DWORD user, XINPUT_STATE* st)
             BossModeReportGrabPad(st->Gamepad.sThumbLX, st->Gamepad.sThumbLY, st->Gamepad.wButtons);
             st->Gamepad.sThumbLX = 0;
             st->Gamepad.sThumbLY = 0;
-            st->Gamepad.wButtons &= ~XINPUT_GAMEPAD_A;
+            st->Gamepad.bRightTrigger = 0;
+            st->Gamepad.bLeftTrigger = 0;
+            st->Gamepad.wButtons &= ~(XINPUT_GAMEPAD_A | XINPUT_GAMEPAD_B | XINPUT_GAMEPAD_X | XINPUT_GAMEPAD_Y |
+                                      XINPUT_GAMEPAD_LEFT_SHOULDER | XINPUT_GAMEPAD_RIGHT_SHOULDER | XINPUT_GAMEPAD_RIGHT_THUMB);
         }
         return r;
     }
@@ -144,7 +147,10 @@ static DWORD Merged(PFN_GetState fn, DWORD user, XINPUT_STATE* st)
         BossModeReportGrabPad(st->Gamepad.sThumbLX, st->Gamepad.sThumbLY, st->Gamepad.wButtons);
         st->Gamepad.sThumbLX = 0;
         st->Gamepad.sThumbLY = 0;
-        st->Gamepad.wButtons &= ~XINPUT_GAMEPAD_A;
+        st->Gamepad.bRightTrigger = 0;
+        st->Gamepad.bLeftTrigger = 0;
+        st->Gamepad.wButtons &= ~(XINPUT_GAMEPAD_A | XINPUT_GAMEPAD_B | XINPUT_GAMEPAD_X | XINPUT_GAMEPAD_Y |
+                                  XINPUT_GAMEPAD_LEFT_SHOULDER | XINPUT_GAMEPAD_RIGHT_SHOULDER | XINPUT_GAMEPAD_RIGHT_THUMB);
     }
     // The store is a PC menu here (mouse-click hint buttons, mouse and keys blocked in VR; of the pad it takes only
     // the d-pad / stick and A = next page): the buttons press its own functions (gfx.cpp). The item list: A = buy /

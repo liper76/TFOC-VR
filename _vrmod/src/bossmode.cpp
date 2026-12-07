@@ -34,15 +34,15 @@ struct BossScaleSpec {
 static BossScaleSpec ComputeBossScaleForHunters(int hunters)
 {
     const int n = std::max(1, hunters);
-    if (n == 1) return { 1750.0f, 300.0f, 140.0f, 4.0f };
-    if (n == 2) return { 2750.0f, 450.0f, 210.0f, 7.0f };
-    if (n == 3) return { 3900.0f, 620.0f, 285.0f, 10.0f };
-    if (n == 4) return { 5000.0f, 800.0f, 360.0f, 12.0f };
+    if (n == 1) return { 1750.0f, 300.0f, 240.0f, 4.0f };
+    if (n == 2) return { 2750.0f, 450.0f, 300.0f, 7.0f };
+    if (n == 3) return { 3900.0f, 620.0f, 360.0f, 10.0f };
+    if (n == 4) return { 5000.0f, 800.0f, 420.0f, 12.0f };
     const int extra = n - 4;
     return {
         5000.0f + (float)extra * 1100.0f,
         800.0f  + (float)extra * 175.0f,
-        360.0f  + (float)extra * 75.0f,
+        420.0f  + (float)extra * 75.0f,
         12.0f   + (float)extra * 2.0f
     };
 }
@@ -179,6 +179,17 @@ struct BossState {
     DWORD     clientMatchOverAt = 0;
     uint8_t   clientMatchOverRound = 0;
     DWORD     clientRejoinSentAt = 0;
+
+    // Client-side native UE3 Bruticus FX emitters (game thread only)
+    uintptr_t clientFlameEmitter = 0;
+    uintptr_t clientFlamePsc = 0;
+    bool      clientFlameActive = false;
+    bool      clientFlameReatt = false;
+    uintptr_t clientShieldEmitter = 0;
+    uintptr_t clientShieldPsc = 0;
+    bool      clientShieldActive = false;
+    bool      clientShieldReatt = false;
+    uint8_t   clientLastKickSeq = 0;
 };
 
 static BossState g_boss;
@@ -466,7 +477,8 @@ static int __fastcall HookCanSerializeObject(void* self, void* edx, uintptr_t ob
     if (g_boss.hostActive && obj && IsLiveObject(obj) && EngineBruticusLoaded()) {
         char path[256] = {};
         if (ObjPath(obj, path, sizeof path) &&
-            (strstr(path, "Bruticus") || strstr(path, "L09_FinalFight") || strstr(path, "WEP_Shield_p"))) {
+            (strstr(path, "Bruticus") || strstr(path, "L09_FinalFight") || strstr(path, "WEP_Shield_p") ||
+             strstr(path, "WEP_ExplosivePath_p") || strstr(path, "FX_WPN_") || strstr(path, "FX_OS_Misc_p"))) {
             if (g_canSerAllowLogs < 16) {
                 ++g_canSerAllowLogs;
                 Log("boss: CanSerializeObject allowed Bruticus obj %08X (%s)", (unsigned)obj, path);
@@ -481,6 +493,11 @@ static int __cdecl HookValidateActorBlueprints(TArrRaw* arr)
 {
     int ok = g_origValidateBlueprints ? g_origValidateBlueprints(arr) : 0;
     if (ok) return ok;
+    if (!(g_boss.hostActive || g_boss.clientActive)) return ok;
+    if (uintptr_t pc = CameraPlayerController()) {
+        char ppath[160] = {};
+        if (ObjPath(pc, ppath, sizeof ppath) && !_strnicmp(ppath, "UI_", 3)) return ok;
+    }
     if (arr && arr->data >= 0x10000u && arr->num > 0 && arr->num <= 16 && EngineBruticusLoaded()) {
         static uintptr_t s_brutDef = 0;
         uintptr_t brutDef = CachedObjByName(s_brutDef, "TR_Bruticus_ROBODEF_p.Bruticus_ROBODEF");
@@ -1532,22 +1549,63 @@ static void __fastcall HookBossTakeDamage(
     uintptr_t targetActor = ((uintptr_t)targetVfs >= 0x10000) ? ((uintptr_t)targetVfs - 0x10) : 0;
     if (g_boss.hostActive && g_boss.phase == kBossActive && targetActor &&
         targetActor == g_boss.lastBossPawn && damage > 0.0f && isfinite(damage)) {
-        if (g_boss.grabVictimHash != 0) {
-            g_boss.grabStaggerDmg += damage;
-            if (g_boss.grabStaggerDmg >= 120.0f) {
-                Log("boss: VR grab broken by %.0f stagger damage!", g_boss.grabStaggerDmg);
-                g_boss.grabVictimHash = 0;
-                g_boss.grabStaggerDmg = 0.0f;
-                g_boss.grabHoldSec = 0.0f;
-                g_boss.cdGrab = 5.0f;
-                g_boss.forceReleaseGrab = true;
-                if (g_boss.heldHunterPawn) {
-                    BossModeUpdateHeldHunter(g_boss.grabPos, nullptr, false);
+        static int oPcPawnTd = -2, oActInstTd = -2;
+        static uintptr_t s_ctrlCls = 0, s_pawnCls = 0;
+        if (oPcPawnTd == -2) {
+            oPcPawnTd = PropOffset("Engine.Controller.Pawn");
+            oActInstTd = PropOffset("Engine.Actor.Instigator");
+            s_ctrlCls = FindObject("Engine.Controller");
+            s_pawnCls = FindObject("Engine.Pawn");
+        }
+        uintptr_t instObj = ((uintptr_t)instigatorVfs >= 0x10000) ? ((uintptr_t)instigatorVfs - 0x10) : 0;
+        uintptr_t causerObj = ((uintptr_t)damageCauserVfs >= 0x10000) ? ((uintptr_t)damageCauserVfs - 0x10) : 0;
+        uintptr_t attackerPawn = 0;
+        if (instObj && IsLiveObject(instObj)) {
+            if (s_ctrlCls && IsA(instObj, s_ctrlCls) && oPcPawnTd >= 0) {
+                attackerPawn = ReadU32Local(instObj + oPcPawnTd);
+            } else if (!s_pawnCls || IsA(instObj, s_pawnCls)) {
+                attackerPawn = instObj;
+            }
+        }
+        if (!attackerPawn && causerObj && IsLiveObject(causerObj) && oActInstTd >= 0) {
+            attackerPawn = ReadU32Local(causerObj + oActInstTd);
+        }
+        if (attackerPawn && !IsLiveObject(attackerPawn)) attackerPawn = 0;
+
+        // Exclude self/fall/environmental damage from armor plate stripping and grab stagger
+        const bool isSelfOrEnv = (!attackerPawn || attackerPawn == targetActor);
+        if (!isSelfOrEnv) {
+            const uint32_t attackerHash = EnginePawnPlayerNameHash(attackerPawn);
+            const bool isGrabbedVictim = (g_boss.grabVictimHash != 0) &&
+                ((g_boss.heldHunterPawn && attackerPawn == g_boss.heldHunterPawn) ||
+                 (attackerHash != 0 && attackerHash == g_boss.grabVictimHash));
+            if (isGrabbedVictim) {
+                finalDmg = 0.0f;
+                static DWORD s_lastGrabShotLog = 0;
+                DWORD nowLog = GetTickCount();
+                if (nowLog - s_lastGrabShotLog >= 1000u) {
+                    s_lastGrabShotLog = nowLog;
+                    Log("boss: suppressed grabbed victim damage (raw=%.1f, hash=%08X)", damage, attackerHash);
+                }
+            } else {
+                int plateIdx = ClassifyArmorZone(targetActor, hitLocation);
+                finalDmg = ApplyArmorPlateDamage(plateIdx, damage);
+                if (g_boss.grabVictimHash != 0 && finalDmg > 0.0f) {
+                    g_boss.grabStaggerDmg += finalDmg;
+                    if (g_boss.grabStaggerDmg >= 220.0f) {
+                        Log("boss: VR grab broken by teammate %.0f post-armor stagger damage!", g_boss.grabStaggerDmg);
+                        g_boss.grabVictimHash = 0;
+                        g_boss.grabStaggerDmg = 0.0f;
+                        g_boss.grabHoldSec = 0.0f;
+                        g_boss.cdGrab = 5.0f;
+                        g_boss.forceReleaseGrab = true;
+                        if (g_boss.heldHunterPawn) {
+                            BossModeUpdateHeldHunter(g_boss.grabPos, nullptr, false);
+                        }
+                    }
                 }
             }
         }
-        int plateIdx = ClassifyArmorZone(targetActor, hitLocation);
-        finalDmg = ApplyArmorPlateDamage(plateIdx, damage);
     }
     orig(targetVfs, finalDmg, instigatorVfs, hitLocation, momentum, damageTypeClassVfs, traceHitInfo, damageCauserVfs);
 }
@@ -1800,12 +1858,50 @@ static void DumpBruticusVisibilityDiag()
     }
 }
 
+static void SyncDroppedArmorChunks(uintptr_t bossPawn, uint8_t roundCount, uint16_t curStages);
+
 void BossModeDebugCommand(const char* sub)
 {
     if (!sub || !*sub) sub = "status";
     while (*sub == ' ') ++sub;
     if (!_stricmp(sub, "vis")) {
         DumpBruticusVisibilityDiag();
+        return;
+    }
+    if (!_stricmp(sub, "testfx")) {
+        uintptr_t p = CameraFirstPersonPawn();
+        if (!p) p = CameraPlayerPawn();
+        if (!p || !IsLiveObject(p)) { Log("boss: testfx: no local pawn"); return; }
+        int oLoc = PropOffset("Engine.Actor.Location");
+        int oRot = PropOffset("Engine.Actor.Rotation");
+        float pl[3] = {}; int pr[3] = {};
+        if (oLoc >= 0) ReadMem(p + oLoc, pl, 12);
+        if (oRot >= 0) ReadMem(p + oRot, pr, 12);
+        float yaw = (float)(pr[1] & 0xFFFF) * kUURotToRad;
+        float fx = cosf(yaw), fy = sinf(yaw);
+        float pos[3] = { pl[0] + fx * 350.0f, pl[1] + fy * 350.0f, pl[2] + 60.0f };
+        uintptr_t flamePs = EngineFindParticleSystem("FlamethrowerTorch_FX");
+        uintptr_t shieldPs = EngineFindParticleSystem("Heliblade_Shield_FX");
+        uintptr_t psc1 = 0, psc2 = 0;
+        uintptr_t e1 = flamePs ? EngineSpawnNativeEmitter(p, flamePs, pos, pr, true, psc1) : 0;
+        float pos2[3] = { pl[0] + fx * 350.0f - fy * 160.0f, pl[1] + fy * 350.0f + fx * 160.0f, pl[2] + 60.0f };
+        uintptr_t e2 = shieldPs ? EngineSpawnNativeEmitter(p, shieldPs, pos2, pr, true, psc2) : 0;
+        int oAct = PropOffset("Engine.ParticleSystemComponent.bIsActive");
+        uint32_t act1 = (psc1 && oAct >= 0) ? ReadU32Local(psc1 + oAct) : 0;
+        uint32_t act2 = (psc2 && oAct >= 0) ? ReadU32Local(psc2 + oAct) : 0;
+        Log("boss: testfx flamePs=%08X e1=%08X psc1=%08X act1=%08X | shieldPs=%08X e2=%08X psc2=%08X act2=%08X",
+            (unsigned)flamePs, (unsigned)e1, (unsigned)psc1, act1,
+            (unsigned)shieldPs, (unsigned)e2, (unsigned)psc2, act2);
+        return;
+    }
+    if (!_stricmp(sub, "testplate")) {
+        uintptr_t bp = g_boss.lastBossPawn ? g_boss.lastBossPawn : CameraFirstPersonPawn();
+        if (!bp) bp = CameraPlayerPawn();
+        if (!bp || !IsLiveObject(bp)) { Log("boss: testplate: no boss pawn"); return; }
+        ApplyArmorPlateDamage(0, 100.0f);
+        SyncDroppedArmorChunks(bp, g_roundCount ? g_roundCount : 1, g_boss.armorStageMask);
+        Log("boss: testplate damaged plate 0 (hp=%.0f/%.0f stageMask=%04X spawnedMask=%08X)",
+            g_boss.plateHp[0], g_boss.curPlateMaxHp, (unsigned)g_boss.armorStageMask, g_boss.spawnedChunkMask);
         return;
     }
     if (!_strnicmp(sub, "bringhunters", 12)) {
@@ -2192,6 +2288,32 @@ static void SyncDroppedArmorChunks(uintptr_t bossPawn, uint8_t roundCount, uint1
     static const float kROff[kArmorPlateCount] = { 0.0f, -55.0f, 55.0f, 130.0f, -130.0f, -50.0f, 50.0f };
     static const float kZOff[kArmorPlateCount] = { 35.0f, 35.0f, 35.0f, 70.0f, 70.0f, -120.0f, -120.0f };
 
+    static int oRfCh = -2, oFormMeshCh = -2, oSkelCh = -2;
+    if (oRfCh == -2) {
+        oRfCh = PropOffset("TransGame.TnPawn._RobotForm");
+        oFormMeshCh = PropOffset("TransGame.TnTransformerForm._MeshComponent");
+        oSkelCh = PropOffset("Engine.SkeletalMeshComponent.SkeletalMesh");
+    }
+    uintptr_t bossComp = 0;
+    uintptr_t bossSkelMesh = 0;
+    if (oRfCh >= 0 && oFormMeshCh >= 0) {
+        uintptr_t rf = ReadU32Local(bossPawn + oRfCh);
+        if (rf && IsLiveObject(rf)) {
+            bossComp = ReadU32Local(rf + oFormMeshCh);
+            if (bossComp && IsLiveObject(bossComp) && oSkelCh >= 0) {
+                bossSkelMesh = ReadU32Local(bossComp + oSkelCh);
+            }
+        }
+    }
+    float chunkScale = 2.05f;
+    if (bossComp && IsLiveObject(bossComp)) {
+        float l2w[16] = {};
+        if (EngineCompLocalToWorld(bossComp, l2w)) {
+            float sc = sqrtf(l2w[0] * l2w[0] + l2w[1] * l2w[1] + l2w[2] * l2w[2]);
+            if (isfinite(sc) && sc >= 1.0f && sc <= 4.0f) chunkScale = sc;
+        }
+    }
+
     for (int plateIdx = 0; plateIdx < kArmorPlateCount; ++plateIdx) {
         const int st = (int)((curStages >> (2 * plateIdx)) & 3u);
         if (st <= 0) continue;
@@ -2200,10 +2322,12 @@ static void SyncDroppedArmorChunks(uintptr_t bossPawn, uint8_t roundCount, uint1
             if (g_boss.spawnedChunkMask & bit) continue;
 
             float spawnPos[3] = {};
-            uintptr_t dummySkel = 0;
-            bool gotWorld = BodyGetBruticusPlateWorldPos(plateIdx, tier, spawnPos, dummySkel);
+            uintptr_t cachedSkel = 0;
+            bool gotWorld = BodyGetBruticusPlateWorldPos(plateIdx, tier, spawnPos, cachedSkel);
+            uintptr_t skelMesh = (bossSkelMesh && IsLiveObject(bossSkelMesh)) ? bossSkelMesh
+                               : ((cachedSkel && IsLiveObject(cachedSkel)) ? cachedSkel : 0);
+            if (!skelMesh) continue;
 
-            g_boss.spawnedChunkMask |= bit;
             if (!gotWorld) {
                 const float fwdOff = 55.0f;
                 spawnPos[0] = bp[0] + cosY * fwdOff - sinY * kROff[plateIdx];
@@ -2223,18 +2347,28 @@ static void SyncDroppedArmorChunks(uintptr_t bossPawn, uint8_t roundCount, uint1
             const float cj = cosf(jitter), sj = sinf(jitter);
             const float dirX = ox * cj - oy * sj;
             const float dirY = ox * sj + oy * cj;
-            const float popVel[3] = { dirX * 290.0f, dirY * 290.0f, 220.0f + (float)tier * 35.0f };
+            const float popVel[3] = { dirX * 330.0f, dirY * 330.0f, 250.0f + (float)tier * 35.0f };
             const float popAng[3] = { 4.2f, -3.6f + (float)plateIdx * 0.7f, 2.8f };
             const uint32_t propId = 0xB7000000u | (((uint32_t)roundCount & 0xFFu) << 8) |
                                     ((uint32_t)plateIdx << 2) | (uint32_t)tier;
 
-            const float debrisScale = 0.45f + 0.12f * (float)tier;
-            uintptr_t act = EngineSpawnDebrisProxy(bossPawn, spawnPos, rot, debrisScale);
-            if (act) {
-                BodyRegisterArmorChunk(act, 0, plateIdx, tier, propId);
+            uintptr_t smc = 0;
+            uintptr_t act = EngineSpawnSkeletalMeshActor(bossPawn, skelMesh, spawnPos, rot, chunkScale, smc, true);
+            if (act && smc) {
+                g_boss.spawnedChunkMask |= bit;
+                BodyRegisterArmorChunk(act, smc, plateIdx, tier, propId);
                 PullLaunchArmorChunk(act, bossPawn, spawnPos, popVel, popAng, g_boss.hostActive);
-                Log("boss: dropped static armor debris %08X plate=%d(%s) tier=%d propId=%08X at %.0f %.0f %.0f",
-                    (unsigned)act, plateIdx, kPlateNames[plateIdx], tier, propId,
+                static uintptr_t s_breakPs = 0;
+                if (!s_breakPs || !IsLiveObject(s_breakPs)) {
+                    s_breakPs = EngineFindParticleSystem("Explosion");
+                    if (!s_breakPs) s_breakPs = EngineFindParticleSystem("Sparks");
+                }
+                if (s_breakPs) {
+                    uintptr_t dummyPsc = 0;
+                    EngineSpawnNativeEmitter(bossPawn, s_breakPs, spawnPos, rot, false, dummyPsc);
+                }
+                Log("boss: dropped skeletal armor plate %08X (smc=%08X scale=%.2f) plate=%d(%s) tier=%d propId=%08X at %.0f %.0f %.0f",
+                    (unsigned)act, (unsigned)smc, chunkScale, plateIdx, kPlateNames[plateIdx], tier, propId,
                     spawnPos[0], spawnPos[1], spawnPos[2]);
             }
         }
@@ -2539,12 +2673,20 @@ static void RepairClientBruticusPawn(uintptr_t boss, DWORD now)
 // pawn (body.cpp owns the player's own body). Logs once per pawn what mesh it has, so a client's log shows its view.
 static void BossModeClientTick(uintptr_t pc, DWORD now)
 {
+    char pcPath[160] = "";
+    const bool inUiMap = (pc && ObjPath(pc, pcPath, sizeof pcPath) && !_strnicmp(pcPath, "UI_", 3));
     VrNetBossPkt bp = {};
-    if (!NetGetBossState(bp) || bp.phase < kBossWaiting || bp.phase > kBossBruticusWin) {
+    if (inUiMap || !NetGetBossState(bp) || bp.phase < kBossWaiting || bp.phase > kBossBruticusWin) {
         if (g_boss.clientActive) {
             BodyClearArmorChunks(false);
             g_boss.spawnedChunkMask = 0;
             g_boss.lastClientRound = 0;
+        }
+        if (g_boss.clientFlameEmitter || g_boss.clientShieldEmitter) {
+            EngineDestroyNativeEmitter(g_boss.clientFlameEmitter, g_boss.clientFlamePsc);
+            EngineDestroyNativeEmitter(g_boss.clientShieldEmitter, g_boss.clientShieldPsc);
+            g_boss.clientFlameActive = false; g_boss.clientFlameReatt = false;
+            g_boss.clientShieldActive = false; g_boss.clientShieldReatt = false;
         }
         g_boss.clientActive = false;
         g_boss.clientIsBoss = false;
@@ -2554,6 +2696,7 @@ static void BossModeClientTick(uintptr_t pc, DWORD now)
         g_boss.clientMatchOverWi = 0;
         g_boss.clientGrabbedPawn = 0;
         g_boss.clientGrabStaleUntilClear = false;
+        g_boss.grabVictimHash = 0;
         BossModeUpdateLocalGrabPhysics();
         return;
     }
@@ -2619,6 +2762,81 @@ static void BossModeClientTick(uintptr_t pc, DWORD now)
     if (g_boss.lastBossPawn && IsLiveObject(g_boss.lastBossPawn) &&
         g_boss.phase == kBossActive && g_boss.armorStageMask != 0) {
         SyncDroppedArmorChunks(g_boss.lastBossPawn, bp.roundCount, g_boss.armorStageMask);
+    }
+
+    // Drive real native UE3 ParticleSystem emitters on MP clients (FlamethrowerTorch_FX & Heliblade_Shield_FX)
+    if (g_boss.clientActive && !g_boss.clientIsBoss && g_boss.phase == kBossActive &&
+        g_boss.lastBossPawn && IsLiveObject(g_boss.lastBossPawn) && EngineBruticusLoaded()) {
+        auto dirToRot = [](const float d[3], int outRot[3]) {
+            float xy = hypotf(d[0], d[1]);
+            float yaw = atan2f(d[1], d[0]);
+            float pitch = atan2f(d[2], xy);
+            outRot[0] = (int)lroundf(pitch * (65536.0f / (2.0f * kPi)));
+            outRot[1] = (int)lroundf(yaw   * (65536.0f / (2.0f * kPi)));
+            outRot[2] = 0;
+        };
+        float fOrg[3] = {}, fDir[3] = { 1, 0, 0 };
+        const bool wantFlame = BodyGetRemoteBruticusFlamePose(fOrg, fDir);
+        if (wantFlame) {
+            int fRot[3] = {};
+            dirToRot(fDir, fRot);
+            if (!g_boss.clientFlameEmitter || !IsLiveObject(g_boss.clientFlameEmitter) || !IsLiveObject(g_boss.clientFlamePsc)) {
+                g_boss.clientFlameEmitter = 0; g_boss.clientFlamePsc = 0;
+                g_boss.clientFlameActive = false; g_boss.clientFlameReatt = false;
+                static uintptr_t s_flamePs = 0;
+                if (!s_flamePs || !IsLiveObject(s_flamePs)) s_flamePs = EngineFindParticleSystem("FlamethrowerTorch_FX");
+                if (s_flamePs) {
+                    g_boss.clientFlameEmitter = EngineSpawnNativeEmitter(g_boss.lastBossPawn, s_flamePs, fOrg, fRot, true, g_boss.clientFlamePsc);
+                    if (g_boss.clientFlameEmitter && g_boss.clientFlamePsc) g_boss.clientFlameActive = true;
+                }
+            }
+            if (g_boss.clientFlameEmitter && g_boss.clientFlamePsc) {
+                EngineUpdateNativeEmitter(g_boss.clientFlameEmitter, g_boss.clientFlamePsc, fOrg, fRot, true,
+                                          g_boss.clientFlameActive, g_boss.clientFlameReatt);
+            }
+        } else if (g_boss.clientFlameActive && g_boss.clientFlameEmitter && g_boss.clientFlamePsc) {
+            int zRot[3] = {};
+            EngineUpdateNativeEmitter(g_boss.clientFlameEmitter, g_boss.clientFlamePsc, fOrg, zRot, false,
+                                      g_boss.clientFlameActive, g_boss.clientFlameReatt);
+        }
+
+        float sOrg[3] = {}, sDir[3] = { 1, 0, 0 };
+        const bool wantShield = BodyGetRemoteBruticusShieldPose(sOrg, sDir);
+        if (wantShield) {
+            int sRot[3] = {};
+            dirToRot(sDir, sRot);
+            if (!g_boss.clientShieldEmitter || !IsLiveObject(g_boss.clientShieldEmitter) || !IsLiveObject(g_boss.clientShieldPsc)) {
+                g_boss.clientShieldEmitter = 0; g_boss.clientShieldPsc = 0;
+                g_boss.clientShieldActive = false; g_boss.clientShieldReatt = false;
+                static uintptr_t s_shieldPs = 0;
+                if (!s_shieldPs || !IsLiveObject(s_shieldPs)) s_shieldPs = EngineFindParticleSystem("Heliblade_Shield_FX");
+                if (s_shieldPs) {
+                    g_boss.clientShieldEmitter = EngineSpawnNativeEmitter(g_boss.lastBossPawn, s_shieldPs, sOrg, sRot, true, g_boss.clientShieldPsc);
+                    if (g_boss.clientShieldEmitter && g_boss.clientShieldPsc) g_boss.clientShieldActive = true;
+                }
+            }
+            if (g_boss.clientShieldEmitter && g_boss.clientShieldPsc) {
+                EngineUpdateNativeEmitter(g_boss.clientShieldEmitter, g_boss.clientShieldPsc, sOrg, sRot, true,
+                                          g_boss.clientShieldActive, g_boss.clientShieldReatt);
+            }
+        } else if (g_boss.clientShieldActive && g_boss.clientShieldEmitter && g_boss.clientShieldPsc) {
+            int zRot[3] = {};
+            EngineUpdateNativeEmitter(g_boss.clientShieldEmitter, g_boss.clientShieldPsc, sOrg, zRot, false,
+                                      g_boss.clientShieldActive, g_boss.clientShieldReatt);
+        }
+
+        if (bp.kickSeq != g_boss.clientLastKickSeq) {
+            const bool hadPrev = (g_boss.clientLastKickSeq != 0);
+            g_boss.clientLastKickSeq = bp.kickSeq;
+            if (hadPrev && bp.kickSeq != 0) {
+                BodyTriggerRemoteBruticusKickFX(g_boss.lastBossPawn);
+            }
+        }
+    } else if (g_boss.clientFlameActive || g_boss.clientShieldActive) {
+        EngineDestroyNativeEmitter(g_boss.clientFlameEmitter, g_boss.clientFlamePsc);
+        EngineDestroyNativeEmitter(g_boss.clientShieldEmitter, g_boss.clientShieldPsc);
+        g_boss.clientFlameActive = false; g_boss.clientFlameReatt = false;
+        g_boss.clientShieldActive = false; g_boss.clientShieldReatt = false;
     }
 
     if (now - g_boss.lastClientTick < 500u) return;
@@ -2725,7 +2943,7 @@ static void QteRollNextPrompt(BossState& b, int avoidKey)
         k = (k + 1 + (int)(QteNextRand(b.qteRng) % 4u)) % 5;
     }
     b.qteTargetKey = k;
-    b.qtePromptMax = 1.15f + (float)(QteNextRand(b.qteRng) % 41u) * 0.01f;
+    b.qtePromptMax = 2.40f + (float)(QteNextRand(b.qteRng) % 61u) * 0.01f;
     b.qtePromptRemain = b.qtePromptMax;
 }
 
@@ -2814,7 +3032,7 @@ static void UpdateLocalGrabEscapeQte(DWORD now)
     }
 
     if (edgeCount == 1 && firstEdgeKey == g_boss.qteTargetKey) {
-        g_boss.qteProgress = std::min(1.0f, g_boss.qteProgress + 0.085f);
+        g_boss.qteProgress = std::min(1.0f, g_boss.qteProgress + 0.135f);
         g_boss.qteIdleSec = 0.0f;
         g_boss.qteWrongFlashSec = 0.0f;
         g_boss.qteWrongKey = -1;
@@ -2822,8 +3040,8 @@ static void UpdateLocalGrabEscapeQte(DWORD now)
         if (VRIsRunning()) { VRBuzz(0, 0.35f, 0.04f); VRBuzz(1, 0.35f, 0.04f); }
         VRSound(kSndBeep);
     } else if (edgeCount >= 1) {
-        g_boss.qteProgress = std::max(0.0f, g_boss.qteProgress - 0.12f);
-        g_boss.qteWrongFlashSec = 0.30f;
+        g_boss.qteProgress = std::max(0.0f, g_boss.qteProgress - 0.055f);
+        g_boss.qteWrongFlashSec = 0.25f;
         g_boss.qteWrongKey = (edgeCount == 1) ? firstEdgeKey : -1;
         g_boss.qteIdleSec = 0.0f;
         QteRollNextPrompt(g_boss, g_boss.qteTargetKey);
@@ -2831,11 +3049,12 @@ static void UpdateLocalGrabEscapeQte(DWORD now)
         VRSound(kSndBack);
     } else {
         g_boss.qteIdleSec += dt;
-        const float decay = (g_boss.qteIdleSec > 0.60f) ? 0.115f : 0.075f;
-        g_boss.qteProgress = std::max(0.0f, g_boss.qteProgress - decay * dt);
+        if (g_boss.qteIdleSec > 1.00f) {
+            g_boss.qteProgress = std::max(0.0f, g_boss.qteProgress - 0.045f * dt);
+        }
         g_boss.qtePromptRemain -= dt;
         if (g_boss.qtePromptRemain <= 0.0f) {
-            g_boss.qteProgress = std::max(0.0f, g_boss.qteProgress - 0.05f);
+            g_boss.qteProgress = std::max(0.0f, g_boss.qteProgress - 0.02f);
             QteRollNextPrompt(g_boss, g_boss.qteTargetKey);
         }
     }
@@ -2932,12 +3151,22 @@ void BossModeTick()
     char lvlName[96] = "";
     if (worldOuter) ObjName(worldOuter, lvlName, sizeof(lvlName));
     if (!_stricmp(lvlName, "UI_FrontEnd_m") || _strnicmp(lvlName, "MP_", 3) != 0) {
-        if (g_boss.phase != kBossOff) {
+        if (g_boss.phase != kBossOff || g_boss.endGameSent || g_boss.autoTravelSent) {
             g_boss.phase = kBossOff;
+            g_boss.endGameSent = false;
+            g_boss.autoTravelSent = false;
+            g_boss.endGameTick = 0;
             g_boss.armorIntactMask = kArmorFullMask;
             g_boss.armorStageMask = 0;
             g_boss.spawnedChunkMask = 0;
             BodyClearArmorChunks(false);
+            VrNetBossPkt offPkt = {};
+            offPkt.magic = kVrBossMagic;
+            offPkt.version = 2;
+            offPkt.seq = ++g_boss.seq;
+            offPkt.phase = kBossOff;
+            NetPublishBossState(offPkt);
+            NetClearBossState();
         }
         return;
     }
@@ -3484,17 +3713,15 @@ void BossModeTick()
         }
     }
 
-    // Automatically cycle into next round via ServerTravel before MatchOver (~17s) enters Demonware UI_Lobby_m
+    // Return ALL players (host + clients) to the shared Game Lobby (UI_Lobby_m) after MatchOver scoreboard (~12s)
     if (g_boss.endGameSent && !g_boss.autoTravelSent && g_boss.endGameTick && (now - g_boss.endGameTick >= 12000)) {
         if (NetIsHostingServer()) {
-            std::string url = NetGetCurrentHostUrl();
-            if (!url.empty()) {
-                BodyClearArmorChunks(true);
-                g_boss.spawnedChunkMask = 0;
-                g_boss.autoTravelSent = true;
-                Log("boss: MatchOver auto-ServerTravel -> %s", url.c_str());
-                GfxQueueServerTravel(url.c_str());
-            }
+            BodyClearArmorChunks(true);
+            g_boss.spawnedChunkMask = 0;
+            g_boss.autoTravelSent = true;
+            const char* lobbyUrl = "UI_Lobby_m?game=TransContent.TnLobbyGame?GameTeamStatus=3?listen";
+            Log("boss: MatchOver -> returning all players to Game Lobby (%s)", lobbyUrl);
+            GfxQueueServerTravel(lobbyUrl);
         }
     }
 
@@ -3846,6 +4073,9 @@ void BossModeUpdateLocalGrabPhysics()
                 }
                 *(volatile uint8_t*)(pc + oIgnMove) = 1;
             }
+            static int oPcFire = -2;
+            if (oPcFire == -2) oPcFire = PropOffset("Engine.PlayerController.bFire");
+            if (oPcFire >= 0) *(volatile uint8_t*)(pc + oPcFire) = 0;
             if (oPlIn >= 0) {
                 uintptr_t plIn = ReadU32Local(pc + oPlIn);
                 if (plIn && IsLiveObject(plIn)) {
@@ -3954,23 +4184,62 @@ bool BossModeGetRemoteFlameRay(float outOrigin[3], float outDir[3])
 
 bool BossModeShouldSuppressServerMove(uintptr_t controllerObj, uintptr_t funcObj)
 {
-    if (!g_boss.hostActive || !g_boss.heldHunterPawn || g_boss.forceReleaseGrab || !controllerObj || !funcObj) {
-        return false;
-    }
-    static int oPcPawn = -2;
-    if (oPcPawn == -2) oPcPawn = PropOffset("Engine.Controller.Pawn");
-    if (oPcPawn < 0) return false;
+    if (!controllerObj || !funcObj) return false;
+    const bool hostHolding = (g_boss.hostActive && g_boss.heldHunterPawn && !g_boss.forceReleaseGrab);
+    const bool localGrabbed = (g_boss.grabVictimHash != 0) && BossModeLocalIsGrabbedHunter(nullptr);
+    if (!hostHolding && !localGrabbed) return false;
 
-    static uintptr_t s_fnSM1 = 0, s_fnSM2 = 0, s_fnSM3 = 0, s_fnSDrive = 0;
-    uintptr_t fnCls = BossCachedFuncCls();
-    CachedObjByName(s_fnSM1, "Engine.PlayerController.ServerMove1", fnCls);
-    CachedObjByName(s_fnSM2, "Engine.PlayerController.ServerMove2", fnCls);
-    CachedObjByName(s_fnSM3, "Engine.PlayerController.ServerMove3", fnCls);
-    CachedObjByName(s_fnSDrive, "Engine.PlayerController.ServerDrive", fnCls);
-    if (funcObj != s_fnSM1 && funcObj != s_fnSM2 && funcObj != s_fnSM3 && funcObj != s_fnSDrive) {
-        return false;
+    static int oPcPawn = -2, oActInst = -2;
+    if (oPcPawn == -2) {
+        oPcPawn = PropOffset("Engine.Controller.Pawn");
+        oActInst = PropOffset("Engine.Actor.Instigator");
     }
-    return ReadU32Local(controllerObj + oPcPawn) == g_boss.heldHunterPawn;
+
+    if (hostHolding && oPcPawn >= 0) {
+        static uintptr_t s_fnSM1 = 0, s_fnSM2 = 0, s_fnSM3 = 0, s_fnSDrive = 0;
+        uintptr_t fnCls = BossCachedFuncCls();
+        CachedObjByName(s_fnSM1, "Engine.PlayerController.ServerMove1", fnCls);
+        CachedObjByName(s_fnSM2, "Engine.PlayerController.ServerMove2", fnCls);
+        CachedObjByName(s_fnSM3, "Engine.PlayerController.ServerMove3", fnCls);
+        CachedObjByName(s_fnSDrive, "Engine.PlayerController.ServerDrive", fnCls);
+        if (funcObj == s_fnSM1 || funcObj == s_fnSM2 || funcObj == s_fnSM3 || funcObj == s_fnSDrive) {
+            if (ReadU32Local(controllerObj + oPcPawn) == g_boss.heldHunterPawn) return true;
+        }
+    }
+
+    char fnName[64] = "";
+    if (!ObjName(funcObj, fnName, sizeof fnName)) return false;
+    const bool isBlockedCombatFn =
+        _stricmp(fnName, "StartFire") == 0 ||
+        _stricmp(fnName, "ServerStartFire") == 0 ||
+        _stricmp(fnName, "StartAltFire") == 0 ||
+        _stricmp(fnName, "ServerStartAltFire") == 0 ||
+        _stricmp(fnName, "BeginFire") == 0 ||
+        _stricmp(fnName, "TnWeaponEventStartFire") == 0 ||
+        _stricmp(fnName, "StartMelee") == 0 ||
+        _stricmp(fnName, "MeleeAttack") == 0 ||
+        _stricmp(fnName, "ThrowGrenade") == 0 ||
+        _stricmp(fnName, "ServerThrowGrenade") == 0 ||
+        _stricmp(fnName, "StartAbility") == 0 ||
+        _stricmp(fnName, "ActivateAbility") == 0 ||
+        _stricmp(fnName, "ServerTransform") == 0 ||
+        _stricmp(fnName, "ToggleForm") == 0 ||
+        _stricmp(fnName, "RequestTransform") == 0;
+    if (!isBlockedCombatFn) return false;
+
+    if (localGrabbed) {
+        uintptr_t lpc = CameraPlayerController();
+        uintptr_t lp = CameraFirstPersonPawn();
+        if (!lp) lp = CameraPlayerPawn();
+        if (controllerObj == lpc || (lp && controllerObj == lp)) return true;
+        if (lp && oActInst >= 0 && ReadU32Local(controllerObj + oActInst) == lp) return true;
+    }
+    if (hostHolding) {
+        if (controllerObj == g_boss.heldHunterPawn) return true;
+        if (oPcPawn >= 0 && ReadU32Local(controllerObj + oPcPawn) == g_boss.heldHunterPawn) return true;
+        if (oActInst >= 0 && ReadU32Local(controllerObj + oActInst) == g_boss.heldHunterPawn) return true;
+    }
+    return false;
 }
 
 bool BossModeIsPawnGrabbedHunter(uintptr_t pawn)
@@ -4011,4 +4280,36 @@ void BossModeReportGrabPad(int lx, int ly, unsigned buttons)
     g_boss.padLy = ly;
     g_boss.padButtons = buttons;
     g_boss.padTick = GetTickCount();
+}
+
+void BossModeOnWorldUnload()
+{
+    g_boss.clientFlameEmitter = 0;
+    g_boss.clientFlamePsc = 0;
+    g_boss.clientFlameActive = false;
+    g_boss.clientFlameReatt = false;
+    g_boss.clientShieldEmitter = 0;
+    g_boss.clientShieldPsc = 0;
+    g_boss.clientShieldActive = false;
+    g_boss.clientShieldReatt = false;
+    g_boss.lastBossPawn = 0;
+    g_boss.heldHunterPawn = 0;
+    g_boss.clientGrabbedPawn = 0;
+    g_boss.pendingBrutPawn = 0;
+    g_boss.scaledPawn = 0;
+    g_boss.bossPC = 0;
+    g_boss.lastGame = 0;
+    g_boss.lastGri = 0;
+    g_boss.lastWi = 0;
+    g_boss.lastLocalPc = 0;
+    g_boss.cachedSpawnWi = 0;
+    g_boss.clientMatchOverWi = 0;
+    g_boss.qteActive = false;
+    g_boss.qteProgress = 0.0f;
+    g_boss.grabVictimHash = 0;
+    g_boss.grabStaggerDmg = 0.0f;
+    g_boss.clientGrabHadPhys = false;
+    g_boss.clientGrabSmoothValid = false;
+    g_boss.clientGrabIgnMoveSaved = false;
+    g_boss.spawnedChunkMask = 0;
 }

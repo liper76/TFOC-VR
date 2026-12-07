@@ -528,6 +528,15 @@ bool BodyGrimSwordBlade(float dir[3], float* lenUU);   // Grimlock's sword blade
 void BodyRegisterArmorChunk(uintptr_t actor, uintptr_t skelComp, int plateIdx, int tier, uint32_t propId);
 void BodyClearArmorChunks(bool destroyActors);
 void BodyPruneArmorChunks();
+void BodyOnWorldUnload();
+void PullOnWorldUnload();
+void BossModeOnWorldUnload();
+bool BodyGetRemoteBruticusShieldPose(float outOrigin[3], float outDir[3]);
+void BodyTriggerRemoteBruticusKickFX(uintptr_t bossPawn);
+uintptr_t EngineFindParticleSystem(const char* nameSubstr);
+uintptr_t EngineSpawnNativeEmitter(uintptr_t refActor, uintptr_t particleSystem, const float pos[3], const int rot[3], bool loopPersistent, uintptr_t& outPsc);
+void EngineUpdateNativeEmitter(uintptr_t emitterAct, uintptr_t psc, const float pos[3], const int rot[3], bool active, bool& wasActive, bool& reattached);
+void EngineDestroyNativeEmitter(uintptr_t& emitterAct, uintptr_t& psc);
 bool BodyIsArmorChunkActor(uintptr_t actor);
 uint32_t BodyArmorChunkPropId(uintptr_t actor);
 uintptr_t BodyFindArmorChunkByPropId(uint32_t propId);

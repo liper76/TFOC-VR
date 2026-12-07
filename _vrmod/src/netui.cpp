@@ -1064,6 +1064,19 @@ void LobbyWatch()
         strncpy_s(g_lobbyState, sn, _TRUNCATE);
         if (!_stricmp(sn, "CreatingPartySessions")) g_partyAnswered = false;
     }
+    const int netMode = EngineWorldNetMode(g_lobbyGame);
+    if (netMode == 3) {
+        // Connected client in host's post-match listen Game Lobby: do NOT fake PartyHost!
+        if (!g_gameView && LobbyGri()) {
+            g_gameView = true;
+            GriInt("TnGameReplicationInfoLobby.LobbyType", 1);
+            GriBool("TnGameReplicationInfoLobby.IsHost", false);
+            GriBool("TnGameReplicationInfoLobby.CanHostRequestGameStart", false);
+            GriCall("RefreshLobbyDataStores");
+            Log("netui: client entered host's post-match Game Lobby (netMode=3)");
+        }
+        return;
+    }
     if (!_stricmp(sn, "CreatingPartySessions") && !g_partyAnswered) {
         g_partyAnswered = true;
         uintptr_t f = FuncOnClass(ObjClass(g_lobbyGame), "OnCreatePartySessionsComplete");
@@ -1076,7 +1089,12 @@ void LobbyWatch()
     }
     if (!_stricmp(sn, "PartyHost") && !g_refreshedInLobby) {
         g_refreshedInLobby = true;
-        RefreshServers();   // Find Game lists what this finds
+        if (NetIsHostingServer() && netMode == 2 && !g_gameView) {
+            Log("netui: host returned to post-match Game Lobby -> opening GameView");
+            ShowGameView();
+        } else {
+            RefreshServers();   // Find Game lists what this finds
+        }
     }
 }
 

@@ -149,9 +149,7 @@ void SdkRenderWorld3D(IDirect3DDevice9* dev)
     if (!dev) return;
     static std::vector<SdkRenderInstance> insts;
     SdkCollectRenderInstances(insts);
-    float flameOrg[3] = {}, flameDir[3] = {};
-    const bool drawRemoteFlame = BodyGetRemoteBruticusFlamePose(flameOrg, flameDir);
-    if (insts.empty() && !drawRemoteFlame) return;
+    if (insts.empty()) return;
 
     float eye[3] = {}, fov = 90.0f, zn = 30.0f;
     int rot[3] = {};
@@ -231,107 +229,6 @@ void SdkRenderWorld3D(IDirect3DDevice9* dev)
         dev->SetStreamSource(0, gm->vb, 0, sizeof(SdkVertex));
         dev->DrawPrimitive(D3DPT_TRIANGLELIST, 0, gm->vertCount / 3);
         totalTris += gm->vertCount / 3;
-    }
-
-    if (drawRemoteFlame) {
-        struct FlameVert { float x, y, z; D3DCOLOR col; };
-        constexpr int kSegs = 14;
-        FlameVert fv[512];
-        int fn = 0;
-        float dl = sqrtf(flameDir[0] * flameDir[0] + flameDir[1] * flameDir[1] + flameDir[2] * flameDir[2]);
-        float fx = dl > 1e-4f ? flameDir[0] / dl : 1.0f;
-        float fy = dl > 1e-4f ? flameDir[1] / dl : 0.0f;
-        float fz = dl > 1e-4f ? flameDir[2] / dl : 0.0f;
-        float ux = (fabsf(fz) < 0.9f) ? 0.0f : 1.0f;
-        float uy = 0.0f;
-        float uz = (fabsf(fz) < 0.9f) ? 1.0f : 0.0f;
-        float rx = fy * uz - fz * uy, ry = fz * ux - fx * uz, rz = fx * uy - fy * ux;
-        float rl = sqrtf(rx * rx + ry * ry + rz * rz);
-        if (rl > 1e-4f) { rx /= rl; ry /= rl; rz /= rl; }
-        float vx = ry * fz - rz * fy, vy = rz * fx - rx * fz, vz = rx * fy - ry * fx;
-
-        const float t = (float)GetTickCount() * 0.018f;
-        auto addCone = [&](float r0, float r1, float len, D3DCOLOR c0, D3DCOLOR c1, float spinOff) {
-            for (int i = 0; i < kSegs && fn + 6 <= 512; ++i) {
-                float a0 = ((float)i / kSegs) * 6.2831853f + t * 0.45f + spinOff;
-                float a1 = ((float)(i + 1) / kSegs) * 6.2831853f + t * 0.45f + spinOff;
-                float wob0 = 1.0f + 0.16f * sinf(t * 2.3f + (float)i * 1.7f);
-                float wob1 = 1.0f + 0.16f * sinf(t * 2.3f + (float)(i + 1) * 1.7f);
-                float cA0 = cosf(a0), sA0 = sinf(a0), cA1 = cosf(a1), sA1 = sinf(a1);
-                FlameVert p00 = { flameOrg[0] + (rx * cA0 + vx * sA0) * r0,
-                                  flameOrg[1] + (ry * cA0 + vy * sA0) * r0,
-                                  flameOrg[2] + (rz * cA0 + vz * sA0) * r0, c0 };
-                FlameVert p01 = { flameOrg[0] + (rx * cA1 + vx * sA1) * r0,
-                                  flameOrg[1] + (ry * cA1 + vy * sA1) * r0,
-                                  flameOrg[2] + (rz * cA1 + vz * sA1) * r0, c0 };
-                FlameVert p10 = { flameOrg[0] + fx * len + (rx * cA0 + vx * sA0) * (r1 * wob0),
-                                  flameOrg[1] + fy * len + (ry * cA0 + vy * sA0) * (r1 * wob0),
-                                  flameOrg[2] + fz * len + (rz * cA0 + vz * sA0) * (r1 * wob0), c1 };
-                FlameVert p11 = { flameOrg[0] + fx * len + (rx * cA1 + vx * sA1) * (r1 * wob1),
-                                  flameOrg[1] + fy * len + (ry * cA1 + vy * sA1) * (r1 * wob1),
-                                  flameOrg[2] + fz * len + (rz * cA1 + vz * sA1) * (r1 * wob1), c1 };
-                fv[fn++] = p00; fv[fn++] = p01; fv[fn++] = p10;
-                fv[fn++] = p01; fv[fn++] = p11; fv[fn++] = p10;
-            }
-        };
-        addCone(32.0f, 240.0f, 1600.0f, D3DCOLOR_ARGB(175, 255, 75, 10),  D3DCOLOR_ARGB(0, 175, 25, 0),  0.0f);
-        addCone(20.0f, 145.0f, 1320.0f, D3DCOLOR_ARGB(215, 255, 145, 25), D3DCOLOR_ARGB(0, 235, 70, 5),  0.22f);
-        addCone(10.0f, 65.0f,  950.0f,  D3DCOLOR_ARGB(245, 255, 245, 175), D3DCOLOR_ARGB(0, 255, 175, 40), 0.45f);
-
-        auto addQuad = [&](float cx, float cy, float cz,
-                           float ax, float ay, float az,
-                           float bx, float by, float bz, D3DCOLOR col) {
-            if (fn + 6 > 512) return;
-            FlameVert v0 = { cx - ax - bx, cy - ay - by, cz - az - bz, col };
-            FlameVert v1 = { cx + ax - bx, cy + ay - by, cz + az - bz, col };
-            FlameVert v2 = { cx + ax + bx, cy + ay + by, cz + az + bz, col };
-            FlameVert v3 = { cx - ax + bx, cy - ay + by, cz - az + bz, col };
-            fv[fn++] = v0; fv[fn++] = v1; fv[fn++] = v2;
-            fv[fn++] = v0; fv[fn++] = v2; fv[fn++] = v3;
-        };
-        for (int k = 0; k < 8; ++k) {
-            float frac = fmodf(t * 0.14f + (float)k * 0.125f, 1.0f);
-            float dist = 35.0f + frac * 1450.0f;
-            float rad = 28.0f + frac * 105.0f;
-            float fade = (frac < 0.12f) ? (frac / 0.12f) : (1.0f - (frac - 0.12f) / 0.88f);
-            if (fade < 0.0f) fade = 0.0f;
-            int alpha = (int)(fade * 225.0f);
-            int gcol = (int)(245.0f - frac * 165.0f);
-            int bcol = (int)(160.0f * (1.0f - frac) * (1.0f - frac));
-            D3DCOLOR fcol = D3DCOLOR_ARGB(alpha, 255, gcol, bcol);
-            float swirl = frac * 4.5f + (float)k * 1.1f;
-            float latR = sinf(swirl) * (12.0f + frac * 34.0f);
-            float latV = cosf(swirl * 0.85f) * (12.0f + frac * 34.0f);
-            float cx = flameOrg[0] + fx * dist + rx * latR + vx * latV;
-            float cy = flameOrg[1] + fy * dist + ry * latR + vy * latV;
-            float cz = flameOrg[2] + fz * dist + rz * latR + vz * latV;
-            addQuad(cx, cy, cz, rx * rad, ry * rad, rz * rad, vx * rad, vy * rad, vz * rad, fcol);
-            addQuad(cx, cy, cz, fx * rad, fy * rad, fz * rad, rx * rad, ry * rad, rz * rad, fcol);
-            addQuad(cx, cy, cz, fx * rad, fy * rad, fz * rad, vx * rad, vy * rad, vz * rad, fcol);
-        }
-
-        D3DMATRIX mId = {};
-        mId._11 = mId._22 = mId._33 = mId._44 = 1.0f;
-        dev->SetTransform(D3DTS_WORLD, &mId);
-        dev->SetTexture(0, nullptr);
-        dev->SetRenderState(D3DRS_LIGHTING, FALSE);
-        dev->SetRenderState(D3DRS_SHADEMODE, D3DSHADE_GOURAUD);
-        dev->SetRenderState(D3DRS_ZENABLE, haveMatchDepth ? TRUE : FALSE);
-        dev->SetRenderState(D3DRS_ZWRITEENABLE, FALSE);
-        dev->SetRenderState(D3DRS_ALPHABLENDENABLE, TRUE);
-        dev->SetRenderState(D3DRS_SRCBLEND, D3DBLEND_SRCALPHA);
-        dev->SetRenderState(D3DRS_DESTBLEND, D3DBLEND_ONE);
-        dev->SetTextureStageState(0, D3DTSS_COLOROP, D3DTOP_SELECTARG1);
-        dev->SetTextureStageState(0, D3DTSS_COLORARG1, D3DTA_DIFFUSE);
-        dev->SetTextureStageState(0, D3DTSS_ALPHAOP, D3DTOP_SELECTARG1);
-        dev->SetTextureStageState(0, D3DTSS_ALPHAARG1, D3DTA_DIFFUSE);
-        dev->SetFVF(D3DFVF_XYZ | D3DFVF_DIFFUSE);
-        dev->DrawPrimitiveUP(D3DPT_TRIANGLELIST, (UINT)(fn / 3), fv, sizeof(FlameVert));
-        if (!g_loggedFlameDraw) {
-            g_loggedFlameDraw = true;
-            Log("sdk_render: drawing remote Bruticus 3D flame jet (rt=%ux%u dsMatch=%d org=%.0f,%.0f,%.0f)",
-                curDesc.Width, curDesc.Height, haveMatchDepth ? 1 : 0, flameOrg[0], flameOrg[1], flameOrg[2]);
-        }
     }
 
     if (!g_loggedDraw && totalTris > 0) {

@@ -4393,7 +4393,10 @@ static void UpdateInput()
         BossModeReportGrabPad(p.sThumbLX, p.sThumbLY, p.wButtons);
         p.sThumbLX = 0;
         p.sThumbLY = 0;
-        p.wButtons &= ~XINPUT_GAMEPAD_A;
+        p.bRightTrigger = 0;
+        p.bLeftTrigger = 0;
+        p.wButtons &= ~(XINPUT_GAMEPAD_A | XINPUT_GAMEPAD_B | XINPUT_GAMEPAD_X | XINPUT_GAMEPAD_Y |
+                        XINPUT_GAMEPAD_LEFT_SHOULDER | XINPUT_GAMEPAD_RIGHT_SHOULDER | XINPUT_GAMEPAD_RIGHT_THUMB);
     }
     const bool suppressBrutWalkRumble = gameplay && BodyIsBruticus() && !CameraSceneOn() &&
                                         p.bRightTrigger < 40 && VRKickPhase() <= 0.01f &&

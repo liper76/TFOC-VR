@@ -4,6 +4,7 @@
 // Logs both and dumps them:
 //   tfocvr_names.txt, tfocvr_objects.txt (next to the log). Creating BinariesVR\tfocvr_dump.txt asks for a new dump.
 #include "common.h"
+#include "net.h"
 #include "bossmode.h"
 #include "MinHook.h"
 #include <stdio.h>
@@ -2586,12 +2587,51 @@ typedef void(__fastcall* UnloadOldWorldFn)(void* self, void* edx, void* a1, void
 static UnloadOldWorldFn g_origUnloadOldWorld = nullptr;
 static void __fastcall HookUnloadOldWorld(void* self, void* edx, void* a1, void* a2, void* a3)
 {
+    BossModeOnWorldUnload();
+    BodyOnWorldUnload();
+    PullOnWorldUnload();
     PruneStaleWorldDelegates();
     {
         std::lock_guard<std::mutex> lock(g_parentMutex);
         g_parentOf.clear();
     }
     g_origUnloadOldWorld(self, edx, a1, a2, a3);
+}
+
+typedef void(__thiscall* ProcessServerTravelFn)(void* gameInfoVfs, void* urlFStr, uint32_t bAbsolute);
+static ProcessServerTravelFn g_origProcessServerTravel = nullptr;
+static void __fastcall HookProcessServerTravel(void* gameInfoVfs, void*, void* urlFStr, uint32_t bAbsolute)
+{
+    if (gameInfoVfs && (uintptr_t)gameInfoVfs >= 0x10000u) {
+        uintptr_t game = (uintptr_t)gameInfoVfs - 0x10u;
+        static int oSeamless = -2, oNetErr = -1;
+        static uint32_t mSeamless = 0, mNetErr = 0;
+        if (oSeamless == -2) {
+            oSeamless = PropOffset("Engine.GameInfo.bUseSeamlessTravel", &mSeamless);
+            oNetErr = PropOffset("Engine.GameInfo.bHasNetworkError", &mNetErr);
+        }
+        uint32_t sv = 0;
+        if (IsObj(game) && oSeamless >= 0 && mSeamless && Rd(game + oSeamless, &sv, 4) && (sv & mSeamless)) {
+            *(volatile uint32_t*)(game + oSeamless) = sv & ~mSeamless;
+            Log("engine: ProcessServerTravel: cleared GameInfo.bUseSeamlessTravel on %08X (guards +69609F UAF)", (unsigned)game);
+        }
+        uint32_t nv = 0;
+        if (IsObj(game) && oNetErr >= 0 && mNetErr && Rd(game + oNetErr, &nv, 4) && (nv & mNetErr)) {
+            *(volatile uint32_t*)(game + oNetErr) = nv & ~mNetErr;
+        }
+    }
+    if (g_origProcessServerTravel) g_origProcessServerTravel(gameInfoVfs, urlFStr, bAbsolute);
+}
+
+typedef void(__thiscall* ClientReturnToPartyFn)(void* pcVfs);
+static ClientReturnToPartyFn g_origClientReturnToParty = nullptr;
+static void __fastcall HookClientReturnToParty(void* pcVfs, void*)
+{
+    if (NetGetUiState().tcpDriver) {
+        Log("engine: suppressed offline Demonware ClientReturnToParty (preventing disconnect kick)");
+        return;
+    }
+    if (g_origClientReturnToParty) g_origClientReturnToParty(pcVfs);
 }
 
 typedef void(__thiscall* Fn593520)(void* self);
@@ -2722,8 +2762,34 @@ void EngineInstallTravelGuards()
             }
         }
     }
-    Log("engine: ServerTravel/Checkpoint crash guards (+0x872AA0=%s, +0x7560B0=%s, +0x952920=%s, +0x620930=%s, +0x851CF0=%s, +0x593520=%s, +0x4CECDF=%s)",
-        ok1 ? "ok" : "skip", ok2 ? "ok" : "skip", ok3 ? "ok" : "skip", ok4 ? "ok" : "skip", ok5 ? "ok" : "skip", ok6 ? "ok" : "skip", ok7 ? "ok" : "skip");
+    bool ok8 = false, ok9 = false;
+    {
+        constexpr uint32_t kRvaProcessServerTravel = 0x15FEC0u;
+        constexpr uint32_t kRvaClientReturnToParty = 0x8C30C0u;
+        uint8_t got8[9] = {}, got9[9] = {};
+        uint32_t seh8 = 0, seh9 = 0;
+        if (Rd((uintptr_t)(base + kRvaProcessServerTravel), got8, sizeof got8) &&
+            got8[0] == 0x6A && got8[1] == 0xFF && got8[2] == 0x68 && got8[7] == 0x64 && got8[8] == 0xA1) {
+            memcpy(&seh8, got8 + 3, 4);
+            if (seh8 == (uint32_t)(uintptr_t)(base + 0xD967C2u)) {
+                MH_STATUS s = MH_CreateHook(base + kRvaProcessServerTravel, (void*)HookProcessServerTravel, (void**)&g_origProcessServerTravel);
+                if (s == MH_OK) s = MH_EnableHook(base + kRvaProcessServerTravel);
+                ok8 = (s == MH_OK);
+            }
+        }
+        if (Rd((uintptr_t)(base + kRvaClientReturnToParty), got9, sizeof got9) &&
+            got9[0] == 0x6A && got9[1] == 0xFF && got9[2] == 0x68 && got9[7] == 0x64 && got9[8] == 0xA1) {
+            memcpy(&seh9, got9 + 3, 4);
+            if (seh9 == (uint32_t)(uintptr_t)(base + 0xD97C70u)) {
+                MH_STATUS s = MH_CreateHook(base + kRvaClientReturnToParty, (void*)HookClientReturnToParty, (void**)&g_origClientReturnToParty);
+                if (s == MH_OK) s = MH_EnableHook(base + kRvaClientReturnToParty);
+                ok9 = (s == MH_OK);
+            }
+        }
+    }
+    Log("engine: ServerTravel/Checkpoint crash guards (+0x872AA0=%s, +0x7560B0=%s, +0x952920=%s, +0x620930=%s, +0x851CF0=%s, +0x593520=%s, +0x4CECDF=%s, +0x15FEC0=%s, +0x8C30C0=%s)",
+        ok1 ? "ok" : "skip", ok2 ? "ok" : "skip", ok3 ? "ok" : "skip", ok4 ? "ok" : "skip", ok5 ? "ok" : "skip", ok6 ? "ok" : "skip", ok7 ? "ok" : "skip",
+        ok8 ? "ok" : "skip", ok9 ? "ok" : "skip");
 }
 
 int EngineWorldNetMode(uintptr_t actor)
@@ -2976,7 +3042,8 @@ static bool IsBruticusKeepPath(const char* path)
 {
     if (!path || !*path) return false;
     static const char* kPrefixes[] = {
-        "TR_Bruticus", "WEP_Bruticus", "FX_WPN_Bruticus", "BL_CHR_BRUTICUS",
+        "TR_Bruticus", "WEP_Bruticus", "FX_WPN_Bruticus", "FX_WPN_Flamethrower", "FX_Shield",
+        "FX_Explosives", "BL_CHR_BRUTICUS",
         "WEP_Shield_p", "WEP_ExplosivePath_p", "CAM_Strategies_p", "TR_Health_p",
         "TR_Shared_ANIMTREE_p", "FX_OS_Misc_p", "TR_SPPlayerCharacterData_p"
     };
@@ -3051,7 +3118,8 @@ bool EnginePreloadBruticus(bool applyBossBalance)
         // Explicitly root top-level Bruticus UPackage containers so travel GC never unloads them
         static const char* const kBrutPkgs[] = {
             "TR_Bruticus_ROBODEF_p", "TR_Bruticus_ROBO_p", "WEP_BruticusFlamethrower_p",
-            "WEP_Shield_p", "FX_WPN_Bruticus_p", "WEP_ExplosivePath_p", "TR_Bruticus_MS_p", "BL_CHR_BRUTICUS"
+            "WEP_Shield_p", "FX_WPN_Bruticus_p", "FX_WPN_Flamethrower_p", "FX_Shield_p",
+            "WEP_ExplosivePath_p", "TR_Bruticus_MS_p", "BL_CHR_BRUTICUS"
         };
         for (const char* pkgNm : kBrutPkgs) {
             uintptr_t po = FindObject(pkgNm);
@@ -3763,15 +3831,13 @@ void EngineDestroyActor(uintptr_t actor)
     if (!actor || !IsObj(actor) || !ObjCount() || EngineInServerTravel()) return;
     static uintptr_t fnDestroy = 0;
     static uint16_t szDestroy = 0;
-    static bool tried = false;
-    if (!tried) {
-        tried = true;
+    if (!fnDestroy || !IsObj(fnDestroy)) {
         uintptr_t fnCls = FindObject("Function", FindObject("Class"));
         fnDestroy = FindObject("Engine.Actor.DestroyActor", fnCls);
         if (!fnDestroy) fnDestroy = FindObject("Engine.Actor.DestroyActor");
         if (!fnDestroy) fnDestroy = FindObject("Engine.Actor.Destroy", fnCls);
         if (!fnDestroy) fnDestroy = FindObject("Engine.Actor.Destroy");
-        if (fnDestroy) szDestroy = EngineFuncParmsSize(fnDestroy);
+        szDestroy = fnDestroy ? EngineFuncParmsSize(fnDestroy) : 0;
     }
     if (!fnDestroy || szDestroy > 32) return;
     __try {
@@ -4678,4 +4744,210 @@ bool EngineFindOpenSpot(const float extent[3], float inOutLoc[3])
     uintptr_t fnAddr = g_imgLo + 0x1BCE10u;
     if (fnAddr < g_imgLo || fnAddr >= g_imgHi) return false;
     return SehCallFindSpot(worldPtr, fnAddr, extent, inOutLoc);
+}
+
+uintptr_t EngineFindParticleSystem(const char* nameSubstr)
+{
+    if (!nameSubstr || !*nameSubstr || !ObjCount()) return 0;
+    static uintptr_t s_psCls = 0;
+    if (!s_psCls || !IsObj(s_psCls)) s_psCls = FindObject("Engine.ParticleSystem");
+    if (!s_psCls) return 0;
+
+    auto containsCI = [](const char* h, const char* n) -> bool {
+        size_t nl = strlen(n);
+        if (!nl) return false;
+        for (const char* p = h; *p; ++p) {
+            size_t k = 0;
+            while (k < nl && p[k] && tolower((unsigned char)p[k]) == tolower((unsigned char)n[k])) ++k;
+            if (k == nl) return true;
+        }
+        return false;
+    };
+
+    uintptr_t partial = 0;
+    const uint32_t total = ObjCount();
+    static constexpr uint32_t kRun = 4096;
+    std::vector<uintptr_t> objs(kRun);
+    std::vector<uint16_t> cids(kRun);
+    for (uint32_t first = 0, n = 0; first < total && (n = ObjRun(first, kRun, objs.data(), cids.data())) > 0; first += n) {
+        for (uint32_t i = 0; i < n; ++i) {
+            uintptr_t o = objs[i];
+            if (!o || !IsObj(o) || ObjClass(o) != s_psCls) continue;
+            char nm[128] = "";
+            if (!ObjName(o, nm, sizeof nm)) continue;
+            if (_stricmp(nm, nameSubstr) == 0) return o;
+            if (!partial && containsCI(nm, nameSubstr)) partial = o;
+        }
+    }
+    return partial;
+}
+
+uintptr_t EngineSpawnNativeEmitter(uintptr_t refActor, uintptr_t particleSystem, const float pos[3],
+                                   const int rot[3], bool loopPersistent, uintptr_t& outPsc)
+{
+    outPsc = 0;
+    if (!refActor || !IsObj(refActor) || !particleSystem || !IsObj(particleSystem) || !pos || !rot ||
+        !ObjCount() || EngineInServerTravel() || !g_imgLo) return 0;
+
+    static uintptr_t s_emCls = 0, s_fnSetTmpl = 0, s_fnAct = 0;
+    static int oPsc = -2, oDestFin = -2, oTmpl = -2, oLoc = -2, oRot = -2;
+    static uint32_t mDestFin = 0;
+    if (!s_emCls || !IsObj(s_emCls)) {
+        uintptr_t clsCls = FindObject("Class");
+        s_emCls = FindObject("Engine.EmitterSpawnable", clsCls);
+        if (!s_emCls) s_emCls = FindObject("Engine.EmitterSpawnable");
+        if (!s_emCls) s_emCls = FindObject("Engine.Emitter", clsCls);
+        if (!s_emCls) s_emCls = FindObject("Engine.Emitter");
+    }
+    if (!s_emCls) return 0;
+
+    if (oPsc == -2) {
+        oPsc = PropOffset("Engine.Emitter.ParticleSystemComponent");
+        oDestFin = PropOffset("Engine.Emitter.bDestroyOnSystemFinish", &mDestFin);
+        oTmpl = PropOffset("Engine.ParticleSystemComponent.Template");
+        oLoc = PropOffset("Engine.Actor.Location");
+        oRot = PropOffset("Engine.Actor.Rotation");
+    }
+    if (!s_fnSetTmpl || !IsObj(s_fnSetTmpl)) {
+        uintptr_t fnCls = FindObject("Function", FindObject("Class"));
+        s_fnSetTmpl = FindObject("Engine.ParticleSystemComponent.SetTemplate", fnCls);
+        if (!s_fnSetTmpl) s_fnSetTmpl = FindObject("Engine.ParticleSystemComponent.SetTemplate");
+        s_fnAct = FindObject("Engine.ParticleSystemComponent.ActivateSystem", fnCls);
+        if (!s_fnAct) s_fnAct = FindObject("Engine.ParticleSystemComponent.ActivateSystem");
+    }
+
+    uintptr_t fnSpawnAddr = g_imgLo + 0x14A8F0u; // AActor::Spawn
+    if (fnSpawnAddr < g_imgLo || fnSpawnAddr >= g_imgHi) return 0;
+
+    uintptr_t spawned = 0;
+    uint32_t emptyTag[2] = { 0, 0 };
+    uint32_t emptyArr[3] = { 0, 0, 0 };
+    __try {
+        typedef uintptr_t(__thiscall* ActorSpawnFn)(void* contextActor, uintptr_t spawnClass, uintptr_t spawnOwner,
+                                                    const uint32_t* spawnTag, const float* spawnLoc, const int* spawnRot,
+                                                    uintptr_t actorTemplate, uint32_t bNoCollisionFail, const void* extraEmptyArr);
+        spawned = ((ActorSpawnFn)fnSpawnAddr)((void*)refActor, s_emCls, 0, emptyTag, pos, rot, 0, 1u, emptyArr);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        spawned = 0;
+    }
+    if (!spawned || !IsObj(spawned)) return 0;
+
+    if (oDestFin >= 0 && mDestFin) {
+        uint32_t v = 0;
+        if (Rd(spawned + oDestFin, &v, 4)) {
+            *(volatile uint32_t*)(spawned + oDestFin) = loopPersistent ? (v & ~mDestFin) : (v | mDestFin);
+        }
+    }
+    if (oLoc >= 0) memcpy((void*)(spawned + oLoc), pos, 12);
+    if (oRot >= 0) memcpy((void*)(spawned + oRot), rot, 12);
+
+    uintptr_t psc = (oPsc >= 0) ? U32(spawned + oPsc) : 0;
+    if (psc && IsObj(psc)) {
+        outPsc = psc;
+        if (s_fnSetTmpl) {
+            alignas(16) uint8_t buf[32] = {};
+            memcpy(buf, &particleSystem, sizeof(uintptr_t));
+            EngineProcessEvent(psc, s_fnSetTmpl, buf);
+        } else if (oTmpl >= 0) {
+            *(volatile uint32_t*)(psc + oTmpl) = (uint32_t)particleSystem;
+        }
+        if (s_fnAct) {
+            alignas(16) uint8_t buf[16] = {};
+            EngineProcessEvent(psc, s_fnAct, buf);
+        }
+    }
+    char tnm[96] = "";
+    ObjName(particleSystem, tnm, sizeof tnm);
+    Log("engine: spawned native UE3 emitter %08X (psc=%08X tmpl=%s loop=%d) at %.0f %.0f %.0f",
+        (unsigned)spawned, (unsigned)outPsc, tnm, loopPersistent ? 1 : 0, pos[0], pos[1], pos[2]);
+    return spawned;
+}
+
+void EngineUpdateNativeEmitter(uintptr_t emitterAct, uintptr_t psc, const float pos[3], const int rot[3],
+                               bool active, bool& wasActive, bool& reattached)
+{
+    if (!emitterAct || !IsObj(emitterAct) || !psc || !IsObj(psc) || !pos || !rot || EngineInServerTravel()) return;
+    static int oLoc = -2, oRot = -2, oAbsT = -2, oAbsR = -2, oAbsS = -2, oTrans = -2, oPRot = -2, oSc = -2, oL2W = -2, oReatt = -2;
+    static uint32_t mAbsT = 0, mAbsR = 0, mAbsS = 0, mReatt = 0;
+    static uintptr_t s_fnAct = 0, s_fnDeact = 0;
+    if (oLoc == -2) {
+        oLoc = PropOffset("Engine.Actor.Location");
+        oRot = PropOffset("Engine.Actor.Rotation");
+        oAbsT = PropOffset("Engine.PrimitiveComponent.AbsoluteTranslation", &mAbsT);
+        oAbsR = PropOffset("Engine.PrimitiveComponent.AbsoluteRotation", &mAbsR);
+        oAbsS = PropOffset("Engine.PrimitiveComponent.AbsoluteScale", &mAbsS);
+        oTrans = PropOffset("Engine.PrimitiveComponent.Translation");
+        oPRot = PropOffset("Engine.PrimitiveComponent.Rotation");
+        oSc = PropOffset("Engine.PrimitiveComponent.Scale");
+        oL2W = PropOffset("Engine.PrimitiveComponent.LocalToWorld");
+        oReatt = PropOffset("Engine.ActorComponent.bNeedsReattach", &mReatt);
+    }
+    if (!s_fnAct || !IsObj(s_fnAct) || !s_fnDeact || !IsObj(s_fnDeact)) {
+        uintptr_t fnCls = FindObject("Function", FindObject("Class"));
+        s_fnAct = FindObject("Engine.ParticleSystemComponent.ActivateSystem", fnCls);
+        if (!s_fnAct) s_fnAct = FindObject("Engine.ParticleSystemComponent.ActivateSystem");
+        s_fnDeact = FindObject("Engine.ParticleSystemComponent.DeactivateSystem", fnCls);
+        if (!s_fnDeact) s_fnDeact = FindObject("Engine.ParticleSystemComponent.DeactivateSystem");
+    }
+
+    if (active) {
+        if (oLoc >= 0) memcpy((void*)(emitterAct + oLoc), pos, 12);
+        if (oRot >= 0) memcpy((void*)(emitterAct + oRot), rot, 12);
+        if (oAbsT >= 0 && mAbsT) *(volatile uint32_t*)(psc + oAbsT) = U32(psc + oAbsT) | mAbsT;
+        if (oAbsR >= 0 && mAbsR) *(volatile uint32_t*)(psc + oAbsR) = U32(psc + oAbsR) | mAbsR;
+        if (oAbsS >= 0 && mAbsS) *(volatile uint32_t*)(psc + oAbsS) = U32(psc + oAbsS) | mAbsS;
+        if (oTrans >= 0) memcpy((void*)(psc + oTrans), pos, 12);
+        if (oPRot >= 0) memcpy((void*)(psc + oPRot), rot, 12);
+        if (oSc >= 0) *(volatile float*)(psc + oSc) = 1.0f;
+        if (oL2W >= 0) {
+            const float kRad = 6.283185307f / 65536.0f;
+            const float sp = sinf((float)rot[0] * kRad), cp = cosf((float)rot[0] * kRad);
+            const float sy = sinf((float)rot[1] * kRad), cy = cosf((float)rot[1] * kRad);
+            float l2w[16] = {
+                cp * cy,  cp * sy,  sp,     0.0f,
+                -sy,      cy,       0.0f,   0.0f,
+                -sp * cy, -sp * sy, cp,     0.0f,
+                pos[0],   pos[1],   pos[2], 1.0f
+            };
+            memcpy((void*)(psc + oL2W), l2w, sizeof l2w);
+        }
+        if (!reattached && oReatt >= 0 && mReatt) {
+            *(volatile uint32_t*)(psc + oReatt) = U32(psc + oReatt) | mReatt;
+            reattached = true;
+        }
+        if (!wasActive) {
+            wasActive = true;
+            if (s_fnAct) {
+                alignas(16) uint8_t buf[16] = {};
+                EngineProcessEvent(psc, s_fnAct, buf);
+            }
+        }
+    } else if (wasActive) {
+        wasActive = false;
+        if (s_fnDeact) {
+            alignas(16) uint8_t buf[16] = {};
+            EngineProcessEvent(psc, s_fnDeact, buf);
+        }
+    }
+}
+
+void EngineDestroyNativeEmitter(uintptr_t& emitterAct, uintptr_t& psc)
+{
+    if (psc && IsObj(psc) && !EngineInServerTravel()) {
+        static uintptr_t s_fnDeact = 0;
+        if (!s_fnDeact || !IsObj(s_fnDeact)) {
+            uintptr_t fnCls = FindObject("Function", FindObject("Class"));
+            s_fnDeact = FindObject("Engine.ParticleSystemComponent.DeactivateSystem", fnCls);
+            if (!s_fnDeact) s_fnDeact = FindObject("Engine.ParticleSystemComponent.DeactivateSystem");
+        }
+        if (s_fnDeact) {
+            alignas(16) uint8_t buf[16] = {};
+            EngineProcessEvent(psc, s_fnDeact, buf);
+        }
+    }
+    if (emitterAct && IsObj(emitterAct) && !EngineInServerTravel()) {
+        EngineDestroyActor(emitterAct);
+    }
+    emitterAct = 0;
+    psc = 0;
 }

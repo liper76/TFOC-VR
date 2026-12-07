@@ -743,15 +743,16 @@ static bool MatchSehPrologue(const uint8_t* p, const uint8_t* base, uint32_t seh
            !memcmp(p + 7, kTail, sizeof kTail);
 }
 
-// The listen server of a live MP map. The post-match lobby (UI_Lobby_m) is a listen world too, but a ServerTravel
-// from it tears the lobby down without loading the map (MockXR 2026-11-27): there "Host" restarts as before.
+// The listen server of a live MP map or post-match listen Game Lobby (UI_Lobby_m / UI_Lobby_ESC_m):
+// ServerTravel switches maps in place so connected clients follow cleanly.
 static bool InListenMpMap()
 {
     if (LiveGameNetMode() != 2) return false;
     uintptr_t pc = CameraPlayerController();
     char path[256] = "";
-    return pc && ObjPath(pc, path, sizeof path) &&
-           (!_strnicmp(path, "MP_", 3) || !_strnicmp(path, "ESC_", 4));
+    if (!pc || !ObjPath(pc, path, sizeof path)) return false;
+    if (!_strnicmp(path, "MP_", 3) || !_strnicmp(path, "ESC_", 4)) return true;
+    return NetIsHostingServer() && !_strnicmp(path, "UI_Lobby", 8);
 }
 
 void __fastcall HookHandleOnlineDisconnect(void* pcVfs, void*, uint32_t reason)
@@ -4132,11 +4133,67 @@ void MigrStartSeek(const VrNetMigrPkt& plan, const std::string& oldSrvIp)
         (unsigned long long)plan.succId, plan.token, ipList.empty() ? "LAN/Steam" : ipList.c_str());
 }
 
+static void NetTickHostMatchEnd(DWORD now)
+{
+    static uintptr_t s_matchOverGame = 0;
+    static DWORD s_matchOverAt = 0;
+    static bool s_travelSent = false;
+    if (!NetIsHostingServer() || BossModeIsActiveHost() || LiveGameNetMode() != 2 || EngineInServerTravel()) {
+        s_matchOverGame = 0;
+        s_matchOverAt = 0;
+        s_travelSent = false;
+        return;
+    }
+    uintptr_t pc = CameraPlayerController();
+    char ppath[160] = "";
+    if (!pc || !ObjPath(pc, ppath, sizeof ppath)) return;
+    const bool isMp = !_strnicmp(ppath, "MP_", 3);
+    const bool isEsc = !_strnicmp(ppath, "ESC_", 4);
+    if (!isMp && !isEsc) {
+        s_matchOverGame = 0;
+        s_matchOverAt = 0;
+        s_travelSent = false;
+        return;
+    }
+    static int oWi = -2, oGame = -2;
+    if (oWi == -2) {
+        oWi = PropOffset("Engine.Actor.WorldInfo");
+        oGame = PropOffset("Engine.WorldInfo.Game");
+    }
+    uintptr_t wi = (oWi >= 0) ? ReadU32(pc + oWi) : 0;
+    uintptr_t game = (wi && IsLiveObject(wi) && oGame >= 0) ? ReadU32(wi + oGame) : 0;
+    if (!game || !IsLiveObject(game)) return;
+    uintptr_t frame = ReadU32(game + 0x28);
+    uintptr_t state = frame ? ReadU32(frame + 0x04) : 0;
+    char sn[64] = "";
+    if (state) ObjName(state, sn, sizeof sn);
+    if (_stricmp(sn, "MatchOver") == 0) {
+        if (s_matchOverGame != game) {
+            s_matchOverGame = game;
+            s_matchOverAt = now;
+            s_travelSent = false;
+            Log("net: host MatchOver detected on %s (returning everyone to lobby in 12s)", ppath);
+        } else if (!s_travelSent && (now - s_matchOverAt) >= 12000u) {
+            s_travelSent = true;
+            const char* lobbyUrl = isEsc
+                ? "UI_Lobby_ESC_m?game=TransContent.TnLobbyGame?GameTeamStatus=2?listen"
+                : "UI_Lobby_m?game=TransContent.TnLobbyGame?GameTeamStatus=3?listen";
+            Log("net: MatchOver -> returning all players to Game Lobby (%s)", lobbyUrl);
+            GfxQueueServerTravel(lobbyUrl);
+        }
+    } else if (s_matchOverGame == game) {
+        s_matchOverGame = 0;
+        s_matchOverAt = 0;
+        s_travelSent = false;
+    }
+}
+
 }  // namespace
 
 void NetMigrTick()
 {
     const DWORD now = GetTickCount();
+    NetTickHostMatchEnd(now);
     const int nm = LiveGameNetMode();
     if (nm == 3) g_migInMatchTick = now;
 

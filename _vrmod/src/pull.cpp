@@ -2213,8 +2213,8 @@ static bool ActorWorldBounds(uintptr_t a, Vec3f& orig, Vec3f& ext, float& rad, b
     if (!ActorLocation(a, loc)) return false;
     if (BodyIsArmorChunkActor(a)) {
         orig = loc;
-        ext = { 34.0f, 34.0f, 22.0f };
-        rad = 44.0f;
+        ext = { 95.0f, 95.0f, 65.0f };
+        rad = 115.0f;
         anyVisible = true;
         return true;
     }
@@ -8391,4 +8391,9 @@ void PullApplyRemoteProps()
             b.lastState = pkt.state;
         }
     } __except (EXCEPTION_EXECUTE_HANDLER) {}
+}
+
+void PullOnWorldUnload()
+{
+    for (auto& b : g_remotePropBinds) b = {};
 }
