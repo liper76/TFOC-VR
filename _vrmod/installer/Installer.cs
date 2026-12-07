@@ -24,12 +24,12 @@ using Microsoft.Win32;
 [assembly: AssemblyTitle("TFOC VR mod setup")]
 [assembly: AssemblyProduct("Transformers: Fall of Cybertron VR mod")]
 #endif
-[assembly: AssemblyVersion("0.3.11.0")]
-[assembly: AssemblyFileVersion("0.3.11.0")]
+[assembly: AssemblyVersion("0.3.12.0")]
+[assembly: AssemblyFileVersion("0.3.12.0")]
 
 static class Setup
 {
-    public const string Version = "0.3.11";
+    public const string Version = "0.3.12";
     // The Steam TFOC.exe the mod was made for (PE timestamp 1347326875). Other mods (DLSS feeders...) may patch the
     // one in Binaries: then an existing good target copy is kept.
     public const string KnownExeMd5 = "5c17d8024bc3f09b6f312088f9e7e133";

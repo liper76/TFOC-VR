@@ -2695,8 +2695,35 @@ void EngineInstallTravelGuards()
             ok6 = (s == MH_OK);
         }
     }
-    Log("engine: ServerTravel/Checkpoint crash guards (+0x872AA0=%s, +0x7560B0=%s, +0x952920=%s, +0x620930=%s, +0x851CF0=%s, +0x593520=%s)",
-        ok1 ? "ok" : "skip", ok2 ? "ok" : "skip", ok3 ? "ok" : "skip", ok4 ? "ok" : "skip", ok5 ? "ok" : "skip", ok6 ? "ok" : "skip");
+    // Guard missing NULL check in UTnWeapon::InstantFire client multi-pellet bone lookup (+0x4CECDF):
+    // when Cast<USkeletalMeshComponent>(Impact.HitInfo.HitComponent) fails, vanilla code sets edi=0x10 and
+    // immediately dereferences [edi+0x1F8] (0x208 -> C0000005). Jump cleanly to +0x4CEDE1 (mov eax,[esp+18h]).
+    bool ok7 = false;
+    {
+        constexpr uint32_t kRvaInstantFireCastFail = 0x4CECDDu;
+        constexpr uint32_t kRvaInstantFireSkipBone = 0x4CEDE1u;
+        static const uint8_t kSig7[13] = {
+            0x75, 0x05, 0xBF, 0x10, 0x00, 0x00, 0x00, 0x8B, 0x8F, 0xF8, 0x01, 0x00, 0x00
+        };
+        static const uint8_t kTgt7[4] = { 0x8B, 0x44, 0x24, 0x18 };
+        uint8_t got7[13] = {}, gotTgt7[4] = {};
+        if (Rd((uintptr_t)(base + kRvaInstantFireCastFail), got7, sizeof got7) &&
+            !memcmp(got7, kSig7, sizeof kSig7) &&
+            Rd((uintptr_t)(base + kRvaInstantFireSkipBone), gotTgt7, sizeof gotTgt7) &&
+            !memcmp(gotTgt7, kTgt7, sizeof kTgt7)) {
+            uint8_t* patchAt = base + kRvaInstantFireCastFail + 2; // +0x4CECDF
+            DWORD oldProt = 0;
+            if (VirtualProtect(patchAt, 5, PAGE_EXECUTE_READWRITE, &oldProt)) {
+                static const uint8_t kJmpSkip[5] = { 0xE9, 0xFD, 0x00, 0x00, 0x00 };
+                memcpy(patchAt, kJmpSkip, 5);
+                VirtualProtect(patchAt, 5, oldProt, &oldProt);
+                FlushInstructionCache(GetCurrentProcess(), patchAt, 5);
+                ok7 = true;
+            }
+        }
+    }
+    Log("engine: ServerTravel/Checkpoint crash guards (+0x872AA0=%s, +0x7560B0=%s, +0x952920=%s, +0x620930=%s, +0x851CF0=%s, +0x593520=%s, +0x4CECDF=%s)",
+        ok1 ? "ok" : "skip", ok2 ? "ok" : "skip", ok3 ? "ok" : "skip", ok4 ? "ok" : "skip", ok5 ? "ok" : "skip", ok6 ? "ok" : "skip", ok7 ? "ok" : "skip");
 }
 
 int EngineWorldNetMode(uintptr_t actor)

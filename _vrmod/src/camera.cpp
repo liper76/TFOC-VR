@@ -2204,7 +2204,19 @@ static int __fastcall HookLineCheck(void* world, void* edx, uint8_t* hit, void* 
                             for (int k = 0; k < 3; k++) stepS[k] = hp[k] + (&dir.x)[k] * 28.0f;
                             float rem2 = 0.0f;
                             for (int k = 0; k < 3; k++) { float df = stepE[k] - stepS[k]; rem2 += df * df; }
-                            if (rem2 < 100.0f) { r = 1; *(uintptr_t*)(hit + 4) = 0; break; }
+                            if (rem2 < 100.0f) {
+                                r = 1;
+                                *(uintptr_t*)(hit + 0x04) = 0;
+                                *(int32_t*)(hit + 0x24) = -1;
+                                *(uintptr_t*)(hit + 0x28) = 0;
+                                *(uintptr_t*)(hit + 0x2C) = 0;
+                                *(uintptr_t*)(hit + 0x30) = 0;
+                                *(uint32_t*)(hit + 0x34) = 0;
+                                *(uint32_t*)(hit + 0x38) = 0;
+                                *(int32_t*)(hit + 0x3C) = -1;
+                                *(uint32_t*)(hit + 0x40) = 0;
+                                break;
+                            }
                             r = g_origLineCheck(world, edx, hit, source, unused, stepE, stepS, flags, extent, a, b);
                         }
                     }
@@ -2224,9 +2236,14 @@ static int __fastcall HookLineCheck(void* world, void* edx, uint8_t* hit, void* 
                             *(float*)(hit + 0x18) = bestN.y;
                             *(float*)(hit + 0x1C) = bestN.z;
                             *(float*)(hit + 0x20) = bestT;
-                            *(uint32_t*)(hit + 0x24) = 0;
-                            *(uintptr_t*)(hit + 0x2C) = 0;
-                            if (colComp) *(uintptr_t*)(hit + 0x30) = colComp;
+                            *(int32_t*)(hit + 0x24) = -1;        // Item = INDEX_NONE
+                            *(uintptr_t*)(hit + 0x28) = 0;       // Material = nullptr
+                            *(uintptr_t*)(hit + 0x2C) = 0;       // PhysMaterial = nullptr
+                            *(uintptr_t*)(hit + 0x30) = colComp; // Component = CollisionComponent (or nullptr)
+                            *(uint32_t*)(hit + 0x34) = 0;        // BoneName = NAME_None (never pair non-SkelMesh with BoneName!)
+                            *(uint32_t*)(hit + 0x38) = 0;
+                            *(int32_t*)(hit + 0x3C) = -1;        // LevelIndex = INDEX_NONE
+                            *(uint32_t*)(hit + 0x40) = 0;
                             r = 0;
                         }
                     }
