@@ -135,7 +135,14 @@ def cmd_import_obj(args):
                     min_b[i] = min(min_b[i], val)
                     max_b[i] = max(max_b[i], val)
                 out_lines.append(f"v {x:.4f} {y:.4f} {z:.4f}\n")
-            elif line.startswith("vn ") or line.startswith("vt "):
+            elif line.startswith("vn "):
+                parts = line.split()
+                if len(parts) >= 4:
+                    nx, ny, nz = float(parts[1]), -float(parts[2]), float(parts[3])
+                    out_lines.append(f"vn {nx:.4f} {ny:.4f} {nz:.4f}\n")
+                else:
+                    out_lines.append(line)
+            elif line.startswith("vt "):
                 out_lines.append(line)
             elif line.startswith("f "):
                 toks = line.split()[1:]
@@ -215,15 +222,25 @@ def cmd_validate(args):
             errors.append(f"Missing map mesh: {mesh}")
         else:
             h = fnv1a_file(os.path.join(args.mod_dir, mesh), h)
+        tex = cp.get("Map", "Texture", fallback="")
+        if tex and not os.path.isfile(os.path.join(args.mod_dir, tex)):
+            print(f"WARN: missing map texture: {tex}")
         if "Spawn.0" not in cp:
             errors.append("Map mod requires at least [Spawn.0]")
     if mtype == "character":
-        if "Attach.0" in cp:
-            mesh = cp.get("Attach.0", "Mesh", fallback="")
+        # Match sdk_mods.cpp:266 exactly: hash all Attach.0 .. Attach.31 meshes in order
+        for i in range(32):
+            sec = f"Attach.{i}"
+            if sec not in cp:
+                continue
+            mesh = cp.get(sec, "Mesh", fallback="")
             if not mesh or not os.path.isfile(os.path.join(args.mod_dir, mesh)):
-                errors.append(f"Missing attach mesh: {mesh}")
+                errors.append(f"Missing attach mesh [{sec}]: {mesh}")
             else:
                 h = fnv1a_file(os.path.join(args.mod_dir, mesh), h)
+            tex = cp.get(sec, "Texture", fallback="")
+            if tex and not os.path.isfile(os.path.join(args.mod_dir, tex)):
+                print(f"WARN: missing attach texture [{sec}]: {tex}")
     if errors:
         for e in errors:
             print("ERROR:", e)
@@ -249,8 +266,18 @@ def cmd_pack(args):
 
 def cmd_install(args):
     os.makedirs(args.mods_dir, exist_ok=True)
+    mods_root = os.path.abspath(args.mods_dir)
     with zipfile.ZipFile(args.archive, "r") as zf:
-        zf.extractall(args.mods_dir)
+        names = zf.namelist()
+        if not any(n.replace("\\", "/").lower().endswith("/mod.ini") or n.lower() == "mod.ini" for n in names):
+            print(f"ERROR: {args.archive} does not contain mod.ini")
+            return 1
+        for member in names:
+            target = os.path.abspath(os.path.join(mods_root, member))
+            if not target.startswith(mods_root + os.sep) and target != mods_root:
+                print(f"ERROR: unsafe path in archive: {member}")
+                return 1
+        zf.extractall(mods_root)
     print(f"INSTALLED OK: {args.archive} -> {args.mods_dir}")
     return 0
 

@@ -360,6 +360,8 @@ bool SdkHasMod(const std::string& id, uint32_t expectedHash)
     return expectedHash == 0 || m->contentHash == expectedHash;
 }
 
+static void UpdateSdkModFlagsLocked();
+
 bool SdkActivateMod(const std::string& id)
 {
     std::lock_guard<std::mutex> lk(g_sdkModMu);
@@ -396,6 +398,7 @@ bool SdkActivateMod(const std::string& id)
             }
         }
     }
+    UpdateSdkModFlagsLocked();
     Log("sdk: activated %s mod '%s' (hash=%08X)", m->type.c_str(), m->id.c_str(), (unsigned)m->contentHash);
     PublishLocalSdkPktLocked();
     if (NetIsHostingServer()) NetSetLobbySdkMod(m->id, m->contentHash);
@@ -408,6 +411,7 @@ void SdkDeactivateMod(const std::string& type)
     if (type.empty() || type == "map") { g_activeMapId.clear(); g_activeMapMesh = {}; }
     if (type.empty() || type == "mode") g_activeModeId.clear();
     if (type.empty() || type == "character") g_activeCharId.clear();
+    UpdateSdkModFlagsLocked();
     PublishLocalSdkPktLocked();
     if (NetIsHostingServer()) NetSetLobbySdkMod("", 0);
     Log("sdk: deactivated mod(s) (filter='%s')", type.c_str());
@@ -419,6 +423,19 @@ std::string SdkActiveModId()
     if (!g_activeMapId.empty()) return g_activeMapId;
     if (!g_activeModeId.empty()) return g_activeModeId;
     return g_activeCharId;
+}
+
+std::atomic<bool> g_hasActiveRenderMod{ false };
+std::atomic<bool> g_hasActiveRuntimeMod{ false };
+static void UpdateSdkModFlagsLocked()
+{
+    g_hasActiveRenderMod.store(!g_activeCharId.empty() || (!g_activeMapId.empty() && g_activeMapMesh.loaded), std::memory_order_release);
+    g_hasActiveRuntimeMod.store(!g_activeModeId.empty() || !g_activeMapId.empty() || !g_activeCharId.empty(), std::memory_order_release);
+}
+
+bool SdkHasActiveCharacterMod()
+{
+    return g_hasActiveRenderMod.load(std::memory_order_acquire);
 }
 
 uint32_t SdkActiveModHash()
@@ -443,10 +460,12 @@ void SdkTick()
         if (needMode) SdkActivateMod(wantMode);
     }
 
+    if (!g_hasActiveRuntimeMod.load(std::memory_order_acquire)) return;
+
     uintptr_t pawn = CameraPlayerPawn();
     if (!pawn || !IsLiveObject(pawn)) return;
 
-    static int oLoc = -2, oVel = -2, oPhys = -2, oGrav = -2, oSpeed = -2, oJump = -2, oScale = -2;
+    static int oLoc = -2, oVel = -2, oPhys = -2, oGrav = -2, oSpeed = -2, oJump = -2, oScale = -2, oHealth = -2, oHealthMax = -2;
     if (oLoc == -2) {
         oLoc = PropOffset("Engine.Actor.Location");
         oVel = PropOffset("Engine.Actor.Velocity");
@@ -455,14 +474,20 @@ void SdkTick()
         oSpeed = PropOffset("Engine.Pawn.GroundSpeed");
         oJump = PropOffset("Engine.Pawn.JumpZ");
         oScale = PropOffset("Engine.Actor.DrawScale");
+        oHealth = PropOffset("Engine.Pawn.Health");
+        oHealthMax = PropOffset("Engine.Pawn.HealthMax");
     }
 
     std::lock_guard<std::mutex> lk(g_sdkModMu);
+
+    bool modeOverridesGrav = false;
+    bool modeOverridesScale = false;
 
     // 1. Apply active Mode rules
     if (!g_activeModeId.empty()) {
         if (SdkModInfo* mm = FindModMutLocked(g_activeModeId)) {
             if (oGrav >= 0 && fabsf(mm->gravityScale - 1.0f) > 0.01f) {
+                modeOverridesGrav = true;
                 float cur = 1.0f;
                 if (ReadMem(pawn + oGrav, &cur, 4) && fabsf(cur - mm->gravityScale) > 0.02f) {
                     memcpy((void*)(pawn + oGrav), &mm->gravityScale, 4);
@@ -483,6 +508,7 @@ void SdkTick()
                 }
             }
             if (oScale >= 0 && fabsf(mm->pawnScale - 1.0f) > 0.02f) {
+                modeOverridesScale = true;
                 float cur = 1.0f;
                 if (ReadMem(pawn + oScale, &cur, 4) && fabsf(cur - mm->pawnScale) > 0.02f) {
                     memcpy((void*)(pawn + oScale), &mm->pawnScale, 4);
@@ -491,9 +517,30 @@ void SdkTick()
         }
     }
 
-    // 2. Active Map collision (walkable Blender platforms), JumpPads, and KillZ
+    // 1b. Apply active Character Scale if no mode override
+    if (!modeOverridesScale && !g_activeCharId.empty() && oScale >= 0) {
+        if (SdkModInfo* cm = FindModMutLocked(g_activeCharId)) {
+            if (fabsf(cm->charScale - 1.0f) > 0.02f) {
+                float cur = 1.0f;
+                if (ReadMem(pawn + oScale, &cur, 4) && fabsf(cur - cm->charScale) > 0.02f) {
+                    memcpy((void*)(pawn + oScale), &cm->charScale, 4);
+                }
+            }
+        }
+    }
+
+    // 2. Active Map collision (walkable Blender platforms), GravityZ, JumpPads, Pickups, and KillZ
     if (!g_activeMapId.empty() && oLoc >= 0 && oVel >= 0) {
         if (SdkModInfo* mapMod = FindModMutLocked(g_activeMapId)) {
+            if (!modeOverridesGrav && oGrav >= 0 && fabsf(mapMod->gravityZ - (-2940.0f)) > 10.0f) {
+                float targetGrav = mapMod->gravityZ / -2940.0f;
+                if (targetGrav > 0.05f && targetGrav < 5.0f) {
+                    float cur = 1.0f;
+                    if (ReadMem(pawn + oGrav, &cur, 4) && fabsf(cur - targetGrav) > 0.02f) {
+                        memcpy((void*)(pawn + oGrav), &targetGrav, 4);
+                    }
+                }
+            }
             float pos[3] = {}, vel[3] = {};
             if (ReadMem(pawn + oLoc, pos, 12) && ReadMem(pawn + oVel, vel, 12)) {
                 const float ox = mapMod->arenaOffset[0], oy = mapMod->arenaOffset[1], oz = mapMod->arenaOffset[2];
@@ -540,6 +587,26 @@ void SdkTick()
                             Log("sdk: JumpPad launched pawn (vel=%.0f,%.0f,%.0f)", jp.vel[0], jp.vel[1], jp.vel[2]);
                             break;
                         }
+                    }
+                }
+
+                // Pickups (health / overshield / ammo)
+                for (auto& pk : mapMod->pickups) {
+                    if (now < pk.nextAvailTick) continue;
+                    float dx = pos[0] - (ox + pk.pos[0]);
+                    float dy = pos[1] - (oy + pk.pos[1]);
+                    float dz = pos[2] - (oz + pk.pos[2] + halfH * 0.5f);
+                    if (dx * dx + dy * dy <= 110.0f * 110.0f && fabsf(dz) < 160.0f) {
+                        pk.nextAvailTick = now + (DWORD)(pk.respawnSec > 1.0f ? pk.respawnSec * 1000.0f : 15000.0f);
+                        if ((pk.kind == "health" || pk.kind == "overshield") && oHealth >= 0) {
+                            int hp = 0, hpMax = 0;
+                            if (ReadMem(pawn + oHealth, &hp, 4) && hp > 0) {
+                                if (oHealthMax >= 0) ReadMem(pawn + oHealthMax, &hpMax, 4);
+                                int target = (hpMax > hp) ? hpMax : (hp + 250);
+                                memcpy((void*)(pawn + oHealth), &target, 4);
+                            }
+                        }
+                        Log("sdk: collected %s pickup (respawn=%.0fs)", pk.kind.c_str(), pk.respawnSec);
                     }
                 }
 
@@ -619,8 +686,25 @@ void SdkCollectRenderInstances(std::vector<SdkRenderInstance>& out)
                         inst.mesh = &a.mesh;
                         inst.tint = a.tint;
                         memset(inst.worldMat, 0, sizeof(inst.worldMat));
-                        inst.worldMat[0] = a.scale; inst.worldMat[5] = a.scale; inst.worldMat[10] = a.scale; inst.worldMat[15] = 1.0f;
+                        const float kDeg2Rad = 0.0174532925f;
+                        const float rx = a.rotDeg[0] * kDeg2Rad;
+                        const float ry = a.rotDeg[1] * kDeg2Rad;
+                        const float rz = a.rotDeg[2] * kDeg2Rad;
+                        const float cx = cosf(rx), sx = sinf(rx);
+                        const float cy = cosf(ry), sy = sinf(ry);
+                        const float cz = cosf(rz), sz = sinf(rz);
+                        const float sc = a.scale;
+                        inst.worldMat[0]  = sc * (cy * cz);
+                        inst.worldMat[1]  = sc * (cy * sz);
+                        inst.worldMat[2]  = sc * (-sy);
+                        inst.worldMat[4]  = sc * (sx * sy * cz - cx * sz);
+                        inst.worldMat[5]  = sc * (sx * sy * sz + cx * cz);
+                        inst.worldMat[6]  = sc * (sx * cy);
+                        inst.worldMat[8]  = sc * (cx * sy * cz + sx * sz);
+                        inst.worldMat[9]  = sc * (cx * sy * sz - sx * cz);
+                        inst.worldMat[10] = sc * (cx * cy);
                         inst.worldMat[12] = wp[0]; inst.worldMat[13] = wp[1]; inst.worldMat[14] = wp[2];
+                        inst.worldMat[15] = 1.0f;
                         out.push_back(inst);
                     }
                 }
@@ -655,7 +739,9 @@ void SdkDebugCommand(const char* sub)
         return;
     }
     if (!_stricmp(sub, "tp")) {
-        uintptr_t pawn = CameraPlayerPawn();
+        if (!g_hasActiveRuntimeMod.load(std::memory_order_acquire)) return;
+
+    uintptr_t pawn = CameraPlayerPawn();
         int oLoc = PropOffset("Engine.Actor.Location");
         std::lock_guard<std::mutex> lk(g_sdkModMu);
         if (pawn && IsLiveObject(pawn) && oLoc >= 0 && !g_activeMapId.empty()) {

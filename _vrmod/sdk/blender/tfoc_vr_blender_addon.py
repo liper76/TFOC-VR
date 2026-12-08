@@ -12,6 +12,7 @@ import bpy
 import bmesh
 import os
 import math
+import shutil
 import zlib
 from mathutils import Vector
 
@@ -107,6 +108,9 @@ class TFOC_OT_ExportMod(bpy.types.Operator):
         spawns, boss_spawns, jump_pads, pickups, colliders = [], [], [], [], []
         lines = [f"# TFOC-VR SDK Export: {p.mod_id} (LH Z-up, units=meters, runtime ScaleUU={p.scale_uu})\n"]
         v_off = 1
+        vt_off = 1
+        exported_meshes = 0
+        detected_tex = ""
         depsgraph = context.evaluated_depsgraph_get()
 
         for obj in context.scene.objects:
@@ -143,16 +147,46 @@ class TFOC_OT_ExportMod(bpy.types.Operator):
                 colliders.append(((min(xs), min(ys), min(zs)), (max(xs), max(ys), max(zs))))
 
             if not n.startswith("COLLIDER_"):
+                exported_meshes += 1
+                if not detected_tex and obj.data.materials:
+                    for mat in obj.data.materials:
+                        if mat and mat.use_nodes and mat.node_tree:
+                            for node in mat.node_tree.nodes:
+                                if node.type == 'TEX_IMAGE' and node.image and node.image.filepath:
+                                    img_path = bpy.path.abspath(node.image.filepath)
+                                    if os.path.isfile(img_path) and img_path.lower().endswith((".png", ".bmp")):
+                                        tex_bn = os.path.basename(img_path)
+                                        shutil.copy2(img_path, os.path.join(out_dir, tex_bn))
+                                        detected_tex = tex_bn
+                                        break
+                        if detected_tex:
+                            break
                 lines.append(f"o {obj.name}\n")
                 for v in mesh.vertices:
                     w = mw @ v.co
                     lines.append(f"v {w.x:.4f} {-w.y:.4f} {w.z:.4f}\n")
+                uv_layer = mesh.uv_layers.active.data if mesh.uv_layers.active else None
                 for tri in mesh.loop_triangles:
                     i0, i1, i2 = tri.vertices[0] + v_off, tri.vertices[1] + v_off, tri.vertices[2] + v_off
-                    # Flip winding for RH -> LH
-                    lines.append(f"f {i0} {i2} {i1}\n")
+                    if uv_layer is not None:
+                        u0, v0 = uv_layer[tri.loops[0]].uv
+                        u1, v1 = uv_layer[tri.loops[1]].uv
+                        u2, v2 = uv_layer[tri.loops[2]].uv
+                        lines.append(f"vt {u0:.5f} {v0:.5f}\n")
+                        lines.append(f"vt {u1:.5f} {v1:.5f}\n")
+                        lines.append(f"vt {u2:.5f} {v2:.5f}\n")
+                        t0, t1, t2 = vt_off, vt_off + 1, vt_off + 2
+                        vt_off += 3
+                        # Flip winding for RH -> LH
+                        lines.append(f"f {i0}/{t0} {i2}/{t2} {i1}/{t1}\n")
+                    else:
+                        # Flip winding for RH -> LH
+                        lines.append(f"f {i0} {i2} {i1}\n")
                 v_off += len(mesh.vertices)
             eval_obj.to_mesh_clear()
+
+        if exported_meshes == 0:
+            self.report({'WARNING'}, "No visible MESH objects found to export!")
 
         with open(obj_path, "w", encoding="utf-8") as f:
             f.writelines(lines)
@@ -173,6 +207,10 @@ class TFOC_OT_ExportMod(bpy.types.Operator):
                 "[Map]",
                 f"BasePkg={p.base_pkg}",
                 f"Mesh={mesh_file}",
+            ]
+            if detected_tex:
+                ini.append(f"Texture={detected_tex}")
+            ini += [
                 f"ArenaOffset={p.arena_offset[0]:.1f} {p.arena_offset[1]:.1f} {p.arena_offset[2]:.1f}",
                 f"ScaleUU={p.scale_uu:.1f}",
                 "GravityZ=-2940",
@@ -196,6 +234,7 @@ class TFOC_OT_ExportMod(bpy.types.Operator):
                 "",
                 "[Attach.0]",
                 f"Mesh={mesh_file}",
+            ] + ([f"Texture={detected_tex}"] if detected_tex else []) + [
                 f"Bone={p.attach_bone}",
                 "Offset=0 0 0",
                 "Scale=200.0",
@@ -232,7 +271,8 @@ class TFOC_PT_Panel(bpy.types.Panel):
             row.operator("tfoc.add_marker", text="+ Boss").prefix = "BOSS_"
             row2 = layout.row(align=True)
             row2.operator("tfoc.add_marker", text="+ JumpPad").prefix = "JUMPPAD_"
-            row2.operator("tfoc.add_marker", text="+ Pickup").prefix = "PICKUP_HEALTH_"
+            row2.operator("tfoc.add_marker", text="+ Health").prefix = "PICKUP_HEALTH_"
+            row2.operator("tfoc.add_marker", text="+ Ammo").prefix = "PICKUP_AMMO_"
         else:
             layout.prop(p, "attach_bone")
         layout.prop(p, "export_dir")
