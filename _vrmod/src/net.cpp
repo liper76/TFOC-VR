@@ -113,6 +113,13 @@ static const MapDef kBuiltinEscMaps[] = {
     { "gladiator", "ESC_Gladiator_BASE_m", L"\x0417\x0430\x0436\x0438\x0433\x0430\x043D\x0438\x0435 (Gladiator)", L"Ignition (Gladiator)" },
     { "temple",    "ESC_Temple_BASE_m",    L"\x0414\x0440\x0435\x0432\x043D\x0438\x0435 (Temple)",       L"Ancients (Temple)" },
     { "iacon",     "ESC_Iacon_BASE_m",     L"\x041F\x0430\x0434\x0435\x043D\x0438\x0435 (Iacon)",        L"Downfall (Iacon)" },
+    // TWFC Escalation Ports (Base + DLC1 + DLC2)
+    { "twfc_brokenhope",   "ESC_TWFC_BrokenHope_BASE_m",   L"[TWFC] \x0421\x043B\x043E\x043C\x0430\x043D\x043D\x0430\x044F \x043D\x0430\x0434\x0435\x0436\x0434\x0430 (Broken Hope)", L"[TWFC] Broken Hope" },
+    { "twfc_remnant",      "ESC_TWFC_Remnant_BASE_m",      L"[TWFC] \x041E\x0441\x0442\x0430\x0442\x043E\x043A (Remnant)",       L"[TWFC] Remnant" },
+    { "twfc_district",     "ESC_TWFC_District_BASE_m",     L"[TWFC] \x0420\x0430\x0439\x043E\x043D (District)",                  L"[TWFC] District" },
+    { "twfc_tranquillity", "ESC_TWFC_Tranquillity_BASE_m", L"[TWFC] \x041F\x043E\x043A\x043E\x0439 (Tranquillity)",              L"[TWFC] Tranquillity" },
+    { "twfc_pulse",        "ESC_TWFC_Pulse_BASE_m",        L"[TWFC] \x041F\x0443\x043B\x044C\x0441 (Pulse)",                     L"[TWFC] Pulse" },
+    { "twfc_static",       "ESC_TWFC_Static_BASE_m",       L"[TWFC] \x0421\x0442\x0430\x0442\x0438\x043A\x0430 (Static)",        L"[TWFC] Static" },
 };
 
 static const MapDef kBuiltinMpMaps[] = {
@@ -126,6 +133,20 @@ static const MapDef kBuiltinMpMaps[] = {
     { "desolation", "MP_Desolation_BASE_m", L"\x041F\x0443\x0441\x0442\x043E\x0448\x044C (Desolation)",      L"Desolation" },
     { "corrosion",  "MP_Corrosion_BASE_m",  L"\x041A\x043E\x0440\x0440\x043E\x0437\x0438\x044F (Corrosion)",   L"Corrosion" },
     { "sewers",     "MP_Sewers_BASE_m",     L"\x0422\x0443\x043D\x043D\x0435\x043B\x0438 (Sewers)",         L"Sewers" },
+    // TWFC Multiplayer Ports (Base + DLC1 + DLC2)
+    { "twfc_berth",      "MP_TWFC_Berth_BASE_m",      L"[TWFC] \x041F\x0440\x0438\x0447\x0430\x043B (Berth)",             L"[TWFC] Berth" },
+    { "twfc_rust",       "MP_TWFC_Rust_BASE_m",       L"[TWFC] \x0420\x0436\x0430\x0432\x0447\x0438\x043D\x0430 (Rust)",  L"[TWFC] Rust" },
+    { "twfc_seed",       "MP_TWFC_Seed_BASE_m",       L"[TWFC] \x0421\x0435\x043C\x044F (Seed)",                          L"[TWFC] Seed" },
+    { "twfc_streets",    "MP_TWFC_Streets_BASE_m",    L"[TWFC] \x0423\x043B\x0438\x0446\x044B (Streets)",                 L"[TWFC] Streets" },
+    { "twfc_molten",     "MP_TWFC_Molten_BASE_m",     L"[TWFC] \x0420\x0430\x0441\x043F\x043B\x0430\x0432 (Molten)",      L"[TWFC] Molten" },
+    { "twfc_debris",     "MP_TWFC_Debris_BASE_m",     L"[TWFC] \x041E\x0431\x043B\x043E\x043C\x043A\x0438 (Debris)",      L"[TWFC] Debris" },
+    { "twfc_complex",    "MP_TWFC_Complex_BASE_m",    L"[TWFC] \x041A\x043E\x043C\x043F\x043B\x0435\x043A\x0441 (Complex)", L"[TWFC] Complex" },
+    { "twfc_gorge",      "MP_TWFC_Gorge_BASE_m",      L"[TWFC] \x0423\x0449\x0435\x043B\x044C\x0435 (Gorge)",             L"[TWFC] Gorge" },
+    { "twfc_fortress",   "MP_TWFC_Fortress_BASE_m",   L"[TWFC] \x041A\x0440\x0435\x043F\x043E\x0441\x0442\x044C (Fortress)", L"[TWFC] Fortress" },
+    { "twfc_havoc",      "MP_TWFC_Havoc_BASE_m",      L"[TWFC] \x0425\x0430\x043E\x0441 (Havoc)",                         L"[TWFC] Havoc" },
+    { "twfc_horizon",    "MP_TWFC_Horizon_BASE_m",    L"[TWFC] \x0413\x043E\x0440\x0438\x0437\x043E\x043D\x0442 (Horizon)", L"[TWFC] Horizon" },
+    { "twfc_metropolis", "MP_TWFC_Metropolis_BASE_m", L"[TWFC] \x041C\x0435\x0433\x0430\x043F\x043E\x043B\x0438\x0441 (Metropolis)", L"[TWFC] Metropolis" },
+    { "twfc_sector",     "MP_TWFC_Sector_BASE_m",     L"[TWFC] \x0421\x0435\x043A\x0442\x043E\x0440 (Sector)",            L"[TWFC] Sector" },
 };
 
 static const MapDef kBuiltinBossMaps[] = {
@@ -135,6 +156,20 @@ static const MapDef kBuiltinBossMaps[] = {
     { "tempest",    "MP_Tempest_BASE_m",    L"\x0411\x0443\x0440\x044F (Tempest)",            L"Tempest" },
     { "launch",     "MP_Launch_BASE_m",     L"\x0421\x0442\x0430\x0440\x0442 (Launch)",           L"Launch" },
     { "corrosion",  "MP_Corrosion_BASE_m",  L"\x041A\x043E\x0440\x0440\x043E\x0437\x0438\x044F (Corrosion)",   L"Corrosion" },
+    // TWFC Multiplayer Ports (Bruticus Boss Mode)
+    { "twfc_berth",      "MP_TWFC_Berth_BASE_m",      L"[TWFC] \x041F\x0440\x0438\x0447\x0430\x043B (Berth)",             L"[TWFC] Berth" },
+    { "twfc_rust",       "MP_TWFC_Rust_BASE_m",       L"[TWFC] \x0420\x0436\x0430\x0432\x0447\x0438\x043D\x0430 (Rust)",  L"[TWFC] Rust" },
+    { "twfc_seed",       "MP_TWFC_Seed_BASE_m",       L"[TWFC] \x0421\x0435\x043C\x044F (Seed)",                          L"[TWFC] Seed" },
+    { "twfc_streets",    "MP_TWFC_Streets_BASE_m",    L"[TWFC] \x0423\x043B\x0438\x0446\x044B (Streets)",                 L"[TWFC] Streets" },
+    { "twfc_molten",     "MP_TWFC_Molten_BASE_m",     L"[TWFC] \x0420\x0430\x0441\x043F\x043B\x0430\x0432 (Molten)",      L"[TWFC] Molten" },
+    { "twfc_debris",     "MP_TWFC_Debris_BASE_m",     L"[TWFC] \x041E\x0431\x043B\x043E\x043C\x043A\x0438 (Debris)",      L"[TWFC] Debris" },
+    { "twfc_complex",    "MP_TWFC_Complex_BASE_m",    L"[TWFC] \x041A\x043E\x043C\x043F\x043B\x0435\x043A\x0441 (Complex)", L"[TWFC] Complex" },
+    { "twfc_gorge",      "MP_TWFC_Gorge_BASE_m",      L"[TWFC] \x0423\x0449\x0435\x043B\x044C\x0435 (Gorge)",             L"[TWFC] Gorge" },
+    { "twfc_fortress",   "MP_TWFC_Fortress_BASE_m",   L"[TWFC] \x041A\x0440\x0435\x043F\x043E\x0441\x0442\x044C (Fortress)", L"[TWFC] Fortress" },
+    { "twfc_havoc",      "MP_TWFC_Havoc_BASE_m",      L"[TWFC] \x0425\x0430\x043E\x0441 (Havoc)",                         L"[TWFC] Havoc" },
+    { "twfc_horizon",    "MP_TWFC_Horizon_BASE_m",    L"[TWFC] \x0413\x043E\x0440\x0438\x0437\x043E\x043D\x0442 (Horizon)", L"[TWFC] Horizon" },
+    { "twfc_metropolis", "MP_TWFC_Metropolis_BASE_m", L"[TWFC] \x041C\x0435\x0433\x0430\x043F\x043E\x043B\x0438\x0441 (Metropolis)", L"[TWFC] Metropolis" },
+    { "twfc_sector",     "MP_TWFC_Sector_BASE_m",     L"[TWFC] \x0421\x0435\x043A\x0442\x043E\x0440 (Sector)",            L"[TWFC] Sector" },
 };
 
 static std::deque<std::string> g_customStrPool;
@@ -323,12 +358,26 @@ static void EnsureCustomContentLoaded()
     }
 }
 
+static std::mutex g_mapPkgCacheMu;
+static std::unordered_map<std::string, bool> g_mapPkgCache;
+
 bool MapPackageExists(const char* pkg)
 {
     if (!pkg || !*pkg) return false;
+    {
+        std::lock_guard<std::mutex> lk(g_mapPkgCacheMu);
+        auto it = g_mapPkgCache.find(pkg);
+        if (it != g_mapPkgCache.end()) return it->second;
+    }
     std::wstring wpkg(pkg, pkg + strlen(pkg));
     std::wstring p = ModDir() + L"..\\TransGame\\CookedPC\\" + wpkg + L".xxx";
-    return GetFileAttributesW(p.c_str()) != INVALID_FILE_ATTRIBUTES;
+    const bool exists = GetFileAttributesW(p.c_str()) != INVALID_FILE_ATTRIBUTES;
+    {
+        std::lock_guard<std::mutex> lk(g_mapPkgCacheMu);
+        if (g_mapPkgCache.size() > 512) g_mapPkgCache.clear();
+        g_mapPkgCache[pkg] = exists;
+    }
+    return exists;
 }
 
 void EnsureMapDiscoveryLog()
@@ -2454,6 +2503,12 @@ DWORD WINAPI NetPoseThread(LPVOID)
         if (s == INVALID_SOCKET) return;
         BOOL reuse = TRUE;
         setsockopt(s, SOL_SOCKET, SO_REUSEADDR, (const char*)&reuse, sizeof(reuse));
+        int bufSz = 256 * 1024;
+        setsockopt(s, SOL_SOCKET, SO_RCVBUF, (const char*)&bufSz, sizeof(bufSz));
+        setsockopt(s, SOL_SOCKET, SO_SNDBUF, (const char*)&bufSz, sizeof(bufSz));
+        BOOL connReset = FALSE;
+        DWORD bytesRet = 0;
+        WSAIoctl(s, _WSAIOW(IOC_VENDOR, 12), &connReset, sizeof(connReset), nullptr, 0, &bytesRet, nullptr, nullptr);
         u_long nb = 1;
         ioctlsocket(s, FIONBIO, &nb);
         sockaddr_in a = {};
@@ -2569,7 +2624,7 @@ DWORD WINAPI NetPoseThread(LPVOID)
                 lanPeers.emplace(pKey, LanPosePeer{ from, now, senderId });
                 return true;
             }
-            if (checkRate && now - pit->second.lastTick < 8) return false;
+            if (checkRate && now - pit->second.lastTick < 3) return false;
             if (pit->second.boundSenderId != senderId) return false;
             pit->second.lastTick = now;
             return true;
@@ -2840,7 +2895,7 @@ DWORD WINAPI NetPoseThread(LPVOID)
                                              ((g_localBossPkt.flags & kVrBossGrabbing) ? 24u :
                                               ((g_localBossPkt.flags & kVrBossFiringFlame) ? 32u : 150u));
                     if (hostActive && g_localBossValid && (now - g_localBossTick) < 1200 &&
-                        (g_localBossUrgent > 0 || (now - lastBossSendTick) >= bossInterval)) {
+                        (now - lastBossSendTick) >= bossInterval) {
                         sendBoss = g_localBossPkt;
                         doSendBoss = true;
                         if (g_localBossUrgent > 0) --g_localBossUrgent;
@@ -2907,7 +2962,12 @@ DWORD WINAPI NetPoseThread(LPVOID)
                             o.dirty = false;
                             if (o.urgentRepeats > 0) --o.urgentRepeats;
                         }
-                        if (o.urgentRepeats == 0 && !o.dirty && (o.pkt.state == kVrPropReset || o.pkt.state == kVrPropBreak) && now - o.lastSendTick > 1000) {
+                        const DWORD age = now - o.lastSendTick;
+                        const bool pruneProp = (o.urgentRepeats == 0 && !o.dirty && o.lastSendTick != 0) &&
+                            (((o.pkt.state == kVrPropReset || o.pkt.state == kVrPropBreak) && age > 1000u) ||
+                             (o.pkt.state == kVrPropSettled && age > 2000u) ||
+                             (age > 10000u));
+                        if (pruneProp) {
                             it = g_localProps.erase(it);
                         } else {
                             ++it;
@@ -2937,7 +2997,7 @@ DWORD WINAPI NetPoseThread(LPVOID)
                 bool sendSdk = false;
                 {
                     std::lock_guard<std::mutex> lk(g_sdkMu);
-                    if (g_hasLocalSdkPkt && (g_localSdkDirty || (now - lastSdkSend >= 500))) {
+                    if (g_hasLocalSdkPkt && (g_localSdkDirty || (now - lastSdkSend >= 5000u))) {
                         sp = g_localSdkPkt;
                         sp.magic = kVrSdkMagic;
                         sp.version = 1;
@@ -3070,7 +3130,8 @@ DWORD WINAPI NetPoseThread(LPVOID)
                 InterlockedExchange(&g_remotePropCount, (long)g_remoteProps.size());
             }
         }
-        Sleep((hostActive || !curSrvIp.empty() || bridgeOnline) ? 2 : 15);
+        const bool netActive = (hostActive || !curSrvIp.empty() || (bridgeOnline && role != "IDLE"));
+        Sleep(netActive ? 2 : 50);
     }
 
     if (ps != INVALID_SOCKET) closesocket(ps);
@@ -4442,8 +4503,7 @@ void NetSetLobbySdkMod(const std::string& modId, uint32_t modHash)
     }
     char cmd[96];
     _snprintf_s(cmd, _TRUNCATE, "MOD %s %08X", modId.empty() ? "-" : modId.c_str(), (unsigned)modHash);
-    std::string resp;
-    SendBridgeCmd(cmd, resp, 800);
+    QueueBridgeReq(cmd);
 }
 
 void NetPublishLocalProp(const VrNetPropPkt& pkt, bool important)
@@ -5196,19 +5256,18 @@ bool ReadGWorldTuneState(uintptr_t& outNetDrv,
 
 void NetTuneEngineRates(bool includeCdos)
 {
-    if (ObjCount() == 0) return;
-
     static uintptr_t s_lastNetDrv = 0;
     static DWORD s_lastCheck = 0;
     static bool s_cdoDone = false;
 
+    const DWORD now = GetTickCount();
+    const bool wantCdo = includeCdos || !s_cdoDone;
+    if (!wantCdo && now - s_lastCheck < 1000u) return;
+    if (ObjCount() == 0) return;
+
     uintptr_t netDrv = 0, actorsData = 0, worldInfo = 0;
     int actorsNum = 0, nm = -1;
     ReadGWorldTuneState(netDrv, actorsData, actorsNum, worldInfo, nm);
-
-    const DWORD now = GetTickCount();
-    const bool wantCdo = includeCdos || !s_cdoDone;
-    if (!wantCdo && netDrv == s_lastNetDrv && now - s_lastCheck < 1000u) return;
     s_lastCheck = now;
     const bool newDrv = (netDrv && netDrv != s_lastNetDrv);
     s_lastNetDrv = netDrv;
