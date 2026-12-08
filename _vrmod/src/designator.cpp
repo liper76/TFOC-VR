@@ -107,27 +107,38 @@ float ReadF(uintptr_t a, bool* ok)
 // Fast O(4) check on the pawn's own abilities: avoids scanning 70k UObjects on chapters without Metroplex.
 uintptr_t FindAbility(uintptr_t pawn, float& current, float& required)
 {
-    if (!ResolveBase() || !pawn || !IsLiveObject(pawn)) return 0;
+    if (!ResolveBase() || !pawn || !IsLiveObject(pawn) || EngineIsMultiplayer(pawn)) return 0;
     uintptr_t m = ReadU32(pawn + g.manager);
     if (!m || !IsLiveObject(m) || ReadU32(m + g.managerOwner) != pawn) return 0;
     uintptr_t data = ReadU32(m + g.abilities);
     unsigned count = ReadU32(m + g.abilities + 4), capacity = ReadU32(m + g.abilities + 8);
     if (!data || count > capacity || capacity > 64) return 0;
-    for (unsigned i = 0; i < count; i++) {
-        uintptr_t a = ReadU32(data + i * 4);
-        if (!a || !IsLiveObject(a) || ReadU32(a + g.owner) != pawn) continue;
-        char name[96];
-        bool match = ObjName(ObjClass(a), name, sizeof name) &&
-                     (strstr(name, "ControlMetroplex") || strstr(name, "ControlArtillery"));
-        if (!match && !(g.cls && IsLiveObject(g.cls) && IsA(a, g.cls))) continue;
-        if (!Resolve()) return 0;
-        bool ok1 = false, ok2 = false;
-        current = ReadF(a + g.resource, &ok1);
-        required = ReadF(a + g.resourceData + g.required, &ok2);
-        if (!ok1 || !ok2 || !isfinite(current) || !isfinite(required)) current = required = 0.0f;
-        return a;
+    static uintptr_t s_cPawn = 0, s_cData = 0, s_cAbil = 0;
+    static unsigned s_cCount = 0;
+    uintptr_t found = 0;
+    if (pawn == s_cPawn && data == s_cData && count == s_cCount) {
+        if (!s_cAbil) return 0;
+        if (IsLiveObject(s_cAbil) && ReadU32(s_cAbil + g.owner) == pawn) found = s_cAbil;
     }
-    return 0;
+    if (!found) {
+        for (unsigned i = 0; i < count; i++) {
+            uintptr_t a = ReadU32(data + i * 4);
+            if (!a || !IsLiveObject(a) || ReadU32(a + g.owner) != pawn) continue;
+            char name[96];
+            bool match = ObjName(ObjClass(a), name, sizeof name) &&
+                         (strstr(name, "ControlMetroplex") || strstr(name, "ControlArtillery"));
+            if (!match && !(g.cls && IsLiveObject(g.cls) && IsA(a, g.cls))) continue;
+            found = a;
+            break;
+        }
+        s_cPawn = pawn; s_cData = data; s_cCount = count; s_cAbil = found;
+    }
+    if (!found || !Resolve()) return 0;
+    bool ok1 = false, ok2 = false;
+    current = ReadF(found + g.resource, &ok1);
+    required = ReadF(found + g.resourceData + g.required, &ok2);
+    if (!ok1 || !ok2 || !isfinite(current) || !isfinite(required)) current = required = 0.0f;
+    return found;
 }
 
 // the laser component moved: its own bits and translation, to put back

@@ -147,7 +147,7 @@ struct Config {
     int   physPushback = 1;         // whole-body pushback when hands/weapons press solid walls & physical body-shove on Havok props
     float physWeight = 1.0f;        // robot mass/inertia & landing knee-spring compression (0 = arcade, 1.0 = Cybertronian weight)
     int   trexFirstPerson = 1;      // Grimlock T-Rex form: 1 = 1st-person dino VR (default), 0 = 3rd-person diorama
-    int   transformMode = 1;        // VR transformation style: 0 = Classic (head hidden), 1 = 1P Cockpit (eye cutout + arc + visor + haptics), 2 = 1P Pure (no visor), 3 = 3P Orbit pull-back
+    int   transformMode = 1;        // VR transformation style: 0 = Classic (head hidden), 1 = 1P Cockpit (eye cutout + arc + visor + haptics), 2 = 1P Pure (no visor)
     float elbowInGun[3] = { 0.90f };       // TEMPORARY (calibration): where the gun arm's elbow goes into the gun, moved
                                     // forward, up, out along the gun - in drawn forearm lengths
     float stockShoulder[3] = { 0.145f, -0.21f, 0.04f };   // the gun hand's shoulder from the eyes: aside, up, back (m)
@@ -663,7 +663,7 @@ float WeaponsTransformEnvelope();        // weapons.cpp: 0..1 smooth active enve
 bool WeaponsTransformToVehicle();        // weapons.cpp: true when transforming robot -> vehicle/T-Rex, false when returning to robot
 float WeaponsTransformDuration();        // weapons.cpp: transformation duration in seconds
 bool CameraLiveEyeWorld(float eyeW[3], float fwdW[3]); // camera.cpp: current VR stereo eye midpoint & forward dir in world UU
-bool CameraTransform3POutside();         // camera.cpp: true when TransformMode=3 3P pull-back is outside the character's head
+bool CameraTransform3POutside();         // camera.cpp: true when transformation 3P pull-back is outside the character's head
 bool CameraVehicleChase();               // camera.cpp: true when vehicle / T-Rex is currently in 3P chase view
 bool CameraVehicleSeatNow(float rel[3]);  // camera.cpp: the driver's seat in use, from the pawn (world axes, uu)
 bool BodyVehicleSeatShift(float out[3]);  // body.cpp: the seat's move with the vehicle's tilt (world axes, uu)
@@ -688,9 +688,6 @@ bool WeaponsIsTurretPart(uintptr_t pawn, uintptr_t actor);   // weapons.cpp: the
 extern volatile float g_turretStickX, g_turretStickY;
 bool WeaponsRobotForm();               // first person in robot form (TnPawn._CurrentForm)
 void VRDebugWheel(int hand, int hot);  // vr.cpp, debug "wheel <hand> <slot>" (hand -1 = choose and close)
-void VRDebugSettings(int open);
-void VRDebugSettingsTab(int tab);
-void VRDebugSettingsTabView(int tab, int subView);
 // pull.cpp: pickups pulled from a distance with a free hand (point, squeeze the grip)
 void PullDebugMove(float x, float y, float z, uintptr_t face);   // debug: the player onto the floor at x y z (next PullUpdate), facing face
 bool ActorsReady(uintptr_t pawn);
@@ -858,6 +855,40 @@ enum VRControllerKind {
 VRControllerKind VRControllerType();
 const char*      VRControllerTypeName(VRControllerKind k);
 void             VRSetDebugControllerType(int k); // <0 = auto (OpenXR), 0..kVRCtrlCount-1 = forced override
+
+// Shared lightweight helpers & engine queries
+inline bool StrContainsCI(const char* hay, const char* needle)
+{
+    if (!needle || !*needle) return true;
+    if (!hay) return false;
+    for (const char* p = hay; *p; ++p) {
+        const char* a = p;
+        const char* b = needle;
+        while (*a && *b) {
+            unsigned char ca = (unsigned char)*a, cb = (unsigned char)*b;
+            if (ca >= 'A' && ca <= 'Z') ca += 32;
+            if (cb >= 'A' && cb <= 'Z') cb += 32;
+            if (ca != cb) break;
+            ++a; ++b;
+        }
+        if (!*b) return true;
+    }
+    return false;
+}
+
+inline std::wstring Utf8ToWide(const char* s)
+{
+    if (!s || !*s) return L"";
+    int n = MultiByteToWideChar(CP_UTF8, 0, s, -1, nullptr, 0);
+    if (n <= 1) return L"";
+    std::wstring out((size_t)n - 1, L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, s, -1, &out[0], n);
+    return out;
+}
+
+bool EngineInExe(uintptr_t addr);
+bool EngineRefSkeleton(uintptr_t skelMesh, uintptr_t& outRef, uint32_t& outCount);
+bool EngineIsKnownTfocExe(uintptr_t* outBase = nullptr);
 
 // Lightweight QPC per-phase frame-time profiler (zero cost when inactive; toggled via debug `perflog <sec> [csv]`)
 enum PerfPhase {

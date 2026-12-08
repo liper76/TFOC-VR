@@ -2949,13 +2949,15 @@ void NativeUiPump(void* obj, void* func)
     if (wantLobbyTick) FindGameWatch();   // (no ActionScript runs)
     else if (ServerBrowserIsOpen()) {
         if (!ServerBrowserIsDemoMode() && !g_lobbyGame) ServerBrowserSetOpen(false);
-        else ServerBrowserGameTick();
     }
     g_inPump = false;
 }
 
+static std::mutex g_joinUiMu;
+
 bool NativeUiIsJoinPending(std::wstring& whoOut, bool& failedOut)
 {
+    std::lock_guard<std::mutex> lk(g_joinUiMu);
     const DWORD now = GetTickCount();
     const bool failed = g_joinFailUntil && (int)(now - g_joinFailUntil) < 0;
     if (!g_pendSince && !failed) return false;
@@ -2966,6 +2968,7 @@ bool NativeUiIsJoinPending(std::wstring& whoOut, bool& failedOut)
 
 void NativeUiBeginJoinWatch(const std::wstring& who)
 {
+    std::lock_guard<std::mutex> lk(g_joinUiMu);
     g_sbJoinWho = who;
     g_joinFailUntil = 0;
     const DWORD t = GetTickCount() + 60000;
@@ -2976,6 +2979,7 @@ void NativeUiCancelJoin()
 {
     EngineDebugConsoleCommand("cancel");
     NetJoinFailed();
+    std::lock_guard<std::mutex> lk(g_joinUiMu);
     g_joinFailUntil = 0;
     g_pendSince = 0;
     g_joinWatchUntil = 0;
@@ -2983,6 +2987,7 @@ void NativeUiCancelJoin()
 
 void NativeUiNoteJoin()
 {
+    std::lock_guard<std::mutex> lk(g_joinUiMu);
     g_pendSince = 0;
     g_joinFailUntil = 0;
     g_joinNext = 0;

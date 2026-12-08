@@ -221,16 +221,21 @@ static uintptr_t PlayerCharPackage(uintptr_t rc)
 static volatile uintptr_t g_vehComp;
 static uintptr_t FindVehicleComp(uintptr_t pawn)
 {
-    static int curOff = -2, robotOff;
+    static int curOff = -2, robotOff = -1, meshCompOff = -1;
     static uintptr_t smc;
     if (curOff == -2) {
         curOff = PropOffset("TransGame.TnPawn._CurrentForm");
         robotOff = PropOffset("TransGame.TnPawn._RobotForm");
+        meshCompOff = PropOffset("TransGame.TnTransformerForm._MeshComponent");
         smc = FindObject("Engine.SkeletalMeshComponent");
     }
     if (curOff <= 0 || robotOff <= 0 || !smc || !g_off.ready || !pawn) return 0;
     uintptr_t form = ReadU32(pawn + curOff);
     if (!IsObject(form) || form == ReadU32(pawn + robotOff)) return 0;
+    if (meshCompOff >= 0) {
+        uintptr_t mc = ReadU32(form + meshCompOff);
+        if (IsLiveObject(mc) && IsA(mc, smc) && ReadU32(mc + g_off.spaceBases + 4) > 0) return mc;
+    }
     for (int o = 0x3C; o < 0x400; o += 4) {
         uintptr_t r = ReadU32(form + o);
         if (IsObject(r) && ObjOuter(r) == form && IsA(r, smc) && ReadU32(r + g_off.spaceBases + 4) > 0) return r;
@@ -263,6 +268,7 @@ static uintptr_t FindRobotComp(uintptr_t pawn)
 }
 
 static long g_bodyGameFrame = 0;
+static bool g_isMpFrame = false;
 
 void BodyTickGameThread()
 {
@@ -271,10 +277,8 @@ void BodyTickGameThread()
     static uintptr_t s_lastSeenFp = 0;
     const DWORD now = GetTickCount();
     uintptr_t curFp = CameraFirstPersonPawn();
-    const bool staleRef = curFp != s_lastSeenFp
-        || (g_robotComp && !IsLiveObject(g_robotComp))
-        || (g_vehComp && !IsLiveObject(g_vehComp));
-    if (!staleRef && now - s_lastTick < 100u) return;
+    if (curFp == s_lastSeenFp && now - s_lastTick < 100u) return;
+    g_isMpFrame = curFp ? EngineIsMultiplayer(curFp) : false;
     s_lastSeenFp = curFp;
     s_lastTick = now;
 
@@ -369,12 +373,18 @@ void BodyTickGameThread()
             Log("body: TnDebugManager %08X (from WorldInfo %08X)", (unsigned)mgr, (unsigned)wi);
         }
     }
-    if (!mgr && want && now - s_lastMgrScan >= 250u) {
+    if (!mgr && want && now - s_lastMgrScan >= 5000u) {
         s_lastMgrScan = now;
         char nm[64];
-        for (uint32_t i = 0, n = ObjCount(); i < n && !mgr; i++) {
-            uintptr_t o = ObjAt(i);
-            if (o && IsLiveObject(o) && ObjClass(o) == cls && ObjName(o, nm, sizeof nm) && strncmp(nm, "Default__", 9)) mgr = o;
+        uintptr_t objs[512]; uint16_t ids[512];
+        for (uint32_t i = 0, n = ObjCount(); i < n && !mgr; ) {
+            uint32_t got = ObjRun(i, 512, objs, ids);
+            if (!got) break;
+            for (uint32_t k = 0; k < got && !mgr; ++k) {
+                if (objs[k] && ClassById(ids[k]) == cls && ObjName(objs[k], nm, sizeof nm) && strncmp(nm, "Default__", 9))
+                    mgr = objs[k];
+            }
+            i += got;
         }
         if (mgr) Log("body: TnDebugManager %08X", (unsigned)mgr);
         set = false;
@@ -2252,6 +2262,13 @@ static bool IsWeaponCustomSlotReloading(uintptr_t comp)
 // so VR arms yield cleanly on frame 0 and the native execution plays with animated robot arms.
 static bool ExecutionAnimActiveImpl(uintptr_t pawn)
 {
+    static long s_execFrame = -1;
+    static uintptr_t s_execPawn = 0;
+    static bool s_execCached = false;
+    if (s_execFrame == g_bodyGameFrame && s_execPawn == pawn) return s_execCached;
+    s_execFrame = g_bodyGameFrame;
+    s_execPawn = pawn;
+    s_execCached = false;
     uintptr_t comp = g_robotComp;
     if (!pawn || !comp || !IsLiveObject(comp)) return false;
     static int s_formAnimOff = -2, s_playersOff = -2, s_pSlotOff = -2, s_playingOff = -2;
@@ -2351,6 +2368,7 @@ static bool ExecutionAnimActiveImpl(uintptr_t pawn)
         if (active) Log("body: native execution animation active (%s) -> yielding VR arms", hitSeq);
         else Log("body: native execution animation finished -> resuming VR arms");
     }
+    s_execCached = active;
     return active;
 }
 // The wheel's / wristwatch's empty hand: shows the arm's unarmed forearm+hand mesh (ArmLo) while syncing its
@@ -4963,8 +4981,8 @@ static void ApplyVRBodyFrame(uintptr_t comp, float* a, int n, bool liveDrawRefre
     }
 
     float v[3] = {}, loc[3] = {};
-    for (int i = 0; i < 3; i++) { uint32_t u = ReadU32(pawn + velOff + i * 4); memcpy(&v[i], &u, 4); }
-    for (int i = 0; i < 3; i++) { uint32_t u = ReadU32(pawn + locOff + i * 4); memcpy(&loc[i], &u, 4); }
+    ReadMem(pawn + velOff, v, 12);
+    ReadMem(pawn + locOff, loc, 12);
     const bool climbing = CameraIsClimbing();
     bool walking = !climbing && ((v[0] * v[0] + v[1] * v[1] > 60.0f * 60.0f) || (fabsf(v[2]) > 80.0f));
     const float deg = 65536.0f / 360.0f;
@@ -5896,8 +5914,8 @@ static void UpdateBruticusHelibladeFX(uintptr_t comp)
     const bool logSettledNow = !s_loggedSettled && s_ltStartAt && (now - s_ltStartAt >= 500);
     if (logSettledNow) s_loggedSettled = true;
     if (attNum > 0) {
-        for (uint32_t j = 0; j < attNum * 16; j++) {
-            uintptr_t v = ReadU32(attData + j * 4);
+        for (uint32_t j = 0; j < attNum; j++) {
+            uintptr_t v = ReadU32(attData + j * 0x30u);
             if (!isPscClass(v)) continue;
             uintptr_t t = ReadU32(v + s_tmplOff);
             char tn[96] = "?";
@@ -5909,10 +5927,10 @@ static void UpdateBruticusHelibladeFX(uintptr_t comp)
             for (int li = 0; li < s_loggedAttN; li++) if (s_loggedAttPscs[li] == v) { loggedAtt = true; break; }
             if (!loggedAtt && s_loggedAttN < 16) {
                 s_loggedAttPscs[s_loggedAttN++] = v;
-                logAttachedPsc("LT", v, tn, ReadU32(attData + j * 4 + 4), nullptr);
+                logAttachedPsc("LT", v, tn, ReadU32(attData + j * 0x30u + 4), nullptr);
             }
             if (logSettledNow) {
-                logAttachedPsc("LT+500ms", v, tn, ReadU32(attData + j * 4 + 4), nullptr);
+                logAttachedPsc("LT+500ms", v, tn, ReadU32(attData + j * 0x30u + 4), nullptr);
             }
         }
     }
@@ -5946,10 +5964,10 @@ static void UpdateBruticusHelibladeFX(uintptr_t comp)
             uint32_t attBone = 0;
             bool att = false;
             if (attNum > 0) {
-                for (uint32_t j = 0; j < attNum * 16; j++) {
-                    if (ReadU32(attData + j * 4) == p) {
+                for (uint32_t j = 0; j < attNum; j++) {
+                    if (ReadU32(attData + j * 0x30u) == p) {
                         att = true;
-                        attBone = ReadU32(attData + j * 4 + 4);
+                        attBone = ReadU32(attData + j * 0x30u + 4);
                         break;
                     }
                 }
@@ -6062,8 +6080,8 @@ static void AlignBruticusFlamethrowerFX(uintptr_t comp, const float* a = nullptr
         uintptr_t attData = ReadU32(comp + s_attOff);
         uint32_t attNum = ReadU32(comp + s_attOff + 4);
         if (attData >= 0x10000 && attNum > 0 && attNum <= 64) {
-            for (uint32_t j = 0; j < attNum * 16; j++) {
-                uintptr_t v = ReadU32(attData + j * 4);
+            for (uint32_t j = 0; j < attNum; j++) {
+                uintptr_t v = ReadU32(attData + j * 0x30u);
                 if (!isPsc(v)) continue;
                 uintptr_t t = ReadU32(v + s_tmplOff);
                 char tn[96] = "";
@@ -6227,7 +6245,7 @@ static void AlignTRexFlamethrowerFX(uintptr_t comp)
             uintptr_t attData = ReadU32(comp + s_attOff);
             uint32_t attNum = ReadU32(comp + s_attOff + 4);
             if (attData >= 0x10000 && attNum > 0 && attNum <= 64) {
-                for (uint32_t j = 0; j < attNum * 16; j++) tryAdd(ReadU32(attData + j * 4));
+                for (uint32_t j = 0; j < attNum; j++) tryAdd(ReadU32(attData + j * 0x30u));
             }
         }
         if (wep && IsObject(wep) && s_wepCompsOff > 0) {
@@ -8116,7 +8134,7 @@ static uintptr_t ResolveRemoteRobotPawn(uintptr_t comp)
             return (p && IsLiveObject(p)) ? p : 0;
         }
     }
-    if (s_compMap.size() >= 64) s_compMap.clear();
+    if (s_compMap.size() >= 512) s_compMap.clear();
     static int oOwner = -2, oRf = -2, oFormMesh = -2, oWi = -2, oPawnList = -2, oNextPawn = -2;
     static uintptr_t clsPawn = 0;
     if (oOwner == -2) {
@@ -9172,6 +9190,11 @@ void __fastcall HookCompose(void* comp, void* edx, float arg)
                 ApplyArmorChunkPose(ch, cMesh, ca, cn);
                 return;
             }
+        }
+        // Fast-path: in single-player campaign (non-giant), non-player skeletal meshes never need MP IK/smoothing/cache
+        if (!g_isMpFrame && !BossModeIsMatchActive() && !NetHasRemotePoses() && NetRemoteIkSimMode() == 0 &&
+            !BodyIsBruticus() && !BodyIsGrimlock()) {
+            return;
         }
         static DWORD s_lastPrune = 0;
         const DWORD nowPrune = GetTickCount();
@@ -10698,8 +10721,10 @@ bool BodyGrimlockDashOrBashAttack(float& outDamage, uintptr_t& outDamageType, fl
 {
     outDamage = 75.0f;
     outMomentum = 106066.0f;
-    outDamageType = FindObject("TransGame.TnDamageTypeShieldPush");
-    if (!outDamageType) outDamageType = FindObject("TransGame.TnDamageTypeMelee");
+    static uintptr_t s_dtShieldPush = 0, s_dtMelee = 0;
+    if (!s_dtShieldPush || !IsLiveObject(s_dtShieldPush)) s_dtShieldPush = FindObject("TransGame.TnDamageTypeShieldPush");
+    if (!s_dtMelee || !IsLiveObject(s_dtMelee)) s_dtMelee = FindObject("TransGame.TnDamageTypeMelee");
+    outDamageType = s_dtShieldPush ? s_dtShieldPush : s_dtMelee;
 
     static int s_mmOff = -2, s_msetOff = -2, s_atkArrOff = -2, s_atkDmgOff = -2, s_atkDtOff = -2, s_atkAnimOff = -2, s_atkMomOff = -2, s_atkImpOff = -2, s_atkStructSz = 0;
     uintptr_t comp = g_robotComp;

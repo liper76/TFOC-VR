@@ -83,3 +83,13 @@ static inline Mat3 XrRotToUE(const Mat3& xr)
     static const Mat3 Ct = { { { 0, 1, 0 }, { 0, 0, 1 }, { -1, 0, 0 } } };
     return Mul(Mul(C, xr), Ct);
 }
+
+static inline Vec3 V3Add(const Vec3& a, const Vec3& b) { return { a.x + b.x, a.y + b.y, a.z + b.z }; }
+static inline Vec3 V3Sub(const Vec3& a, const Vec3& b) { return { a.x - b.x, a.y - b.y, a.z - b.z }; }
+static inline Vec3 V3Scale(const Vec3& a, float s) { return { a.x * s, a.y * s, a.z * s }; }
+static inline float V3Dot(const Vec3& a, const Vec3& b) { return a.x * b.x + a.y * b.y + a.z * b.z; }
+static inline Vec3 V3Cross(const Vec3& a, const Vec3& b) {
+    return { a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z, a.x * b.y - a.y * b.x };
+}
+static inline float V3Len(const Vec3& a) { return sqrtf(a.x * a.x + a.y * a.y + a.z * a.z); }
+static inline Vec3 V3Norm(const Vec3& a) { float l = V3Len(a); return l > 1e-6f ? V3Scale(a, 1.0f / l) : Vec3{ 0, 0, 0 }; }

@@ -311,12 +311,10 @@ bool MenuRoomRenderEye(ID3D11Device* dev, ID3D11DeviceContext* imm,
     if (!MenuRoomInit(dev) || !g_mr.dc) return false;
 
     const int ti = std::min(std::max(themeIdx, 0), 2);
-    DWORD now = GetTickCount();
-    if (!g_mr.cubes[ti] && (!g_mr.retryAt[ti] || now - g_mr.retryAt[ti] > 3000)) {
-        g_mr.retryAt[ti] = now | 1;
+    if (!g_mr.cubes[ti] && !g_mr.loggedMiss[ti]) {
         std::wstring full = ModDir() + kThemeFiles[ti];
         g_mr.cubes[ti] = LoadCubemapFromStripWIC(dev, full);
-        if (!g_mr.cubes[ti] && !g_mr.loggedMiss[ti]) {
+        if (!g_mr.cubes[ti]) {
             g_mr.loggedMiss[ti] = true;
             Log("menuroom: cubemap %ls not found (using procedural Cybertron dome)", full.c_str());
         }

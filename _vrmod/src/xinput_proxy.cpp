@@ -86,9 +86,39 @@ static void RouteTurning(XINPUT_GAMEPAD& g)
     }
 }
 
+static void ApplyGrabbedHunterPadBlock(XINPUT_GAMEPAD& g)
+{
+    if (!BossModeLocalIsGrabbedHunter(nullptr)) return;
+    BossModeReportGrabPad(g.sThumbLX, g.sThumbLY, g.wButtons);
+    g.sThumbLX = 0;
+    g.sThumbLY = 0;
+    g.bRightTrigger = 0;
+    g.bLeftTrigger = 0;
+    g.wButtons &= ~(XINPUT_GAMEPAD_A | XINPUT_GAMEPAD_B | XINPUT_GAMEPAD_X | XINPUT_GAMEPAD_Y |
+                    XINPUT_GAMEPAD_LEFT_SHOULDER | XINPUT_GAMEPAD_RIGHT_SHOULDER | XINPUT_GAMEPAD_RIGHT_THUMB);
+}
+
 static DWORD Merged(PFN_GetState fn, DWORD user, XINPUT_STATE* st)
 {
-    DWORD r = fn ? fn(user, st) : ERROR_DEVICE_NOT_CONNECTED;
+    DWORD r = ERROR_DEVICE_NOT_CONNECTED;
+    if (fn) {
+        if (user == 0 && VRIsRunning()) {
+            static bool s_realDisc = false;
+            static DWORD s_nextProbeMs = 0;
+            DWORD now = GetTickCount();
+            if (!s_realDisc || (int)(now - s_nextProbeMs) >= 0) {
+                r = fn(user, st);
+                if (r == ERROR_SUCCESS) {
+                    s_realDisc = false;
+                } else {
+                    s_realDisc = true;
+                    s_nextProbeMs = now + 500u;
+                }
+            }
+        } else {
+            r = fn(user, st);
+        }
+    }
     if (user != 0 || !st) return r;
     static DWORD packet;
     const bool realOk = (r == ERROR_SUCCESS);
@@ -106,15 +136,7 @@ static DWORD Merged(PFN_GetState fn, DWORD user, XINPUT_STATE* st)
             st->Gamepad = {};
             return r;
         }
-        if (BossModeLocalIsGrabbedHunter(nullptr)) {
-            BossModeReportGrabPad(st->Gamepad.sThumbLX, st->Gamepad.sThumbLY, st->Gamepad.wButtons);
-            st->Gamepad.sThumbLX = 0;
-            st->Gamepad.sThumbLY = 0;
-            st->Gamepad.bRightTrigger = 0;
-            st->Gamepad.bLeftTrigger = 0;
-            st->Gamepad.wButtons &= ~(XINPUT_GAMEPAD_A | XINPUT_GAMEPAD_B | XINPUT_GAMEPAD_X | XINPUT_GAMEPAD_Y |
-                                      XINPUT_GAMEPAD_LEFT_SHOULDER | XINPUT_GAMEPAD_RIGHT_SHOULDER | XINPUT_GAMEPAD_RIGHT_THUMB);
-        }
+        ApplyGrabbedHunterPadBlock(st->Gamepad);
         return r;
     }
     if (!realOk) { ZeroMemory(st, sizeof *st); r = ERROR_SUCCESS; }
@@ -143,15 +165,7 @@ static DWORD Merged(PFN_GetState fn, DWORD user, XINPUT_STATE* st)
         return r;
     }
     RouteTurning(st->Gamepad);
-    if (BossModeLocalIsGrabbedHunter(nullptr)) {
-        BossModeReportGrabPad(st->Gamepad.sThumbLX, st->Gamepad.sThumbLY, st->Gamepad.wButtons);
-        st->Gamepad.sThumbLX = 0;
-        st->Gamepad.sThumbLY = 0;
-        st->Gamepad.bRightTrigger = 0;
-        st->Gamepad.bLeftTrigger = 0;
-        st->Gamepad.wButtons &= ~(XINPUT_GAMEPAD_A | XINPUT_GAMEPAD_B | XINPUT_GAMEPAD_X | XINPUT_GAMEPAD_Y |
-                                  XINPUT_GAMEPAD_LEFT_SHOULDER | XINPUT_GAMEPAD_RIGHT_SHOULDER | XINPUT_GAMEPAD_RIGHT_THUMB);
-    }
+    ApplyGrabbedHunterPadBlock(st->Gamepad);
     // The store is a PC menu here (mouse-click hint buttons, mouse and keys blocked in VR; of the pad it takes only
     // the d-pad / stick and A = next page): the buttons press its own functions (gfx.cpp). The item list: A = buy /
     // equip the item, X = its upgrades, Y / the bumpers (the grips) = next page, B = close. The upgrades (the stick

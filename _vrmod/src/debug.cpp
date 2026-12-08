@@ -667,6 +667,21 @@ static void Near(float metres, const char* filter, int max)
 // ---- Kismet: each sequence op whose ActivateCount changes, with its strings (an objective's text...) ----
 struct KisOp { uintptr_t op, cls; int count, logged; };
 static std::vector<KisOp> g_kisOps;
+static DWORD WINAPI KismetThread(LPVOID);
+static DWORD WINAPI GodThread(LPVOID);
+static void EnsureKismetThread()
+{
+    static volatile long s_started = 0;
+    if (!InterlockedExchange(&s_started, 1))
+        CloseHandle(CreateThread(nullptr, 0, KismetThread, nullptr, 0, nullptr));
+}
+static void EnsureGodThread()
+{
+    static volatile long s_started = 0;
+    if (!InterlockedExchange(&s_started, 1))
+        CloseHandle(CreateThread(nullptr, 0, GodThread, nullptr, 0, nullptr));
+}
+
 static volatile long g_kisOn;
 static volatile float g_godHp;   // god: the health kept (0 = off)
 
@@ -1623,9 +1638,11 @@ static void RunLine(const char* line)
         uintptr_t pawn = CameraPlayerPawn();
         float hp = pawn && OffHealth() >= 0 ? RdF(pawn + OffHealth()) : 0.0f;
         g_godHp = v && hp > 0 ? hp : 0.0f;
+        if (g_godHp > 0.0f) EnsureGodThread();
         Log("debug: god %s (health %.0f)", g_godHp > 0 ? "on" : "off", g_godHp);
     } else if (sscanf_s(line, "kismet %f", &v) == 1) {
         g_kisOn = (long)v;
+        if (g_kisOn) EnsureKismetThread();
         Log("kismet: watch %s", v ? "on" : "off");
     } else if (sscanf_s(line, "members %255s", a, 256u) == 1) {
         ListMembers(a);
@@ -1964,6 +1981,7 @@ static DWORD WINAPI DebugThread(LPVOID)
     std::wstring path = ModDir() + ((nCmd > 0 && nCmd < MAX_PATH && cmdEnv[0]) ? std::wstring(cmdEnv) : L"tfocvr_cmd.txt");
     for (;;) {
         Sleep(200);
+        if (GetFileAttributesW(path.c_str()) == INVALID_FILE_ATTRIBUTES) continue;
         FILE* f = _wfopen(path.c_str(), L"r");
         if (!f) continue;
         std::vector<std::string> lines;
@@ -1976,7 +1994,7 @@ static DWORD WINAPI DebugThread(LPVOID)
         _wremove(path.c_str());
         // The game checks for a newly connected pad only now and then: the virtual pad is plugged in a moment before
         // the first command and stays connected (idle) afterwards, so short presses are not missed.
-        if (!g_dbgActive) { SetPad({}, true); g_kisOn = 1; Sleep(1500); }   // (a test run: the Kismet log too)
+        if (!g_dbgActive) { SetPad({}, true); g_kisOn = 1; EnsureKismetThread(); Sleep(1500); }   // (a test run: the Kismet log too)
         for (auto& l : lines) RunLine(l.c_str());
         SetPad({}, true);
         Log("debug: script done");
@@ -2109,6 +2127,4 @@ void DebugStart()
     if (!(ep && MH_CreateHook(ep, (void*)ExitProcessHook, (void**)&g_origExitProcess) == MH_OK && MH_EnableHook(ep) == MH_OK))
         Log("debug: exit hook failed");
     CloseHandle(CreateThread(nullptr, 0, DebugThread, nullptr, 0, nullptr));
-    CloseHandle(CreateThread(nullptr, 0, KismetThread, nullptr, 0, nullptr));
-    CloseHandle(CreateThread(nullptr, 0, GodThread, nullptr, 0, nullptr));
 }

@@ -302,9 +302,12 @@ static void RefreshObjs()
 static void MaybeRefreshObjs()
 {
     // GObjects moves to a new buffer as it grows (level loads): re-read its header at most every 50 ms
-    static DWORD last;
+    static std::atomic<DWORD> last{ 0 };
     DWORD now = GetTickCount();
-    if (now - last > 50) { last = now; RefreshObjs(); }
+    DWORD prev = last.load(std::memory_order_relaxed);
+    if (now - prev > 50u && last.compare_exchange_strong(prev, now, std::memory_order_acq_rel)) {
+        RefreshObjs();
+    }
 }
 
 uint32_t ObjCount() { MaybeRefreshObjs(); return ObjArraySnapshot().num; }
@@ -329,22 +332,47 @@ uintptr_t ObjClass(uintptr_t o)
     return o && g_classTab ? ClassByIdFast((uint16_t)(U32(o + kOffClass) & 0x1FFF)) : 0;
 }
 
+static inline bool FastReadU32Live(uintptr_t addr, uint32_t& out)
+{
+    if (addr < 0x10000u || (addr & 3u)) return false;
+    __try {
+        out = *(const volatile uint32_t*)addr;
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        bool ok = false;
+        out = U32(addr, &ok);
+        return ok;
+    }
+}
+
 bool IsLiveObject(uintptr_t o)
 {
     if (o < 0x10000 || (o & 3)) return false;
-    bool ok = false;
-    uint32_t idx = ReadU32(o + kOffIndex, &ok) & kIndexMask;
-    if (!ok || !idx) return false;
+    uint32_t hdr[7];
+    if (!Rd(o, hdr, sizeof hdr)) return false;
+    uint32_t idx = hdr[kOffIndex / 4] & kIndexMask;
+    if (!idx) return false;
     MaybeRefreshObjs();
     TArr t = ObjArraySnapshot();
-    return idx <= t.num && U32(t.data + (idx - 1) * 4) == o;
+    if (idx > t.num || t.data < 0x10000u) return false;
+    uint32_t slot = 0;
+    return FastReadU32Live(t.data + (idx - 1) * 4, slot) && slot == o;
 }
 
 bool SameLiveObject(uintptr_t o, uintptr_t cls, uint32_t name04, uint32_t idx18)
 {
-    if (!o || !cls || !IsLiveObject(o) || ObjClass(o) != cls) return false;
-    bool ok0 = false, ok1 = false;
-    return ReadU32(o + 0x04, &ok0) == name04 && ok0 && ReadU32(o + 0x18, &ok1) == idx18 && ok1;
+    if (o < 0x10000 || (o & 3) || !cls || !g_classTab) return false;
+    uint32_t hdr[7];
+    if (!Rd(o, hdr, sizeof hdr)) return false;
+    if (hdr[0x04 / 4] != name04 || hdr[0x18 / 4] != idx18) return false;
+    if (ClassByIdFast((uint16_t)(hdr[kOffClass / 4] & 0x1FFF)) != cls) return false;
+    uint32_t idx = hdr[kOffIndex / 4] & kIndexMask;
+    if (!idx) return false;
+    MaybeRefreshObjs();
+    TArr t = ObjArraySnapshot();
+    if (idx > t.num || t.data < 0x10000u) return false;
+    uint32_t slot = 0;
+    return FastReadU32Live(t.data + (idx - 1) * 4, slot) && slot == o;
 }
 
 // A run of GObjects at once (one read for the pointers): each object and its class id (0xFFFF for none). For scans
@@ -355,10 +383,11 @@ uint32_t ObjRun(uint32_t first, uint32_t count, uintptr_t* objs, uint16_t* class
     if (first >= t.num) return 0;
     count = std::min(count, t.num - first);
     if (!Rd(t.data + first * 4, objs, count * 4)) return 0;
+    const bool hasTab = (g_classTab != 0);
     for (uint32_t i = 0; i < count; i++) {
-        bool ok = false;
-        uint32_t v = objs[i] ? U32(objs[i] + kOffClass, &ok) : 0;
-        classIds[i] = ok && g_classTab ? (uint16_t)(v & 0x1FFF) : 0xFFFF;
+        uint32_t v = 0;
+        bool ok = hasTab && objs[i] && FastReadU32Live(objs[i] + kOffClass, v);
+        classIds[i] = ok ? (uint16_t)(v & 0x1FFF) : 0xFFFF;
     }
     return count;
 }
@@ -573,7 +602,7 @@ static uintptr_t FindObjectScan(const char* path, uintptr_t cls)
 // (user, 2026-11-16: "very low fps in the jet form"; headset log: 8 game frames a second, "slow mod step weapons
 // 104 ms" all the time in vehicle form). Now each class's parent is looked up once and kept (with the class's name,
 // checked at each use: an address taken over by another object is looked up again).
-static std::mutex g_parentMutex;
+static SRWLOCK g_parentLock = SRWLOCK_INIT;
 static std::unordered_map<uintptr_t, std::pair<uint32_t, uintptr_t>> g_parentOf;   // class -> (its FName, its parent)
 
 static uintptr_t ClassParent(uintptr_t c)
@@ -583,11 +612,14 @@ static uintptr_t ClassParent(uintptr_t c)
     uint32_t name = U32(c + kOffName, &ok);
     if (!ok) return 0;
     {
-        std::lock_guard<std::mutex> lock(g_parentMutex);
+        AcquireSRWLockShared(&g_parentLock);
         auto it = g_parentOf.find(c);
-        if (it != g_parentOf.end() && it->second.first == name &&
-            (!it->second.second || IsLiveObject(it->second.second)))
-            return it->second.second;
+        if (it != g_parentOf.end() && it->second.first == name) {
+            uintptr_t parent = it->second.second;
+            ReleaseSRWLockShared(&g_parentLock);
+            return parent;
+        }
+        ReleaseSRWLockShared(&g_parentLock);
     }
     char n[256], d[300];
     if (!ObjName(c, n, sizeof n)) return 0;
@@ -595,9 +627,10 @@ static uintptr_t ClassParent(uintptr_t c)
     uintptr_t def = FindObject(d, c);
     uintptr_t arch = def ? ObjArchetype(def) : 0;
     uintptr_t parent = arch ? ObjClass(arch) : 0;
-    std::lock_guard<std::mutex> lock(g_parentMutex);
+    AcquireSRWLockExclusive(&g_parentLock);
     if (g_parentOf.size() > 32768) g_parentOf.clear();
     g_parentOf[c] = { name, parent };
+    ReleaseSRWLockExclusive(&g_parentLock);
     return parent;
 }
 
@@ -752,7 +785,7 @@ int EngineFindPropOnClass(uintptr_t cls, const char* nameSubstr, const char* typ
             char fn[96] = "", tc[64] = "";
             uintptr_t fc = ObjClass(field);
             if (fc && ObjName(fc, tc, sizeof tc) && strstr(tc, "Property") &&
-                ObjName(field, fn, sizeof fn) && SubCI(fn, nameSubstr) && SubCI(tc, typeSubstr)) {
+                ObjName(field, fn, sizeof fn) && StrContainsCI(fn, nameSubstr) && StrContainsCI(tc, typeSubstr)) {
                 int off = (int)(U32(field + 0x30) >> 20);
                 if (off > 0 && off < 0x4000) {
                     if (outName && outCap > 0) strncpy_s(outName, outCap, fn, _TRUNCATE);
@@ -2300,15 +2333,15 @@ static bool FindClassTable()
 static void Dump(const char* why)
 {
     std::wstring dir = ModDir();
-    TArr t;
-    if (ReadArr(g_names.addr, t)) g_names = t;   // both tables are reallocated as they grow
+    TArr names = RefreshNamesSafe();
     RefreshObjs();
-    // the files (9 MB) only when asked: [Debug] Dumps=1, a test run, or BinariesVR	focvr_dump.txt
+    TArr objs = ObjArraySnapshot();
+    // the files (9 MB) only when asked: [Debug] Dumps=1, a test run, or BinariesVR\tfocvr_dump.txt
     bool files = g_cfg.debugDumps || getenv("TFOCVR_OFFSCREEN") || !strcmp(why, "request");
     FILE* f = files ? _wfopen((dir + L"tfocvr_names.txt").c_str(), L"w") : nullptr;
     if (f) {
         char s[256];
-        for (uint32_t i = 0; i < g_names.num; i++)
+        for (uint32_t i = 0; i < names.num; i++)
             if (NameStr(i, s, sizeof s)) fprintf(f, "%u %s\n", i, s);
         fclose(f);
     }
@@ -2317,7 +2350,7 @@ static void Dump(const char* why)
     f = files ? _wfopen((dir + L"tfocvr_objects.txt").c_str(), L"w") : nullptr;
     if (f) {
         fprintf(f, "# index address vtableRVA class path\n");
-        for (uint32_t i = 0; i < g_objs.num; i++) {
+        for (uint32_t i = 0; i < objs.num; i++) {
             uintptr_t o = ObjAt(i);
             if (!o) continue;
             live++;
@@ -2342,7 +2375,7 @@ static void Dump(const char* why)
         s += b;
     }
     Log("engine: dump (%s): %u names, %u live objects of %u (%u with a wrong index), %u classes; most common: %s",
-        why, g_names.num, live, g_objs.num, badIndex, (unsigned)classes.size(), s.c_str());
+        why, names.num, live, objs.num, badIndex, (unsigned)classes.size(), s.c_str());
 }
 
 static DWORD WINAPI ScanThread(LPVOID)
@@ -2411,13 +2444,56 @@ static bool InExeImg(uintptr_t p)
     return p >= lo && p < hi;
 }
 
+bool EngineInExe(uintptr_t addr)
+{
+    return InExeImg(addr);
+}
+
+bool EngineIsKnownTfocExe(uintptr_t* outBase)
+{
+    static int s_known = -1;
+    static uintptr_t s_base = 0;
+    if (s_known < 0) {
+        uint8_t* base = (uint8_t*)GetModuleHandleW(nullptr);
+        if (base) {
+            auto nt = (IMAGE_NT_HEADERS*)(base + ((IMAGE_DOS_HEADER*)base)->e_lfanew);
+            s_base = (uintptr_t)base;
+            s_known = (nt->FileHeader.TimeDateStamp == 1347326875u) ? 1 : 0;
+        } else {
+            s_known = 0;
+        }
+    }
+    if (outBase) *outBase = s_base;
+    return s_known == 1;
+}
+
+bool EngineRefSkeleton(uintptr_t skelMesh, uintptr_t& outRef, uint32_t& outCount)
+{
+    outRef = 0;
+    outCount = 0;
+    if (!skelMesh) return false;
+    uintptr_t base = g_imgLo ? g_imgLo : (uintptr_t)GetModuleHandleW(nullptr);
+    if (!base) return false;
+    uint32_t hdr[2] = {};
+    if (!Rd(base + 0x1601A60u, hdr, sizeof hdr) || !hdr[0] || !hdr[1]) return false;
+    uint32_t slot = U32(skelMesh + 0x4Cu);
+    if (slot >= hdr[1]) return false;
+    uintptr_t ent = U32(hdr[0] + slot * 4u);
+    if (!ent) return false;
+    uint32_t arr[2] = {};
+    if (!Rd(ent + 0x48u, arr, sizeof arr) || arr[0] < 0x10000u || !arr[1] || arr[1] > 1024u) return false;
+    outRef = arr[0];
+    outCount = arr[1];
+    return true;
+}
+
 static void __fastcall HookFn620930(void* comp, void*, uint32_t bWillReattach)
 {
     if (!comp || (uintptr_t)comp < 0x10000) return;
     uintptr_t target = U32((uintptr_t)comp + 0x30);
     uintptr_t vt0 = target >= 0x10000 ? U32(target) : 0;
     uintptr_t vt10 = target >= 0x10000 ? U32(target + 0x10) : 0;
-    if (!target || !InExeImg(vt0) || !InExeImg(vt10) || !IsObj(target)) {
+    if (!target || !InExeImg(vt0) || !InExeImg(vt10)) {
         static DWORD s_lastLog = 0;
         DWORD now = GetTickCount();
         if (now - s_lastLog > 500) {
@@ -2435,7 +2511,7 @@ static void __fastcall HookFn851CF0(void* self, void*, void* a1, void* a2)
     if (!self || (uintptr_t)self < 0x10010) return;
     uintptr_t obj = (uintptr_t)self - 0x10u;
     uintptr_t vt = U32(obj);
-    if (!InExeImg(vt) || !IsObj(obj)) {
+    if (!InExeImg(vt)) {
         static DWORD s_lastLog = 0;
         DWORD now = GetTickCount();
         if (now - s_lastLog > 500) {
@@ -2592,8 +2668,9 @@ static void __fastcall HookUnloadOldWorld(void* self, void* edx, void* a1, void*
     PullOnWorldUnload();
     PruneStaleWorldDelegates();
     {
-        std::lock_guard<std::mutex> lock(g_parentMutex);
+        AcquireSRWLockExclusive(&g_parentLock);
         g_parentOf.clear();
+        ReleaseSRWLockExclusive(&g_parentLock);
     }
     g_origUnloadOldWorld(self, edx, a1, a2, a3);
 }

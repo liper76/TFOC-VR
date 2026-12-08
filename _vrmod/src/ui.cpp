@@ -161,12 +161,15 @@ void UIScanStep()
     static int8_t idMovie[0x2000];
     static uint16_t idRound[0x2000];
     static uint16_t round;
+    static uint32_t s_lastScanObjCount = 0;
     if (!cursor) {
-        if (GetTickCount() - g_scanAt < 500) return;
+        const DWORD interval = CameraInGameplay() ? 2500u : 500u;
+        const uint32_t curObjN = ObjCount();
+        if (GetTickCount() - g_scanAt < interval && curObjN == s_lastScanObjCount) return;
         if (!MovieBase()) return;
         g_scanAt = GetTickCount();
+        s_lastScanObjCount = curObjN;
         found.clear();
-        built = false;
         if (!++round) { memset(idRound, 0, sizeof idRound); round = 1; }
     }
     uintptr_t base = MovieBase();

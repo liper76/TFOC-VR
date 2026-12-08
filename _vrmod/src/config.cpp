@@ -3,11 +3,98 @@
 #include "default_ini.h"
 #include <stdio.h>
 #include <mutex>
+#include <unordered_map>
+#include <vector>
+#include <wctype.h>
 
 Config g_cfg;
 
+namespace {
+struct IniDoc {
+    std::unordered_map<std::wstring, std::unordered_map<std::wstring, std::wstring>> sec;
+
+    static std::wstring Lower(const std::wstring& s) {
+        std::wstring r = s;
+        for (wchar_t& c : r) c = (wchar_t)towlower(c);
+        return r;
+    }
+    static std::wstring Trim(const std::wstring& s) {
+        size_t a = 0, b = s.size();
+        while (a < b && (s[a] == L' ' || s[a] == L'\t' || s[a] == L'\r' || s[a] == L'\n')) ++a;
+        while (b > a && (s[b - 1] == L' ' || s[b - 1] == L'\t' || s[b - 1] == L'\r' || s[b - 1] == L'\n')) --b;
+        return s.substr(a, b - a);
+    }
+    void Load(const std::wstring& path) {
+        sec.clear();
+        HANDLE h = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (h == INVALID_HANDLE_VALUE) return;
+        LARGE_INTEGER sz = {};
+        if (!GetFileSizeEx(h, &sz) || sz.QuadPart <= 0 || sz.QuadPart > 4 * 1024 * 1024) { CloseHandle(h); return; }
+        std::vector<uint8_t> raw((size_t)sz.QuadPart);
+        DWORD got = 0;
+        bool ok = ReadFile(h, raw.data(), (DWORD)raw.size(), &got, nullptr) && got == raw.size();
+        CloseHandle(h);
+        if (!ok) return;
+
+        std::wstring text;
+        if (raw.size() >= 2 && raw[0] == 0xFF && raw[1] == 0xFE) {
+            size_t wc = (raw.size() - 2) / 2;
+            text.resize(wc);
+            if (wc) memcpy(&text[0], raw.data() + 2, wc * 2);
+        } else {
+            size_t off = (raw.size() >= 3 && raw[0] == 0xEF && raw[1] == 0xBB && raw[2] == 0xBF) ? 3 : 0;
+            int n = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, (const char*)raw.data() + off, (int)(raw.size() - off), nullptr, 0);
+            UINT cp = CP_UTF8;
+            if (n <= 0) {
+                cp = CP_ACP;
+                n = MultiByteToWideChar(CP_ACP, 0, (const char*)raw.data() + off, (int)(raw.size() - off), nullptr, 0);
+            }
+            if (n > 0) {
+                text.resize((size_t)n);
+                MultiByteToWideChar(cp, 0, (const char*)raw.data() + off, (int)(raw.size() - off), &text[0], n);
+            }
+        }
+
+        std::wstring curSec;
+        size_t pos = 0;
+        while (pos < text.size()) {
+            size_t nl = text.find(L'\n', pos);
+            if (nl == std::wstring::npos) nl = text.size();
+            std::wstring line = Trim(text.substr(pos, nl - pos));
+            pos = (nl < text.size()) ? nl + 1 : nl;
+            if (line.empty() || line[0] == L';' || line[0] == L'#') continue;
+            if (line.front() == L'[') {
+                size_t rb = line.find(L']');
+                if (rb != std::wstring::npos) curSec = Lower(Trim(line.substr(1, rb - 1)));
+                continue;
+            }
+            size_t eq = line.find(L'=');
+            if (eq == std::wstring::npos) continue;
+            std::wstring k = Lower(Trim(line.substr(0, eq)));
+            std::wstring v = Trim(line.substr(eq + 1));
+            if (v.size() >= 2 && ((v.front() == L'"' && v.back() == L'"') || (v.front() == L'\'' && v.back() == L'\'')))
+                v = v.substr(1, v.size() - 2);
+            if (!k.empty()) sec[curSec][k] = v;
+        }
+    }
+    const std::wstring* Get(const wchar_t* s, const wchar_t* k) const {
+        if (!s || !k) return nullptr;
+        auto sit = sec.find(Lower(s));
+        if (sit == sec.end()) return nullptr;
+        auto kit = sit->second.find(Lower(k));
+        if (kit == sit->second.end() || kit->second.empty()) return nullptr;
+        return &kit->second;
+    }
+};
+thread_local const IniDoc* g_tlsIni = nullptr;
+}
+
 static float IniFloat(const std::wstring& ini, const wchar_t* sec, const wchar_t* key, float def)
 {
+    if (g_tlsIni) {
+        const std::wstring* v = g_tlsIni->Get(sec, key);
+        return v ? (float)_wtof(v->c_str()) : def;
+    }
     wchar_t buf[64];
     GetPrivateProfileStringW(sec, key, L"", buf, 64, ini.c_str());
     return buf[0] ? (float)_wtof(buf) : def;
@@ -42,9 +129,13 @@ std::wstring ConfigCharacterSection()
 static float CharFloat(const std::wstring& ini, const std::wstring& csec, const wchar_t* key, float def)
 {
     if (!csec.empty()) {
-        wchar_t buf[64];
-        GetPrivateProfileStringW(csec.c_str(), key, L"", buf, 64, ini.c_str());
-        if (buf[0]) return (float)_wtof(buf);
+        if (g_tlsIni) {
+            if (const std::wstring* v = g_tlsIni->Get(csec.c_str(), key)) return (float)_wtof(v->c_str());
+        } else {
+            wchar_t buf[64];
+            GetPrivateProfileStringW(csec.c_str(), key, L"", buf, 64, ini.c_str());
+            if (buf[0]) return (float)_wtof(buf);
+        }
     }
     return IniFloat(ini, L"VR", key, def);
 }
@@ -52,9 +143,13 @@ static float CharFloat(const std::wstring& ini, const std::wstring& csec, const 
 static float CharFloatBruticus(const std::wstring& ini, const std::wstring& csec, const wchar_t* key, float brutDef, float def)
 {
     if (!csec.empty()) {
-        wchar_t buf[64];
-        GetPrivateProfileStringW(csec.c_str(), key, L"", buf, 64, ini.c_str());
-        if (buf[0]) return (float)_wtof(buf);
+        if (g_tlsIni) {
+            if (const std::wstring* v = g_tlsIni->Get(csec.c_str(), key)) return (float)_wtof(v->c_str());
+        } else {
+            wchar_t buf[64];
+            GetPrivateProfileStringW(csec.c_str(), key, L"", buf, 64, ini.c_str());
+            if (buf[0]) return (float)_wtof(buf);
+        }
         if (!_wcsicmp(csec.c_str(), L"Character.Bruticus")) return brutDef;
     }
     return IniFloat(ini, L"VR", key, def);
@@ -72,6 +167,9 @@ static void LoadConfigInto(Config& cfg)
             fclose(f);
         }
     }
+    IniDoc doc;
+    doc.Load(ini);
+    struct TlsGuard { const IniDoc* prev; explicit TlsGuard(const IniDoc* p) : prev(g_tlsIni) { g_tlsIni = p; } ~TlsGuard() { g_tlsIni = prev; } } tlsGuard(&doc);
     static const Config kDef;
     std::wstring csec;
     {
@@ -392,9 +490,9 @@ static void LoadConfigInto(Config& cfg)
     cfg.netPosePort = (int)IniFloat(ini, L"Network", L"NetPosePort", (float)kDef.netPosePort);
     cfg.netBridgePosePort = (int)IniFloat(ini, L"Network", L"NetBridgePosePort", (float)kDef.netBridgePosePort);
     {
-        wchar_t waddr[96] = {};
-        GetPrivateProfileStringW(L"Network", L"NetDirectAddr", L"", waddr, 96, ini.c_str());
-        if (waddr[0]) WideCharToMultiByte(CP_UTF8, 0, waddr, -1, cfg.netDirectAddr, sizeof cfg.netDirectAddr, nullptr, nullptr);
+        if (const std::wstring* v = doc.Get(L"Network", L"NetDirectAddr")) {
+            WideCharToMultiByte(CP_UTF8, 0, v->c_str(), -1, cfg.netDirectAddr, sizeof cfg.netDirectAddr, nullptr, nullptr);
+        }
     }
 }
 

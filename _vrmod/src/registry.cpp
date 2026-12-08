@@ -89,9 +89,13 @@ static LSTATUS WINAPI HookSetA(HKEY k, LPCSTR name, DWORD r, DWORD type, const B
 void RegistryInstallHooks()
 {
     MH_Initialize();
-    MH_CreateHookApi(L"advapi32", "RegQueryValueExW", (void*)HookQueryW, (void**)&g_origQueryW);
-    MH_CreateHookApi(L"advapi32", "RegQueryValueExA", (void*)HookQueryA, (void**)&g_origQueryA);
-    MH_CreateHookApi(L"advapi32", "RegSetValueExW", (void*)HookSetW, (void**)&g_origSetW);
-    MH_CreateHookApi(L"advapi32", "RegSetValueExA", (void*)HookSetA, (void**)&g_origSetA);
-    MH_EnableHook(MH_ALL_HOOKS);
+    void* pQW = nullptr; void* pQA = nullptr; void* pSW = nullptr; void* pSA = nullptr;
+    MH_CreateHookApiEx(L"advapi32", "RegQueryValueExW", (void*)HookQueryW, (void**)&g_origQueryW, &pQW);
+    MH_CreateHookApiEx(L"advapi32", "RegQueryValueExA", (void*)HookQueryA, (void**)&g_origQueryA, &pQA);
+    MH_CreateHookApiEx(L"advapi32", "RegSetValueExW", (void*)HookSetW, (void**)&g_origSetW, &pSW);
+    MH_CreateHookApiEx(L"advapi32", "RegSetValueExA", (void*)HookSetA, (void**)&g_origSetA, &pSA);
+    if (pQW) MH_EnableHook(pQW);
+    if (pQA) MH_EnableHook(pQA);
+    if (pSW) MH_EnableHook(pSW);
+    if (pSA) MH_EnableHook(pSA);
 }

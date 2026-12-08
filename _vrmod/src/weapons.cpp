@@ -1254,7 +1254,7 @@ bool WeaponsTurretMounting(uintptr_t pawn)
     static uintptr_t s_turPawn = 0;
     static uintptr_t s_turCidCls[0x2000] = {};
     static int8_t s_turCidMatch[0x2000] = {};
-    if (pawn != s_turPawn || now - s_turScanAt >= 400u) {
+    if (pawn != s_turPawn || (s_turN > 0 && now - s_turScanAt >= 2000u) || (s_turN == 0 && now - s_turScanAt >= 5000u)) {
         s_turPawn = pawn;
         s_turScanAt = now;
         s_turN = 0;

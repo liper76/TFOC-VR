@@ -54,12 +54,7 @@ uintptr_t g_exeLo, g_exeHi;
 
 bool InExe(uintptr_t a)
 {
-    if (!g_exeLo) {
-        g_exeLo = (uintptr_t)GetModuleHandleW(nullptr);
-        auto nt = (IMAGE_NT_HEADERS*)(g_exeLo + ((IMAGE_DOS_HEADER*)g_exeLo)->e_lfanew);
-        g_exeHi = g_exeLo + nt->OptionalHeader.SizeOfImage;
-    }
-    return a >= g_exeLo && a < g_exeHi;
+    return EngineInExe(a);
 }
 
 // the player's HUD movie: PlayerController.myHUD (a TnHUD).HudMovie
@@ -76,13 +71,22 @@ uintptr_t HudPlayer()
         if (hudOff > 0 && movieOff > 0) Log("gfx: PlayerController.myHUD +%X, TnHUD.HudMovie +%X", hudOff, movieOff);
     }
     uintptr_t pc = CameraPlayerController();
-    if (!pc || !IsLiveObject(pc) || hudOff <= 0 || movieOff <= 0) return 0;
+    if (!pc || hudOff <= 0 || movieOff <= 0) return 0;
+    static uintptr_t s_lastPc = 0, s_lastHud = 0, s_lastMovie = 0, s_lastMovieCls = 0;
+    if (pc == s_lastPc && s_lastMovie && IsLiveObject(s_lastMovie) && ObjClass(s_lastMovie) == s_lastMovieCls) {
+        return s_lastMovie;
+    }
+    if (!IsLiveObject(pc)) { s_lastPc = s_lastHud = s_lastMovie = s_lastMovieCls = 0; return 0; }
     bool ok = true;
     uintptr_t hud = ReadU32(pc + hudOff, &ok);
-    if (!ok || !hud || !IsLiveObject(hud)) return 0;
+    if (!ok || !hud || !IsLiveObject(hud)) { s_lastPc = s_lastHud = s_lastMovie = s_lastMovieCls = 0; return 0; }
     uintptr_t m = ReadU32(hud + movieOff, &ok);
-    if (!ok || !m || !IsLiveObject(m)) return 0;
+    if (!ok || !m || !IsLiveObject(m)) { s_lastPc = s_lastHud = s_lastMovie = s_lastMovieCls = 0; return 0; }
     if (gfxCls && !IsA(m, gfxCls)) return 0;
+    s_lastPc = pc;
+    s_lastHud = hud;
+    s_lastMovie = m;
+    s_lastMovieCls = ObjClass(m);
     return m;
 }
 
@@ -163,8 +167,9 @@ const wchar_t* WStr(const GFxValue& v)
 void Release(GFxValue& v)
 {
     if ((v.type & 0x40) && v.iface) {
+        static const uintptr_t s_exe = (uintptr_t)GetModuleHandleW(nullptr);
         __try {
-            ((ReleaseFn)((uintptr_t)GetModuleHandleW(nullptr) + kRvaReleaseValue))(v.iface, nullptr, &v, v.p);
+            ((ReleaseFn)(s_exe + kRvaReleaseValue))(v.iface, nullptr, &v, v.p);
         } __except (EXCEPTION_EXECUTE_HANDLER) {}
     }
     v = {};
@@ -450,18 +455,26 @@ bool IsHitMarkerClipPath(const std::string& p)
 void ScanCrosshairHitMarks(void* view)
 {
     if (!g_cfg.hitHaptics || !CameraInGameplay() || !view) return;
+    static void* s_lastNextView = nullptr;
+    static int s_lastNextCross = -1, s_lastNextCentre = -1;
+    int nextCross = g_clipPath[cCrossGroup].empty() ? 0 : NextHighestDepth(view, g_clipPath[cCrossGroup]);
+    int nextCentre = g_clipPath[cCentre1].empty() ? 0 : NextHighestDepth(view, g_clipPath[cCentre1]);
+    if (view == s_lastNextView && nextCross == s_lastNextCross && nextCentre == s_lastNextCentre && g_seenHitClips.empty())
+        return;
+    s_lastNextView = view;
+    s_lastNextCross = nextCross;
+    s_lastNextCentre = nextCentre;
+
     std::vector<std::string> cur;
-    auto scanParent = [&](const std::string& parent) {
-        if (parent.empty()) return;
-        int next = NextHighestDepth(view, parent);
-        if (next <= 0) return;
+    auto scanParent = [&](const std::string& parent, int next) {
+        if (parent.empty() || next <= 0) return;
         for (int d = std::max(0, next - 32); d < next; d++) {
             std::string p = ClipAtDepth(view, parent, d);
             if (!p.empty() && IsHitMarkerClipPath(p)) cur.push_back(std::move(p));
         }
     };
-    scanParent(g_clipPath[cCrossGroup]);
-    if (!g_clipPath[cCentre1].empty()) scanParent(g_clipPath[cCentre1]);
+    scanParent(g_clipPath[cCrossGroup], nextCross);
+    scanParent(g_clipPath[cCentre1], nextCentre);
     if (view != g_hitView) {
         g_hitView = view;
         g_seenHitClips = std::move(cur);
@@ -646,36 +659,48 @@ void __fastcall HookDisplay(void* view, void* edx)
         g_origDisplay(view, edx);
         return;
     }
+    const bool skipPanelOnEye0 = (g_cfg.stereoPerFrame != 0 && VRDrawEye() == 0);
     bool orig[kClips] = {}, cur[kClips] = {};
+    static uint32_t s_cachedVisSeq = 0;
+    static void* s_cachedVisView = nullptr;
+    static bool s_cachedOrig[kClips] = {};
     DWORD now = GetTickCount();
     bool retryOptional = now - g_optionalRetryAt >= 500;
     if (retryOptional) g_optionalRetryAt = now;
-    for (int i = 0; i < kClips; i++) {
-        GFxValue v = {};
-        auto getVisible = [&] {
-            return !g_visPath[i].empty() && CallGet(view, g_visPath[i].c_str(), &v) && (v.type & 0xF) == 2;
-        };
-        bool found = getVisible();
-        if (!found && retryOptional && !RequiredClip(i) && !kClipDef[i].name) {
-            Release(v);
-            auto path = ClipAtDepth(view, g_clipPath[kClipDef[i].parent], kClipDef[i].depth - 16384);
-            g_clipPath[i] = path;
-            g_visPath[i] = path.empty() ? "" : path + "._visible";
-            found = getVisible();
+    if (s_cachedVisSeq == g_gfxFrameSeq && s_cachedVisView == view) {
+        memcpy(orig, s_cachedOrig, sizeof orig);
+        memcpy(cur, s_cachedOrig, sizeof cur);
+    } else {
+        for (int i = 0; i < kClips; i++) {
+            GFxValue v = {};
+            auto getVisible = [&] {
+                return !g_visPath[i].empty() && CallGet(view, g_visPath[i].c_str(), &v) && (v.type & 0xF) == 2;
+            };
+            bool found = getVisible();
+            if (!found && retryOptional && !RequiredClip(i) && !kClipDef[i].name) {
+                Release(v);
+                auto path = ClipAtDepth(view, g_clipPath[kClipDef[i].parent], kClipDef[i].depth - 16384);
+                g_clipPath[i] = path;
+                g_visPath[i] = path.empty() ? "" : path + "._visible";
+                found = getVisible();
+            }
+            if (!found) {
+                Release(v);
+                if (!RequiredClip(i)) continue;
+                g_clipsView = nullptr;
+                g_hitView = nullptr;
+                g_seenHitClips.clear();
+                HudSetLayer(kHudPanel);
+                g_origDisplay(view, edx);
+                return;
+            }
+            orig[i] = cur[i] = v.b;
         }
-        if (!found) {
-            Release(v);
-            if (!RequiredClip(i)) continue;
-            g_clipsView = nullptr;
-            g_hitView = nullptr;
-            g_seenHitClips.clear();
-            HudSetLayer(kHudPanel);
-            g_origDisplay(view, edx);
-            return;
-        }
-        orig[i] = cur[i] = v.b;
+        s_cachedVisSeq = g_gfxFrameSeq;
+        s_cachedVisView = view;
+        memcpy(s_cachedOrig, orig, sizeof orig);
     }
-    ScanCrosshairHitMarks(view);
+    if (!g_cfg.stereoPerFrame || VRDrawEye() == 0) ScanCrosshairHitMarks(view);
     auto setVisible = [&](int i, bool on) {
         if (cur[i] == on) return;
         GFxValue v = {};
@@ -696,19 +721,33 @@ void __fastcall HookDisplay(void* view, void* edx)
     bool minimal = g_cfg.hudMinimal && player;
     bool eyes = g_cfg.hudMarkersInEyes && player;
     if (eyes) {
+        static uint32_t s_markerCacheSeq = 0;
+        static void* s_markerCacheView = nullptr;
+        static std::vector<std::string> s_markerPaths;
+        if (s_markerCacheSeq != g_gfxFrameSeq || s_markerCacheView != view) {
+            s_markerPaths.clear();
+            const auto& root = g_clipPath[cMarkers];
+            int next = std::min(NextHighestDepth(view, root), 128);
+            for (int depth = 0; depth < next; depth++) {
+                auto marker = ClipAtDepth(view, root, depth);
+                if (!marker.empty()) s_markerPaths.push_back(std::move(marker));
+            }
+            s_markerCacheSeq = g_gfxFrameSeq;
+            s_markerCacheView = view;
+        }
+        const float rollDeg = CameraDrawRollDegrees();
+        const bool needRoll = fabsf(rollDeg) >= 0.05f;
         struct SavedTransform { std::string path; GFxValue value; };
         std::vector<SavedTransform> saved;
-        const auto& root = g_clipPath[cMarkers];
-        int next = std::min(NextHighestDepth(view, root), 128);
-        for (int depth = 0; depth < next; depth++) {
-            auto marker = ClipAtDepth(view, root, depth);
-            if (marker.empty()) continue;
-            for (const char* prop : { "._xscale", "._yscale", "._rotation" }) {
-                auto path = marker + prop;
+        saved.reserve(s_markerPaths.size() * (needRoll ? 3 : 2));
+        for (const auto& marker : s_markerPaths) {
+            for (int pi = 0; pi < (needRoll ? 3 : 2); ++pi) {
+                static const char* const kProps[3] = { "._xscale", "._yscale", "._rotation" };
+                auto path = marker + kProps[pi];
                 GFxValue value = {};
                 if (CallGet(view, path.c_str(), &value) && (value.type & 0xF) == 3) {
                     GFxValue adjusted = value;
-                    adjusted.n = prop[2] == 'r' ? value.n - CameraDrawRollDegrees() : value.n * 0.7;
+                    adjusted.n = (pi == 2) ? (value.n - rollDeg) : (value.n * 0.7);
                     if (CallSet(view, path.c_str(), &adjusted)) saved.push_back({ path, value });
                 }
                 Release(value);
@@ -717,23 +756,25 @@ void __fastcall HookDisplay(void* view, void* edx)
         pass(kHudEyes, bit(cHud));
         for (const auto& transform : saved) CallSet(view, transform.path.c_str(), &transform.value);
     }
-    // The scope needs its own weapon-aligned layer; the HUD panel is head-aligned.
-    uint32_t panelHide = bit(cCentre1) | bit(cCentre2) | bit(cCross) | bit(cReloading) | bit(cScope);
-    if (eyes || minimal) panelHide |= bit(cMarkers);
-    if (minimal) panelHide |= bit(cDamageDir) | bit(cRightBelow) | bit(cLeftAbove) | bit(cRightAbove);
-    if (minimal && !g_cfg.hudPrompts) panelHide |= bit(cHint1) | bit(cHint2);
-    pass(kHudPanel, panelHide);
-    static const uint32_t kScopeHide =
-        bit(cMarkers) | bit(cModal) | bit(cTopLeft) | bit(cBottomLeft) | bit(cTopRight) | bit(cBottomRight) |
-        bit(cMidCenter) | bit(cHudFirst) | bit(cTopCenter) | bit(cMidLeft) | bit(cMidRight) | bit(cBottomCenter) |
-        bit(cGlowRight) | bit(cGlowLeft) | bit(cHudLast);
-    static const uint32_t kReticleHide =
-        bit(cMarkers) | bit(cModal) | bit(cScope) | bit(cTopLeft) | bit(cBottomLeft) | bit(cTopRight) |
-        bit(cBottomRight) | bit(cDamageDir) | bit(cHint1) | bit(cRightBelow) | bit(cHint2) | bit(cLeftAbove) |
-        bit(cRightAbove) | bit(cHudFirst) | bit(cTopCenter) | bit(cMidLeft) | bit(cMidRight) | bit(cBottomCenter) |
-        bit(cGlowRight) | bit(cGlowLeft) | bit(cHudLast);
-    if (VRNativeScope()) pass(kHudReticle, kScopeHide);
-    else if (g_cfg.reticleStyle == 1 && player) pass(kHudReticle, kReticleHide);
+    if (!skipPanelOnEye0) {
+        // The scope needs its own weapon-aligned layer; the HUD panel is head-aligned.
+        uint32_t panelHide = bit(cCentre1) | bit(cCentre2) | bit(cCross) | bit(cReloading) | bit(cScope);
+        if (eyes || minimal) panelHide |= bit(cMarkers);
+        if (minimal) panelHide |= bit(cDamageDir) | bit(cRightBelow) | bit(cLeftAbove) | bit(cRightAbove);
+        if (minimal && !g_cfg.hudPrompts) panelHide |= bit(cHint1) | bit(cHint2);
+        pass(kHudPanel, panelHide);
+        static const uint32_t kScopeHide =
+            bit(cMarkers) | bit(cModal) | bit(cTopLeft) | bit(cBottomLeft) | bit(cTopRight) | bit(cBottomRight) |
+            bit(cMidCenter) | bit(cHudFirst) | bit(cTopCenter) | bit(cMidLeft) | bit(cMidRight) | bit(cBottomCenter) |
+            bit(cGlowRight) | bit(cGlowLeft) | bit(cHudLast);
+        static const uint32_t kReticleHide =
+            bit(cMarkers) | bit(cModal) | bit(cScope) | bit(cTopLeft) | bit(cBottomLeft) | bit(cTopRight) |
+            bit(cBottomRight) | bit(cDamageDir) | bit(cHint1) | bit(cRightBelow) | bit(cHint2) | bit(cLeftAbove) |
+            bit(cRightAbove) | bit(cHudFirst) | bit(cTopCenter) | bit(cMidLeft) | bit(cMidRight) | bit(cBottomCenter) |
+            bit(cGlowRight) | bit(cGlowLeft) | bit(cHudLast);
+        if (VRNativeScope()) pass(kHudReticle, kScopeHide);
+        else if (g_cfg.reticleStyle == 1 && player) pass(kHudReticle, kReticleHide);
+    }
     for (int i = 0; i < kClips; i++) setVisible(i, orig[i]);
     HudSetLayer(kHudPanel);
 }
@@ -1613,8 +1654,13 @@ static void PatchButtonIconTextures()
         if (!s_texClass) return;
     }
 
-    // Check if previously cached textures were invalidated by a map reload
-    if (g_iconCacheN > 0) {
+    // Check if previously cached textures were invalidated by a map reload (throttled to 500 ms or PC change)
+    static DWORD s_lastIconValidAt = 0;
+    static uintptr_t s_lastIconPc = 0;
+    uintptr_t curPc = CameraPlayerController();
+    if (g_iconCacheN > 0 && (curPc != s_lastIconPc || now - s_lastIconValidAt >= 500u)) {
+        s_lastIconValidAt = now;
+        s_lastIconPc = curPc;
         bool anyDead = false;
         for (int i = 0; i < g_iconCacheN; i++) {
             if (!IsLiveObject(g_iconCache[i].tex) || ObjClass(g_iconCache[i].tex) != s_texClass) {
@@ -2010,7 +2056,7 @@ void EnsurePromptHooks()
     void* fnSet = (void*)(uintptr_t)ReadU32(vt + kVtSetVariable);
     void* fnInv = (void*)(uintptr_t)ReadU32(vt + kVtInvoke);
     if (!fnSet || !fnInv) return;
-    bool ok1 = MH_CreateHook(fnSet, (void*)&HookSetVariable, (void**)&g_origSetVar) == MH_OK && MH_EnableHook(fnSet) == MH_OK;
+    bool ok1 = !g_value2ASInstalled && MH_CreateHook(fnSet, (void*)&HookSetVariable, (void**)&g_origSetVar) == MH_OK && MH_EnableHook(fnSet) == MH_OK;
     bool ok2 = MH_CreateHook(fnInv, (void*)&HookInvoke, (void**)&g_origInvoke) == MH_OK && MH_EnableHook(fnInv) == MH_OK;
     g_promptHooksInstalled = true;
     Log("gfx: VR prompt adaptation hooks installed (Value2AS %s, SetVariable %s, Invoke %s)",

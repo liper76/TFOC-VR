@@ -152,10 +152,10 @@ void RestoreFuseMesh()
 {
     if (!g_mesh.active) return;
     if (IsLiveObject(g_mesh.comp) && ActorAlive(g_mesh.actor)) {
-        if (g_off.absT >= 0) *(volatile uint32_t*)(g_mesh.comp + g_off.absT) = g_mesh.absT;
-        if (g_off.absR >= 0) *(volatile uint32_t*)(g_mesh.comp + g_off.absR) = g_mesh.absR;
-        if (g_off.absS >= 0) *(volatile uint32_t*)(g_mesh.comp + g_off.absS) = g_mesh.absS;
-        if (g_off.hiddenGame >= 0) *(volatile uint32_t*)(g_mesh.comp + g_off.hiddenGame) = g_mesh.hidden;
+        if (g_off.absT >= 0 && g_off.absTMask) *(volatile uint32_t*)(g_mesh.comp + g_off.absT) = (ReadU32(g_mesh.comp + g_off.absT) & ~g_off.absTMask) | (g_mesh.absT & g_off.absTMask);
+        if (g_off.absR >= 0 && g_off.absRMask) *(volatile uint32_t*)(g_mesh.comp + g_off.absR) = (ReadU32(g_mesh.comp + g_off.absR) & ~g_off.absRMask) | (g_mesh.absR & g_off.absRMask);
+        if (g_off.absS >= 0 && g_off.absSMask) *(volatile uint32_t*)(g_mesh.comp + g_off.absS) = (ReadU32(g_mesh.comp + g_off.absS) & ~g_off.absSMask) | (g_mesh.absS & g_off.absSMask);
+        if (g_off.hiddenGame >= 0 && g_off.hiddenMask) *(volatile uint32_t*)(g_mesh.comp + g_off.hiddenGame) = (ReadU32(g_mesh.comp + g_off.hiddenGame) & ~g_off.hiddenMask) | (g_mesh.hidden & g_off.hiddenMask);
         if (g_off.translation >= 0) memcpy((void*)(g_mesh.comp + g_off.translation), g_mesh.trans, sizeof g_mesh.trans);
         if (g_off.compRot >= 0) memcpy((void*)(g_mesh.comp + g_off.compRot), g_mesh.rot, sizeof g_mesh.rot);
         if (g_off.scale >= 0 && g_mesh.scale0 > 0.01f) *(volatile float*)(g_mesh.comp + g_off.scale) = g_mesh.scale0;
@@ -233,8 +233,8 @@ void FuseHoldEnd()
         if (g_off.desired >= 0) memcpy((void*)(g_hold.actor + g_off.desired), g_hold.origLoc, sizeof g_hold.origLoc);
         if (g_off.desiredRot >= 0) *(volatile int*)(g_hold.actor + g_off.desiredRot + 4) = g_hold.origYaw;
         for (int i = 0; i < g_hold.nCond; ++i)
-            if (IsLiveObject(g_hold.cond[i]))
-                *(volatile uint32_t*)(g_hold.cond[i] + g_off.condDis) = g_hold.condWord[i];
+            if (IsLiveObject(g_hold.cond[i]) && g_off.condDis >= 0 && g_off.condDisMask)
+                *(volatile uint32_t*)(g_hold.cond[i] + g_off.condDis) = (ReadU32(g_hold.cond[i] + g_off.condDis) & ~g_off.condDisMask) | (g_hold.condWord[i] & g_off.condDisMask);
     }
     g_hold = {};
 }

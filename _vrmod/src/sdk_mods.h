@@ -115,6 +115,7 @@ void SdkDeactivateMod(const std::string& type = ""); // "" = all
 std::string SdkActiveModId();
 uint32_t SdkActiveModHash();
 
+bool SdkHasActiveCharacterMod();
 void SdkTick();
 void SdkCollectRenderInstances(std::vector<SdkRenderInstance>& out);
 void SdkDebugCommand(const char* sub);

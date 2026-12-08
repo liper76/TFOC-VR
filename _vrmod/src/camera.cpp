@@ -322,13 +322,18 @@ static void PreferGamepad(uintptr_t cam)
     uint32_t* connected = (uint32_t*)(pc + p.connected);
     bool flagsOk = (*using_ & p.usingMask) && (*prefers & p.prefersMask) && (*connected & p.connectedMask);
     DWORD now = GetTickCount();
-    static uintptr_t s_lastBindPi = 0;
+    static uintptr_t s_lastBindPi = 0, s_lastBindData = 0;
+    static int s_lastBindNum = -1;
     static DWORD s_lastBindCheck = 0, s_lastRebuildAt = 0;
-    if (pi != s_lastBindPi) { s_lastBindPi = pi; s_lastBindCheck = 0; }
+    if (pi != s_lastBindPi) { s_lastBindPi = pi; s_lastBindData = 0; s_lastBindNum = -1; s_lastBindCheck = 0; }
     bool missingPadBinds = false;
     if (!flagsOk || now - s_lastBindCheck >= 500u) {
         s_lastBindCheck = now;
+        uintptr_t bData = ReadU32(pi + 0x6C);
+        int bNum = (int)ReadU32(pi + 0x70);
+        if (flagsOk && bData == s_lastBindData && bNum == s_lastBindNum && bNum >= 6) return;
         missingPadBinds = (CountXboxBindings(pi) < 6);
+        if (!missingPadBinds) { s_lastBindData = bData; s_lastBindNum = bNum; }
         if (flagsOk && !missingPadBinds) return;
     } else {
         return;
@@ -4017,11 +4022,12 @@ static bool FirstPerson(uintptr_t cam, TPOV* pov, const VREyeView& eye)
     }
     static uintptr_t s_lookAroundCls = 0;
     static uint32_t s_lookAroundCnt = 0;
-    if (!s_lookAroundCls || !IsLiveObject(s_lookAroundCls)) {
+    const bool vtIsPawn = (viewTarget && viewTarget == pawn);
+    if (!vtIsPawn && (!s_lookAroundCls || !IsLiveObject(s_lookAroundCls))) {
         uint32_t oc = ObjCount();
         if (oc != s_lookAroundCnt) { s_lookAroundCnt = oc; s_lookAroundCls = FindObject("TransGame.TnLookAroundCameraActor"); }
     }
-    const bool isLookAroundVt = s_lookAroundCls && LiveObject(viewTarget) && IsA(viewTarget, s_lookAroundCls);
+    const bool isLookAroundVt = !vtIsPawn && s_lookAroundCls && IsLiveObject(viewTarget) && IsA(viewTarget, s_lookAroundCls);
     const bool isLookAroundActive = isLookAroundVt &&
         (fabsf(*(float*)(viewTarget + kLacLeft)) > 1.0f || fabsf(*(float*)(viewTarget + kLacRight)) > 1.0f ||
          fabsf(*(float*)(viewTarget + kLacUp)) > 1.0f || fabsf(*(float*)(viewTarget + kLacDown)) > 1.0f);
@@ -4032,17 +4038,21 @@ static bool FirstPerson(uintptr_t cam, TPOV* pov, const VREyeView& eye)
     if (hidOff == -2) { hidOff = PropOffset("Engine.Actor.bHidden", &hidMask); Log("camera: Actor.bHidden +%X mask %X", hidOff, hidMask); }
     const bool pawnShown = pawn && hidOff > 0 && hidMask && !(ReadU32(pawn + hidOff) & hidMask);
     bool isDuelFinisherCam = false;
-    {
+    if (vtIsPawn) {
+        s_inDuelFinisherCam = false;
+        g_cutSkipBlocked.store(false, std::memory_order_relaxed);
+        g_cutAllowsQTE.store(BodyIsGrimlock() || BodyIsBruticus(), std::memory_order_relaxed);
+    } else {
         char pkQ[96] = "", vtQ[96] = "";
-        if (LiveObject(viewTarget)) { ObjName(PackageOf(viewTarget), pkQ, sizeof pkQ); ObjName(viewTarget, vtQ, sizeof vtQ); }
+        if (IsLiveObject(viewTarget)) { ObjName(PackageOf(viewTarget), pkQ, sizeof pkQ); ObjName(viewTarget, vtQ, sizeof vtQ); }
         isDuelFinisherCam = IsDuelFinisherOrStruggle(vtQ, pkQ);
         s_inDuelFinisherCam = isDuelFinisherCam;
-        const bool isVig = HasCI(pkQ, "_VIG_") || HasCI(pkQ, "_VIG");
-        const bool isGrimCell = HasCI(pkQ, "GrimlockCell") || HasCI(pkQ, "Shockwave");
-        const bool isSwIntro = IsSoundwaveChar() && (viewTarget && viewTarget != pawn) && HasCI(pkQ, "L05_Soundwave_VIG") && (isLookAroundVt || !pawnShown);
+        const bool isVig = StrContainsCI(pkQ, "_VIG_") || StrContainsCI(pkQ, "_VIG");
+        const bool isGrimCell = StrContainsCI(pkQ, "GrimlockCell") || StrContainsCI(pkQ, "Shockwave");
+        const bool isSwIntro = IsSoundwaveChar() && (viewTarget && viewTarget != pawn) && StrContainsCI(pkQ, "L05_Soundwave_VIG") && (isLookAroundVt || !pawnShown);
         g_cutSkipBlocked.store(isSwIntro, std::memory_order_relaxed);
         const bool allow = !isSwIntro && (isDuelFinisherCam || isLookAroundVt || isGrimCell ||
-                           (HasCI(pkQ, "OptiMegs") && !HasCI(vtQ, "TransitionCam")) ||
+                           (StrContainsCI(pkQ, "OptiMegs") && !StrContainsCI(vtQ, "TransitionCam")) ||
                            ((BodyIsGrimlock() || BodyIsBruticus()) && !isVig));
         g_cutAllowsQTE.store(allow, std::memory_order_relaxed);
     }
@@ -7990,7 +8000,6 @@ static void __fastcall HookFillCameraCache(void* self, void* edx, TPOV* pov)
         PullUpdate(pPawn);
         PullApplyRemoteProps();
         if (engReady) NetTuneEngineRates(false);
-        GrenadesUpdate(pPawn);
         PlantUpdate(pPawn);
         LeverUpdate(pPawn);
         DesignatorUpdate(pPawn);
@@ -8082,8 +8091,10 @@ static void ScanStack(const uint32_t* sp, uint32_t sig[4])
     } __except (EXCEPTION_EXECUTE_HANDLER) {}
 }
 
+static volatile bool g_callerTraceEnabled = false;
 static void NoteCaller(CallerTable& t, const uint32_t* sp)
 {
+    if (!g_cfg.probeCamera && !g_callerTraceEnabled) return;
     uint32_t sig[4] = {};
     ScanStack(sp, sig);
     AcquireSRWLockExclusive(&g_callerLock);
@@ -8106,6 +8117,7 @@ void CameraDebugSteerCaller(uint32_t rva) { g_pvpSteer = rva; Log("camera: GetPl
 // debug: the view point callers so far (reset: forget them, to see who asks from now on)
 void CameraDebugCallers(bool reset)
 {
+    g_callerTraceEnabled = true;
     AcquireSRWLockExclusive(&g_callerLock);
     for (CallerTable* t : { &g_cvpCallers, &g_pvpCallers }) {
         if (reset) { t->n = 0; continue; }
@@ -8162,15 +8174,17 @@ void CameraDebugHeadStack(int i, const uint32_t sig[4])
 
 static bool IsHeadStack(const void* retAddr, int maxSig = 8)
 {
-    // the first return must match; the later ones must appear in order, with other return-like values between them
-    // allowed (stale stack slots that look like return addresses, e.g. +C447BC in the single-thread render).
-    // In the pair draw the left eye's call comes through more script frames (some 20 returns before +1DC2FC), so there
-    // the window is wider; outside it stays narrow (weapon traces must keep the aim).
     const uint32_t* sp = (const uint32_t*)retAddr;
+    const uint32_t first = sp[0] - (uint32_t)g_exeLo;
+    bool anyFirst = false;
+    for (const uint32_t* h : g_headStacks) {
+        if (h[0] && h[0] == first) { anyFirst = true; break; }
+    }
+    if (!anyFirst) return false;
     uint32_t sig[32] = {};
     if (maxSig > 32) maxSig = 32;
     int n = 1;
-    sig[0] = sp[0] - (uint32_t)g_exeLo;
+    sig[0] = first;
     __try {
         for (int i = 3; i < 400 && n < maxSig; i++)
             if (LooksLikeReturn(sp[i])) sig[n++] = sp[i] - (uint32_t)g_exeLo;
@@ -8807,7 +8821,7 @@ static void __fastcall HookViewportDraw(void* viewport, void* edx)
     AcquireSRWLockExclusive(&g_povLock);
     g_drawPovOn = false;
     ReleaseSRWLockExclusive(&g_povLock);
-    if (g_pairCam) g_origFill(g_pairCam, nullptr, &g_pairPov[0]);   // the game goes on with the left eye's view
+    if (g_pairCam && IsLiveObject((uintptr_t)g_pairCam - 0x10)) g_origFill(g_pairCam, nullptr, &g_pairPov[0]);   // the game goes on with the left eye's view
     PerfEndFrame();
 }
 

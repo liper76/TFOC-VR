@@ -54,7 +54,7 @@ static LRESULT CALLBACK GameWndProc(HWND h, UINT msg, WPARAM w, LPARAM l)
     WNDPROC origProc = (h == s_extraSubWnd && s_extraOrigProc) ? s_extraOrigProc : g_origWndProc;
     if (!VRIsRunning() && VRFlatSettingsOpen()) {
         if (msg == WM_SETCURSOR) { SetCursor(nullptr); return TRUE; }
-        if (msg == WM_SYSKEYDOWN || msg == WM_SYSKEYUP) return CallWindowProcW(g_origWndProc, h, msg, w, l);
+        if (msg == WM_SYSKEYDOWN || msg == WM_SYSKEYUP) return CallWindowProcW(origProc, h, msg, w, l);
         if (msg == WM_MOUSEWHEEL || msg == WM_KEYDOWN || msg == WM_LBUTTONDOWN || msg == WM_LBUTTONUP) {
             VRFlatSettingsWndMsg(msg, w, l);
             return 0;
@@ -72,7 +72,7 @@ static LRESULT CALLBACK GameWndProc(HWND h, UINT msg, WPARAM w, LPARAM l)
     case WM_KILLFOCUS: if (g_cfg.alwaysFocused) return 0; break;
     case WM_GETMINMAXINFO:
         if (ForceSize()) {
-            LRESULT r = CallWindowProcW(g_origWndProc, h, msg, w, l);
+            LRESULT r = CallWindowProcW(origProc, h, msg, w, l);
             auto* mmi = (MINMAXINFO*)l;
             SIZE s = WindowSizeFor(h);
             mmi->ptMaxTrackSize = { std::max<LONG>(mmi->ptMaxTrackSize.x, s.cx), std::max<LONG>(mmi->ptMaxTrackSize.y, s.cy) };
@@ -168,10 +168,13 @@ static DWORD WINAPI FocusThread(LPVOID)
         EnumWindows(FindGameWnd, 0);
         Sleep(250);
     }
-    MH_CreateHookApi(L"user32", "GetForegroundWindow", (void*)HookGetForegroundWindow, (void**)&g_origGetForeground);
-    MH_CreateHookApi(L"user32", "GetActiveWindow", (void*)HookGetActiveWindow, (void**)&g_origGetActive);
-    MH_CreateHookApi(L"user32", "GetFocus", (void*)HookGetFocus, (void**)&g_origGetFocus);
-    MH_EnableHook(MH_ALL_HOOKS);
+    void* pFg = nullptr; void* pAct = nullptr; void* pFoc = nullptr;
+    MH_CreateHookApiEx(L"user32", "GetForegroundWindow", (void*)HookGetForegroundWindow, (void**)&g_origGetForeground, &pFg);
+    MH_CreateHookApiEx(L"user32", "GetActiveWindow", (void*)HookGetActiveWindow, (void**)&g_origGetActive, &pAct);
+    MH_CreateHookApiEx(L"user32", "GetFocus", (void*)HookGetFocus, (void**)&g_origGetFocus, &pFoc);
+    if (pFg) MH_EnableHook(pFg);
+    if (pAct) MH_EnableHook(pAct);
+    if (pFoc) MH_EnableHook(pFoc);
     Log("focus: game window %p kept focused", g_gameWnd);
     for (int tick = 0;; tick++) {
         if (g_offscreen) {
@@ -187,6 +190,7 @@ static DWORD WINAPI FocusThread(LPVOID)
             PostMessageW(g_gameWnd, WM_ACTIVATE, WA_ACTIVE, 0);
             PostMessageW(g_gameWnd, WM_SETFOCUS, 0, 0);
         }
+        if (tick > 200 && !g_offscreen) break;
         Sleep(100);
     }
     return 0;

@@ -7,6 +7,7 @@
 #include <string.h>
 #include <math.h>
 #include <algorithm>
+#include <unordered_map>
 #include <vector>
 
 void ForEachActor(bool (*fn)(uintptr_t, void*), void*);
@@ -2832,7 +2833,7 @@ static void BossModeClientTick(uintptr_t pc, DWORD now)
                 BodyTriggerRemoteBruticusKickFX(g_boss.lastBossPawn);
             }
         }
-    } else if (g_boss.clientFlameActive || g_boss.clientShieldActive) {
+    } else if (g_boss.clientFlameEmitter || g_boss.clientShieldEmitter || g_boss.clientFlameActive || g_boss.clientShieldActive) {
         EngineDestroyNativeEmitter(g_boss.clientFlameEmitter, g_boss.clientFlamePsc);
         EngineDestroyNativeEmitter(g_boss.clientShieldEmitter, g_boss.clientShieldPsc);
         g_boss.clientFlameActive = false; g_boss.clientFlameReatt = false;
@@ -4018,6 +4019,10 @@ uintptr_t BossModeClientBossPawn()
 
 void BossModeUpdateLocalGrabPhysics()
 {
+    if (!g_boss.hostActive && !g_boss.clientActive && !g_boss.clientGrabHadPhys &&
+        !g_boss.clientGrabIgnMoveSaved && !g_boss.qteActive && g_boss.qteMsgSec <= 0.0f && !g_boss.dbgGrabOverride) {
+        return;
+    }
     static int oLoc = -2, oVel = -2, oAccel = -2, oPhys = -2;
     static int oIgnMove = -2, oPlIn = -2, oAFwd = -2, oAStr = -2;
     if (oLoc == -2) {
@@ -4207,24 +4212,36 @@ bool BossModeShouldSuppressServerMove(uintptr_t controllerObj, uintptr_t funcObj
         }
     }
 
-    char fnName[64] = "";
-    if (!ObjName(funcObj, fnName, sizeof fnName)) return false;
-    const bool isBlockedCombatFn =
-        _stricmp(fnName, "StartFire") == 0 ||
-        _stricmp(fnName, "ServerStartFire") == 0 ||
-        _stricmp(fnName, "StartAltFire") == 0 ||
-        _stricmp(fnName, "ServerStartAltFire") == 0 ||
-        _stricmp(fnName, "BeginFire") == 0 ||
-        _stricmp(fnName, "TnWeaponEventStartFire") == 0 ||
-        _stricmp(fnName, "StartMelee") == 0 ||
-        _stricmp(fnName, "MeleeAttack") == 0 ||
-        _stricmp(fnName, "ThrowGrenade") == 0 ||
-        _stricmp(fnName, "ServerThrowGrenade") == 0 ||
-        _stricmp(fnName, "StartAbility") == 0 ||
-        _stricmp(fnName, "ActivateAbility") == 0 ||
-        _stricmp(fnName, "ServerTransform") == 0 ||
-        _stricmp(fnName, "ToggleForm") == 0 ||
-        _stricmp(fnName, "RequestTransform") == 0;
+    static std::unordered_map<uint32_t, uint8_t> s_combatFnCache;
+    const uint32_t fnId = ReadU32Local(funcObj + 0x20) >> 14;
+    if (!fnId) return false;
+    bool isBlockedCombatFn = false;
+    auto itFn = s_combatFnCache.find(fnId);
+    if (itFn != s_combatFnCache.end()) {
+        isBlockedCombatFn = (itFn->second != 0);
+    } else {
+        char fnName[64] = "";
+        if (ObjName(funcObj, fnName, sizeof fnName)) {
+            isBlockedCombatFn =
+                _stricmp(fnName, "StartFire") == 0 ||
+                _stricmp(fnName, "ServerStartFire") == 0 ||
+                _stricmp(fnName, "StartAltFire") == 0 ||
+                _stricmp(fnName, "ServerStartAltFire") == 0 ||
+                _stricmp(fnName, "BeginFire") == 0 ||
+                _stricmp(fnName, "TnWeaponEventStartFire") == 0 ||
+                _stricmp(fnName, "StartMelee") == 0 ||
+                _stricmp(fnName, "MeleeAttack") == 0 ||
+                _stricmp(fnName, "ThrowGrenade") == 0 ||
+                _stricmp(fnName, "ServerThrowGrenade") == 0 ||
+                _stricmp(fnName, "StartAbility") == 0 ||
+                _stricmp(fnName, "ActivateAbility") == 0 ||
+                _stricmp(fnName, "ServerTransform") == 0 ||
+                _stricmp(fnName, "ToggleForm") == 0 ||
+                _stricmp(fnName, "RequestTransform") == 0;
+            if (s_combatFnCache.size() > 1024) s_combatFnCache.clear();
+            s_combatFnCache[fnId] = isBlockedCombatFn ? 1 : 0;
+        }
+    }
     if (!isBlockedCombatFn) return false;
 
     if (localGrabbed) {
@@ -4312,4 +4329,17 @@ void BossModeOnWorldUnload()
     g_boss.clientGrabSmoothValid = false;
     g_boss.clientGrabIgnMoveSaved = false;
     g_boss.spawnedChunkMask = 0;
+    g_boss.bossSpawnedAsBruticus = false;
+    g_boss.bossPlacedSafe = false;
+    g_boss.bossLockedForRound = false;
+    g_boss.endGameSent = false;
+    g_boss.autoTravelSent = false;
+    g_boss.clientGrabStaleUntilClear = false;
+    g_boss.clientMatchOverAt = 0;
+    g_boss.clientMatchOverRound = 0;
+    g_boss.clientLastKickSeq = 0;
+    g_boss.forceReleaseGrab = false;
+    g_boss.lastGameName[0] = 0;
+    g_boss.lastPcName[0] = 0;
+    NetClearRemoteProps();
 }

@@ -4,6 +4,7 @@
 #include <wincodec.h>
 #include <math.h>
 #include <string.h>
+#include <atomic>
 #include <unordered_map>
 #include <vector>
 
@@ -24,7 +25,6 @@ UINT g_sceneDSH = 0;
 IDirect3DStateBlock9* g_stateBlock = nullptr;
 std::unordered_map<std::string, GpuMesh> g_gpuMeshes;
 bool g_loggedDraw = false;
-bool g_loggedFlameDraw = false;
 
 IDirect3DTexture9* LoadPngTextureD3D9(IDirect3DDevice9* dev, const std::string& path)
 {
@@ -123,18 +123,18 @@ void BuildUe3ViewProj(const float eye[3], const int rot[3], float fovDeg, float 
 
 } // namespace
 
+bool SdkHasActiveRenderInstances()
+{
+    return SdkHasActiveCharacterMod();
+}
+
 void SdkRenderNoteSceneSurfaces(IDirect3DSurface9* colorRT, IDirect3DSurface9* depthDS)
 {
     (void)colorRT;
-    if (!depthDS) return;
+    if (!depthDS || g_sceneDS == depthDS) return;
     D3DSURFACE_DESC dd = {};
     if (FAILED(depthDS->GetDesc(&dd))) return;
     if (dd.Width < 640 || dd.Height < 480) return;
-    if (g_sceneDS == depthDS) {
-        g_sceneDSW = dd.Width;
-        g_sceneDSH = dd.Height;
-        return;
-    }
     if (!g_sceneDS || (dd.Width >= g_sceneDSW && dd.Height >= g_sceneDSH)) {
         if (g_sceneDS) g_sceneDS->Release();
         g_sceneDS = depthDS;
@@ -252,5 +252,4 @@ void SdkRenderBeforeReset()
 void SdkRenderAfterReset()
 {
     g_loggedDraw = false;
-    g_loggedFlameDraw = false;
 }

@@ -7797,7 +7797,7 @@ static bool IsInvisibleWallHit(uintptr_t actor, uintptr_t comp, uintptr_t source
             oOwner = PropOffset("Engine.Actor.Owner");
             oBase = PropOffset("Engine.Actor.Base");
             oCtrl = PropOffset("Engine.Pawn.Controller");
-            oWep = PropOffset("Engine.Pawn.Weapon");
+            oWep = PropOffset("Engine.Pawn.weapon");
         }
         bool okO = false, okB = false;
         uintptr_t own = (oOwner >= 0) ? ReadU32(actor + oOwner, &okO) : 0;

@@ -529,14 +529,15 @@ struct BridgeState {
     DWORD cachedMembersAt = 0;
 } g_st;
 
-static void RefreshLobbyMembersCache(DWORD now)
+static void RefreshLobbyMembersCache(DWORD now, bool force = false)
 {
     if (!g_st.steamOk || !g_st.lobbyId) {
         g_st.cachedMembers.clear();
         g_st.cachedLobbyId = 0;
         return;
     }
-    if (g_st.cachedLobbyId == g_st.lobbyId && now - g_st.cachedMembersAt < 500u) return;
+    const DWORD ttl = force ? 50u : 500u;
+    if (g_st.cachedLobbyId == g_st.lobbyId && now - g_st.cachedMembersAt < ttl) return;
     g_st.cachedLobbyId = g_st.lobbyId;
     g_st.cachedMembersAt = now;
     ISteamMatchmaking009* mm = g_api.Matchmaking();
@@ -554,7 +555,11 @@ static void RefreshLobbyMembersCache(DWORD now)
 static bool IsLobbyMember(uint64_t sid)
 {
     if (!g_st.steamOk || !g_st.lobbyId || !sid || sid == g_st.myId) return false;
-    RefreshLobbyMembersCache(GetTickCount());
+    DWORD now = GetTickCount();
+    RefreshLobbyMembersCache(now, false);
+    for (uint64_t m : g_st.cachedMembers) if (m == sid) return true;
+    // Cache miss: force immediate refresh (50 ms rate-limited) so freshly joined clients are never rejected!
+    RefreshLobbyMembersCache(now, true);
     for (uint64_t m : g_st.cachedMembers) if (m == sid) return true;
     return false;
 }
@@ -810,6 +815,11 @@ static void PumpTunnel()
     // 3) Steam P2P Channel 2 (VR IK Pose Sync 124/136 B 'TVRP', Boss State Sync 64/88 B 'TVRB', host migration 96 B 'TVRM',
     //    prop physics sync 68 B 'TVRO') <-> local UDP poseSock
     for (int lim2 = 0; lim2 < 32 && net->IsP2PPacketAvailable(&msgSz, 2); ++lim2) {
+        if (msgSz > sizeof(buf)) {
+            std::vector<uint8_t> drain(std::min<uint32_t>(msgSz, 65536u));
+            net->ReadP2PPacket(drain.data(), (uint32_t)drain.size(), &msgSz, &sender, 2);
+            continue;
+        }
         if (net->ReadP2PPacket(buf, sizeof(buf), &msgSz, &sender, 2)) {
             const uint32_t magic = (msgSz >= 4) ? *(uint32_t*)buf : 0u;
             const bool isPose = ((msgSz == 124 || msgSz == 136) && magic == 0x50525654u);
@@ -829,7 +839,7 @@ static void PumpTunnel()
                        (const sockaddr*)&g_st.poseClientAddr, sizeof(g_st.poseClientAddr));
             }
             if (g_st.role == kHost && (isPose || isProp || isSdk)) {
-                const EP2PSend how = (isSdk || (isProp && (buf[5] == 4 || buf[5] == 5))) ? k_EP2PSendReliable : k_EP2PSendUnreliableNoDelay;
+                const EP2PSend how = (isSdk || (isProp && buf[5] >= 4 && buf[5] <= 6)) ? k_EP2PSendReliable : k_EP2PSendUnreliableNoDelay;
                 RelayCh2ToLobbyMembers(net, now, buf, msgSz, how, sid, true);
             }
         }
@@ -857,8 +867,9 @@ static void PumpTunnel()
                     net->SendP2PPacket(CSteamID(g_st.hostId), buf, (uint32_t)r, k_EP2PSendReliable, 2);
                 }
             } else if (isPose || isBoss || isProp || isSdk) {
-                const bool reliableBoss = isBoss && (((buf[14] & 0x20u) != 0) || ((buf[14] & 0x02u) == 0));
-                const EP2PSend how = (isSdk || reliableBoss || (isProp && (buf[5] == 4 || buf[5] == 5))) ? k_EP2PSendReliable : k_EP2PSendUnreliableNoDelay;
+                // Only send Boss packets reliably on escape (0x20) or match-end phase (>= 3), avoiding Channel 2 head-of-line stalls!
+                const bool reliableBoss = isBoss && (((buf[14] & 0x20u) != 0) || (r >= 6 && buf[5] >= 3));
+                const EP2PSend how = (isSdk || reliableBoss || (isProp && buf[5] >= 4 && buf[5] <= 6)) ? k_EP2PSendReliable : k_EP2PSendUnreliableNoDelay;
                 if (g_st.role == kHost) {
                     RelayCh2ToLobbyMembers(net, now, buf, (uint32_t)r, how, 0, true);
                 } else if (g_st.role == kClient && g_st.hostId && (isPose || isProp || isSdk || isBossClientGrab)) {

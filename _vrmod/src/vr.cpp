@@ -990,39 +990,93 @@ static bool CopyToChain(Chain& c, ID3D11Texture2D* bb, const float* scopeRect = 
 
     ID3D11DeviceContext* imm = nullptr;
     xr.device->GetImmediateContext(&imm);
+
+    // Zero-overhead fast path: direct GPU CopyResource when no linearization/scope/bezel/MSAA and dims+format match
+    if (!xr.linearize && !scopeRect && !bezelRect && bd.SampleDesc.Count == 1 &&
+        bd.Width == c.width && bd.Height == c.height &&
+        ReadFormat(bd.Format) == ReadFormat((DXGI_FORMAT)xr.format) && idx < c.images.size() && c.images[idx].texture) {
+        imm->CopyResource(c.images[idx].texture, bb);
+        SafeRelease(imm);
+        XrSwapchainImageReleaseInfo ri = { XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO };
+        xrReleaseSwapchainImage(c.sc, &ri);
+        return true;
+    }
+
+    // Persistent lazily-resized staging/resolve textures + 4-slot SRV cache (avoids 180+ CreateTexture2D/SRV calls/sec)
+    static ID3D11Device* s_cacheDev = nullptr;
+    static ID3D11Texture2D* s_resTex = nullptr;
+    static UINT s_resW = 0, s_resH = 0; static DXGI_FORMAT s_resFmt = DXGI_FORMAT_UNKNOWN;
+    static ID3D11Texture2D* s_copyTex = nullptr;
+    static ID3D11ShaderResourceView* s_copySrv = nullptr;
+    static UINT s_copyW = 0, s_copyH = 0; static DXGI_FORMAT s_copyFmt = DXGI_FORMAT_UNKNOWN;
+    struct SrvSlot { ID3D11Texture2D* tex = nullptr; DXGI_FORMAT fmt = DXGI_FORMAT_UNKNOWN; ID3D11ShaderResourceView* srv = nullptr; };
+    static SrvSlot s_srvRing[4];
+    static int s_srvNext = 0;
+    if (s_cacheDev != xr.device) {
+        s_cacheDev = xr.device;
+        SafeRelease(s_resTex); s_resW = s_resH = 0; s_resFmt = DXGI_FORMAT_UNKNOWN;
+        SafeRelease(s_copyTex); SafeRelease(s_copySrv); s_copyW = s_copyH = 0; s_copyFmt = DXGI_FORMAT_UNKNOWN;
+        for (auto& sl : s_srvRing) { SafeRelease(sl.srv); sl.tex = nullptr; sl.fmt = DXGI_FORMAT_UNKNOWN; }
+    }
+
     ID3D11Texture2D* src = bb;
-    ID3D11Texture2D* resolved = nullptr;
+    const DXGI_FORMAT readFmt = ReadFormat(bd.Format);
     if (bd.SampleDesc.Count > 1) {
-        D3D11_TEXTURE2D_DESC rd = bd;
-        rd.SampleDesc = { 1, 0 };
-        rd.BindFlags = D3D11_BIND_SHADER_RESOURCE;
-        rd.MiscFlags = 0;
-        if (SUCCEEDED(xr.device->CreateTexture2D(&rd, nullptr, &resolved))) {
-            imm->ResolveSubresource(resolved, 0, bb, 0, ReadFormat(bd.Format));
-            src = resolved;
+        if (!s_resTex || s_resW != bd.Width || s_resH != bd.Height || s_resFmt != bd.Format) {
+            SafeRelease(s_resTex);
+            D3D11_TEXTURE2D_DESC rd = bd;
+            rd.SampleDesc = { 1, 0 };
+            rd.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+            rd.MiscFlags = 0;
+            if (SUCCEEDED(xr.device->CreateTexture2D(&rd, nullptr, &s_resTex))) {
+                s_resW = bd.Width; s_resH = bd.Height; s_resFmt = bd.Format;
+            }
+        }
+        if (s_resTex) {
+            imm->ResolveSubresource(s_resTex, 0, bb, 0, readFmt);
+            src = s_resTex;
         }
     }
+
     ID3D11ShaderResourceView* srv = nullptr;
-    ID3D11Texture2D* copy = nullptr;
-    D3D11_SHADER_RESOURCE_VIEW_DESC sd = {};
-    sd.Format = ReadFormat(bd.Format);
-    sd.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
-    sd.Texture2D.MipLevels = 1;
-    if (FAILED(xr.device->CreateShaderResourceView(src, &sd, &srv))) {
-        // Back buffer not bindable as SRV: copy it into a sampleable texture first.
-        D3D11_TEXTURE2D_DESC cd = bd;
-        cd.SampleDesc = { 1, 0 };
-        cd.BindFlags = D3D11_BIND_SHADER_RESOURCE;
-        cd.MiscFlags = 0;
-        cd.Usage = D3D11_USAGE_DEFAULT;
-        if (SUCCEEDED(xr.device->CreateTexture2D(&cd, nullptr, &copy))) {
-            imm->CopyResource(copy, src);
-            xr.device->CreateShaderResourceView(copy, &sd, &srv);
+    for (auto& sl : s_srvRing) {
+        if (sl.tex == src && sl.fmt == readFmt && sl.srv) { srv = sl.srv; break; }
+    }
+    if (!srv) {
+        D3D11_SHADER_RESOURCE_VIEW_DESC sd = {};
+        sd.Format = readFmt;
+        sd.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+        sd.Texture2D.MipLevels = 1;
+        ID3D11ShaderResourceView* created = nullptr;
+        if (SUCCEEDED(xr.device->CreateShaderResourceView(src, &sd, &created)) && created) {
+            auto& sl = s_srvRing[s_srvNext++ & 3];
+            SafeRelease(sl.srv);
+            sl.tex = src; sl.fmt = readFmt; sl.srv = created;
+            srv = created;
+        } else {
+            // Back buffer not bindable as SRV: copy into persistent sampleable texture.
+            if (!s_copyTex || !s_copySrv || s_copyW != bd.Width || s_copyH != bd.Height || s_copyFmt != bd.Format) {
+                SafeRelease(s_copyTex); SafeRelease(s_copySrv);
+                D3D11_TEXTURE2D_DESC cd = bd;
+                cd.SampleDesc = { 1, 0 };
+                cd.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+                cd.MiscFlags = 0;
+                cd.Usage = D3D11_USAGE_DEFAULT;
+                if (SUCCEEDED(xr.device->CreateTexture2D(&cd, nullptr, &s_copyTex)) && s_copyTex) {
+                    if (SUCCEEDED(xr.device->CreateShaderResourceView(s_copyTex, &sd, &s_copySrv))) {
+                        s_copyW = bd.Width; s_copyH = bd.Height; s_copyFmt = bd.Format;
+                    }
+                }
+            }
+            if (s_copyTex && s_copySrv) {
+                imm->CopyResource(s_copyTex, src);
+                srv = s_copySrv;
+            }
         }
     }
     if (srv) xr.blit.Draw(xr.device, imm, srv, c.rtvs[idx], c.width, c.height, xr.linearize, false, nullptr, false, false, nullptr,
                           false, scopeRect, bezelRect);
-    SafeRelease(srv); SafeRelease(copy); SafeRelease(resolved); SafeRelease(imm);
+    SafeRelease(imm);
     XrSwapchainImageReleaseInfo ri = { XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO };
     xrReleaseSwapchainImage(c.sc, &ri);
     return true;
@@ -1800,6 +1854,7 @@ static void GripRefresh()
 {
     char cls[128] = "";
     int v = WeaponsInHandName(cls, sizeof cls);
+    if (v == g_wgVerAtomic.load(std::memory_order_acquire)) return;
     std::lock_guard<std::mutex> lock(g_wgMutex);
     if (v == g_wg.version) return;
     g_wg.version = v;
@@ -5911,8 +5966,6 @@ static void UpdateGameReticle(ID3D11ShaderResourceView* hud)
     wi.timeout = XR_INFINITE_DURATION;
     if (XR_SUCCEEDED(xrAcquireSwapchainImage(g_reticleGame.sc, &ai, &idx))) {
         xrWaitSwapchainImage(g_reticleGame.sc, &wi);
-        float clear[4] = {};
-        imm->ClearRenderTargetView(g_reticleGame.rtvs[idx], clear);
         xr.blit.Draw(xr.device, imm, g_reticleCutSrv, g_reticleGame.rtvs[idx], C, C, xr.linearize, true, nullptr, false, false, nullptr, scope);
         XrSwapchainImageReleaseInfo ri = { XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO };
         xrReleaseSwapchainImage(g_reticleGame.sc, &ri);
@@ -8503,6 +8556,29 @@ static const Chain* RenderTechHolo3D(int holoSlot, int kind, int colour, const X
                                      float t, float spinYaw, float tumblePitch, float mat, float alphaMul, float armPulse)
 {
     if (holoSlot < 0 || holoSlot >= 4) return nullptr;
+    static DWORD s_lastMs[4] = {};
+    static int s_lastKind[4] = { -1, -1, -1, -1 };
+    static int s_lastColour[4] = { -1, -1, -1, -1 };
+    DWORD now = GetTickCount();
+    const bool activeAnim = (mat < 0.98f || armPulse > 0.02f || holoSlot >= 2);
+    if (g_techHolo3D[holoSlot].sc && s_lastKind[holoSlot] == kind && s_lastColour[holoSlot] == colour && !activeAnim) {
+        // Frustum-cull off-view idle belt pockets & throttle visible idle pockets to 30 Hz
+        const float dx = itemPos.x - head.position.x, dy = itemPos.y - head.position.y, dz = itemPos.z - head.position.z;
+        const float d2 = dx * dx + dy * dy + dz * dz;
+        if (d2 > 1e-4f) {
+            const float inv = 1.0f / sqrtf(d2);
+            const XrQuaternionf& q = head.orientation;
+            const float fx = -2.0f * (q.x * q.z + q.w * q.y);
+            const float fy = -2.0f * (q.y * q.z - q.w * q.x);
+            const float fz = -(1.0f - 2.0f * (q.x * q.x + q.y * q.y));
+            const float dot = (dx * fx + dy * fy + dz * fz) * inv;
+            if (dot < 0.35f) return &g_techHolo3D[holoSlot];
+        }
+        if (now - s_lastMs[holoSlot] < 33u) return &g_techHolo3D[holoSlot];
+    }
+    s_lastMs[holoSlot] = now;
+    s_lastKind[holoSlot] = kind;
+    s_lastColour[holoSlot] = colour;
     return RenderHoloMeshToChain(g_techHolo3D[holoSlot], GetHoloMesh(kind), colour, head, itemPos, t, spinYaw, tumblePitch, mat, alphaMul, armPulse);
 }
 
@@ -13699,7 +13775,7 @@ static bool RenderMenuRoomProjection(ID3D11Texture2D* bb, XrTime displayTime, co
 
 static void PresentFrame(ID3D11Texture2D* bb)
 {
-    {
+    if (g_cfg.logFps || g_cfg.debugDumps) {
         LARGE_INTEGER t;
         QueryPerformanceCounter(&t);
         g_wdLast.store(t.QuadPart, std::memory_order_relaxed);
@@ -14365,9 +14441,13 @@ static void VRFrame(IDXGISwapChain* sc)
             return;
         }
     }
-    PollEvents();
-    if (!xr.running) return;
-    UpdateInput();
+    if (!(g_cfg.stereoPerFrame && g_drawEye == 0)) {
+        PollEvents();
+        if (!xr.running) return;
+        UpdateInput();
+    } else if (!xr.running) {
+        return;
+    }
     DXGI_SWAP_CHAIN_DESC desc = {};
     static bool wasMinimized;
     bool minimized = SUCCEEDED(sc->GetDesc(&desc)) && desc.OutputWindow && IsIconic(desc.OutputWindow);

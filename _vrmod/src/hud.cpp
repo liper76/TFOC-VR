@@ -27,9 +27,11 @@ static PFN_CreateTex2D g_oCreateTex2D;
 
 static ID3D11Device* g_dev;
 static ID3D11DeviceContext* g_imm;
-static volatile bool g_catch;          // our D3D9 texture is being created: catch dgVoodoo's D3D11 texture
+static std::atomic<bool> g_catch{ false };          // our D3D9 texture is being created: catch dgVoodoo's D3D11 texture
+static std::atomic<DWORD> g_catchTid{ 0 };
 static std::vector<ID3D11Texture2D*> g_caught;
 static std::mutex g_catchMu;
+static UINT g_frameRTW = 0, g_frameRTH = 0;
 
 struct Layer {
     IDirect3DTexture9* tex9;           // our layer on the D3D9 side
@@ -52,7 +54,8 @@ static HRESULT STDMETHODCALLTYPE HCreateTex2D(ID3D11Device* d, const D3D11_TEXTU
                                               ID3D11Texture2D** out)
 {
     HRESULT hr = g_oCreateTex2D(d, desc, init, out);
-    if (g_catch && SUCCEEDED(hr) && out && *out) {
+    if (g_catch.load(std::memory_order_acquire) && GetCurrentThreadId() == g_catchTid.load(std::memory_order_relaxed) &&
+        SUCCEEDED(hr) && out && *out) {
         std::lock_guard<std::mutex> lk(g_catchMu);
         (*out)->AddRef();
         g_caught.push_back(*out);
@@ -85,7 +88,8 @@ static bool EnsureLayer(Layer& L, IDirect3DDevice9* dev, UINT w, UINT h)
         for (auto t : g_caught) t->Release();
         g_caught.clear();
     }
-    g_catch = true;
+    g_catchTid.store(GetCurrentThreadId(), std::memory_order_relaxed);
+    g_catch.store(true, std::memory_order_release);
     HRESULT hr = dev->CreateTexture(w, h, 1, D3DUSAGE_RENDERTARGET, D3DFMT_A8R8G8B8, D3DPOOL_DEFAULT, &L.tex9, nullptr);
     if (SUCCEEDED(hr)) hr = L.tex9->GetSurfaceLevel(0, &L.surf9);
     // (a clear makes dgVoodoo realise the texture if it creates it lazily)
@@ -101,7 +105,7 @@ static bool EnsureLayer(Layer& L, IDirect3DDevice9* dev, UINT w, UINT h)
         old->Release();
         D3D9Flush();
     }
-    g_catch = false;
+    g_catch.store(false, std::memory_order_release);
     L.w = w;
     L.h = h;
     std::vector<ID3D11Texture2D*> caught;
@@ -168,32 +172,40 @@ static DWORD g_rsKept[4];                       // the game's: SEPARATEALPHABLEN
 static const D3DRENDERSTATETYPE kRsAlpha[4] = { D3DRS_SEPARATEALPHABLENDENABLE, D3DRS_SRCBLENDALPHA, D3DRS_DESTBLENDALPHA,
                                                 D3DRS_BLENDOPALPHA };
 
-static void ApplyLayerAlpha(IDirect3DDevice9* dev)
+static int g_lastOver = -1;
+static void ApplyLayerAlpha(IDirect3DDevice9* dev, bool force = false)
 {
-    bool over = g_rsDst == D3DBLEND_INVSRCALPHA;
-    g_oSetRS9(dev, D3DRS_SEPARATEALPHABLENDENABLE, TRUE);
-    g_oSetRS9(dev, D3DRS_SRCBLENDALPHA, over ? D3DBLEND_ONE : D3DBLEND_ZERO);
-    g_oSetRS9(dev, D3DRS_DESTBLENDALPHA, over ? D3DBLEND_INVSRCALPHA : D3DBLEND_ONE);
-    g_oSetRS9(dev, D3DRS_BLENDOPALPHA, D3DBLENDOP_ADD);
+    int over = (g_rsDst == D3DBLEND_INVSRCALPHA) ? 1 : 0;
+    if (force) {
+        g_oSetRS9(dev, D3DRS_SEPARATEALPHABLENDENABLE, TRUE);
+        g_oSetRS9(dev, D3DRS_BLENDOPALPHA, D3DBLENDOP_ADD);
+    }
+    if (force || over != g_lastOver) {
+        g_lastOver = over;
+        g_oSetRS9(dev, D3DRS_SRCBLENDALPHA, over ? D3DBLEND_ONE : D3DBLEND_ZERO);
+        g_oSetRS9(dev, D3DRS_DESTBLENDALPHA, over ? D3DBLEND_INVSRCALPHA : D3DBLEND_ONE);
+    }
 }
 
 static void LayerAlphaOn(IDirect3DDevice9* dev)
 {
     if (!g_oSetRS9 || !dev) return;
-    if (!g_onLayer) {
+    bool newlyOn = !g_onLayer;
+    if (newlyOn) {
         static const DWORD def[4] = { FALSE, D3DBLEND_ONE, D3DBLEND_ZERO, D3DBLENDOP_ADD };
         for (int i = 0; i < 4; i++)
             if (FAILED(dev->GetRenderState(kRsAlpha[i], &g_rsKept[i]))) g_rsKept[i] = def[i];
         if (FAILED(dev->GetRenderState(D3DRS_DESTBLEND, &g_rsDst))) g_rsDst = D3DBLEND_INVSRCALPHA;
         g_onLayer = true;
     }
-    ApplyLayerAlpha(dev);
+    ApplyLayerAlpha(dev, newlyOn);
 }
 
 static void LayerAlphaOff(IDirect3DDevice9* dev)
 {
     if (!g_onLayer) return;
     g_onLayer = false;
+    g_lastOver = -1;
     if (!g_oSetRS9 || !dev) return;
     for (int i = 0; i < 4; i++) g_oSetRS9(dev, kRsAlpha[i], g_rsKept[i]);
 }
@@ -361,20 +373,16 @@ static void __fastcall HookSetRT(void* self, void* edx, void* rt, void* depth)
     g_origSetRT(self, edx, rt, depth);
     int eye = VRDrawEye();
     IDirect3DDevice9* dev = D3D9Device();
-    if (dev) {
-        if (depth != nullptr) {
-            IDirect3DSurface9* sRT = nullptr;
-            IDirect3DSurface9* sDS = nullptr;
-            if (SUCCEEDED(dev->GetRenderTarget(0, &sRT)) && sRT) {
-                if (SUCCEEDED(dev->GetDepthStencilSurface(&sDS)) && sDS) {
-                    SdkRenderNoteSceneSurfaces(sRT, sDS);
-                    sDS->Release();
-                }
-                sRT->Release();
+    const bool sdkActive = dev && SdkHasActiveRenderInstances();
+    if (sdkActive && depth != nullptr) {
+        IDirect3DSurface9* sRT = nullptr;
+        IDirect3DSurface9* sDS = nullptr;
+        if (SUCCEEDED(dev->GetRenderTarget(0, &sRT)) && sRT) {
+            if (SUCCEEDED(dev->GetDepthStencilSurface(&sDS)) && sDS) {
+                SdkRenderNoteSceneSurfaces(sRT, sDS);
+                sDS->Release();
             }
-        }
-        if (g_cfg.vrEnabled && CalledFrom(_AddressOfReturnAddress(), kHudBindCallerRva)) {
-            SdkRenderWorld3D(dev);
+            sRT->Release();
         }
     }
     if (trace && dev) {   // the target's size: which of the game's targets it is
@@ -383,12 +391,28 @@ static void __fastcall HookSetRT(void* self, void* edx, void* rt, void* depth)
         if (SUCCEEDED(dev->GetRenderTarget(0, &s)) && s) { s->GetDesc(&d); s->Release(); }
         Log("hud: rt -> %ux%u fmt %d", d.Width, d.Height, (int)d.Format);
     }
-    if (!g_cfg.vrHud || !g_dev || !dev || eye < 0) return;
     void* target = rt ? (uint8_t*)rt - 0xC : nullptr;
-    if (target && target != *(void**)((uint8_t*)self + 0x10)) return;   // not the frame's target
-    bool subs = CalledFrom(_AddressOfReturnAddress(), kSubtitleBindCallerRva);
-    if (!subs && !CalledFrom(_AddressOfReturnAddress(), kHudBindCallerRva)) return;   // not the HUD's or the subtitles' bind
-    Layer& L = subs ? g_layer[2] : g_panel;
+    const bool isFrameTarget = (!target || target == *(void**)((uint8_t*)self + 0x10));
+    if (!isFrameTarget) return;
+    bool isHudBind = false, isSubBind = false;
+    if ((sdkActive && g_cfg.vrEnabled) || (g_cfg.vrHud && g_dev && dev && eye >= 0)) {
+        static const uintptr_t s_lo = (uintptr_t)GetModuleHandleW(nullptr);
+        const uintptr_t* sp = (const uintptr_t*)_AddressOfReturnAddress();
+        const size_t n = SafeStackDwords(sp, 192);
+        const uintptr_t hudAddr = s_lo + kHudBindCallerRva;
+        const uintptr_t subAddr = s_lo + kSubtitleBindCallerRva;
+        for (size_t k = 0; k < n; ++k) {
+            if (sp[k] == hudAddr) { isHudBind = true; break; }
+            if (sp[k] == subAddr) { isSubBind = true; break; }
+        }
+    }
+    if (sdkActive && g_cfg.vrEnabled && isHudBind) {
+        SdkRenderWorld3D(dev);
+    }
+    if (!g_cfg.vrHud || !g_dev || !dev || eye < 0) return;
+    if (!isSubBind && !isHudBind) return;   // not the HUD's or the subtitles' bind
+    if (isSubBind && g_cfg.stereoPerFrame && eye == 0) return;   // eye 1 renders subtitles; skip redundant eye-0 clear/draw
+    Layer& L = isSubBind ? g_layer[2] : g_panel;
     IDirect3DSurface9* cur = nullptr;
     if (FAILED(dev->GetRenderTarget(0, &cur)) || !cur) return;
     D3DSURFACE_DESC cd;
@@ -396,6 +420,8 @@ static void __fastcall HookSetRT(void* self, void* edx, void* rt, void* depth)
     HookDevice9(dev);
     if (IsOurs(cur) || !EnsureLayer(L, dev, cd.Width, cd.Height)) { cur->Release(); return; }
     g_frameRT = cur;   // (its reference kept)
+    g_frameRTW = cd.Width;
+    g_frameRTH = cd.Height;
     D3DVIEWPORT9 vp;
     dev->GetViewport(&vp);
     dev->SetRenderTarget(0, L.surf9);
@@ -406,7 +432,7 @@ static void __fastcall HookSetRT(void* self, void* edx, void* rt, void* depth)
     }
     dev->SetViewport(&vp);
     static int dbg;
-    if (dbg < 3) { dbg++; Log("hud: eye %d: layer bound for the %s (vp %lu %lu %lux%lu)", eye, subs ? "subtitles" : "HUD", vp.X, vp.Y, vp.Width, vp.Height); }
+    if (dbg < 3) { dbg++; Log("hud: eye %d: layer bound for the %s (vp %lu %lu %lux%lu)", eye, isSubBind ? "subtitles" : "HUD", vp.X, vp.Y, vp.Width, vp.Height); }
     if (eye == 1 || !g_cfg.stereoPerFrame) L.draws++;
 }
 
@@ -424,9 +450,7 @@ void HudSetLayer(int layer)
     IDirect3DSurface9* to = g_frameRT;
     Layer* L = layer == kHudPanel ? &g_layer[0] : layer == kHudReticle ? &g_layer[1] : nullptr;
     if (L) {
-        D3DSURFACE_DESC cd;
-        g_frameRT->GetDesc(&cd);
-        if (!EnsureLayer(*L, dev, cd.Width, cd.Height)) return;
+        if (!EnsureLayer(*L, dev, g_frameRTW, g_frameRTH)) return;
         to = L->surf9;
     }
     D3DVIEWPORT9 vp;

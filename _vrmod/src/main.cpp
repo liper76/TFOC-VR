@@ -53,7 +53,8 @@ static const uint32_t kStartRenderThreadRva = 0x776E5C, kUseThreadedRenderingRva
 
 bool GameSingleThreadRender()
 {
-    return *(volatile uint32_t*)((uint8_t*)GetModuleHandleW(nullptr) + kUseThreadedRenderingRva) == 0;
+    static const uint8_t* const s_exe = (const uint8_t*)GetModuleHandleW(nullptr);
+    return s_exe && *(volatile uint32_t*)(s_exe + kUseThreadedRenderingRva) == 0;
 }
 
 // Called on the game thread from Direct3DCreate9 (d3d9modes.cpp): the engine is running by then (code changed from
