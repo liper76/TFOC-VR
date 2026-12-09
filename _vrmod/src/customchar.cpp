@@ -566,7 +566,9 @@ bool CustomCharUpdateCamera(const float rawPos[3], int rawPitch, int rawYaw, int
         deactivate("all customization pawns hidden");
         return false;
     }
-    if (bestDist > 1500.0f && !movieOn && !forced) {
+    float gdx = groupCenter[0] - rawPos[0], gdy = groupCenter[1] - rawPos[1], gdz = groupCenter[2] - rawPos[2];
+    float groupDist = sqrtf(gdx * gdx + gdy * gdy + gdz * gdz);
+    if (fminf(bestDist, groupDist) > 3500.0f && !movieOn && !forced) {
         deactivate("native camera left customization podium");
         return false;
     }
@@ -609,16 +611,16 @@ bool CustomCharUpdateCamera(const float rawPos[3], int rawPitch, int rawYaw, int
         g_autoTurnYawRad = 0.0f;
         g_lastPartsHash = HashPawnParts(pawn);
         g_lastTargetForm = SafeReadU8(pawn + g_off.targetFormOff);
-        g_inVehicle.store(g_lastTargetForm != 0, std::memory_order_relaxed);
+        g_inVehicle.store(g_lastTargetForm == 1, std::memory_order_relaxed);
     }
 
-    // Handle Transform button request: toggle _CustomizationTargetForm (0=Robot, 1=Vehicle)
+    // Handle Transform button request: toggle _CustomizationTargetForm (0/2=Robot, 1=Vehicle)
     if (g_transformReq.exchange(false, std::memory_order_acq_rel)) {
         uint8_t curForm = SafeReadU8(pawn + g_off.targetFormOff);
-        uint8_t nextForm = (curForm == 0) ? 1 : 0;
+        uint8_t nextForm = (curForm == 1) ? 0 : 1;
         SafeWriteU8(pawn + g_off.targetFormOff, nextForm);
         g_lastTargetForm = nextForm;
-        g_inVehicle.store(nextForm != 0, std::memory_order_relaxed);
+        g_inVehicle.store(nextForm == 1, std::memory_order_relaxed);
         Log("customchar: toggled _CustomizationTargetForm %u -> %u on pawn %08X",
             (unsigned)curForm, (unsigned)nextForm, (unsigned)pawn);
     }
@@ -627,7 +629,7 @@ bool CustomCharUpdateCamera(const float rawPos[3], int rawPitch, int rawYaw, int
     uint8_t curForm = SafeReadU8(pawn + g_off.targetFormOff);
     if (curForm != g_lastTargetForm) {
         g_lastTargetForm = curForm;
-        g_inVehicle.store(curForm != 0, std::memory_order_relaxed);
+        g_inVehicle.store(curForm == 1, std::memory_order_relaxed);
         if (now - g_lastTransformHapticAt > 300) {
             g_lastTransformHapticAt = now;
             VRHapticEx(0, 0.72f, 0.35f, 90.0f);

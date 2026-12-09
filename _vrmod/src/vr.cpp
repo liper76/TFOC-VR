@@ -13620,12 +13620,12 @@ static int BuildCustomCharCockpit(const XrPosef& headPose, MenuSurface (&outSurf
 
     // Class Edit: Mirror-Symmetric Dual-Wing Native UI (inner edges -0.388 m / +0.390 m around centered robot!)
     const float ang = 24.0f * 0.0174532925f;
-    XrPosef leftPose  = CockpitLocalToWorld(-0.68f, 0.0f, -1.22f,  ang, 0.0f);
-    XrPosef rightPose = CockpitLocalToWorld( 0.71f, 0.0f, -1.22f, -ang, 0.0f);
+    XrPosef leftPose  = CockpitLocalToWorld(-0.68f, -0.02f, -1.22f,  ang, 0.0f);
+    XrPosef rightPose = CockpitLocalToWorld( 0.75f,  0.00f, -1.22f, -ang, 0.0f);
     InitSubCropSurface(outSurfs[0], g_hudChain.sc, g_hudChain.width, g_hudChain.height,
-                       leftPose,  0.64f, 0.02f, 0.04f, 0.34f, 0.92f);
+                       leftPose,  0.64f, 0.02f, 0.14f, 0.34f, 0.92f);
     InitSubCropSurface(outSurfs[1], g_hudChain.sc, g_hudChain.width, g_hudChain.height,
-                       rightPose, 0.70f, 0.62f, 0.03f, 0.97f, 0.92f);
+                       rightPose, 0.78f, 0.56f, 0.03f, 0.98f, 0.92f);
     return (outSurfs[0].valid && outSurfs[1].valid) ? 2 : 0;
 }
 
