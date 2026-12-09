@@ -1111,31 +1111,6 @@ void LobbyWatch()
         }
         return;
     }
-    if (_stricmp(sn, "PartyHost") != 0) g_nextWatch = now + 50;
-    static uintptr_t s_idleSkippedGame = 0;
-    if (!_stricmp(sn, "WaitingForTasksToIdle") && s_idleSkippedGame != g_lobbyGame) {
-        s_idleSkippedGame = g_lobbyGame;
-        uintptr_t fnGoto = FuncOnClass(ObjClass(g_lobbyGame), "GotoState");
-        uintptr_t stObj = FindObject("TransContent.TnLobbyGame.CreatingPartySessions");
-        if (!stObj) stObj = FindObject("CreatingPartySessions");
-        if (fnGoto && stObj) {
-            uint32_t fname = ReadU32(stObj + 0x04); // TFOC packed 4-byte FName (kOffName = 0x04)
-            if (fname != 0) {
-                std::vector<uint8_t> buf((size_t)std::max(ParmsSize(fnGoto), 16) + 16, 0);
-                for (const Parm& p : Parms(fnGoto)) {
-                    if (!_stricmp(p.cls, "NameProperty") && !_stricmp(p.name, "NewState")) {
-                        memcpy(buf.data() + p.off, &fname, 4);
-                    }
-                }
-                NetCallOrigProcessEvent((void*)g_lobbyGame, (void*)fnGoto, buf.data(), nullptr);
-                Log("netui: skipped Demonware WaitingForTasksToIdle -> GotoState(CreatingPartySessions, fname=%08X)", fname);
-                g_nextWatch = now + 20;
-                return;
-            }
-        } else {
-            Log("netui: skip WaitingForTasksToIdle unavailable (fnGoto=%08X stObj=%08X)", (unsigned)fnGoto, (unsigned)stObj);
-        }
-    }
     if (!_stricmp(sn, "CreatingPartySessions") && !g_partyAnswered) {
         g_partyAnswered = true;
         uintptr_t f = FuncOnClass(ObjClass(g_lobbyGame), "OnCreatePartySessionsComplete");

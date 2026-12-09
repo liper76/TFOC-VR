@@ -2050,14 +2050,17 @@ static VRHandPose ShotPose(const VRHandPose& aim)
 {
     float t[3] = {}, off[3] = {};
     if (!aim.valid || !(g_calib.active || GunInRightHand())) return aim;
-    const bool hasTurn = AimTurnFor(t);
-    bool hasOff = AimOffsetFor(off);
     float autoOff[3] = {};
-    if (g_cfg.autoAlignWeapons && BodyWeaponMuzzleOffset(autoOff)) {
-        off[0] += autoOff[0];
-        off[1] += autoOff[1];
-        off[2] += autoOff[2];
+    const bool autoAligned = !g_calib.active && g_cfg.autoAlignWeapons && BodyWeaponMuzzleOffset(autoOff);
+    const bool hasTurn = !autoAligned && AimTurnFor(t);
+    bool hasOff = false;
+    if (autoAligned) {
+        off[0] = autoOff[0];
+        off[1] = autoOff[1];
+        off[2] = autoOff[2];
         hasOff = true;
+    } else {
+        hasOff = AimOffsetFor(off);
     }
     if (!hasTurn && !hasOff) return aim;
     VRHandPose s = aim;

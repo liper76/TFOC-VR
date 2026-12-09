@@ -25,6 +25,11 @@ typedef HRESULT(STDMETHODCALLTYPE* PFN_CreateTex2D)(ID3D11Device*, const D3D11_T
                                                      ID3D11Texture2D**);
 static PFN_CreateTex2D g_oCreateTex2D;
 
+bool UIMenuCapturesInput();
+bool CameraHeldPair();
+bool CustomCharIsActive();
+bool CameraLiveMenuRoomActive();
+
 static ID3D11Device* g_dev;
 static ID3D11DeviceContext* g_imm;
 static std::atomic<bool> g_catch{ false };          // our D3D9 texture is being created: catch dgVoodoo's D3D11 texture
@@ -394,8 +399,10 @@ static void __fastcall HookSetRT(void* self, void* edx, void* rt, void* depth)
     void* target = rt ? (uint8_t*)rt - 0xC : nullptr;
     const bool isFrameTarget = (!target || target == *(void**)((uint8_t*)self + 0x10));
     if (!isFrameTarget) return;
+    const bool menuNeedsLayer = UIMenuCapturesInput() || CameraHeldPair() || CustomCharIsActive() || CameraLiveMenuRoomActive();
+    const bool wantHudLayer = g_cfg.vrHud || menuNeedsLayer;
     bool isHudBind = false, isSubBind = false;
-    if ((sdkActive && g_cfg.vrEnabled) || (g_cfg.vrHud && g_dev && dev && eye >= 0)) {
+    if ((sdkActive && g_cfg.vrEnabled) || (wantHudLayer && g_dev && dev && eye >= 0)) {
         static const uintptr_t s_lo = (uintptr_t)GetModuleHandleW(nullptr);
         const uintptr_t* sp = (const uintptr_t*)_AddressOfReturnAddress();
         const size_t n = SafeStackDwords(sp, 192);
@@ -409,7 +416,7 @@ static void __fastcall HookSetRT(void* self, void* edx, void* rt, void* depth)
     if (sdkActive && g_cfg.vrEnabled && isHudBind) {
         SdkRenderWorld3D(dev);
     }
-    if (!g_cfg.vrHud || !g_dev || !dev || eye < 0) return;
+    if (!wantHudLayer || !g_dev || !dev || eye < 0) return;
     if (!isSubBind && !isHudBind) return;   // not the HUD's or the subtitles' bind
     if (isSubBind && g_cfg.stereoPerFrame && eye == 0) return;   // eye 1 renders subtitles; skip redundant eye-0 clear/draw
     Layer& L = isSubBind ? g_layer[2] : g_panel;

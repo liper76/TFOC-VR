@@ -472,22 +472,24 @@ static bool ReadPawnPlace(uintptr_t pawn, float loc[3], int* yaw)
     *yaw = (int)(ReadU32(pawn + rotOff + 4) & 0xFFFF);
     return isfinite(loc[0]) && isfinite(loc[1]) && isfinite(loc[2]);
 }
-static void BodyCompFrameNow(uintptr_t comp, float l2w[16])
+static void BodyCompFrameNow(uintptr_t comp, float l2w[16], bool updateDiag = true)
 {
-    memcpy(g_staleComposePos, l2w + 12, sizeof g_staleComposePos);
-    g_foreseenComp = comp;
+    if (updateDiag) {
+        memcpy(g_staleComposePos, l2w + 12, sizeof g_staleComposePos);
+        g_foreseenComp = comp;
+    }
     float loc[3];
     int yaw;
-    g_foresight = !g_drawnFrame.ok ? 1 : comp != g_drawnFrame.comp ? 2 : 3;
+    if (updateDiag) g_foresight = !g_drawnFrame.ok ? 1 : comp != g_drawnFrame.comp ? 2 : 3;
     if (!g_drawnFrame.ok || comp != g_drawnFrame.comp || !ReadPawnPlace(CameraFirstPersonPawn(), loc, &yaw)) goto done;
-    g_foresight = 4;
+    if (updateDiag) g_foresight = 4;
     for (int i = 0; i < 15; i++)
         if (fabsf(l2w[i] - g_drawnFrame.l2w[i]) > 1e-3f) goto done;
-    g_foresight = 5;
+    if (updateDiag) g_foresight = 5;
     {
         float d[3] = { loc[0] - g_drawnFrame.loc[0], loc[1] - g_drawnFrame.loc[1], loc[2] - g_drawnFrame.loc[2] };
         if (d[0] * d[0] + d[1] * d[1] > 200.0f * 200.0f || fabsf(d[2]) > 400.0f) goto done;   // a teleport or a respawn: no guess (allow fast falls vertically)
-        g_foresight = 0;
+        if (updateDiag) g_foresight = 0;
         float t = (float)(short)(uint16_t)(yaw - g_drawnFrame.yaw) * (6.2831853f / 65536.0f);
         float c = cosf(t), s = sinf(t);
         auto turn = [c, s](float* v) { float x = v[0], y = v[1]; v[0] = x * c - y * s; v[1] = x * s + y * c; };
@@ -497,7 +499,7 @@ static void BodyCompFrameNow(uintptr_t comp, float l2w[16])
         for (int i = 0; i < 3; i++) l2w[12 + i] = loc[i] + p[i];
     }
 done:
-    memcpy(g_foreseenPos, l2w + 12, sizeof g_foreseenPos);
+    if (updateDiag) memcpy(g_foreseenPos, l2w + 12, sizeof g_foreseenPos);
 }
 // at the draw (camera.cpp HookViewportDraw, once a frame): the frame the robot is drawn with, and how well the pose foresaw it
 static struct { uintptr_t comp; float l2w[16], loc[3]; int yaw; bool ok; } g_vehDrawn;
@@ -786,6 +788,9 @@ Mat3 RotFromTo(Vec3 a, Vec3 b)
 }
 static std::atomic<bool> g_autoMuzzleValid{ false };
 static std::atomic<float> g_autoMuzzleR{ 0.0f }, g_autoMuzzleU{ 0.0f }, g_autoMuzzleF{ 0.0f };
+static std::atomic<bool> g_liveMuzzleOk{ false };
+static std::atomic<float> g_liveMuzzleW[3] = { 0.0f, 0.0f, 0.0f };
+static std::atomic<DWORD> g_liveMuzzleAt{ 0 };
 
 static int MuzzleSocketRank(const char* nm)
 {
@@ -3452,6 +3457,18 @@ void ArmsIK(uintptr_t comp, float* a, int n, bool liveDrawRefresh = false)
             if (!putAway && !lensHides) AlignSawbladeChargeFX(weapon, A.elbow, gunRot, gunGrip, wScale, cf);
 
             // Export true asymmetric 3D weapon-model collider bounds (in controller aim frame, uu) matching the actual
+            // Publish exact live 3D world-space muzzle tip of the posed weapon barrel for hitscan & projectile spawn
+            if (s_sockOk && !lensHides && !putAway) {
+                Vec3 muzComp = Add(V3(a + A.weapon * 8 + 4), Mul(BoneRot(a + A.weapon * 8), Scl(s_sockMuzzle, wScale)));
+                Vec3 muzW = Add(cf.pos, Scl(Mul(cf.rot, muzComp), cf.scale));
+                g_liveMuzzleW[0].store(muzW.x, std::memory_order_relaxed);
+                g_liveMuzzleW[1].store(muzW.y, std::memory_order_relaxed);
+                g_liveMuzzleW[2].store(muzW.z, std::memory_order_relaxed);
+                g_liveMuzzleAt.store(GetTickCount(), std::memory_order_relaxed);
+                g_liveMuzzleOk.store(true, std::memory_order_release);
+            } else {
+                g_liveMuzzleOk.store(false, std::memory_order_release);
+            }
             // 3D model placement & scale of the held weapon (pistols vs rifles vs heavy guns vs Grimlock's sword).
             if (!liveDrawRefresh && !g_isBruticus && !lensHides && !putAway) {
                 const float wsc = fminf(fmaxf(g_cfg.weaponScale, 0.25f), 2.0f);
@@ -4108,7 +4125,7 @@ void Crouch(uintptr_t comp, float* a, int n, bool liveDrawRefresh = false)
     if (!ReadMem(comp + l2wOff, l2w, sizeof l2w)) {
         for (int i = 0; i < 16; i++) { uint32_t u = ReadU32(comp + l2wOff + i * 4); memcpy(&l2w[i], &u, 4); }
     }
-    if (!liveDrawRefresh) BodyCompFrameNow(comp, l2w);
+    BodyCompFrameNow(comp, l2w, !liveDrawRefresh);
     Vec3 rx = V3(l2w), ry = V3(l2w + 4), rz = V3(l2w + 8);
     float scale = Len(rx);
     if (scale < 1e-4f) return;
@@ -4143,7 +4160,10 @@ void Crouch(uintptr_t comp, float* a, int n, bool liveDrawRefresh = false)
     const bool inAir = (phys == 2) || CameraGrappleAirborne();
     const bool climbing = CameraIsClimbing();
     const float hSpd = sqrtf(velF[0] * velF[0] + velF[1] * velF[1]);
-    const bool stickMoving = (hSpd > 75.0f) && !inAir && !climbing;
+    float lsX = 0.0f, lsY = 0.0f;
+    VRGetLeftStick(lsX, lsY);
+    const bool stickPushed = (lsX * lsX + lsY * lsY) > (0.12f * 0.12f);
+    const bool stickMoving = (stickPushed || hSpd > 35.0f) && !inAir && !climbing;
 
     const float cylDelta = CameraCylCenterDeltaUU();
     const float landDip = CameraLandDipUU();
@@ -4217,7 +4237,12 @@ void Crouch(uintptr_t comp, float* a, int n, bool liveDrawRefresh = false)
     const float wantStand = (!nativeCrouch && !stickMoving && wantAir < 0.5f) ? 1.0f : 0.0f;
     if (!liveDrawRefresh && dt > 0.0f) {
         g_ikAirW += (wantAir - g_ikAirW) * fminf(dt / (climbing ? 0.045f : 0.09f), 1.0f);
-        g_ikStandW += (wantStand - g_ikStandW) * fminf(dt / 0.13f, 1.0f);
+        if (wantStand == 0.0f) {
+            // Release planted feet immediately on left-stick movement so the body never lags behind the player!
+            g_ikStandW = stickPushed ? 0.0f : fmaxf(0.0f, g_ikStandW - dt / 0.03f);
+        } else {
+            g_ikStandW += (wantStand - g_ikStandW) * fminf(dt / 0.13f, 1.0f);
+        }
         if (g_ikAirW < 0.004f && wantAir == 0.0f) g_ikAirW = 0.0f;
         if (g_ikStandW < 0.004f && wantStand == 0.0f) g_ikStandW = 0.0f;
     }
@@ -4474,7 +4499,7 @@ void Crouch(uintptr_t comp, float* a, int n, bool liveDrawRefresh = false)
         if (spValid > 0) {
             float headOff[3] = {}, headAx[3][3] = {};
             float leanFwdDeg = 0.0f, leanSideDeg = 0.0f;
-            if (CameraHeadPose(headOff, headAx)) {
+            if (!stickMoving && CameraHeadPose(headOff, headAx)) {
                 Vec3 headW = { locF[0] + headOff[0], locF[1] + headOff[1], locF[2] + headOff[2] };
                 Vec3 footMidW = Scl(Add(footTargetW[0], footTargetW[1]), 0.5f);
                 Vec3 overFeet = Sub(headW, footMidW);
@@ -4486,33 +4511,14 @@ void Crouch(uintptr_t comp, float* a, int n, bool liveDrawRefresh = false)
             const float crouchPitchDeg = nativeCrouch ? 0.0f : ((crouchC / leg) * 24.0f);
             const float sprintPitchDeg = sprint01 * 11.0f;
             const float landPitchDeg   = fminf(landDip / 45.0f, 1.0f) * 9.0f;
-            // Marrow Heptabody hand-to-chest coupling: reaching hands forward/down/across twists & pitches the spine organically!
-            float handYawDeg = 0.0f, handPitchDeg = 0.0f;
-            {
-                float hr0[3], hr1[3], ha0[3][3], ha1[3][3];
-                bool ok0 = CameraHandPose(0, hr0, ha0);
-                bool ok1 = CameraHandPose(1, hr1, ha1);
-                if (ok0 || ok1) {
-                    Vec3 hm = {};
-                    int hc = 0;
-                    if (ok0) { hm = Add(hm, Vec3{ hr0[0], hr0[1], hr0[2] }); ++hc; }
-                    if (ok1) { hm = Add(hm, Vec3{ hr1[0], hr1[1], hr1[2] }); ++hc; }
-                    hm = Scl(hm, 1.0f / (float)hc);
-                    float hfM = (hm.x * bodyFwdW.x + hm.y * bodyFwdW.y) / fmaxf(ws, 100.0f);
-                    float hrM = (hm.x * bodyRightW.x + hm.y * bodyRightW.y) / fmaxf(ws, 100.0f);
-                    // Reaching hands sideways twists chest smoothly toward work area (preventing shoulder pinching)
-                    handYawDeg = fminf(fmaxf(atan2f(hrM, fmaxf(hfM, 0.28f)) * 57.29578f * 0.28f, -15.0f), 15.0f);
-                    // Reaching far forward leans chest subtly into reach (or slightly upright when reaching high overhead)
-                    if (hfM > 0.42f) handPitchDeg = fminf((hfM - 0.42f) * 22.0f, 10.0f);
-                }
-            }
+            // Keep spine strictly decoupled from hand aim so moving the right hand NEVER twists or moves the body!
             const float targetPitch = nativeCrouch ? 0.0f
                 : climbing ? 4.0f
-                : fminf(fmaxf(leanFwdDeg + crouchPitchDeg + sprintPitchDeg + landPitchDeg + handPitchDeg, -10.0f), 28.0f);
+                : fminf(fmaxf(leanFwdDeg + crouchPitchDeg + sprintPitchDeg + landPitchDeg, -10.0f), 28.0f);
             const float targetRoll  = climbing ? 0.0f : leanSideDeg;
             const float headRelDeg  = WrapRad(headYawRad - bodyYawRad) * 57.29578f;
             const float targetYaw   = climbing ? 0.0f
-                                               : fminf(fmaxf(headRelDeg * 0.30f + handYawDeg * 0.70f, -24.0f), 24.0f);
+                                               : fminf(fmaxf(headRelDeg * 0.30f, -18.0f), 18.0f);
 
             if (!liveDrawRefresh && dt > 0.0f) {
                 const float spAlpha = fminf(dt / 0.08f, 1.0f);
@@ -5017,7 +5023,7 @@ static void ApplyVRBodyFrame(uintptr_t comp, float* a, int n, bool liveDrawRefre
     }
     float l2w[16];
     for (int i = 0; i < 16; i++) { uint32_t u = ReadU32(comp + l2wOff + i * 4); memcpy(&l2w[i], &u, 4); }
-    if (!liveDrawRefresh) BodyCompFrameNow(comp, l2w);
+    BodyCompFrameNow(comp, l2w, !liveDrawRefresh);
     Vec3 rx = V3(l2w), ry = V3(l2w + 4), rz = V3(l2w + 8);
     float scale = Len(rx);
     if (scale < 1e-4f) return;
@@ -10569,6 +10575,16 @@ bool BodyWeaponMuzzleOffset(float outRightUpFwdM[3])
     outRightUpFwdM[0] = g_autoMuzzleR.load(std::memory_order_relaxed);
     outRightUpFwdM[1] = g_autoMuzzleU.load(std::memory_order_relaxed);
     outRightUpFwdM[2] = g_autoMuzzleF.load(std::memory_order_relaxed);
+    return true;
+}
+
+bool BodyWeaponMuzzleWorld(float outWorld[3])
+{
+    if (!outWorld || !g_liveMuzzleOk.load(std::memory_order_acquire)) return false;
+    if (GetTickCount() - g_liveMuzzleAt.load(std::memory_order_relaxed) > 150u) return false;
+    outWorld[0] = g_liveMuzzleW[0].load(std::memory_order_relaxed);
+    outWorld[1] = g_liveMuzzleW[1].load(std::memory_order_relaxed);
+    outWorld[2] = g_liveMuzzleW[2].load(std::memory_order_relaxed);
     return true;
 }
 // (not posed for half a second - vehicle form, a scene, no body: the right hand)

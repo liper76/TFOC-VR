@@ -2300,7 +2300,7 @@ static void UpdatePlayerProjectileRoll(uintptr_t pawn)
     static DWORD s_scanUntil = 0;
     static DWORD s_lastScanAt = 0;
     static uintptr_t s_projCls = 0;
-    static int oInst = -2, oRot = -2, oRotRate = -2, oComps = -2, oHidden = -2;
+    static int oInst = -2, oRot = -2, oRotRate = -2, oComps = -2, oHidden = -2, oLoc = -2, oVel = -2;
     static uint32_t mHidden = 0;
     static DWORD s_loggedAt = 0;
     static char s_loggedCls[64] = {};
@@ -2337,6 +2337,8 @@ static void UpdatePlayerProjectileRoll(uintptr_t pawn)
         oRotRate = PropOffset("Engine.Actor.RotationRate");
         oComps = PropOffset("Engine.Actor.Components");
         oHidden = PropOffset("Engine.Actor.bHidden", &mHidden);
+        oLoc = PropOffset("Engine.Actor.Location");
+        oVel = PropOffset("Engine.Actor.Velocity");
     }
     if (!s_projCls || oInst < 0 || oRot < 0) return;
 
@@ -2363,19 +2365,31 @@ static void UpdatePlayerProjectileRoll(uintptr_t pawn)
             }
             struct ScanCtx {
                 uintptr_t pawn, projCls;
-                int oInst, oHidden;
+                int oInst, oHidden, oLoc, oVel, oComps;
                 uint32_t mHidden;
                 TrackedProj* proj;
                 int rollUU;
                 DWORD now;
                 bool skipGrenade;
+                bool hasMuzzle;
+                float muzzleW[3];
+                float aimTgtW[3];
+                float pawnLoc[3];
                 uintptr_t* simPtrs;
                 int simN;
                 char* loggedCls;
                 DWORD* loggedAt;
                 uintptr_t* cidCls;
                 int8_t* cidIsProj;
-            } ctx = { pawn, s_projCls, oInst, oHidden, mHidden, s_proj, g_aimPov.roll, now, GrenadeHeld(),
+            };
+            float muzW[3] = {}, pLoc[3] = {};
+            bool hasMuz = BodyWeaponMuzzleWorld(muzW);
+            if (oLoc > 0) ReadMem(pawn + oLoc, pLoc, 12);
+            Vec3 aDir = RotatorToMat(g_aimPov.pitch, g_aimPov.yaw, 0).col(0);
+            float hitDist = fminf(fmaxf(g_aimHitMeters * kWorldScale, 400.0f), 12000.0f);
+            float tgtW[3] = { g_aimPov.x + aDir.x * hitDist, g_aimPov.y + aDir.y * hitDist, g_aimPov.z + aDir.z * hitDist };
+            ScanCtx ctx = { pawn, s_projCls, oInst, oHidden, oLoc, oVel, oComps, mHidden, s_proj, g_aimPov.roll, now, GrenadeHeld(),
+                      hasMuz, { muzW[0], muzW[1], muzW[2] }, { tgtW[0], tgtW[1], tgtW[2] }, { pLoc[0], pLoc[1], pLoc[2] },
                       simPtrs, simN, s_loggedCls, &s_loggedAt, s_cidCls, s_cidIsProj };
 
             ForEachActor([](uintptr_t a, void* p) -> bool {
@@ -2407,6 +2421,42 @@ static void UpdatePlayerProjectileRoll(uintptr_t pawn)
                     c.proj[slot] = { a, cls, ReadU32(a + 0x04), ReadU32(a + 0x18), c.rollUU, c.now };
                     char cn[64] = {};
                     ObjName(cls, cn, sizeof cn);
+                    // Snap freshly spawned weapon projectiles directly onto the live 3D barrel muzzle tip!
+                    if (c.hasMuzzle && c.oLoc > 0 && !strstr(cn, "Grenade") && !strstr(cn, "Detpack")) {
+                        float pl[3] = {};
+                        if (ReadMem(a + c.oLoc, pl, 12)) {
+                            float dx = pl[0] - c.pawnLoc[0], dy = pl[1] - c.pawnLoc[1], dz = pl[2] - c.pawnLoc[2];
+                            if (dx * dx + dy * dy + dz * dz < 380.0f * 380.0f) {
+                                __try {
+                                    float* locPtr = (float*)(a + c.oLoc);
+                                    locPtr[0] = c.muzzleW[0]; locPtr[1] = c.muzzleW[1]; locPtr[2] = c.muzzleW[2];
+                                    if (c.oVel > 0) {
+                                        float* velPtr = (float*)(a + c.oVel);
+                                        float spd = sqrtf(velPtr[0] * velPtr[0] + velPtr[1] * velPtr[1] + velPtr[2] * velPtr[2]);
+                                        if (spd > 50.0f) {
+                                            float tx = c.aimTgtW[0] - c.muzzleW[0];
+                                            float ty = c.aimTgtW[1] - c.muzzleW[1];
+                                            float tz = c.aimTgtW[2] - c.muzzleW[2];
+                                            float tl = sqrtf(tx * tx + ty * ty + tz * tz);
+                                            if (tl > 10.0f) {
+                                                velPtr[0] = (tx / tl) * spd;
+                                                velPtr[1] = (ty / tl) * spd;
+                                                velPtr[2] = (tz / tl) * spd;
+                                            }
+                                        }
+                                    }
+                                    if (c.oComps >= 0) {
+                                        uintptr_t cData = ReadU32(a + c.oComps);
+                                        uint32_t cNum = ReadU32(a + c.oComps + 4);
+                                        for (uint32_t ci = 0; cData >= 0x10000 && ci < cNum && ci < 32; ++ci) {
+                                            uintptr_t comp = ReadU32(cData + ci * 4);
+                                            if (comp && IsLiveObject(comp)) *(volatile uint32_t*)(comp + 0x38) |= 0x04u;
+                                        }
+                                    }
+                                } __except (EXCEPTION_EXECUTE_HANDLER) {}
+                            }
+                        }
+                    }
                     if (strcmp(c.loggedCls, cn) != 0 || c.now - *c.loggedAt > 3000u) {
                         strcpy_s(c.loggedCls, 64, cn);
                         *c.loggedAt = c.now;
@@ -5749,6 +5799,15 @@ static bool FirstPerson(uintptr_t cam, TPOV* pov, const VREyeView& eye)
         aim.z = base.z + hw.z + g_wallPush[1].z + g_selfCol.off[1].z;
         // Mounted weapons retain their native barrel origin in the view/trace hooks.
         const bool onTurretAim = WeaponsMountedTurret(pawn);
+        if (!onTurretAim && WeaponsRobotForm()) {
+            float muzW[3] = {};
+            if (BodyWeaponMuzzleWorld(muzW)) {
+                float mdx = muzW[0] - aim.x, mdy = muzW[1] - aim.y, mdz = muzW[2] - aim.z;
+                if (mdx * mdx + mdy * mdy + mdz * mdz < (1.4f * kWorldScale) * (1.4f * kWorldScale)) {
+                    aim.x = muzW[0]; aim.y = muzW[1]; aim.z = muzW[2];
+                }
+            }
+        }
         if (eye.eye == 0 && !onTurretAim) {
             Vec3 origin = {aim.x, aim.y, aim.z}, direction = RotatorToMat(aim.pitch, aim.yaw, 0).col(0);
             UpdateAimHit(pawn, origin, direction);
@@ -7480,7 +7539,8 @@ static void UpdateTightWallCollision(uintptr_t pawn)
     const bool nativeCrouching = BodyPawnNativeCrouching(pawn);
     if (!climbing && !nativeCrouching && g_pl.origGroundSpeed > 100.0f && oGS > 0) {
         const float liveGS = readF(pawn + oGS, g_pl.origGroundSpeed);
-        const bool vanillaSlowActive = (liveGS > 50.0f && liveGS < g_pl.origGroundSpeed * 0.94f) || VRIsRightAimingADS();
+        // Never slow down movement while aiming (ADS / LT): keep full standing/sprint speed!
+        const bool vanillaSlowActive = !VRIsRightAimingADS() && (liveGS > 50.0f && liveGS < g_pl.origGroundSpeed * 0.94f);
         const DWORD hitElapsed = now - CameraLastDamageTick();
         const float hitSlowMul = (hitElapsed < 500u)
             ? (0.66f + 0.34f * ((float)hitElapsed / 500.0f))
@@ -7516,13 +7576,8 @@ static void UpdateTightWallCollision(uintptr_t pawn)
         }
     }
     if (oAcc > 0 && g_pl.origAccelRate > 100.0f) {
-        if (abilityBurst || climbing || g_cfg.physWeight <= 0.05f) {
-            writeF(pawn + oAcc, g_pl.origAccelRate);
-        } else {
-            const float w = fminf(g_cfg.physWeight, 1.5f);
-            const float targetAcc = fmaxf(g_pl.origAccelRate / (1.0f + 0.42f * massW * w), 420.0f);
-            writeF(pawn + oAcc, targetAcc);
-        }
+        // Keep full crisp native AccelRate so left-stick movement never feels sluggish or smeared
+        writeF(pawn + oAcc, g_pl.origAccelRate);
     }
 
     // ---- E) Subtle Horizontal Wall Pushback & Havok Prop Body-Shove (Bare-Hand Push-Up Vault Removed; Never on Bruticus/Grimlock!) ----
