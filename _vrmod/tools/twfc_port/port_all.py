@@ -19,7 +19,7 @@ MP_MAPS = [
     # Base PC (8)
     (DIR_BASE, 'MP_IAC_Berth',     'MP_TWFC_Berth',     []),
     (DIR_BASE, 'MP_IAC_Rust',      'MP_TWFC_Rust',      []),
-    (DIR_BASE, 'MP_IAC_Seed',      'MP_TWFC_Seed',      []),
+    (DIR_BASE, 'MP_IAC_Seed',      'MP_TWFC_Seed',      ['MP_IAC_Global_Art_m.xxx']),
     (DIR_BASE, 'MP_IAC_Streets',   'MP_TWFC_Streets',   []),
     (DIR_BASE, 'MP_KON_Molten',    'MP_TWFC_Molten',    []),
     (DIR_BASE, 'MP_ORB_Debris',    'MP_TWFC_Debris',    ['MP_ORB_Art_m.xxx']),

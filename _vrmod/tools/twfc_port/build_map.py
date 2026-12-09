@@ -104,7 +104,9 @@ def _emit_twfc_smc_from_spd(
     be = src_art.big_endian
     en = '>' if be else '<'
     sm_src_ref = struct.unpack_from(en + 'i', spd['StaticMesh'][3], 0)[0]
-    sm_src_name = src_art.obj_name(sm_src_ref) if sm_src_ref > 0 else ''
+    if sm_src_ref == 0:
+        return 0
+    sm_src_name = src_art.obj_name(sm_src_ref) or ''
     sm_low = sm_src_name.lower()
     # Skip volumetric fog envelopes that render as opaque cards/cylinders
     if any(k in sm_low for k in ('fogplane', 'fogvolume', 'fogsheet')):
@@ -117,17 +119,21 @@ def _emit_twfc_smc_from_spd(
         mcnt = struct.unpack_from(en + 'I', mraw, 0)[0]
         src_mrefs = list(struct.unpack_from(en + f'{mcnt}i', mraw, 4))
         # UE3 convention: 0 ('None') means keep the StaticMesh's default material for this slot
-        mrefs = [conv.convert_material(r) if r > 0 else 0 for r in src_mrefs]
+        mrefs = [conv.convert_material(r) if r != 0 else 0 for r in src_mrefs]
         if all(r == 0 for r in mrefs):
             mrefs = None
         if (
             src_mrefs
-            and any(r > 0 and r in conv.hidden_mats for r in src_mrefs)
-            and all((r <= 0 or r in conv.hidden_mats) for r in src_mrefs)
+            and any(r != 0 and r in conv.hidden_mats for r in src_mrefs)
+            and all((r == 0 or r in conv.hidden_mats) for r in src_mrefs)
         ):
             has_hidden_fx_mat = True
 
-    sm_dst_ref = conv.convert_static_mesh(sm_src_ref)
+    if sm_src_ref > 0:
+        sm_dst_ref = conv.convert_static_mesh(sm_src_ref)
+    else:
+        from convert_assets import root_outer_pkg_name
+        sm_dst_ref = conv.convert_external_static_mesh(sm_src_name, root_outer_pkg_name(src_art, sm_src_ref) or '')
     if not sm_dst_ref:
         return 0
 
@@ -240,6 +246,144 @@ def _inject_standalone_smas(
             'StaticMeshComponents',
             struct.pack(f'<I{len(dst_smc_refs)}i', len(dst_smc_refs), *dst_smc_refs),
         ))
+        abuf.extend(write_prop_none(dst_art))
+        abuf.extend(dst_matrices)
+        dst_art.exports[smca_ref - 1].data = bytes(abuf)
+        created.append(smca_ref)
+        stats['smcas'] += 1
+    return created
+
+
+def _inject_destructible_actors(
+    src_pkg: UPKPackage,
+    conv: AssetConverter,
+    dst_art: UPKPackage,
+    pl_ref: int,
+    cls_smca: int,
+    arch_smca: int,
+    cls_smc: int,
+    arch_smc: int,
+    art_idx: int,
+    stats: Dict[str, Any],
+) -> List[int]:
+    """Emit intact StaticMeshes of PersistentLevel TnStaticDestructibleActors as SMCA batches."""
+    src_pl = src_pkg.find_export('PersistentLevel', 'Level')
+    if src_pl is None:
+        return []
+    be = src_pkg.big_endian
+    en = '>' if be else '<'
+    from convert_assets import root_outer_pkg_name
+
+    bp_mesh_cache: Dict[int, List[int]] = {}
+
+    def _get_bp_intact_meshes(bp_ref: int) -> List[int]:
+        if bp_ref in bp_mesh_cache:
+            return bp_mesh_cache[bp_ref]
+        out: List[int] = []
+        if bp_ref <= 0 or bp_ref > len(src_pkg.exports):
+            bp_mesh_cache[bp_ref] = out
+            return out
+        try:
+            _, bpr = parse_props(src_pkg, src_pkg.exports[bp_ref - 1].data, find_props_start(src_pkg, src_pkg.exports[bp_ref - 1].data))
+            bpd = props_to_dict(bpr)
+            if 'PieceBlueprints' not in bpd:
+                bp_mesh_cache[bp_ref] = out
+                return out
+            praw = bpd['PieceBlueprints'][3]
+            pcnt = struct.unpack_from(en + 'I', praw, 0)[0]
+            for pref in struct.unpack_from(en + f'{pcnt}i', praw, 4):
+                if pref <= 0 or pref > len(src_pkg.exports):
+                    continue
+                _, ppr = parse_props(src_pkg, src_pkg.exports[pref - 1].data, find_props_start(src_pkg, src_pkg.exports[pref - 1].data))
+                ppd = props_to_dict(ppr)
+                if 'StateBlueprints' not in ppd:
+                    continue
+                sraw = ppd['StateBlueprints'][3]
+                scnt = struct.unpack_from(en + 'I', sraw, 0)[0]
+                if scnt == 0:
+                    continue
+                s0 = struct.unpack_from(en + 'i', sraw, 4)[0]
+                if s0 <= 0 or s0 > len(src_pkg.exports):
+                    continue
+                _, spr = parse_props(src_pkg, src_pkg.exports[s0 - 1].data, find_props_start(src_pkg, src_pkg.exports[s0 - 1].data))
+                spd = props_to_dict(spr)
+                if 'EffectFactories' not in spd:
+                    continue
+                fraw = spd['EffectFactories'][3]
+                fcnt = struct.unpack_from(en + 'I', fraw, 0)[0]
+                for fref in struct.unpack_from(en + f'{fcnt}i', fraw, 4):
+                    if fref <= 0 or fref > len(src_pkg.exports):
+                        continue
+                    if src_pkg.export_class_name(src_pkg.exports[fref - 1]) != 'HmStaticMeshDestructionEffectFactory':
+                        continue
+                    _, fpr = parse_props(src_pkg, src_pkg.exports[fref - 1].data, find_props_start(src_pkg, src_pkg.exports[fref - 1].data))
+                    fpd = props_to_dict(fpr)
+                    if 'Mesh' in fpd and len(fpd['Mesh'][3]) >= 4:
+                        mref = struct.unpack_from(en + 'i', fpd['Mesh'][3], 0)[0]
+                        if mref != 0:
+                            out.append(mref)
+        except Exception:
+            pass
+        bp_mesh_cache[bp_ref] = out
+        return out
+
+    items = []
+    for idx, e in enumerate(src_pkg.exports):
+        if e.outer_index != src_pl or src_pkg.export_class_name(e) != 'TnStaticDestructibleActor':
+            continue
+        pd = _resolve_prop_chain(src_pkg, idx + 1)
+        if 'bHidden' in pd and bool(pd['bHidden'][3]):
+            continue
+        dc_ref = struct.unpack_from(en + 'i', pd['DestructibleComponent'][3], 0)[0] if 'DestructibleComponent' in pd else 0
+        if dc_ref <= 0:
+            continue
+        dpd = _resolve_prop_chain(src_pkg, dc_ref)
+        bp_ref = struct.unpack_from(en + 'i', dpd['Blueprint'][3], 0)[0] if 'Blueprint' in dpd else 0
+        if bp_ref <= 0:
+            continue
+        meshes = _get_bp_intact_meshes(bp_ref)
+        if not meshes:
+            continue
+        loc = read_fvec(pd['Location'][3], be) if 'Location' in pd else (0.0, 0.0, 0.0)
+        rot = read_frot(pd['Rotation'][3], be) if 'Rotation' in pd else (0, 0, 0)
+        a_scale = struct.unpack_from(en + 'f', pd['DrawScale'][3], 0)[0] if 'DrawScale' in pd else 1.0
+        a_s3d = read_fvec(pd['DrawScale3D'][3], be) if 'DrawScale3D' in pd else (1.0, 1.0, 1.0)
+        s3d = (a_s3d[0] * a_scale, a_s3d[1] * a_scale, a_s3d[2] * a_scale)
+        mat_bytes = _ue3_rot_loc_fmatrix(loc, rot)
+        for mref in meshes:
+            items.append((mref, mat_bytes, s3d))
+
+    created: List[int] = []
+    batch_sz = 16
+    for start in range(0, len(items), batch_sz):
+        chunk = items[start:start + batch_sz]
+        smca_ref = dst_art.add_export(
+            class_index=cls_smca, super_index=0, outer_index=pl_ref,
+            obj_name=f'TWFC_SMCA_DES_{art_idx}_{stats["smcas"]}',
+            archetype_index=arch_smca, object_flags=0x0007000100000000, data=b'',
+        )
+        dst_smc_refs: List[int] = []
+        dst_matrices = bytearray()
+        for mref, mat_bytes, s3d in chunk:
+            if mref > 0:
+                sm_dst = conv.convert_static_mesh(mref)
+            else:
+                sm_dst = conv.convert_external_static_mesh(src_pkg.obj_name(mref), root_outer_pkg_name(src_pkg, mref) or '')
+            if not sm_dst:
+                continue
+            smc_r = _emit_tfoc_smc(
+                dst_art, smca_ref, cls_smc, arch_smc,
+                f'TWFC_SMC_DES_{art_idx}_{stats["smcs"]}',
+                sm_dst, scale3d=s3d,
+            )
+            dst_smc_refs.append(smc_r)
+            dst_matrices.extend(mat_bytes)
+            stats['smcs'] += 1
+            stats['smas'] += 1
+        if not dst_smc_refs:
+            continue
+        abuf = bytearray(struct.pack('<i', 0))
+        abuf.extend(write_prop_array(dst_art, 'StaticMeshComponents', struct.pack(f'<I{len(dst_smc_refs)}i', len(dst_smc_refs), *dst_smc_refs)))
         abuf.extend(write_prop_none(dst_art))
         abuf.extend(dst_matrices)
         dst_art.exports[smca_ref - 1].data = bytes(abuf)
@@ -763,17 +907,26 @@ def _port_twfc_lighting(src_pkgs: List[UPKPackage], dst_art: UPKPackage) -> Tupl
         new_lc_refs.append(lref)
         lc_mats.extend(mat_bytes)
 
-    # Calibrate SkyLight from TWFC SkyLightComponent (or very dim mood-matched fill for underground maps)
+    # Calibrate SkyLight with 65% desaturation + Beast GI bounce approximation
+    def _desat_bgra(col4: bytes, factor: float = 0.65, scale: float = 1.0) -> bytes:
+        b, g, r = col4[0], col4[1], col4[2]
+        lum = 0.30 * r + 0.59 * g + 0.11 * b
+        nb = min(255, max(0, int((lum * factor + b * (1.0 - factor)) * scale)))
+        ng = min(255, max(0, int((lum * factor + g * (1.0 - factor)) * scale)))
+        nr = min(255, max(0, int((lum * factor + r * (1.0 - factor)) * scale)))
+        return bytes([nb, ng, nr, 255])
+
     if best_sky is not None:
-        sky_br = max(0.16, min(best_sky[0] * 1.8, 0.45))
-        sky_col = best_sky[1]
-        sky_lbr = sky_br * 0.65
-        sky_lcol = best_sky[3]
+        sky_br = max(0.32, min(best_sky[0] * 2.2, 0.52))
+        sky_col = _desat_bgra(best_sky[1], 0.65, 1.0)
+        sky_lbr = sky_br * 0.85
+        sky_lcol = _desat_bgra(best_sky[1], 0.75, 0.80)
     else:
-        sky_br = 0.10
-        sky_lbr = 0.08
-        sky_col = best_fog[2] if best_fog is not None else (twfc_lights[0][3] if twfc_lights else b'\x60\x68\x78\xff')
-        sky_lcol = bytes([int(sky_col[0] * 0.55), int(sky_col[1] * 0.55), int(sky_col[2] * 0.55), 255])
+        sky_br = 0.20
+        sky_lbr = 0.16
+        base_c = best_fog[2] if best_fog is not None else (twfc_lights[0][3] if twfc_lights else b'\x80\x88\x90\xff')
+        sky_col = _desat_bgra(base_c, 0.65, 0.90)
+        sky_lcol = _desat_bgra(base_c, 0.75, 0.70)
 
     eng_imp = dst_art.find_import('Engine', 'Package')
     if eng_imp:
@@ -1145,8 +1298,13 @@ def inject_twfc_art(
             new_actors.append(smca_ref)
             stats['smcas'] += 1
 
-        # 1b. Standalone StaticMeshActors -> SMCA batches
+        # 1b. Standalone StaticMeshActors / StaticInterpActors / InterpActors -> SMCA batches
         new_actors.extend(_inject_standalone_smas(
+            src_art, conv, dst_art, pl_ref,
+            cls_smca, arch_smca, cls_smc, arch_smc, art_idx, stats,
+        ))
+        # 1c. Intact meshes of TnStaticDestructibleActors -> SMCA batches
+        new_actors.extend(_inject_destructible_actors(
             src_art, conv, dst_art, pl_ref,
             cls_smca, arch_smca, cls_smc, arch_smc, art_idx, stats,
         ))
@@ -1197,9 +1355,77 @@ def inject_twfc_art(
         stats['bs_conv'] += conv.stat_bs_converted
         stats['bs_gen'] += conv.stat_bs_generated
 
-    # 4. BlockingVolumes from src_base
-    if src_base is not None and last_conv is not None:
-        blk_base = last_conv.convert_blocking_volumes(src_base, 'TWFC_BLK_BASE')
+    # 4. Also inject ALL visual static meshes (SMCAs, SMAs/InterpActors, TnStaticDestructibleActors) + BlockingVolumes from src_base!
+    if src_base is not None:
+        base_conv = AssetConverter(src_base, dst_art, tfc, max_tex_dim=max_tex_dim)
+        b_idx = len(src_pkgs)
+        be_b = src_base.big_endian
+        en_b = '>' if be_b else '<'
+        for e in src_base.exports:
+            if src_base.export_class_name(e) != 'StaticMeshCollectionActor':
+                continue
+            p, props = parse_props(src_base, e.data, 4)
+            pd = props_to_dict(props)
+            if 'StaticMeshComponents' not in pd:
+                continue
+            arr = pd['StaticMeshComponents'][3]
+            smc_cnt = struct.unpack_from(en_b + 'I', arr, 0)[0]
+            if smc_cnt == 0 or len(e.data) - p < smc_cnt * 64:
+                continue
+            src_smc_refs = list(struct.unpack_from(en_b + f'{smc_cnt}i', arr, 4))
+            smca_ref = dst_art.add_export(
+                class_index=cls_smca, super_index=0, outer_index=pl_ref,
+                obj_name=f'TWFC_SMCA_BASE_{stats["smcas"]}',
+                archetype_index=arch_smca, object_flags=0x0007000100000000, data=b'',
+            )
+            dst_smc_refs = []
+            dst_matrices = bytearray()
+            for k, smc_ref in enumerate(src_smc_refs):
+                if smc_ref <= 0:
+                    continue
+                smc_exp = src_base.exports[smc_ref - 1]
+                _, sprops = parse_props(src_base, smc_exp.data, 8)
+                spd = props_to_dict(sprops)
+                dst_smc_ref = _emit_twfc_smc_from_spd(
+                    src_base, base_conv, dst_art, smca_ref, cls_smc, arch_smc,
+                    spd, f'TWFC_SMC_BASE_{stats["smcs"]}',
+                )
+                if not dst_smc_ref:
+                    continue
+                dst_smc_refs.append(dst_smc_ref)
+                stats['smcs'] += 1
+                mat_off = p + k * 64
+                if be_b:
+                    dst_matrices.extend(struct.pack('<16f', *struct.unpack_from('>16f', e.data, mat_off)))
+                else:
+                    dst_matrices.extend(e.data[mat_off:mat_off + 64])
+            if not dst_smc_refs:
+                continue
+            abuf = bytearray(struct.pack('<i', 0))
+            abuf.extend(write_prop_array(dst_art, 'StaticMeshComponents', struct.pack(f'<I{len(dst_smc_refs)}i', len(dst_smc_refs), *dst_smc_refs)))
+            abuf.extend(write_prop_none(dst_art))
+            abuf.extend(dst_matrices)
+            dst_art.exports[smca_ref - 1].data = bytes(abuf)
+            new_actors.append(smca_ref)
+            stats['smcas'] += 1
+
+        new_actors.extend(_inject_standalone_smas(
+            src_base, base_conv, dst_art, pl_ref,
+            cls_smca, arch_smca, cls_smc, arch_smc, b_idx, stats,
+        ))
+        new_actors.extend(_inject_destructible_actors(
+            src_base, base_conv, dst_art, pl_ref,
+            cls_smca, arch_smca, cls_smc, arch_smc, b_idx, stats,
+        ))
+        stats['tex_ext'] += base_conv.stat_tex_ext
+        stats['tex_inl'] += base_conv.stat_tex_inline
+        stats['mat_ts'] += base_conv.stat_mat_ts
+        stats['mat_tpv'] += base_conv.stat_mat_tpv
+        stats['mat_fb'] += base_conv.stat_mat_fallback
+        stats['bs_conv'] += base_conv.stat_bs_converted
+        stats['bs_gen'] += base_conv.stat_bs_generated
+
+        blk_base = base_conv.convert_blocking_volumes(src_base, 'TWFC_BLK_BASE')
         if blk_base:
             b_smca = dst_art.add_export(
                 class_index=cls_smca,

@@ -155,9 +155,16 @@ class TFCIndex:
     def __init__(self, twfc_root: str = r'C:\Games\Transformers - War for Cybertron'):
         self.tfc_files: Dict[str, str] = {}
         self.xxx_files: Dict[str, str] = {}
+        self.pc_xxx_files: Dict[str, str] = {}
         for p in glob.glob(os.path.join(twfc_root, '**', '*.tfc'), recursive=True):
             base = os.path.splitext(os.path.basename(p))[0].lower()
             self.tfc_files[base] = p
+        pc_cooked = os.path.join(twfc_root, 'TransGame', 'CookedPC')
+        if os.path.isdir(pc_cooked):
+            for p in glob.glob(os.path.join(pc_cooked, '*.xxx')):
+                base = os.path.splitext(os.path.basename(p))[0].lower()
+                self.pc_xxx_files[base] = p
+                self.xxx_files[base] = p
         for p in glob.glob(os.path.join(twfc_root, '**', '*.xxx'), recursive=True):
             base = os.path.splitext(os.path.basename(p))[0].lower()
             if base not in self.xxx_files:
@@ -696,6 +703,7 @@ class AssetConverter:
 
         mips: List[Tuple[int, int, bytes]] = []
         used_ext = False
+        max_orig_dim = 0
         for _ in range(mip_count):
             if p + 20 > len(src_exp.data):
                 break
@@ -716,6 +724,10 @@ class AssetConverter:
                 break
             mx, my = struct.unpack_from(en + '2I', src_exp.data, p)
             p += 8
+            if mx > max_orig_dim:
+                max_orig_dim = mx
+            if my > max_orig_dim:
+                max_orig_dim = my
 
             if raw_mip and mx > 0 and my > 0 and mx <= self.max_tex_dim and my <= self.max_tex_dim:
                 try:
@@ -728,6 +740,14 @@ class AssetConverter:
                     mips.append((mx, my, mip_bytes))
                     if is_ext:
                         used_ext = True
+
+        # On BE DLC packages, external mip offsets often miss PS3 TFCs and fall back to 128px inline mips.
+        # Recover full-res 1024px PC LE mips directly from TransGame/CookedPC/<outer_pkg>.xxx!
+        if be and outer_pkg and (not mips or max(mips[0][0], mips[0][1]) < min(max_orig_dim, self.max_tex_dim)):
+            pc_ref = self._convert_texture2d_from_pc_pkg(src_name, outer_pkg)
+            if pc_ref is not None:
+                self.tex_cache[src_ref] = pc_ref
+                return pc_ref
 
         if not mips:
             return None
@@ -1643,12 +1663,184 @@ class AssetConverter:
         self.unlit_tex_cache[ckey] = new_tex
         return new_tex
 
+    def _get_ext_pc_pkg(self, outer_name: Optional[str]):
+        """Load and cache an external PC LE TWFC package from TransGame/CookedPC/<outer_name>.xxx."""
+        if not outer_name:
+            return None
+        ostem = outer_name.lower()
+        pkg_path = self.tfc.pc_xxx_files.get(ostem) or self.tfc.xxx_files.get(ostem)
+        if not pkg_path:
+            return None
+        ext_pkgs = getattr(self, '_ext_pkg_cache', None)
+        if ext_pkgs is None:
+            ext_pkgs = {}
+            self._ext_pkg_cache = ext_pkgs
+        ext_caches = getattr(self, '_ext_tex_caches', None)
+        if ext_caches is None:
+            ext_caches = {}
+            self._ext_tex_caches = ext_caches
+        if ostem not in ext_pkgs:
+            try:
+                ext_pkgs[ostem] = UPKPackage.load(pkg_path)
+                ext_caches[ostem] = {}
+            except Exception:
+                ext_pkgs[ostem] = None
+                ext_caches[ostem] = {}
+        pkg = ext_pkgs[ostem]
+        if pkg is None:
+            return None
+        return pkg, pkg_path, ext_caches[ostem]
+
+    def _convert_texture2d_from_pc_pkg(self, src_name: str, outer_pkg: str) -> Optional[int]:
+        got = self._get_ext_pc_pkg(outer_pkg)
+        if not got:
+            return None
+        ext_pkg, pkg_path, ext_cache = got
+        if ext_pkg.big_endian:
+            return None
+        tlow = src_name.lower()
+        found_ref = 0
+        for idx, ex in enumerate(ext_pkg.exports):
+            if ext_pkg.export_class_name(ex) == 'Texture2D' and ext_pkg.names[ex.object_name[0]][0].lower() == tlow:
+                found_ref = idx + 1
+                break
+        if found_ref <= 0:
+            return None
+        saved_src, saved_dir, saved_cache = self.src, self.src_dir, self.tex_cache
+        try:
+            self.src = ext_pkg
+            self.src_dir = os.path.dirname(pkg_path)
+            self.tex_cache = ext_cache
+            return self.convert_texture2d(found_ref)
+        finally:
+            self.src, self.src_dir, self.tex_cache = saved_src, saved_dir, saved_cache
+
+    def _extract_twfc_textureset_ext(self, mat_ref: int, depth: int = 0) -> Optional[Tuple[str, str]]:
+        """Walk TWFC MIC parent chain to find an imported external TextureSet (ts_ref < 0)."""
+        if mat_ref <= 0 or depth > 6 or mat_ref > len(self.src.exports):
+            return None
+        exp = self.src.exports[mat_ref - 1]
+        if self.src.export_class_name(exp) != 'MaterialInstanceConstant':
+            return None
+        en = '>' if self.src.big_endian else '<'
+        try:
+            _, props = parse_props(self.src, exp.data, find_props_start(self.src, exp.data))
+            pd = props_to_dict(props)
+            if 'TextureSetParameterValues' in pd:
+                raw = pd['TextureSetParameterValues'][3]
+                cnt = struct.unpack_from(en + 'I', raw, 0)[0]
+                ap = 4
+                for _ in range(cnt):
+                    ap, sub = parse_props(self.src, raw, ap)
+                    spd = props_to_dict(sub)
+                    if 'ParameterValue' in spd and len(spd['ParameterValue'][3]) >= 4:
+                        ts_ref = struct.unpack_from(en + 'i', spd['ParameterValue'][3], 0)[0]
+                        if ts_ref < 0:
+                            ts_nm = self.src.obj_name(ts_ref)
+                            outer = root_outer_pkg_name(self.src, ts_ref)
+                            if ts_nm and outer:
+                                return (ts_nm, outer)
+            if 'Parent' in pd and len(pd['Parent'][3]) >= 4:
+                pref = struct.unpack_from(en + 'i', pd['Parent'][3], 0)[0]
+                if pref > 0:
+                    return self._extract_twfc_textureset_ext(pref, depth + 1)
+        except Exception:
+            pass
+        return None
+
+    def _resolve_external_textureset_by_name(self, ts_name: str, outer_pkg: str) -> Optional[Tuple[int, Optional[int]]]:
+        """Resolve an imported TextureSet (e.g. ENV_Crater_CLR_TEXSET in ENV_IAC_Ground_p) into (c_dst, m_dst)."""
+        got = self._get_ext_pc_pkg(outer_pkg)
+        if not got:
+            return None
+        ext_pkg, pkg_path, ext_cache = got
+        en = '>' if ext_pkg.big_endian else '<'
+        tlow = ts_name.lower()
+        c_ref = m_ref = 0
+        for idx, ex in enumerate(ext_pkg.exports):
+            if ext_pkg.export_class_name(ex) == 'TextureSet' and ext_pkg.names[ex.object_name[0]][0].lower() == tlow:
+                try:
+                    _, props = parse_props(ext_pkg, ex.data, 4)
+                    pd = props_to_dict(props)
+                    if 'Intermediates' in pd:
+                        raw = pd['Intermediates'][3]
+                        cnt = struct.unpack_from(en + 'I', raw, 0)[0]
+                        refs = struct.unpack_from(en + f'{cnt}i', raw, 4)
+                        if len(refs) >= 1 and refs[0] > 0:
+                            c_ref = refs[0]
+                        if len(refs) >= 2 and refs[1] > 0:
+                            m_ref = refs[1]
+                except Exception:
+                    pass
+                break
+        if c_ref <= 0:
+            stem = tlow
+            for suf in ('_texset', '_txtset', '_clr'):
+                if stem.endswith(suf):
+                    stem = stem[:-len(suf)]
+            pair = self._find_texset_pair_in_pkg(ext_pkg, stem)
+            if pair:
+                c_ref, m_ref = pair
+        if c_ref <= 0:
+            return None
+        saved_src, saved_dir, saved_cache = self.src, self.src_dir, self.tex_cache
+        try:
+            self.src = ext_pkg
+            self.src_dir = os.path.dirname(pkg_path)
+            self.tex_cache = ext_cache
+            c_dst = self.convert_texture2d(c_ref)
+            m_dst = self.convert_texture2d(m_ref) if m_ref > 0 else None
+        finally:
+            self.src, self.src_dir, self.tex_cache = saved_src, saved_dir, saved_cache
+        if c_dst:
+            return (c_dst, m_dst)
+        return None
+
+    def convert_external_static_mesh(self, sm_name: str, outer_pkg: str) -> Optional[int]:
+        """Resolve and convert an imported StaticMesh (sm_ref < 0) from TransGame/CookedPC/<outer_pkg>.xxx."""
+        got = self._get_ext_pc_pkg(outer_pkg)
+        if not got:
+            return None
+        ext_pkg, pkg_path, ext_cache = got
+        slow = sm_name.lower()
+        found_ref = 0
+        for idx, ex in enumerate(ext_pkg.exports):
+            if ext_pkg.export_class_name(ex) == 'StaticMesh' and ext_pkg.names[ex.object_name[0]][0].lower() == slow:
+                found_ref = idx + 1
+                break
+        if found_ref <= 0:
+            return None
+        ext_sm_caches = getattr(self, '_ext_sm_caches', None)
+        if ext_sm_caches is None:
+            ext_sm_caches = {}
+            self._ext_sm_caches = ext_sm_caches
+        ext_mat_caches = getattr(self, '_ext_mat_caches', None)
+        if ext_mat_caches is None:
+            ext_mat_caches = {}
+            self._ext_mat_caches = ext_mat_caches
+        ostem = outer_pkg.lower()
+        ext_sm_caches.setdefault(ostem, {})
+        ext_mat_caches.setdefault(ostem, {})
+        saved = (self.src, self.src_dir, self.tex_cache, self.sm_cache, self.mat_cache)
+        try:
+            self.src = ext_pkg
+            self.src_dir = os.path.dirname(pkg_path)
+            self.tex_cache = ext_cache
+            self.sm_cache = ext_sm_caches[ostem]
+            self.mat_cache = ext_mat_caches[ostem]
+            return self.convert_static_mesh(found_ref)
+        finally:
+            self.src, self.src_dir, self.tex_cache, self.sm_cache, self.mat_cache = saved
+
     def _create_solid_dxt1_texture(self, name_hint: str, src_ref: int, rgb: Tuple[float, float, float]) -> int:
         if not hasattr(self, 'solid_tex_cache'):
             self.solid_tex_cache = {}
-        r = min(255, max(0, int(rgb[0] * 255)))
-        g = min(255, max(0, int(rgb[1] * 255)))
-        b = min(255, max(0, int(rgb[2] * 255)))
+        # Clamp solid fallback luminance so untextured panels never blow out to pure bright white
+        peak = max(rgb[0], rgb[1], rgb[2], 1e-6)
+        scale = min(1.0, 0.45 / peak)
+        r = min(255, max(0, int(rgb[0] * scale * 255)))
+        g = min(255, max(0, int(rgb[1] * scale * 255)))
+        b = min(255, max(0, int(rgb[2] * scale * 255)))
         key = (r, g, b)
         if key in self.solid_tex_cache:
             return self.solid_tex_cache[key]
@@ -1775,11 +1967,12 @@ class AssetConverter:
         twfc_vecs, twfc_scalars, twfc_parents = self._extract_twfc_mic_params(src_ref)
         parents_low = ' '.join(twfc_parents).lower()
 
-        # Never map broken procedural distortion/modulate cards or DefaultMaterial to opaque geometry
+        # Never map broken procedural distortion/modulate/glass-floor cards or DefaultMaterial to opaque/white geometry
         if src_name == 'DefaultMaterial' or bm == 'BLEND_Modulate' or any(
             k in low for k in (
                 'steam_mat', 'forcefield', 'hidistort',
-                'refractive_glass', 'iac_glass_matinst', 'cboard', 'groundblobs',
+                'refractive_glass', 'iac_glass', 'engergonglass', 'energonglass',
+                'energyfence', 'cboard', 'groundblobs',
                 'transparency_mat', 'bcksillouhettesmoke',
             )
         ):
@@ -1828,6 +2021,27 @@ class AssetConverter:
                 self.stat_mat_ts += 1
                 return new_mic
 
+        # Resolve imported external TextureSet (ts_ref < 0, e.g. ENV_Crater_CLR_TEXSET in ENV_IAC_Ground_p)
+        if src_ref not in self.hidden_mats and self.donor_brdf_mic_ref and self.donor_ts_ref:
+            ext_ts = self._extract_twfc_textureset_ext(src_ref)
+            if not ext_ts and src_name == 'Crater_EdgeGlow_MAT':
+                ext_ts = ('ENV_Crater_CLR_TEXSET', 'ENV_IAC_Ground_p')
+            if ext_ts:
+                ext_pair = self._resolve_external_textureset_by_name(ext_ts[0], ext_ts[1])
+                if ext_pair:
+                    c_dst, m_dst = ext_pair
+                    use_donor = self.donor_brdf_mic_ref
+                    use_tail_offs = None
+                    if bm == 'BLEND_Masked' and self.donor_masked_mic_ref:
+                        use_donor = self.donor_masked_mic_ref
+                        use_tail_offs = self.donor_masked_tail_ts_offs
+                    elif 'env_core_base_shader' in parents_low and self.donor_core_mic_ref:
+                        use_donor = self.donor_core_mic_ref
+                    new_mic = self._clone_brdf_mic(src_name, src_ref, c_dst, m_dst, donor_ref=use_donor, tail_ts_offs=use_tail_offs)
+                    self.mat_cache[src_ref] = new_mic
+                    self.stat_mat_ts += 1
+                    return new_mic
+
         tex_src_ref = self._extract_twfc_diffuse_tex(src_ref)
         tex_dst_ref = self.convert_texture2d(tex_src_ref) if tex_src_ref else None
 
@@ -1868,8 +2082,8 @@ class AssetConverter:
                 if solid_rgb is not None:
                     tex_dst_ref = self._create_solid_dxt1_texture(src_name, src_ref, solid_rgb)
         if tex_dst_ref and src_ref not in self.hidden_mats:
-            is_unlit = is_trans or is_emiss_name or is_glow_fx or any(
-                k in low for k in ('sky', 'sign', 'logo', 'holo', 'hallogram', 'glow', 'beam', 'screen', 'monitor', 'fence', 'circuit', 'waterfall', 'river')
+            is_unlit = is_trans or is_emiss_name or is_glow_fx or ('skydome' in parents_low) or any(
+                k in low for k in ('sky', 'spacedome', 'skydome', 'cloud', 'sign', 'logo', 'holo', 'hallogram', 'glow', 'beam', 'screen', 'monitor', 'fence', 'circuit', 'waterfall', 'river')
             )
             if is_unlit and self.donor_unlit_mic_ref:
                 tex_dst_ref = self._prepare_unlit_texture(src_ref, src_name, tex_dst_ref)
