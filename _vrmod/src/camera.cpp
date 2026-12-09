@@ -7735,57 +7735,48 @@ static bool TryLiveCustomCharHangar(void* self, uintptr_t cam, TPOV* pov)
 static bool TryLiveFrontEndHangar(void* self, uintptr_t cam, TPOV* pov)
 {
     static bool s_tried = false, s_failed = false, s_found = false;
-    static DWORD s_frontEndSince = 0, s_streamAt = 0, s_scanAt = 0;
-    static float s_hangarPos[3] = {};
+    static DWORD s_lobbySince = 0, s_streamAt = 0, s_scanAt = 0;
+    static float s_hangarPos[3] = { 260.0f, 0.0f, 300.0f };
 
-    if (!g_isFrontEndMap || g_cfg.menuRoomMode != 1 || MovieAnyPlaying() || g_panoCap.active) {
-        if (!g_isFrontEndMap) { s_tried = false; s_failed = false; s_found = false; s_frontEndSince = 0; }
+    // Live 3D UI_CustomCharacter_m rotunda hangar runs natively on UI_Lobby_m / UI_Lobby_ESC_m (MP & Escalation lobbies).
+    // Main Menu (UI_FrontEnd_m) uses the instant D3D11 VR room (ark_hangar.jpg = UI_CustomCharacter_m 360 rotunda).
+    if (!g_isLobbyOrCustomMap || g_cfg.menuRoomMode != 1 || MovieAnyPlaying() || g_panoCap.active) {
+        if (!g_isLobbyOrCustomMap) { s_tried = false; s_failed = false; s_found = false; s_lobbySince = 0; }
         g_liveHangarActive = false;
         return false;
     }
     DWORD now = GetTickCount();
-    if (!s_frontEndSince) s_frontEndSince = now;
+    if (!s_lobbySince) s_lobbySince = now;
     if (s_failed) { g_liveHangarActive = false; return false; }
-
-    if (!s_tried) {
-        if (now - s_frontEndSince < 1200) { g_liveHangarActive = false; return false; }
-        uintptr_t pc = ReadU32(cam + g_pad.pcOwner);
-        if (pc && IsLiveObject(pc)) {
-            s_tried = true;
-            s_streamAt = now;
-            Log("camera: hybrid menu room - requesting streamlevel in UI_CustomCharacter_m");
-            EngineConsoleCommand(pc, "streamlevel in UI_CustomCharacter_m");
-        }
-        g_liveHangarActive = false;
-        return false;
-    }
 
     if (!s_found) {
         if (now - s_scanAt >= 200) {
             s_scanAt = now;
-            struct HangarScan { bool ok; float pos[3]; int locOff; } hs = { false, {}, g_fp.location };
+            struct HangarScan { bool ok; } hs = { false };
             ForEachActor([](uintptr_t a, void* ctx) -> bool {
                 auto& h = *(HangarScan*)ctx;
                 char path[256] = "";
                 if (!ObjPath(a, path, sizeof path)) return true;
                 if (!strstr(path, "UI_CustomCharacter_m.")) return true;
-                if (!strstr(path, "ArkChair") && !strstr(path, "ENV_IAC_SliceFloor") && !strstr(path, "PointLight")) return true;
-                float lp[3] = {};
-                if (h.locOff > 0 && ReadMem(a + h.locOff, lp, 12) && isfinite(lp[0])) {
-                    h.pos[0] = lp[0]; h.pos[1] = lp[1]; h.pos[2] = lp[2] + 180.0f;
-                    h.ok = true;
-                    return false;
-                }
-                return true;
+                h.ok = true;
+                return false;
             }, &hs);
             if (hs.ok) {
-                memcpy(s_hangarPos, hs.pos, sizeof s_hangarPos);
+                s_hangarPos[0] = 260.0f; s_hangarPos[1] = 0.0f; s_hangarPos[2] = 300.0f;
                 s_found = true;
-                Log("camera: hybrid live UI_CustomCharacter_m hangar active at %.0f %.0f %.0f",
+                Log("camera: live 3D UI_CustomCharacter_m lobby hangar active at %.0f %.0f %.0f",
                     s_hangarPos[0], s_hangarPos[1], s_hangarPos[2]);
-            } else if (now - s_streamAt > 2500) {
+            } else if (!s_tried && (now - s_lobbySince >= 250)) {
+                uintptr_t pc = ReadU32(cam + g_pad.pcOwner);
+                if (pc && IsLiveObject(pc)) {
+                    s_tried = true;
+                    s_streamAt = now;
+                    Log("camera: lobby live hangar - requesting streamlevel in UI_CustomCharacter_m");
+                    EngineConsoleCommand(pc, "streamlevel in UI_CustomCharacter_m");
+                }
+            } else if (s_tried && (now - s_streamAt > 3000)) {
                 s_failed = true;
-                Log("camera: hybrid live UI_CustomCharacter_m unavailable -> seamless D3D11 VR room active");
+                Log("camera: live UI_CustomCharacter_m unavailable on this lobby -> D3D11 VR rotunda room active");
             }
         }
         if (!s_found) { g_liveHangarActive = false; return false; }
@@ -7795,7 +7786,7 @@ static bool TryLiveFrontEndHangar(void* self, uintptr_t cam, TPOV* pov)
     VREyeView eye, eye2;
     if (!VRBeginStereoPair(eye, eye2)) { g_liveHangarActive = false; return false; }
     g_base.x = s_hangarPos[0]; g_base.y = s_hangarPos[1]; g_base.z = s_hangarPos[2];
-    g_bodyYaw = 0.0f;
+    g_bodyYaw = 32768.0f;
     TPOV l = *pov, r = *pov;
     HeldPov(eye, l);
     HeldPov(eye2, r);

@@ -43,7 +43,9 @@ void RefreshLiveCaptureState()
     bool pruned = false;
     uintptr_t capPtr = 0;
     uint32_t capFlags = 0;
+    char capMovieName[128] = "";
     bool customCharOpen = false;
+    bool otherMenuOpen = false;
     static int s_movieInfoOff = -2;
     if (s_movieInfoOff == -2) {
         s_movieInfoOff = PropOffset("GFxUI.GFxMoviePlayer.MovieInfo");
@@ -59,20 +61,27 @@ void RefreshLiveCaptureState()
         bool ok = false;
         uint32_t f = ReadU32(e.ptr + flagsOff, &ok);
         if (ok && (f & 0xFFFF0000u) == 0 && (f & 0x401u) == 0x401u) {
-            if (!capPtr) { capPtr = e.ptr; capFlags = f; }
+            char mn[128] = "";
             if (s_movieInfoOff > 0) {
                 uintptr_t mi = ReadU32(e.ptr + s_movieInfoOff);
-                if (mi && IsLiveObject(mi)) {
-                    char mn[128] = "";
-                    if (ObjName(mi, mn, sizeof mn) && (strstr(mn, "CustomCharacter") || strstr(mn, "Customize"))) {
+                if (mi && IsLiveObject(mi) && ObjName(mi, mn, sizeof mn)) {
+                    if (strstr(mn, "Custom") || strstr(mn, "Customize") || strstr(mn, "Loadout")) {
                         customCharOpen = true;
+                    } else if (!_stricmp(mn, "MPLobby_GFX") || strstr(mn, "Lobby") ||
+                               strstr(mn, "FrontEnd") || strstr(mn, "MainMenu") || strstr(mn, "Escalation")) {
+                        otherMenuOpen = true;
                     }
                 }
+            }
+            if (!capPtr) {
+                capPtr = e.ptr;
+                capFlags = f;
+                strncpy_s(capMovieName, mn, sizeof(capMovieName) - 1);
             }
         }
         ++i;
     }
-    CustomCharSetMovieActive(customCharOpen);
+    CustomCharSetMovieState(customCharOpen, otherMenuOpen);
     if (pruned) {
         std::vector<uintptr_t> live;
         live.reserve(g_movieEntries.size());
@@ -82,7 +91,8 @@ void RefreshLiveCaptureState()
     }
     if (capPtr) {
         if (capPtr != g_shown) {
-            Log("ui: a menu takes the pad (%08X, flags %X)", (unsigned)capPtr, capFlags);
+            Log("ui: a menu takes the pad (%08X, flags %X, movie=%s)", (unsigned)capPtr, capFlags,
+                capMovieName[0] ? capMovieName : "?");
             g_shown = capPtr;
         }
         g_capturesInput.store(true, std::memory_order_relaxed);

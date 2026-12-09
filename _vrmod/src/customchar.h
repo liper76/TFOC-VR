@@ -19,9 +19,16 @@ int       CustomCharSelectedClass();
 void      CustomCharGetSelectedPanelUV(float& u0, float& u1);
 void      CustomCharQueueNavDir(int dir);   // -1 = Left, +1 = Right
 int       CustomCharTakeNavDir();
+void      CustomCharQueueSlotOpen(int slotIdx); // 0..2
+int       CustomCharTakeSlotOpen();             // -1 when idle
+void      CustomCharQueueFactionToggle();
+bool      CustomCharTakeFactionToggle();
+void      CustomCharQueueBack();
+bool      CustomCharTakeBack();
 
-// Called from ui.cpp / gfx.cpp on game thread when CustomCharacter_GFX is open & active.
+// Called from ui.cpp / gfx.cpp on game thread when CustomCharacter_GFX or another menu is open & active.
 void CustomCharSetMovieActive(bool active);
+void CustomCharSetMovieState(bool customCharOpen, bool otherMenuOpen);
 
 // Called from camera.cpp (game thread, menu camera path) every tick.
 // Returns true when stereo hangar rendering should be active for UI_CustomCharacter_m.

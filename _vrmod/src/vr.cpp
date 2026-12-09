@@ -7,6 +7,7 @@
 // The game's own frame cap stays on - removing it breaks vehicles in this game.
 #include "common.h"
 #include "customchar.h"
+#include "progression.h"
 #include "vrkeyboard.h"
 #include "voice.h"
 #include "textchat.h"
@@ -3459,13 +3460,38 @@ static void UpdateInput()
         // Only pass grips as LB/RB inside an actual menu (and NOT while in VR Character Customizer, where Grip rotates/zooms the robot!)
         if (menuUp && !ccActive && gL && !g_in.menuGripLock[0]) p.wButtons |= XINPUT_GAMEPAD_LEFT_SHOULDER;
         if (menuUp && !ccActive && gR && !g_in.menuGripLock[1]) p.wButtons |= XINPUT_GAMEPAD_RIGHT_SHOULDER;
+        static WORD s_ccSeq[8] = {};
+        static int  s_ccSeqLen = 0, s_ccSeqIdx = 0, s_ccSeqTick = 0;
         if (ccActive && !ccTryOn) {
-            static int s_ccNavPulse = 0, s_ccNavDir = 0;
+            auto pushSeq = [&](WORD btn) {
+                if (s_ccSeqLen < 8) s_ccSeq[s_ccSeqLen++] = btn;
+            };
             int reqDir = CustomCharTakeNavDir();
-            if (reqDir != 0) { s_ccNavDir = reqDir; s_ccNavPulse = 6; }
-            if (s_ccNavPulse > 0) {
-                p.wButtons |= (s_ccNavDir < 0) ? XINPUT_GAMEPAD_DPAD_LEFT : XINPUT_GAMEPAD_DPAD_RIGHT;
-                s_ccNavPulse--;
+            if (reqDir != 0) {
+                s_ccSeqLen = s_ccSeqIdx = s_ccSeqTick = 0;
+                pushSeq(reqDir < 0 ? XINPUT_GAMEPAD_DPAD_LEFT : XINPUT_GAMEPAD_DPAD_RIGHT);
+            }
+            int reqSlot = CustomCharTakeSlotOpen();
+            if (reqSlot >= 0 && reqSlot <= 2) {
+                s_ccSeqLen = s_ccSeqIdx = s_ccSeqTick = 0;
+                pushSeq(XINPUT_GAMEPAD_DPAD_UP);
+                pushSeq(XINPUT_GAMEPAD_DPAD_UP);
+                for (int si = 0; si < reqSlot; ++si) pushSeq(XINPUT_GAMEPAD_DPAD_DOWN);
+                pushSeq(XINPUT_GAMEPAD_A);
+            }
+            if (CustomCharTakeFactionToggle()) {
+                s_ccSeqLen = s_ccSeqIdx = s_ccSeqTick = 0;
+                pushSeq(XINPUT_GAMEPAD_Y);
+            }
+            if (CustomCharTakeBack()) {
+                s_ccSeqLen = s_ccSeqIdx = s_ccSeqTick = 0;
+                pushSeq(XINPUT_GAMEPAD_B);
+            }
+            if (s_ccSeqIdx < s_ccSeqLen) {
+                if (s_ccSeqTick < 4) p.wButtons |= s_ccSeq[s_ccSeqIdx];
+                if (++s_ccSeqTick >= 7) { s_ccSeqTick = 0; s_ccSeqIdx++; }
+            } else {
+                s_ccSeqLen = s_ccSeqIdx = s_ccSeqTick = 0;
             }
             static DWORD s_ccGestMs = 0;
             float ccDt = s_ccGestMs ? std::min(std::max((float)(now - s_ccGestMs) * 0.001f, 0.001f), 0.1f) : 0.016f;
@@ -3489,6 +3515,8 @@ static void UpdateInput()
                 CustomCharAddStickHeight(rs.y, ccDt);
                 p.sThumbRY = 0;
             }
+        } else {
+            s_ccSeqLen = s_ccSeqIdx = s_ccSeqTick = 0;
         }
         if (lClick) p.wButtons |= XINPUT_GAMEPAD_LEFT_THUMB;
         static int s_cutXformPulse = 0;
@@ -13372,10 +13400,11 @@ static bool BuildSettings(XrCompositionLayerQuad& q)
 }
 
 // Shared 3D cyan laser ray from either aiming controller to a target quad (VR Settings panel or docked menu button)
-static bool BuildPanelLaserRay(const XrPosef& head, const XrCompositionLayerQuad& panel, XrTime time, XrCompositionLayerQuad& outRay, bool onlyWhenHit, bool* outHit = nullptr, int* outHand = nullptr, float* outU = nullptr)
+static bool BuildPanelLaserRay(const XrPosef& head, const XrCompositionLayerQuad& panel, XrTime time, XrCompositionLayerQuad& outRay, bool onlyWhenHit, bool* outHit = nullptr, int* outHand = nullptr, float* outU = nullptr, float* outV = nullptr)
 {
     if (outHit) *outHit = false;
     if (outU) *outU = 0.5f;
+    if (outV) *outV = 0.5f;
     int prefH = g_menuHand.load();
     if (outHand) *outHand = prefH;
     if (!time) return false;
@@ -13383,7 +13412,7 @@ static bool BuildPanelLaserRay(const XrPosef& head, const XrCompositionLayerQuad
     static Chain beam;
     if (!beam.sc && !MakeLineChain(beam, 0.22f, 0.86f, 1.0f)) return false;
 
-    float hitU = 0.5f;
+    float hitU = 0.5f, hitV = 0.5f;
     auto testHand = [&](int h, XrPosef& aim, XrVector3f& dir, float& beamLen) -> bool {
         if (!xr.aimSpace[h] || !LocateSpace(xr.aimSpace[h], time, aim)) return false;
         dir = QRot(aim.orientation, { 0, 0, -1 });
@@ -13398,6 +13427,7 @@ static bool BuildPanelLaserRay(const XrPosef& head, const XrCompositionLayerQuad
             float u = 0.5f + x / panel.size.width, v = 0.5f - y / panel.size.height;
             if (along > 0.05f && along < 5.0f && u >= -0.04f && u <= 1.04f && v >= -0.04f && v <= 1.04f) {
                 hitU = u;
+                hitV = v;
                 XrVector3f hit = CalAdd(p, QRot(panel.pose.orientation, { x, y, 0.004f }));
                 XrVector3f toHit = CalSub(hit, aim.position);
                 float dist = CalLen(toHit);
@@ -13428,6 +13458,7 @@ static bool BuildPanelLaserRay(const XrPosef& head, const XrCompositionLayerQuad
     if (outHand) *outHand = useH;
     if (outHit) *outHit = hitPanel;
     if (outU && hitPanel) *outU = hitU;
+    if (outV && hitPanel) *outV = hitV;
     if ((onlyWhenHit && !hitPanel) || beamLen < 0.04f) return false;
 
     const float startOff = 0.02f;
@@ -13607,17 +13638,18 @@ static XrPosef CockpitLocalToWorld(float lx, float ly, float lz, float relYawRad
 
 static int BuildCustomCharCockpit(const XrPosef& headPose, MenuSurface (&outSurfs)[2])
 {
-    if (!g_hudHasImage) return 0;
     const bool recenter = CustomCharConsumeConsoleReset() || g_menuRecenterReq.exchange(false);
-    // Anchor cockpit to the focused character's direction & vertical height while keeping a FIXED readable distance & panel size!
+    // Anchor cockpit to the focused character's direction & torso height along the eye->robot ray (FIXED readable size!)
     float pawnL[3] = { 0.0f, 0.0f, -3.25f };
     const bool hasAnchor = CustomCharGetAnchorLocal(pawnL);
     float dx = hasAnchor ? (pawnL[0] - headPose.position.x) : 0.0f;
     float dz = hasAnchor ? (pawnL[2] - headPose.position.z) : -3.25f;
     float hLen = sqrtf(dx * dx + dz * dz);
     float targetYaw = (hLen > 0.15f) ? atan2f(-dx, -dz) : 0.0f;
+    float tProj = std::min(1.22f / std::max(hLen, 0.40f), 1.0f);
+    float rawTargetY = headPose.position.y + (pawnL[1] - headPose.position.y) * tProj;
     float targetY = hasAnchor
-        ? std::max(headPose.position.y - 0.55f, std::min(headPose.position.y + 0.45f, pawnL[1]))
+        ? std::max(headPose.position.y - 0.45f, std::min(headPose.position.y + 0.45f, rawTargetY))
         : headPose.position.y;
     XrVector3f targetOrigin = { headPose.position.x, targetY, headPose.position.z };
     if (!g_ccCockpit.placed || recenter) {
@@ -13635,84 +13667,242 @@ static int BuildCustomCharCockpit(const XrPosef& headPose, MenuSurface (&outSurf
         g_ccCockpit.yaw += dyaw * a;
     }
 
-    if (CustomCharIsOverview()) {
-        // Class Overview: crop strictly to ONLY the selected character's full native panel (hiding the other 3 panels!)
-        float u0 = 0.04f, u1 = 0.33f;
-        CustomCharGetSelectedPanelUV(u0, u1);
-        XrPosef cardPose = CockpitLocalToWorld(0.0f, -0.38f, -1.12f, 0.0f, 18.0f * 0.0174532925f);
-        InitSubCropSurface(outSurfs[0], g_hudChain.sc, g_hudChain.width, g_hudChain.height,
-                           cardPose, 0.85f, u0, 0.64f, u1, 0.915f);
-        return outSurfs[0].valid ? 1 : 0;
-    }
+    // Class Overview: DO NOT display TFOC's native Overview Flash panel (our custom VR card replaces it -> zero hover ping-pong!)
+    if (CustomCharIsOverview()) return 0;
+    if (!g_hudHasImage) return 0;
 
-    // Class Edit: Symmetric Dual-Wing Native UI (zero black box, zero borders, bottom gamepad hints v>0.92 cropped out!)
-    const float ang = 25.0f * 0.0174532925f;
-    XrPosef leftPose  = CockpitLocalToWorld(-0.66f, -0.02f, -1.25f,  ang, 0.0f);
-    XrPosef rightPose = CockpitLocalToWorld( 0.66f, -0.02f, -1.25f, -ang, 0.0f);
+    // Class Edit: Mirror-Symmetric Dual-Wing Native UI (inner edges -0.388 m / +0.390 m around centered robot!)
+    const float ang = 24.0f * 0.0174532925f;
+    XrPosef leftPose  = CockpitLocalToWorld(-0.68f, 0.0f, -1.22f,  ang, 0.0f);
+    XrPosef rightPose = CockpitLocalToWorld( 0.71f, 0.0f, -1.22f, -ang, 0.0f);
     InitSubCropSurface(outSurfs[0], g_hudChain.sc, g_hudChain.width, g_hudChain.height,
-                       leftPose, 0.66f, 0.02f, 0.04f, 0.34f, 0.92f);
+                       leftPose,  0.64f, 0.02f, 0.04f, 0.34f, 0.92f);
     InitSubCropSurface(outSurfs[1], g_hudChain.sc, g_hudChain.width, g_hudChain.height,
-                       rightPose, 0.78f, 0.56f, 0.03f, 0.98f, 0.92f);
+                       rightPose, 0.70f, 0.62f, 0.03f, 0.97f, 0.92f);
     return (outSurfs[0].valid && outSurfs[1].valid) ? 2 : 0;
 }
 
-// Large glowing ◀ / ▶ Teletraan-1 navigation arrows flanking the selected character's panel on Overview
-static int BuildCustomCharNavArrows(const XrPosef& head, XrTime time, XrCompositionLayerQuad (&out)[3])
+// Custom Teletraan-1 VR Overview Card (Персонаж 1/2/3 + Сменить фракцию [Y] + Назад [B]) flanked by glowing ◀ / ▶ arrows
+static int BuildCustomCharOverviewUI(const XrPosef& head, XrTime time, XrCompositionLayerQuad (&out)[4])
 {
     if (!g_ccCockpit.placed || SettingsIsOpen() || MovieAnyPlaying()) { g_ccToolbarHover = false; return 0; }
-    static Chain arrChain[2];
-    static int s_lastHov[2] = { -1, -1 };
-    static int s_prevSide = 0;
+    static Chain cardChain, arrChain[2];
+    static int s_lastCardKey = -1;
+    static int s_lastArrHov[2] = { -1, -1 };
+    static int s_prevItem = 0;
     static bool s_trigWas = false, s_aWas = false;
-    const UINT S = 180;
-    const float sz = 0.16f;
+
+    const UINT CW = 680, CH = 430;
+    const UINT AS = 180;
+    const float tiltRad = 18.0f * 0.0174532925f;
+
+    XrCompositionLayerQuad card = { XR_TYPE_COMPOSITION_LAYER_QUAD };
+    card.layerFlags = XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT;
+    card.space = xr.localSpace;
+    card.eyeVisibility = XR_EYE_VISIBILITY_BOTH;
+    card.pose = CockpitLocalToWorld(0.0f, -0.34f, -1.12f, 0.0f, tiltRad);
+    card.size = { 0.82f, 0.82f * ((float)CH / (float)CW) };
+
+    XrCompositionLayerQuad arrQuads[2] = { { XR_TYPE_COMPOSITION_LAYER_QUAD }, { XR_TYPE_COMPOSITION_LAYER_QUAD } };
     const float xs[2] = { -0.54f, 0.54f };
-
-    XrCompositionLayerQuad quads[2] = { { XR_TYPE_COMPOSITION_LAYER_QUAD }, { XR_TYPE_COMPOSITION_LAYER_QUAD } };
-    XrCompositionLayerQuad hitRay = {};
-    bool haveRay = false;
-    int hovSide = 0; // 1 = left, 2 = right
-    int hitHand = g_menuHand.load();
-
     for (int i = 0; i < 2; ++i) {
-        quads[i].layerFlags = XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT;
-        quads[i].space = xr.localSpace;
-        quads[i].eyeVisibility = XR_EYE_VISIBILITY_BOTH;
-        quads[i].pose = CockpitLocalToWorld(xs[i], -0.38f, -1.10f, 0.0f, 18.0f * 0.0174532925f);
-        quads[i].size = { sz, sz };
-        XrCompositionLayerQuad rTmp;
-        bool hit = false;
-        int hTmp = hitHand;
-        bool hr = BuildPanelLaserRay(head, quads[i], time, rTmp, true, &hit, &hTmp);
-        if (hit) { hovSide = i + 1; hitHand = hTmp; if (hr) { hitRay = rTmp; haveRay = true; } }
+        arrQuads[i].layerFlags = XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT;
+        arrQuads[i].space = xr.localSpace;
+        arrQuads[i].eyeVisibility = XR_EYE_VISIBILITY_BOTH;
+        arrQuads[i].pose = CockpitLocalToWorld(xs[i], -0.34f, -1.10f, 0.0f, tiltRad);
+        arrQuads[i].size = { 0.16f, 0.16f };
     }
 
-    g_ccToolbarHover = (hovSide != 0);
-    if (hovSide != 0 && hovSide != s_prevSide) VRHaptic(hitHand, 0.22f, 0.022f);
-    s_prevSide = hovSide;
+    // Unified raycast across Card buttons (1..5) and Left/Right arrows (6..7)
+    XrCompositionLayerQuad hitRay = {};
+    bool haveRay = false;
+    int hovItem = 0; // 1=Slot0, 2=Slot1, 3=Slot2, 4=Faction, 5=Back, 6=LeftArrow, 7=RightArrow
+    int hitHand = g_menuHand.load();
+
+    {
+        XrCompositionLayerQuad rTmp;
+        bool hit = false;
+        float hu = 0.5f, hv = 0.5f;
+        int hTmp = hitHand;
+        bool hr = BuildPanelLaserRay(head, card, time, rTmp, true, &hit, &hTmp, &hu, &hv);
+        if (hit && hu >= 0.0f && hu <= 1.0f && hv >= 0.0f && hv <= 1.0f) {
+            float px = hu * (float)CW, py = hv * (float)CH;
+            if (px >= 34.0f && px <= 646.0f) {
+                if (py >= 96.0f && py <= 164.0f) hovItem = 1;
+                else if (py >= 176.0f && py <= 244.0f) hovItem = 2;
+                else if (py >= 256.0f && py <= 324.0f) hovItem = 3;
+                else if (py >= 344.0f && py <= 404.0f) {
+                    if (px <= 406.0f) hovItem = 4;
+                    else if (px >= 422.0f) hovItem = 5;
+                }
+            }
+            if (hovItem != 0) { hitHand = hTmp; if (hr) { hitRay = rTmp; haveRay = true; } }
+        }
+    }
+    if (hovItem == 0) {
+        for (int i = 0; i < 2; ++i) {
+            XrCompositionLayerQuad rTmp;
+            bool hit = false;
+            int hTmp = hitHand;
+            bool hr = BuildPanelLaserRay(head, arrQuads[i], time, rTmp, true, &hit, &hTmp);
+            if (hit) { hovItem = 6 + i; hitHand = hTmp; if (hr) { hitRay = rTmp; haveRay = true; } break; }
+        }
+    }
+
+    g_ccToolbarHover = (hovItem != 0);
+    if (hovItem != 0 && hovItem != s_prevItem) VRHaptic(hitHand, 0.22f, 0.022f);
+    s_prevItem = hovItem;
 
     bool trig = GetFloat(xr.trigger[hitHand]) > 0.65f;
     bool aBtn = GetBool(xr.btn[kA]);
-    if (hovSide != 0 && ((trig && !s_trigWas) || (aBtn && !s_aWas))) {
-        CustomCharQueueNavDir(hovSide == 1 ? -1 : +1);
+    if (hovItem != 0 && ((trig && !s_trigWas) || (aBtn && !s_aWas))) {
         VRHapticEx(hitHand, 0.35f, 0.04f, 220.0f);
+        switch (hovItem) {
+            case 1: CustomCharQueueSlotOpen(0); break;
+            case 2: CustomCharQueueSlotOpen(1); break;
+            case 3: CustomCharQueueSlotOpen(2); break;
+            case 4: CustomCharQueueFactionToggle(); break;
+            case 5: CustomCharQueueBack(); break;
+            case 6: CustomCharQueueNavDir(-1); break;
+            case 7: CustomCharQueueNavDir(+1); break;
+        }
     }
     s_trigWas = trig; s_aWas = aBtn;
 
+    const int selClass = std::min(std::max(CustomCharSelectedClass(), 0), 3);
+    static const int kSpecMap[4] = { 0, 1, 3, 2 }; // Podium: Scout, Destroyer, Titan, Scientist -> Progression spec
+    const int classLvl = ProgressionGetLevel(kSpecMap[selClass]);
+    const int cardKey = (hovItem & 7) | (selClass << 4) | (classLvl << 8) | ((int)g_cfg.english << 16);
+    if (!cardChain.sc || s_lastCardKey != cardKey) {
+        s_lastCardKey = cardKey;
+        BITMAPINFO bi = {};
+        bi.bmiHeader = { sizeof(BITMAPINFOHEADER), (LONG)CW, -(LONG)CH, 1, 32, BI_RGB };
+        void* bits = nullptr;
+        HDC dc = CreateCompatibleDC(nullptr);
+        HBITMAP bmp = CreateDIBSection(dc, &bi, DIB_RGB_COLORS, &bits, nullptr, 0);
+        if (bmp) {
+            HGDIOBJ ob = SelectObject(dc, bmp);
+            memset(bits, 0, (size_t)CW * CH * 4);
+            SetBkMode(dc, TRANSPARENT);
+            auto drawChamfer = [&](int x0, int y0, int x1, int y1, int c, COLORREF fill, COLORREF brd, int penW) {
+                POINT pts[8] = { {x0 + c, y0}, {x1 - c, y0}, {x1, y0 + c}, {x1, y1 - c},
+                                 {x1 - c, y1}, {x0 + c, y1}, {x0, y1 - c}, {x0, y0 + c} };
+                HBRUSH br = CreateSolidBrush(fill);
+                HPEN pn = CreatePen(PS_SOLID, penW, brd);
+                HGDIOBJ ob2 = SelectObject(dc, br), op2 = SelectObject(dc, pn);
+                Polygon(dc, pts, 8);
+                SelectObject(dc, op2); SelectObject(dc, ob2); DeleteObject(br); DeleteObject(pn);
+            };
+            // Outer glass panel
+            drawChamfer(4, 4, (int)CW - 4, (int)CH - 4, 22, RGB(8, 24, 38), RGB(36, 214, 255), 3);
+
+            // Header: Class title + Level badge
+            static const wchar_t* kClsRu[4] = {
+                L"\u0420\u0410\u0417\u0412\u0415\u0414\u0427\u0418\u041A",
+                L"\u0420\u0410\u0417\u0420\u0423\u0428\u0418\u0422\u0415\u041B\u042C",
+                L"\u0422\u0418\u0422\u0410\u041D",
+                L"\u0423\u0427\u0401\u041D\u042B\u0419"
+            };
+            static const wchar_t* kClsEn[4] = { L"INFILTRATOR", L"DESTROYER", L"TITAN", L"SCIENTIST" };
+            HFONT fnTitle = CreateFontW(-40, 0, 0, 0, FW_BOLD, 0, 0, 0, DEFAULT_CHARSET, 0, 0, ANTIALIASED_QUALITY, 0, L"Bahnschrift SemiBold Condensed");
+            HGDIOBJ of = SelectObject(dc, fnTitle);
+            SetTextColor(dc, RGB(230, 250, 255));
+            RECT rcTitle = { 36, 16, 480, 76 };
+            DrawTextW(dc, g_cfg.english ? kClsEn[selClass] : kClsRu[selClass], -1, &rcTitle, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+
+            drawChamfer(500, 22, 646, 70, 12, RGB(18, 52, 72), RGB(255, 184, 58), 2);
+            HFONT fnBtn = CreateFontW(-32, 0, 0, 0, FW_BOLD, 0, 0, 0, DEFAULT_CHARSET, 0, 0, ANTIALIASED_QUALITY, 0, L"Bahnschrift SemiBold Condensed");
+            SelectObject(dc, fnBtn);
+            wchar_t lvlBuf[32];
+            swprintf_s(lvlBuf, g_cfg.english ? L"LV. %d" : L"\u0423\u0420. %d", classLvl);
+            SetTextColor(dc, RGB(255, 224, 130));
+            RECT rcLvl = { 500, 22, 646, 70 };
+            DrawTextW(dc, lvlBuf, -1, &rcLvl, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+
+            HPEN divPn = CreatePen(PS_SOLID, 2, RGB(28, 145, 185));
+            HGDIOBJ odp = SelectObject(dc, divPn);
+            MoveToEx(dc, 34, 82, nullptr); LineTo(dc, (int)CW - 34, 82);
+            SelectObject(dc, odp); DeleteObject(divPn);
+
+            // 3 large character slot buttons
+            for (int row = 0; row < 3; ++row) {
+                int y0 = 96 + row * 80, y1 = y0 + 68;
+                bool isHov = (hovItem == row + 1);
+                drawChamfer(34, y0, 646, y1, 14,
+                            isHov ? RGB(34, 98, 132) : RGB(12, 38, 56),
+                            isHov ? RGB(255, 178, 48) : RGB(44, 200, 245),
+                            isHov ? 4 : 3);
+                wchar_t sBuf[48];
+                swprintf_s(sBuf, g_cfg.english ? L"CHARACTER %d" : L"\u041F\u0415\u0420\u0421\u041E\u041D\u0410\u0416 %d", row + 1);
+                SetTextColor(dc, isHov ? RGB(255, 246, 208) : RGB(212, 244, 255));
+                RECT rcRow = { 46, y0, 634, y1 };
+                DrawTextW(dc, sBuf, -1, &rcRow, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+            }
+
+            // Bottom row: Switch Faction [Y] + Back [B]
+            HFONT fnSm = CreateFontW(-28, 0, 0, 0, FW_BOLD, 0, 0, 0, DEFAULT_CHARSET, 0, 0, ANTIALIASED_QUALITY, 0, L"Bahnschrift SemiBold Condensed");
+            SelectObject(dc, fnSm);
+            {
+                bool isHov = (hovItem == 4);
+                drawChamfer(34, 344, 406, 404, 12,
+                            isHov ? RGB(34, 98, 132) : RGB(12, 34, 50),
+                            isHov ? RGB(255, 178, 48) : RGB(42, 180, 225),
+                            isHov ? 4 : 2);
+                SetTextColor(dc, isHov ? RGB(255, 246, 208) : RGB(188, 236, 250));
+                RECT rcF = { 40, 344, 400, 404 };
+                DrawTextW(dc, g_cfg.english ? L"SWITCH FACTION  [Y]" : L"\u0421\u041C\u0415\u041D\u0418\u0422\u042C \u0424\u0420\u0410\u041A\u0426\u0418\u042E  [Y]", -1, &rcF, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+            }
+            {
+                bool isHov = (hovItem == 5);
+                drawChamfer(422, 344, 646, 404, 12,
+                            isHov ? RGB(86, 44, 36) : RGB(24, 30, 42),
+                            isHov ? RGB(255, 178, 48) : RGB(160, 195, 215),
+                            isHov ? 4 : 2);
+                SetTextColor(dc, isHov ? RGB(255, 246, 208) : RGB(210, 232, 244));
+                RECT rcB = { 428, 344, 640, 404 };
+                DrawTextW(dc, g_cfg.english ? L"BACK  [B]" : L"\u041D\u0410\u0417\u0410\u0414  [B]", -1, &rcB, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+            }
+
+            GdiFlush();
+            std::vector<uint32_t> px((size_t)CW * CH, 0);
+            const bool rgba = (xr.format == DXGI_FORMAT_R8G8B8A8_UNORM || xr.format == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB);
+            const uint32_t* src = (const uint32_t*)bits;
+            for (UINT p = 0; p < CW * CH; ++p) {
+                uint32_t col = src[p] & 0x00FFFFFF;
+                if (!col) continue;
+                uint32_t rr = (col >> 16) & 0xFF, gg = (col >> 8) & 0xFF, bb = col & 0xFF;
+                uint32_t lum = std::max(rr, std::max(gg, bb));
+                uint32_t aa = (lum > 95) ? 242u : 192u;
+                px[p] = (rgba ? (rr | (gg << 8) | (bb << 16)) : (bb | (gg << 8) | (rr << 16))) | (aa << 24);
+            }
+            SelectObject(dc, of); DeleteObject(fnTitle); DeleteObject(fnBtn); DeleteObject(fnSm);
+            SelectObject(dc, ob); DeleteObject(bmp); DeleteDC(dc);
+            UploadRectChain(cardChain, CW, CH, px);
+        } else {
+            DeleteDC(dc);
+        }
+    }
+
     int outN = 0;
+    if (cardChain.sc) {
+        card.subImage.swapchain = cardChain.sc;
+        card.subImage.imageRect = { { 0, 0 }, { (int32_t)CW, (int32_t)CH } };
+        out[outN++] = card;
+    }
+
     for (int i = 0; i < 2; ++i) {
-        int isHov = (hovSide == i + 1) ? 1 : 0;
-        if (!arrChain[i].sc || s_lastHov[i] != isHov) {
-            s_lastHov[i] = isHov;
+        int isHov = (hovItem == 6 + i) ? 1 : 0;
+        if (!arrChain[i].sc || s_lastArrHov[i] != isHov) {
+            s_lastArrHov[i] = isHov;
             BITMAPINFO bi = {};
-            bi.bmiHeader = { sizeof(BITMAPINFOHEADER), (LONG)S, -(LONG)S, 1, 32, BI_RGB };
+            bi.bmiHeader = { sizeof(BITMAPINFOHEADER), (LONG)AS, -(LONG)AS, 1, 32, BI_RGB };
             void* bits = nullptr;
             HDC dc = CreateCompatibleDC(nullptr);
             HBITMAP bmp = CreateDIBSection(dc, &bi, DIB_RGB_COLORS, &bits, nullptr, 0);
             if (bmp) {
                 HGDIOBJ ob = SelectObject(dc, bmp);
-                memset(bits, 0, (size_t)S * S * 4);
-                int cx = S / 2, cy = S / 2, r = 74;
+                memset(bits, 0, (size_t)AS * AS * 4);
+                int cx = AS / 2, cy = AS / 2, r = 74;
                 POINT hex[6];
                 for (int k = 0; k < 6; ++k) {
                     float a = (60.0f * k - 30.0f) * 0.0174532925f;
@@ -13725,7 +13915,6 @@ static int BuildCustomCharNavArrows(const XrPosef& head, XrTime time, XrComposit
                 Polygon(dc, hex, 6);
                 SelectObject(dc, op2); SelectObject(dc, ob2); DeleteObject(br); DeleteObject(pn);
 
-                // Bold glowing chevron ◀ or ▶
                 HPEN cpn = CreatePen(PS_SOLID, 8, isHov ? RGB(255, 236, 170) : RGB(190, 246, 255));
                 HGDIOBJ ocp = SelectObject(dc, cpn);
                 int dir = (i == 0) ? -1 : 1;
@@ -13735,10 +13924,10 @@ static int BuildCustomCharNavArrows(const XrPosef& head, XrTime time, XrComposit
                 SelectObject(dc, ocp); DeleteObject(cpn);
                 GdiFlush();
 
-                std::vector<uint32_t> px(S * S, 0);
+                std::vector<uint32_t> px(AS * AS, 0);
                 const bool rgba = (xr.format == DXGI_FORMAT_R8G8B8A8_UNORM || xr.format == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB);
                 const uint32_t* src = (const uint32_t*)bits;
-                for (UINT p = 0; p < S * S; ++p) {
+                for (UINT p = 0; p < AS * AS; ++p) {
                     uint32_t col = src[p] & 0x00FFFFFF;
                     if (!col) continue;
                     uint32_t rr = (col >> 16) & 0xFF, gg = (col >> 8) & 0xFF, bb = col & 0xFF;
@@ -13747,18 +13936,18 @@ static int BuildCustomCharNavArrows(const XrPosef& head, XrTime time, XrComposit
                     px[p] = (rgba ? (rr | (gg << 8) | (bb << 16)) : (bb | (gg << 8) | (rr << 16))) | (aa << 24);
                 }
                 SelectObject(dc, ob); DeleteObject(bmp); DeleteDC(dc);
-                UploadRectChain(arrChain[i], S, S, px);
+                UploadRectChain(arrChain[i], AS, AS, px);
             } else {
                 DeleteDC(dc);
             }
         }
         if (arrChain[i].sc) {
-            quads[i].subImage.swapchain = arrChain[i].sc;
-            quads[i].subImage.imageRect = { { 0, 0 }, { (int32_t)S, (int32_t)S } };
-            out[outN++] = quads[i];
+            arrQuads[i].subImage.swapchain = arrChain[i].sc;
+            arrQuads[i].subImage.imageRect = { { 0, 0 }, { (int32_t)AS, (int32_t)AS } };
+            out[outN++] = arrQuads[i];
         }
     }
-    if (hovSide != 0 && haveRay && outN < 3) out[outN++] = hitRay;
+    if (hovItem != 0 && haveRay && outN < 4) out[outN++] = hitRay;
     return outN;
 }
 
@@ -13832,16 +14021,16 @@ static void DrawTeletraanHexIcon(HDC dc, int cx, int cy, int r, int iconKind, bo
     DrawTextW(dc, caption, -1, &rc, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
 }
 
-// 5-Hexagon Teletraan-1 Glass Icon Dock at low waist height (~25 deg upward tilt)
+// 4-Hexagon Teletraan-1 Glass Icon Dock at low waist height (~25 deg upward tilt)
 static int BuildCustomCharToolbar(const XrPosef& head, XrTime time, XrCompositionLayerQuad (&out)[2])
 {
     if (!g_ccCockpit.placed || SettingsIsOpen() || MovieAnyPlaying()) { g_ccToolbarHover = false; return 0; }
     static Chain tbChain;
-    const UINT W = 1200, H = 210;
+    const UINT W = 960, H = 210;
     static int s_lastKey = -1, s_prevIdx = -1;
     static bool s_trigWas = false, s_aWas = false;
 
-    const float bw = 1.24f, bh = bw * ((float)H / (float)W);
+    const float bw = 0.99f, bh = bw * ((float)H / (float)W);
     XrCompositionLayerQuad bar = { XR_TYPE_COMPOSITION_LAYER_QUAD };
     bar.layerFlags = XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT;
     bar.space = xr.localSpace;
@@ -13855,7 +14044,7 @@ static int BuildCustomCharToolbar(const XrPosef& head, XrTime time, XrCompositio
     int hitHand = g_menuHand.load();
     bool haveRay = BuildPanelLaserRay(head, bar, time, ray, true, &rawHit, &hitHand, &hitU);
     int hovIdx = -1;
-    if (rawHit && hitU >= 0.0f && hitU <= 1.0f) hovIdx = std::min(std::max((int)(hitU * 5.0f), 0), 4);
+    if (rawHit && hitU >= 0.0f && hitU <= 1.0f) hovIdx = std::min(std::max((int)(hitU * 4.0f), 0), 3);
     g_ccToolbarHover = (hovIdx >= 0);
     if (hovIdx >= 0 && hovIdx != s_prevIdx) VRHaptic(hitHand, 0.22f, 0.022f);
     s_prevIdx = hovIdx;
@@ -13867,8 +14056,7 @@ static int BuildCustomCharToolbar(const XrPosef& head, XrTime time, XrCompositio
             case 0: CustomCharToggleFigurine(); break;
             case 1: CustomCharToggleFocus(); break;
             case 2: CustomCharTriggerTransform(); break;
-            case 3: CustomCharToggleTryOn1P(); break;
-            case 4: CustomCharResetView(); break;
+            case 3: CustomCharQueueBack(); VRHapticEx(hitHand, 0.30f, 0.04f, 200.0f); break;
         }
     }
     s_trigWas = trig; s_aWas = aBtn;
@@ -13890,17 +14078,17 @@ static int BuildCustomCharToolbar(const XrPosef& head, XrTime time, XrCompositio
         HFONT fn = CreateFontW(-30, 0, 0, 0, FW_BOLD, 0, 0, 0, DEFAULT_CHARSET, 0, 0, ANTIALIASED_QUALITY, 0, L"Bahnschrift SemiBold Condensed");
         HGDIOBJ of = SelectObject(dc, fn);
         SetBkMode(dc, TRANSPARENT);
-        const wchar_t* labels[5] = {
+        const wchar_t* labels[4] = {
             g_cfg.english ? (isFig ? L"FULL SIZE" : L"FIGURINE 1M") : (isFig ? L"\u041F\u041E\u041B\u041D\u042B\u0419 \u0420\u041E\u0421\u0422" : L"\u0424\u0418\u0413\u0423\u0420\u041A\u0410 1\u041C"),
             g_cfg.english ? (isFoc ? L"FOCUS ON" : L"FOCUS") : (isFoc ? L"\u0424\u041E\u041A\u0423\u0421" : L"\u0424\u041E\u041A\u0423\u0421"),
             g_cfg.english ? (isVeh ? L"ROBOT" : L"TRANSFORM") : (isVeh ? L"\u0420\u041E\u0411\u041E\u0422" : L"\u0422\u0420\u0410\u041D\u0421\u0424\u041E\u0420\u041C"),
-            g_cfg.english ? L"1P TRY-ON" : L"\u041F\u0420\u0418\u041C\u0415\u0420\u041A\u0410 1P",
-            g_cfg.english ? L"RESET" : L"\u0421\u0411\u0420\u041E\u0421"
+            g_cfg.english ? L"BACK [B]" : L"\u041D\u0410\u0417\u0410\u0414 [B]"
         };
-        const bool activeFlags[5] = { isFig, isFoc, isVeh, false, false };
-        for (int i = 0; i < 5; ++i) {
+        const bool activeFlags[4] = { isFig, isFoc, isVeh, false };
+        const int iconKinds[4] = { 0, 1, 2, 5 };
+        for (int i = 0; i < 4; ++i) {
             int cx = 120 + i * 240;
-            DrawTeletraanHexIcon(dc, cx, 78, 68, i, hovIdx == i, activeFlags[i], labels[i]);
+            DrawTeletraanHexIcon(dc, cx, 78, 68, iconKinds[i], hovIdx == i, activeFlags[i], labels[i]);
         }
         GdiFlush();
         std::vector<uint32_t> px(W * H, 0);
@@ -14679,13 +14867,13 @@ static void PresentFrame(ID3D11Texture2D* bb)
                 pushLayer(hdr);
                 haveHud = true;
             }
-        } else if (!customChar1P) {
+        } else if (!customChar) {
             haveHud = BuildHud(head, hud);
             if (haveHud) pushLayer((const XrCompositionLayerBaseHeader*)&hud);
         }
 
         const bool showMenuControls = isMenuScreen && !MovieAnyPlaying();
-        XrCompositionLayerQuad menuVrBtn[3];
+        XrCompositionLayerQuad menuVrBtn[4];
         if (customChar1P) {
             XrCompositionLayerQuad tryBtn[2];
             for (int i = 0, k = BuildCustomCharTryOnBar(head, fs.predictedDisplayTime, tryBtn); i < k; ++i) {
@@ -14693,13 +14881,13 @@ static void PresentFrame(ID3D11Texture2D* bb)
                 pushLayer((const XrCompositionLayerBaseHeader*)&menuVrBtn[i]);
             }
             g_menuVrBtnHover = g_ccToolbarHover.load();
-        } else if (customChar && ccWingCount > 0 && CustomCharIsOverview()) {
-            // Overview: maximally clean — ONLY the selected robot's panel + large glowing ◀ / ▶ arrows (5 VR buttons hidden!)
-            for (int i = 0, k = BuildCustomCharNavArrows(head, fs.predictedDisplayTime, menuVrBtn); i < k; ++i)
+        } else if (customChar && CustomCharIsOverview()) {
+            // Overview: custom VR Teletraan card (Персонаж 1/2/3 + Faction + Back) + glowing ◀ / ▶ arrows (zero Flash hover!)
+            for (int i = 0, k = BuildCustomCharOverviewUI(head, fs.predictedDisplayTime, menuVrBtn); i < k; ++i)
                 pushLayer((const XrCompositionLayerBaseHeader*)&menuVrBtn[i]);
             g_menuVrBtnHover = g_ccToolbarHover.load();
         } else if (customChar && ccWingCount > 0) {
-            // Class Edit: 5 large hexagonal VR buttons below the Dual-Wing native panels
+            // Class Edit: 4 large hexagonal VR buttons below the Dual-Wing native panels
             XrCompositionLayerQuad edBtn[2];
             for (int i = 0, k = BuildCustomCharToolbar(head, fs.predictedDisplayTime, edBtn); i < k; ++i) {
                 menuVrBtn[i] = edBtn[i];

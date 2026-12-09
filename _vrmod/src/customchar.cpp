@@ -29,6 +29,7 @@ constexpr float kMaxScaleFactor = 1.35f;        // ~5.1 m giant
 
 // Atomic state shared across game thread & VR render thread
 std::atomic<bool>      g_movieActive{ false };
+std::atomic<bool>      g_otherMenuOpen{ false };
 std::atomic<bool>      g_forceMovie{ false };
 std::atomic<bool>      g_active{ false };
 std::atomic<bool>      g_isOverview{ true };
@@ -37,6 +38,9 @@ std::atomic<int>       g_selClassIdx{ 0 };
 std::atomic<float>     g_selU0{ 0.04f };
 std::atomic<float>     g_selU1{ 0.33f };
 std::atomic<int>       g_navDirReq{ 0 };
+std::atomic<int>       g_slotOpenReq{ -1 };
+std::atomic<bool>      g_factionReq{ false };
+std::atomic<bool>      g_backReq{ false };
 std::atomic<bool>      g_tryOn1P{ false };
 std::atomic<bool>      g_focusOn{ false };
 std::atomic<bool>      g_inVehicle{ false };
@@ -262,6 +266,7 @@ int       g_basePawnYaw = 0;
 float     g_autoTurnYawRad = 0.0f;
 float     g_smoothCenter[3] = {};
 bool      g_centerInit = false;
+float     g_smoothMidZ = 0.0f;
 float     g_smoothFocusZ = 0.0f;
 DWORD     g_lastTickMs = 0;
 
@@ -311,12 +316,23 @@ void CustomCharGetSelectedPanelUV(float& u0, float& u1)
     u1 = g_selU1.load(std::memory_order_relaxed);
     if (u1 - u0 < 0.16f) { u0 = 0.04f; u1 = 0.33f; }
 }
-void CustomCharQueueNavDir(int dir) { g_navDirReq.store(dir, std::memory_order_release); }
-int  CustomCharTakeNavDir()         { return g_navDirReq.exchange(0, std::memory_order_acq_rel); }
+void CustomCharQueueNavDir(int dir)      { g_navDirReq.store(dir, std::memory_order_release); }
+int  CustomCharTakeNavDir()              { return g_navDirReq.exchange(0, std::memory_order_acq_rel); }
+void CustomCharQueueSlotOpen(int slot)   { g_slotOpenReq.store(slot, std::memory_order_release); }
+int  CustomCharTakeSlotOpen()            { return g_slotOpenReq.exchange(-1, std::memory_order_acq_rel); }
+void CustomCharQueueFactionToggle()      { g_factionReq.store(true, std::memory_order_release); }
+bool CustomCharTakeFactionToggle()       { return g_factionReq.exchange(false, std::memory_order_acq_rel); }
+void CustomCharQueueBack()               { g_backReq.store(true, std::memory_order_release); }
+bool CustomCharTakeBack()                { return g_backReq.exchange(false, std::memory_order_acq_rel); }
 
 void CustomCharSetMovieActive(bool active)
 {
     g_movieActive.store(active, std::memory_order_release);
+}
+void CustomCharSetMovieState(bool customCharOpen, bool otherMenuOpen)
+{
+    g_movieActive.store(customCharOpen, std::memory_order_release);
+    g_otherMenuOpen.store(otherMenuOpen, std::memory_order_release);
 }
 
 bool CustomCharConsumeConsoleReset()
@@ -485,18 +501,32 @@ void CustomCharUpdateGestures(float dt, const float headPos[3], const float head
 bool CustomCharUpdateCamera(const float rawPos[3], int rawPitch, int rawYaw, int /*rawRoll*/,
                             float outBase[3], float& outBodyYaw, float& outWorldScale)
 {
-    const bool mapOk = CameraIsLobbyOrCustomMap();
-    if (!mapOk) {
+    auto deactivate = [&](const char* reason) {
         if (g_wasActive) {
-            Log("customchar: deactivated (left lobby/custom map)");
+            Log("customchar: deactivated (%s)", reason);
             g_wasActive = false;
             g_active.store(false, std::memory_order_release);
+            g_isOverview.store(false, std::memory_order_release);
+            g_uiEditMode.store(false, std::memory_order_release);
             g_tryOn1P.store(false, std::memory_order_release);
             g_activePawn.store(0, std::memory_order_release);
             g_activeMeshComp.store(0, std::memory_order_release);
             g_lastPawn = 0;
             g_centerInit = false;
         }
+    };
+
+    const bool mapOk = CameraIsLobbyOrCustomMap();
+    if (!mapOk) {
+        deactivate("left lobby/custom map");
+        return false;
+    }
+
+    const bool forced = g_forceMovie.load(std::memory_order_relaxed);
+    const bool movieOn = g_movieActive.load(std::memory_order_acquire);
+    const bool otherMenu = g_otherMenuOpen.load(std::memory_order_acquire);
+    if (otherMenu && !movieOn && !forced) {
+        deactivate("other menu active (e.g. MPLobby_GFX)");
         return false;
     }
 
@@ -504,7 +534,7 @@ bool CustomCharUpdateCamera(const float rawPos[3], int rawPitch, int rawYaw, int
     // the exact millisecond TFOC Kismet fires UNHIDE_PreviewAll / UNHIDE_Preview*, pawn != 0 -> instant 0 ms activation!
     static DWORD s_idleScanAt = 0;
     const DWORD scanNow = GetTickCount();
-    if (!g_wasActive && !g_forceMovie.load(std::memory_order_relaxed) && (scanNow - s_idleScanAt < 120)) {
+    if (!g_wasActive && !forced && (scanNow - s_idleScanAt < 120)) {
         return false;
     }
     s_idleScanAt = scanNow;
@@ -515,17 +545,11 @@ bool CustomCharUpdateCamera(const float rawPos[3], int rawPitch, int rawYaw, int
     float bestDist = 9999.0f;
     uintptr_t pawn = FindActiveCustomPawn(rawPos, rawYaw, rawPitch, pawnLoc, pawnRot, visCount, groupCenter, bestDist);
     if (!pawn) {
-        if (g_wasActive) {
-            Log("customchar: deactivated (all customization pawns hidden)");
-            g_wasActive = false;
-            g_active.store(false, std::memory_order_release);
-            g_isOverview.store(false, std::memory_order_release);
-            g_tryOn1P.store(false, std::memory_order_release);
-            g_activePawn.store(0, std::memory_order_release);
-            g_activeMeshComp.store(0, std::memory_order_release);
-            g_lastPawn = 0;
-            g_centerInit = false;
-        }
+        deactivate("all customization pawns hidden");
+        return false;
+    }
+    if (bestDist > 1500.0f && !movieOn && !forced) {
+        deactivate("native camera left customization podium");
         return false;
     }
     const bool isOverview = !g_uiEditMode.load(std::memory_order_acquire);
@@ -596,14 +620,24 @@ bool CustomCharUpdateCamera(const float rawPos[3], int rawPitch, int rawYaw, int
         }
     }
 
+    // Compute true bone-measured vertical torso midpoint so the robot is dead-center in both Full Size & Figurine 1m
+    float headPos[3] = {}, headFwd[3] = {};
+    float feetZ = pawnLoc[2] - 165.0f;
+    float rawMidZ = pawnLoc[2] + 95.0f;
+    if (BodyGetCustomCharHeadWorld(pawn, headPos, headFwd, feetZ)) {
+        rawMidZ = feetZ + 0.52f * ClampF(headPos[2] - feetZ, 120.0f, 450.0f);
+    }
+
     // Smooth podium center: always center directly on the focused/selected character!
     if (!g_centerInit) {
         memcpy(g_smoothCenter, pawnLoc, 12);
-        g_smoothFocusZ = pawnLoc[2];
+        g_smoothMidZ = rawMidZ;
+        g_smoothFocusZ = rawMidZ;
         g_centerInit = true;
     } else {
         float k = 1.0f - expf(-dt * 6.5f);
         for (int i = 0; i < 3; ++i) g_smoothCenter[i] += (pawnLoc[i] - g_smoothCenter[i]) * k;
+        g_smoothMidZ += (rawMidZ - g_smoothMidZ) * (1.0f - expf(-dt * 7.0f));
     }
 
     // Smooth scale factor interpolation
@@ -633,61 +667,54 @@ bool CustomCharUpdateCamera(const float rawPos[3], int rawPitch, int rawYaw, int
         return true;
     }
 
-    // ---- Mode B: Hangar Podium Stereo View (Zero Camera Jumps + Smooth Auto-Turn) ----
-    // Derive relative azimuth of TFOC's native camera around the pawn so when editing Back/Wings/Legs,
-    // the podium rotates smoothly toward the player instead of jerking the VR camera behind the robot!
-    float dxCam = rawPos[0] - pawnLoc[0];
-    float dyCam = rawPos[1] - pawnLoc[1];
-    if (dxCam * dxCam + dyCam * dyCam > 400.0f) {
-        // Default front viewing direction in UI_CustomCharacter_m is +X (angle 0)
-        float camAng = atan2f(dyCam, dxCam);
-        float desiredAuto = WrapRad(-camAng);
-        float diff = WrapRad(desiredAuto - g_autoTurnYawRad);
-        g_autoTurnYawRad = WrapRad(g_autoTurnYawRad + diff * (1.0f - expf(-dt * 5.0f)));
+    // ---- Mode B: Hangar Podium Stereo View (Standard-Game Calm Stance + Smooth Camera Orbit) ----
+    // NEVER write to pawn->Rotation (overwriting Actor.Rotation triggers UE3 TnPawn gameplay turn-in-place leg/arm anims!).
+    // Instead, orbit the VR camera smoothly around the stationary robot on its pedestal.
+    float desiredAuto = 0.0f;
+    if (!isOverview) {
+        float dxCam = rawPos[0] - pawnLoc[0];
+        float dyCam = rawPos[1] - pawnLoc[1];
+        if (dxCam * dxCam + dyCam * dyCam > 400.0f) {
+            desiredAuto = atan2f(dyCam, dxCam);
+        }
     }
-
-    // Apply combined turntable yaw (base + smooth auto-turn + user Grip/stick yaw) onto pawn
-    float totalYawRad = g_autoTurnYawRad + g_userYawRad.load(std::memory_order_relaxed);
-    int desiredPawnYaw = (g_basePawnYaw + (int)(totalYawRad * kUURad)) & 0xFFFF;
-    if (g_off.rotOff >= 0) {
-        int r3[3] = { pawnRot[0], desiredPawnYaw, pawnRot[2] };
-        SafeWriteMem(pawn + g_off.rotOff, r3, 12);
-    }
+    float diffAuto = WrapRad(desiredAuto - g_autoTurnYawRad);
+    g_autoTurnYawRad = WrapRad(g_autoTurnYawRad + diffAuto * (1.0f - expf(-dt * 3.5f)));
 
     // WorldScale = 95 UU/m at scaleFactor=1.0 (~3.8 m robot), 358 UU/m at scaleFactor=0.265 (~1.0 m figurine)
     float ws = ClampF(kFullSizeWorldScale / std::max(curScale, 0.15f), 65.0f, 560.0f);
     g_worldScale.store(ws, std::memory_order_relaxed);
 
     // Focus target height (tracks where TFOC's native camera aims vertically when Focus is ON)
-    float targetZ = g_smoothCenter[2];
+    float targetZ = g_smoothMidZ;
     if (g_focusOn.load(std::memory_order_relaxed)) {
-        targetZ = ClampF(rawPos[2], g_smoothCenter[2] - 140.0f, g_smoothCenter[2] + 150.0f);
+        targetZ = ClampF(rawPos[2], g_smoothMidZ - 140.0f, g_smoothMidZ + 140.0f);
     }
     g_smoothFocusZ += (targetZ - g_smoothFocusZ) * (1.0f - expf(-dt * 7.0f));
 
-    // Player stands along +X looking toward -X (yaw = 32768 = 180 deg) directly in front of the focused robot
+    // Orbit camera around g_smoothCenter: Figurine at 1.45 m stays cleanly behind the -1.22 m wings & framed head-to-toe!
     const bool focus = g_focusOn.load(std::memory_order_relaxed);
-    float distM = (curScale < 0.5f) ? 1.05f : 3.25f;
-    if (focus && !isOverview) distM *= 0.58f;
+    float distM = (curScale < 0.5f) ? 1.45f : 3.25f;
+    if (focus && !isOverview) distM *= 0.62f;
     float distUU = distM * ws;
 
-    // Eye height: at full size (~3.8m), comfortable chest/upper-torso level (~1.95m above feet) + right-stick vertical offset
-    float floorZ = g_smoothCenter[2] - 165.0f;
-    float fullEyeZ = floorZ + 1.95f * ws;
-    float figEyeZ  = g_smoothFocusZ + 10.0f;
-    float blend = focus ? 1.0f : ClampF((1.0f - curScale) / 0.70f, 0.0f, 1.0f);
     float tgtH = g_userHeightM.load(std::memory_order_relaxed);
     g_smoothHeightM += (tgtH - g_smoothHeightM) * (1.0f - expf(-dt * 10.0f));
-    float eyeZ = fullEyeZ + (figEyeZ - fullEyeZ) * blend + g_smoothHeightM * ws;
+    float baseEyeZ = focus ? g_smoothFocusZ : g_smoothMidZ;
+    float eyeZ = baseEyeZ + g_smoothHeightM * ws;
 
-    outBase[0] = g_smoothCenter[0] + distUU;
-    outBase[1] = g_smoothCenter[1];
+    float orbitAng = WrapRad(g_autoTurnYawRad - g_userYawRad.load(std::memory_order_relaxed));
+    outBase[0] = g_smoothCenter[0] + distUU * cosf(orbitAng);
+    outBase[1] = g_smoothCenter[1] + distUU * sinf(orbitAng);
     outBase[2] = eyeZ;
-    outBodyYaw = 32768.0f;  // face -X (toward the robot on the podium)
+    outBodyYaw = (float)((32768 + (int)(orbitAng * kUURad)) & 0xFFFF);
     outWorldScale = ws;
-    // Store character's torso anchor in OpenXR localSpace so fixed-size UI stays anchored to the robot
-    g_anchorL[0].store(-(pawnLoc[1] - g_smoothCenter[1]) / std::max(ws, 1.0f), std::memory_order_relaxed);
-    g_anchorL[1].store((g_smoothCenter[2] - eyeZ) / std::max(ws, 1.0f), std::memory_order_relaxed);
+
+    // Store character's torso anchor in OpenXR localSpace so fixed-size UI stays dead-center on the robot
+    float adx = pawnLoc[0] - g_smoothCenter[0];
+    float ady = pawnLoc[1] - g_smoothCenter[1];
+    g_anchorL[0].store((adx * (-sinf(orbitAng)) + ady * (-cosf(orbitAng))) / std::max(ws, 1.0f), std::memory_order_relaxed);
+    g_anchorL[1].store((g_smoothMidZ - eyeZ) / std::max(ws, 1.0f), std::memory_order_relaxed);
     g_anchorL[2].store(-distM, std::memory_order_relaxed);
     return true;
 }
