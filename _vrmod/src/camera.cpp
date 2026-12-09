@@ -17,6 +17,7 @@
 #include "common.h"
 #include "customchar.h"
 #include "net.h"
+#include "net.h"
 #include "bossmode.h"
 #include "vrmath.h"
 #include <atomic>
@@ -7949,6 +7950,15 @@ static void __fastcall HookFillCameraCache(void* self, void* edx, TPOV* pov)
     if (gameplayCam) {
         g_liveHangarActive = false;
         g_gameplayTick = GetTickCount();
+        // Feed live 3D head position, right-axis, team, and lobby flag to proximity voice chat
+        {
+            float hp[3] = { pov->x, pov->y, pov->z };
+            float yr = (float)(pov->yaw & 0xFFFF) * (6.2831853f / 65536.0f);
+            float hr[3] = { -sinf(yr), cosf(yr), 0.0f };
+            int team = NetTeamPref();
+            if (team < 0) team = 255;
+            NetSetLocalVoiceContext(hp, hr, team, CameraIsLobbyOrCustomMap());
+        }
         if (g_fp.ready && g_pad.ready) {
             uintptr_t pc = ReadU32(cam + g_pad.pcOwner);
             if (pc && IsLiveObject(pc)) {

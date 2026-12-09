@@ -2313,7 +2313,7 @@ DWORD WINAPI NetThread(LPVOID)
                     std::lock_guard<std::mutex> lk(g_mu);
                     joinMode = g_joinModeTag;
                 }
-                const std::string travelUrl = addr + TeamUrlOption(joinMode);
+                const std::string travelUrl = addr + TeamUrlOption(joinMode) + NameUrlOption();
                 {
                     std::lock_guard<std::mutex> lk(g_poseMu);
                     g_lastJoinTravelUrl = travelUrl;
@@ -2921,7 +2921,7 @@ DWORD WINAPI NetPoseThread(LPVOID)
                     if (!loopOk && !acceptClientSrc(from, fromBridge)) continue;
                     const uint64_t pKey = ((uint64_t)from.sin_addr.s_addr << 16) | (uint64_t)from.sin_port;
                     if (hostActive && !fromBridge && !registerLanPeer(pKey, from, lp.senderId, false)) continue;
-                    if (g_onLobbySyncRx) g_onLobbySyncRx(lp);
+                    NetUiOnLobbySync(lp);
                     if (hostActive && (lp.flags & kVrLobbyHostState)) {
                         sendToLanPeers(rbuf, got, !fromBridge, pKey);
                         if (!fromBridge && role == "HOST") sendToBridgePose(rbuf, got);
@@ -3916,7 +3916,7 @@ static bool ConnectServerEntry(const NetServerEntry& srv, bool migrating = false
     SetConnectedServerAddr(addr.c_str());
     if (!_stricmp(srv.mode.c_str(), "BRUT")) GfxQueueBruticusPreload(true);
     NativeUiNoteJoin();   // netui watches the connection: no answer -> cancelled
-    const std::string url = addr + TeamUrlOption(srv.mode);
+    const std::string url = addr + TeamUrlOption(srv.mode) + NameUrlOption();
     {
         std::lock_guard<std::mutex> lk(g_poseMu);
         g_lastJoinTravelUrl = url;
@@ -4035,7 +4035,7 @@ void NetUiDirectJoin()
         std::lock_guard<std::mutex> lk(g_poseMu);
         g_lastJoinTravelUrl = addr;
     }
-    GfxQueueClientTravel(addr.c_str());
+    GfxQueueClientTravel((addr + NameUrlOption()).c_str());
 }
 
 // netui's join watch: the server didn't answer, the engine's pending connection was cancelled
@@ -5214,7 +5214,7 @@ void NetHandleCommand(const char* args)
             SetConnectedServerAddr(addr.c_str());
             if (!EngineBruticusLoaded()) GfxQueueBruticusPreload(true);
             NativeUiNoteJoin();   // netui watches the connection: no answer -> cancelled
-            GfxQueueClientTravel(addr.c_str());
+            GfxQueueClientTravel((addr + NameUrlOption()).c_str());
         } else {
             Log("net: security: blocked invalid join addr \"%s\"", addrRaw);
         }

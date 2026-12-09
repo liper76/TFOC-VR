@@ -1035,11 +1035,42 @@ void GameViewTick()
 
 void RefreshServers();   // Find Game's
 
+static void HandleLobbySync(const VrNetLobbyPkt& lp)
+{
+    if (lp.flags & kVrLobbyHostState) {
+        int m = NetUiModeByTag(lp.modeTag);
+        if (m >= 0 && m != g_viewMode) {
+            g_viewMode = m;
+            g_viewMapId = lp.mapId;
+            if (LobbyGri()) {
+                if (lp.mapId > 0) GriInt("TnGameReplicationInfoLobby.SelectedMapID", lp.mapId);
+                GriCall("RefreshLobbyDataStores");
+            }
+            Log("netui: synced host lobby mode=%s mapId=%d", lp.modeTag, lp.mapId);
+        }
+    }
+}
+
 void LobbyWatch()
 {
     const DWORD now = GetTickCount();
     if ((int)(now - g_nextWatch) < 0) return;
     g_nextWatch = now + 250;
+    // Fix: on UE3 clients (netMode == 3), TnLobbyGame does NOT exist! Detect post-match Game Lobby via LobbyGri().
+    {
+        const uintptr_t pc = CameraPlayerController();
+        if (pc && EngineWorldNetMode(pc) == 3 && LobbyGri()) {
+            if (!g_gameView) {
+                g_gameView = true;
+                GriInt("TnGameReplicationInfoLobby.LobbyType", 1);
+                GriBool("TnGameReplicationInfoLobby.IsHost", false);
+                GriBool("TnGameReplicationInfoLobby.CanHostRequestGameStart", false);
+                GriCall("RefreshLobbyDataStores");
+                Log("netui: client entered host's post-match Game Lobby (netMode=3)");
+            }
+            return;
+        }
+    }
     if (g_lobbyGame && (!IsLiveObject(g_lobbyGame) || ObjClass(g_lobbyGame) != g_lobbyCls)) {
         Log("netui: lobby game gone");
         g_lobbyGame = 0;
@@ -1107,6 +1138,25 @@ void LobbyWatch()
             ShowGameView();
         } else {
             RefreshServers();   // Find Game lists what this finds
+        }
+    }
+    // Host in post-match Game Lobby: broadcast current mode/map/options to all connected clients every 1 s
+    if (NetIsHostingServer() && netMode == 2 && g_gameView) {
+        static DWORD s_lastLobbyBc = 0;
+        if (now - s_lastLobbyBc >= 1000u) {
+            s_lastLobbyBc = now;
+            VrNetLobbyPkt lp = {};
+            lp.magic = kVrLobbyMagic;
+            lp.flags = kVrLobbyHostState;
+            lp.mapId = g_viewMapId;
+            const NetHostOptions ho = NetGetHostOptions();
+            lp.maxPlayers = (uint8_t)std::max(0, std::min(255, ho.maxPlayers));
+            lp.bossSel = (uint8_t)(ho.bossSelection ? 1 : 0);
+            lp.access = (uint8_t)std::max(0, std::min(2, ho.access));
+            if (g_viewMode >= 0 && g_viewMode < NetUiModeCount()) {
+                strncpy_s(lp.modeTag, NetModeTag(g_viewMode).c_str(), _TRUNCATE);
+            }
+            NetQueueLobbyPkt(lp);
         }
     }
 }
@@ -2560,6 +2610,8 @@ void PmPlayerList(void* view, const std::string& A, const std::string& m, const 
     if (pl.empty()) PmItem(view, A, s, NuTr(kTxtPmNobodyRu, kTxtPmNobodyEn));
 }
 
+std::string PmVoiceMenu(void* view, const std::string& A, const std::string& parentArr);
+
 // the host's "Server control": the server, its players (kick / ban), its settings, invite, stop
 std::string PmHostMenu(void* view, const std::string& A, uintptr_t pc)
 {
@@ -2626,6 +2678,7 @@ std::string PmHostMenu(void* view, const std::string& A, uintptr_t pc)
     if (hi.steamLobby) PmItem(view, A, m, NuTr(kTxtPmInviteRu, kTxtPmInviteEn), "invite");
     PmItem(view, A, m, NetUiUseEnglish() ? L"Change Nickname" : L"\x0421\x043C\x0435\x043D\x0438\x0442\x044C \x043D\x0438\x043A", "nick");
     PmItem(view, A, m, NetUiUseEnglish() ? L"Text Chat" : L"\x0422\x0435\x043A\x0441\x0442\x043E\x0432\x044B\x0439 \x0447\x0430\x0442", "chat");
+    PmVoiceMenu(view, A, m);
     // a successor named (a player whose game takes servers over): leaving hands the server to it, "stop" ends it
     if (NetMigrSuccessor()) {
         PmItem(view, A, m, NuTr(kTxtPmHandRu, kTxtPmHandEn), "leave");
@@ -2670,6 +2723,7 @@ std::string PmClientMenu(void* view, const std::string& A, uintptr_t pc)
     PmItem(view, A, m, NuTr(kTxtPmAddrRu, kTxtPmAddrEn) + (ip.empty() ? std::wstring(NuTr(kTxtPmViaSteamRu, kTxtPmViaSteamEn)) : W(ip)));
     PmItem(view, A, m, NetUiUseEnglish() ? L"Change Nickname" : L"\x0421\x043C\x0435\x043D\x0438\x0442\x044C \x043D\x0438\x043A", "nick");
     PmItem(view, A, m, NetUiUseEnglish() ? L"Text Chat" : L"\x0422\x0435\x043A\x0441\x0442\x043E\x0432\x044B\x0439 \x0447\x0430\x0442", "chat");
+    PmVoiceMenu(view, A, m);
     PmItem(view, A, m, NuTr(kTxtPmLeaveRu, kTxtPmLeaveEn), "leave");
     return root;
 }
@@ -3393,4 +3447,9 @@ bool NativeUiCommand(const char* args)
         Log("netui:   %s %08X%s", kFns[i].name, (unsigned)g_fn[i], ps.c_str());
     }
     return true;
+}
+
+void NetUiOnLobbySync(const VrNetLobbyPkt& lp)
+{
+    HandleLobbySync(lp);
 }

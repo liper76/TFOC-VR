@@ -434,6 +434,7 @@ void NetQueueVoicePkt(const VrNetVoicePkt& pkt);
 void NetQueueTextPkt(const VrNetTextPkt& pkt);
 void NetQueueNamePkt(const VrNetNamePkt& pkt);
 void NetQueueLobbyPkt(const VrNetLobbyPkt& pkt);
+void NetUiOnLobbySync(const VrNetLobbyPkt& lp);
 std::string NetLookupPeerName(uint64_t senderId);
 void NetSetLocalVoiceContext(const float headPos[3], const float headRight[3], int teamId, bool inLobby);
 void NetGetLocalVoiceContext(float headPos[3], float headRight[3], int& teamId, bool& inLobby);
