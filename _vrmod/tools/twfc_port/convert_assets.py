@@ -460,7 +460,7 @@ def _remap_agg_geom_raw(src: UPKPackage, dst: UPKPackage, raw: bytes) -> bytes:
 # Asset Converter (TWFC -> TFOC)
 # ---------------------------------------------------------------------------
 class AssetConverter:
-    def __init__(self, src_pkg: UPKPackage, dst_pkg: UPKPackage, tfc_index: TFCIndex, max_tex_dim: int = 512):
+    def __init__(self, src_pkg: UPKPackage, dst_pkg: UPKPackage, tfc_index: TFCIndex, max_tex_dim: int = 1024):
         self.src = src_pkg
         self.dst = dst_pkg
         self.tfc = tfc_index
@@ -497,6 +497,14 @@ class AssetConverter:
                 break
 
         self.donor_brdf_mic_ref = None
+        self.donor_core_mic_ref = None
+        self.donor_masked_mic_ref = None
+        self.donor_masked_tail_ts_offs: List[int] = []
+        self.donor_monitor_mic_ref = None
+        self.donor_holo_mic_ref = None
+        self.donor_glow_mic_ref = None
+        self.donor_fogsheet_mic_ref = None
+        self.donor_smoke_mic_ref = None
         self.donor_ts_ref = None
         self.donor_unlit_mic_ref = None
         self.donor_unlit_tail_tex_off = -1
@@ -541,6 +549,7 @@ class AssetConverter:
         brdf_cands = []
         unlit_cands = []
         tex_refs = {i + 1 for i, ex in enumerate(self.dst.exports) if self.dst.export_class_name(ex) == 'Texture2D'}
+        ts_refs = {i + 1 for i, ex in enumerate(self.dst.exports) if self.dst.export_class_name(ex) == 'TextureSet'}
         has_grid_grey = False
         for i, e in enumerate(self.dst.exports):
             cn = self.dst.export_class_name(e)
@@ -557,10 +566,32 @@ class AssetConverter:
                         continue
                     pref = struct.unpack_from('<i', pd['Parent'][3], 0)[0]
                     pname = self.dst.obj_name(pref)
+                    tail = e.data[p:]
+                    # Specialized native TFOC donors matching WFC shaders
+                    if pname == 'ENV_CORE_Base_Shader_MAT' and 'TextureSetParameterValues' in pd and self.donor_core_mic_ref is None:
+                        self.donor_core_mic_ref = i + 1
+                    elif 'Masked' in pname and 'TextureSetParameterValues' in pd and self.donor_masked_mic_ref is None:
+                        self.donor_masked_mic_ref = i + 1
+                        self.donor_masked_tail_ts_offs = [
+                            off for off in range(0, len(tail) - 3, 4)
+                            if struct.unpack_from('<i', tail, off)[0] in ts_refs
+                        ]
+                    elif pname == 'MonitorScreen_Parent_MAT':
+                        if self.donor_monitor_mic_ref is None or 'Reddish' in nm:
+                            self.donor_monitor_mic_ref = i + 1
+                    elif pname == 'ENV_Hologram_Mat' and self.donor_holo_mic_ref is None:
+                        self.donor_holo_mic_ref = i + 1
+                    elif pname in ('GlowSphereCheap2Sided_Parent_MAT', 'GlowSphereCheapBias_Parent_MAT', 'GlowSphereCheap_Parent_MAT'):
+                        if self.donor_glow_mic_ref is None or pname == 'GlowSphereCheap2Sided_Parent_MAT':
+                            self.donor_glow_mic_ref = i + 1
+                    elif pname == 'FogSheet_Parent_MAT' and self.donor_fogsheet_mic_ref is None:
+                        self.donor_fogsheet_mic_ref = i + 1
+                    elif pname == 'SmokeCoolDepth_Mat' and self.donor_smoke_mic_ref is None:
+                        self.donor_smoke_mic_ref = i + 1
+
                     if 'TextureSetParameterValues' in pd and ('BRDF' in pname or 'Base_MATINST' in pname or pname == 'ENV_BRDF_A_MAT'):
-                        if any(bad in (nm + ' ' + pname) for bad in ('Ash_BRDF_Ash', 'DullRusty', 'asH_tower', 'bridgecenter', 'Panner', 'LaserBar')):
+                        if any(bad in (nm + ' ' + pname) for bad in ('Ash_BRDF_Ash', 'DullRusty', 'asH_tower', 'bridgecenter', 'Panner', 'LaserBar', '_Ash_')):
                             continue
-                        tail = e.data[p:]
                         has_ash = False
                         for off in range(0, len(tail) - 8, 4):
                             idx_t, z_t = struct.unpack_from('<II', tail, off)
@@ -573,15 +604,16 @@ class AssetConverter:
                         sc = struct.unpack_from('<I', pd['ScalarParameterValues'][3], 0)[0] if 'ScalarParameterValues' in pd else 0
                         tc = struct.unpack_from('<I', pd['TextureParameterValues'][3], 0)[0] if 'TextureParameterValues' in pd else 0
                         score = vc * 30 + tc * 15 + sc
-                        if 'Base_MATINST' in pname:
+                        if nm == 'PROP_NEU_Monitor01_MATINST':
+                            score = -1000
+                        elif pname == 'IAC_BRDF_Base_MATINST':
+                            score -= 100
+                        elif 'Base_MATINST' in pname:
                             score -= 50
-                        if any(pref_nm in nm for pref_nm in ('RustySurfacePanel', 'MotorWheel', 'ENV_pillar0', 'ENV_ash_VentCoverRust')):
-                            score -= 30
                         brdf_cands.append((score, i + 1, nm))
                     elif 'TextureParameterValues' in pd and (
                         pname == 'EnergonSigns_CLR_Mat' or 'Sign' in pname
                     ):
-                        tail = e.data[p:]
                         toff = -1
                         for off in range(0, len(tail) - 4, 4):
                             if struct.unpack_from('<i', tail, off)[0] in tex_refs:
@@ -905,8 +937,103 @@ class AssetConverter:
         candidates.sort(key=lambda x: x[0], reverse=True)
         return candidates[0][2]
 
-    def _clone_brdf_mic(self, src_name: str, src_ref: int, color_dst_ref: int, masks_dst_ref: Optional[int]) -> int:
-        """Clone donor TFOC TextureSet + neutral ENV_BRDF_A_MAT MIC binding Color_NormX and Masks_NormY."""
+    def _extract_twfc_mic_params(
+        self, src_ref: int
+    ) -> Tuple[Dict[str, Tuple[float, float, float, float]], Dict[str, float], List[str]]:
+        """Walk TWFC MIC parent chain (child overrides parent) and collect vectors, scalars, and parent names."""
+        en = '>' if self.src.big_endian else '<'
+        chain_v: List[Dict[str, Tuple[float, float, float, float]]] = []
+        chain_s: List[Dict[str, float]] = []
+        parents: List[str] = []
+        cur = src_ref
+        for _ in range(6):
+            if cur == 0:
+                break
+            if cur < 0:
+                parents.append(self.src.obj_name(cur))
+                break
+            if cur > len(self.src.exports):
+                break
+            e = self.src.exports[cur - 1]
+            parents.append(self.src.names[e.object_name[0]][0])
+            if self.src.export_class_name(e) != 'MaterialInstanceConstant':
+                break
+            vd: Dict[str, Tuple[float, float, float, float]] = {}
+            sd: Dict[str, float] = {}
+            nxt = 0
+            try:
+                _, props = parse_props(self.src, e.data, find_props_start(self.src, e.data))
+                pd = props_to_dict(props)
+                if 'VectorParameterValues' in pd:
+                    raw = pd['VectorParameterValues'][3]
+                    cnt = struct.unpack_from(en + 'I', raw, 0)[0]
+                    ap = 4
+                    for _ in range(cnt):
+                        ap, sprops = parse_props(self.src, raw, ap)
+                        spd = props_to_dict(sprops)
+                        if 'ParameterName' in spd and 'ParameterValue' in spd and len(spd['ParameterValue'][3]) >= 16:
+                            ni = struct.unpack_from(en + 'i', spd['ParameterName'][3], 0)[0]
+                            if 0 <= ni < len(self.src.names):
+                                pname = self.src.names[ni][0]
+                                vd[pname] = struct.unpack_from(en + '4f', spd['ParameterValue'][3], 0)
+                if 'ScalarParameterValues' in pd:
+                    raw = pd['ScalarParameterValues'][3]
+                    cnt = struct.unpack_from(en + 'I', raw, 0)[0]
+                    ap = 4
+                    for _ in range(cnt):
+                        ap, sprops = parse_props(self.src, raw, ap)
+                        spd = props_to_dict(sprops)
+                        if 'ParameterName' in spd and 'ParameterValue' in spd and len(spd['ParameterValue'][3]) >= 4:
+                            ni = struct.unpack_from(en + 'i', spd['ParameterName'][3], 0)[0]
+                            if 0 <= ni < len(self.src.names):
+                                pname = self.src.names[ni][0]
+                                sd[pname] = struct.unpack_from(en + 'f', spd['ParameterValue'][3], 0)[0]
+                if 'Parent' in pd and len(pd['Parent'][3]) >= 4:
+                    nxt = struct.unpack_from(en + 'i', pd['Parent'][3], 0)[0]
+            except Exception:
+                break
+            chain_v.append(vd)
+            chain_s.append(sd)
+            cur = nxt
+
+        merged_v: Dict[str, Tuple[float, float, float, float]] = {}
+        merged_s: Dict[str, float] = {}
+        for vd in reversed(chain_v):
+            merged_v.update(vd)
+        for sd in reversed(chain_s):
+            merged_s.update(sd)
+        return merged_v, merged_s, parents
+
+    def _encode_mic_vec_array(self, vecs: Dict[str, Tuple[float, float, float, float]]) -> bytes:
+        arr = bytearray(struct.pack('<I', len(vecs)))
+        zero_guid = b'\x00' * 16
+        for pname, rgba in vecs.items():
+            arr.extend(write_prop_name(self.dst, 'ParameterName', pname))
+            arr.extend(write_prop_struct(self.dst, 'ParameterValue', 'LinearColor', struct.pack('<4f', *rgba)))
+            arr.extend(write_prop_struct(self.dst, 'ExpressionGUID', 'Guid', zero_guid))
+            arr.extend(write_prop_none(self.dst))
+        return bytes(arr)
+
+    def _encode_mic_scalar_array(self, scalars: Dict[str, float]) -> bytes:
+        arr = bytearray(struct.pack('<I', len(scalars)))
+        zero_guid = b'\x00' * 16
+        for pname, val in scalars.items():
+            arr.extend(write_prop_name(self.dst, 'ParameterName', pname))
+            arr.extend(write_prop_float(self.dst, 'ParameterValue', float(val)))
+            arr.extend(write_prop_struct(self.dst, 'ExpressionGUID', 'Guid', zero_guid))
+            arr.extend(write_prop_none(self.dst))
+        return bytes(arr)
+
+    def _clone_brdf_mic(
+        self,
+        src_name: str,
+        src_ref: int,
+        color_dst_ref: int,
+        masks_dst_ref: Optional[int],
+        donor_ref: Optional[int] = None,
+        tail_ts_offs: Optional[List[int]] = None,
+    ) -> int:
+        """Clone donor TFOC TextureSet + MIC binding Color_NormX/Masks_NormY and exact TWFC Vector/Scalar params."""
         donor_ts = self.dst.exports[self.donor_ts_ref - 1]
         _, ts_props = parse_props(self.dst, donor_ts.data, 4)
         ts_buf = bytearray(struct.pack('<i', 0))
@@ -933,10 +1060,102 @@ class AssetConverter:
             data=bytes(ts_buf),
         )
 
-        donor_mic = self.dst.exports[self.donor_brdf_mic_ref - 1]
+        use_donor_ref = donor_ref or self.donor_brdf_mic_ref
+        donor_mic = self.dst.exports[use_donor_ref - 1]
         tail_pos, mic_props = parse_props(self.dst, donor_mic.data, 4)
-        mic_tail = donor_mic.data[tail_pos:]
+        mic_tail = bytearray(donor_mic.data[tail_pos:])
+        if tail_ts_offs:
+            for toff in tail_ts_offs:
+                if 0 <= toff <= len(mic_tail) - 4:
+                    struct.pack_into('<i', mic_tail, toff, new_ts_ref)
+
+        # Read donor VectorParameterValues & ScalarParameterValues as baseline defaults
+        donor_vecs: Dict[str, Tuple[float, float, float, float]] = {}
+        donor_scalars: Dict[str, float] = {}
+        for nm, tn, sn, ai, raw in mic_props:
+            if nm == 'VectorParameterValues' and tn == 'ArrayProperty':
+                cnt = struct.unpack_from('<I', raw, 0)[0]
+                ap = 4
+                for _ in range(cnt):
+                    ap, sub = parse_props(self.dst, raw, ap)
+                    spd = props_to_dict(sub)
+                    if 'ParameterName' in spd and 'ParameterValue' in spd and len(spd['ParameterValue'][3]) >= 16:
+                        pn = self.dst.names[struct.unpack_from('<i', spd['ParameterName'][3], 0)[0]][0]
+                        donor_vecs[pn] = struct.unpack_from('<4f', spd['ParameterValue'][3], 0)
+            elif nm == 'ScalarParameterValues' and tn == 'ArrayProperty':
+                cnt = struct.unpack_from('<I', raw, 0)[0]
+                ap = 4
+                for _ in range(cnt):
+                    ap, sub = parse_props(self.dst, raw, ap)
+                    spd = props_to_dict(sub)
+                    if 'ParameterName' in spd and 'ParameterValue' in spd and len(spd['ParameterValue'][3]) >= 4:
+                        pn = self.dst.names[struct.unpack_from('<i', spd['ParameterName'][3], 0)[0]][0]
+                        donor_scalars[pn] = struct.unpack_from('<f', spd['ParameterValue'][3], 0)[0]
+
+        # Extract TWFC params (only if src_ref is a real local export)
+        twfc_vecs, twfc_scalars, _ = self._extract_twfc_mic_params(src_ref) if src_ref > 0 and src_ref <= len(self.src.exports) else ({}, {}, [])
+        low = src_name.lower()
+        is_noemiss = ('noemiss' in low or 'no_emiss' in low or 'noemi' in low or 'oemi' in low)
+
+        # Merge vectors: clear donor's hardcoded Emissive_Color unless TWFC explicitly sets one!
+        merged_vecs = dict(donor_vecs)
+        if 'Emissive_Color' in twfc_vecs:
+            merged_vecs['Emissive_Color'] = twfc_vecs['Emissive_Color']
+        elif 'Emissive_Color' in merged_vecs:
+            merged_vecs['Emissive_Color'] = (0.0, 0.0, 0.0, 1.0)
+
+        vec_map = {
+            'Cust_Color_A': 'Cust Color A',
+            'Cust_COLOR_B': 'Cust COLOR B',
+            'Cust Color A': 'Cust Color A',
+            'Cust COLOR B': 'Cust COLOR B',
+            'Reflection_ColorTint': 'Reflection_ColorTint',
+            'DiffuseSpecColorTint': 'DiffuseSpecColorTint',
+            'CLR_s_BrightenClr': 'CLR_s_BrightenClr',
+        }
+        for src_k, dst_k in vec_map.items():
+            if src_k in twfc_vecs:
+                merged_vecs[dst_k] = twfc_vecs[src_k]
+
+        # Merge scalars: preserve donor Roughness/BRDF defaults, apply TWFC scalars
+        merged_scalars = dict(donor_scalars)
+        if is_noemiss:
+            merged_scalars['EmissiveIntensity'] = 0.0
+        elif 'EmissiveIntensity' in twfc_scalars:
+            merged_scalars['EmissiveIntensity'] = min(max(float(twfc_scalars['EmissiveIntensity']), 0.0), 6.0)
+        elif 'Emissive_Color' in twfc_vecs and max(twfc_vecs['Emissive_Color'][:3]) > 0.02:
+            merged_scalars['EmissiveIntensity'] = 1.2
+        else:
+            merged_scalars['EmissiveIntensity'] = 0.0
+
+        scalar_clamps = {
+            'DiffuseIntensity': (0.2, 2.5),
+            'NormalMapIntensity': (0.1, 3.0),
+            'SpecularIntensity': (0.1, 3.0),
+            'SpecularPower': (5.0, 500.0),
+            'SpecPowerAdd': (0.0, 2.0),
+            'Diffuse_ReflectionIntensity': (0.1, 4.0),
+            'DetailUTiling': (0.5, 64.0),
+            'DetailVTiling': (0.5, 64.0),
+            'DetailNormalMapIntensity': (0.0, 2.0),
+        }
+        for sk, (lo, hi) in scalar_clamps.items():
+            if sk in twfc_scalars:
+                merged_scalars[sk] = min(max(float(twfc_scalars[sk]), lo), hi)
+        if 'UTiling' in twfc_scalars:
+            uv = min(max(float(twfc_scalars['UTiling']), 0.05), 32.0)
+            merged_scalars['UTile'] = uv
+            if 'UTile_A' in merged_scalars:
+                merged_scalars['UTile_A'] = uv
+        if 'VTiling' in twfc_scalars:
+            vv = min(max(float(twfc_scalars['VTiling']), 0.05), 32.0)
+            merged_scalars['VTile'] = vv
+            if 'VTile_A' in merged_scalars:
+                merged_scalars['VTile_A'] = vv
+
         mic_buf = bytearray(struct.pack('<i', 0))
+        wrote_v = False
+        wrote_s = False
         for nm, tn, sn, ai, raw in mic_props:
             if nm == 'TextureSetParameterValues' and tn == 'ArrayProperty':
                 cnt = struct.unpack_from('<I', raw, 0)[0]
@@ -960,23 +1179,12 @@ class AssetConverter:
                     else:
                         new_arr.extend(raw[sub_start:ap])
                 mic_buf.extend(write_prop_array(self.dst, nm, bytes(new_arr), ai))
+            elif nm == 'VectorParameterValues' and tn == 'ArrayProperty':
+                mic_buf.extend(write_prop_array(self.dst, nm, self._encode_mic_vec_array(merged_vecs), ai))
+                wrote_v = True
             elif nm == 'ScalarParameterValues' and tn == 'ArrayProperty':
-                # Normalize emissive intensity (ESC_Iacon uses 3.0 vs MP_Launch 1.5) so additive FX don't blow out white
-                cnt = struct.unpack_from('<I', raw, 0)[0]
-                ap = 4
-                new_arr = bytearray(struct.pack('<I', cnt))
-                for _ in range(cnt):
-                    ap, sub = parse_props(self.dst, raw, ap)
-                    for snm, stn, ssn, sai, sraw in sub:
-                        if snm == 'ParameterValue' and stn == 'FloatProperty':
-                            new_arr.extend(write_prop_float(self.dst, snm, 1.5, sai))
-                        elif stn == 'NameProperty':
-                            ni, nnum = struct.unpack_from('<ii', sraw, 0)
-                            new_arr.extend(write_prop_name(self.dst, snm, self.dst.names[ni][0], nnum, sai))
-                        elif stn == 'StructProperty':
-                            new_arr.extend(write_prop_struct(self.dst, snm, ssn, sraw, sai))
-                    new_arr.extend(write_prop_none(self.dst))
-                mic_buf.extend(write_prop_array(self.dst, nm, bytes(new_arr), ai))
+                mic_buf.extend(write_prop_array(self.dst, nm, self._encode_mic_scalar_array(merged_scalars), ai))
+                wrote_s = True
             elif tn == 'StructProperty':
                 mic_buf.extend(write_prop_struct(self.dst, nm, sn, raw, ai))
             elif tn == 'ArrayProperty':
@@ -989,6 +1197,10 @@ class AssetConverter:
                 mic_buf.extend(write_prop_float(self.dst, nm, struct.unpack_from('<f', raw, 0)[0], ai))
             elif tn == 'IntProperty':
                 mic_buf.extend(write_prop_int(self.dst, nm, struct.unpack_from('<i', raw, 0)[0], ai))
+        if not wrote_v and merged_vecs:
+            mic_buf.extend(write_prop_array(self.dst, 'VectorParameterValues', self._encode_mic_vec_array(merged_vecs)))
+        if not wrote_s and merged_scalars:
+            mic_buf.extend(write_prop_array(self.dst, 'ScalarParameterValues', self._encode_mic_scalar_array(merged_scalars)))
         mic_buf.extend(write_prop_none(self.dst))
         mic_buf.extend(mic_tail)
 
@@ -1001,8 +1213,8 @@ class AssetConverter:
             data=bytes(mic_buf),
         )
 
-    def _clone_unlit_mic(self, src_name: str, src_ref: int, tex_dst_ref: int) -> int:
-        """Clone donor EnergonSigns_CLR_Mat MIC for skyboxes / glowing signs / unlit trims."""
+    def _clone_unlit_mic(self, src_name: str, src_ref: int, tex_dst_ref: int, emissive_intensity: float = 1.0) -> int:
+        """Clone donor EnergonSigns_CLR_Mat MIC for skyboxes / glowing signs / unlit trims / light rays."""
         donor_mic = self.dst.exports[self.donor_unlit_mic_ref - 1]
         tail_pos, mic_props = parse_props(self.dst, donor_mic.data, 4)
         mic_tail = bytearray(donor_mic.data[tail_pos:])
@@ -1032,15 +1244,20 @@ class AssetConverter:
                         new_arr.extend(raw[sub_start:ap])
                 mic_buf.extend(write_prop_array(self.dst, nm, bytes(new_arr), ai))
             elif nm == 'ScalarParameterValues' and tn == 'ArrayProperty':
-                # Normalize emissive intensity (ESC_Iacon uses 3.0 vs MP_Launch 1.5) so additive FX don't blow out white
                 cnt = struct.unpack_from('<I', raw, 0)[0]
                 ap = 4
                 new_arr = bytearray(struct.pack('<I', cnt))
                 for _ in range(cnt):
                     ap, sub = parse_props(self.dst, raw, ap)
+                    spd = props_to_dict(sub)
+                    pname_l = ''
+                    if 'ParameterName' in spd:
+                        pname_l = self.dst.names[struct.unpack_from('<i', spd['ParameterName'][3], 0)[0]][0].lower()
                     for snm, stn, ssn, sai, sraw in sub:
-                        if snm == 'ParameterValue' and stn == 'FloatProperty':
-                            new_arr.extend(write_prop_float(self.dst, snm, 1.5, sai))
+                        if snm == 'ParameterValue' and stn == 'FloatProperty' and 'emiss' in pname_l:
+                            new_arr.extend(write_prop_float(self.dst, snm, float(emissive_intensity), sai))
+                        elif stn == 'FloatProperty':
+                            new_arr.extend(write_prop_float(self.dst, snm, struct.unpack_from('<f', sraw, 0)[0], sai))
                         elif stn == 'NameProperty':
                             ni, nnum = struct.unpack_from('<ii', sraw, 0)
                             new_arr.extend(write_prop_name(self.dst, snm, self.dst.names[ni][0], nnum, sai))
@@ -1068,6 +1285,82 @@ class AssetConverter:
             super_index=0,
             outer_index=self.twfc_group_ref,
             obj_name=f'TWFC_UMIC_{src_name}_{src_ref}',
+            object_flags=0x000F000400000000,
+            data=bytes(mic_buf),
+        )
+
+    def _clone_fx_mic(
+        self,
+        src_name: str,
+        src_ref: int,
+        donor_ref: int,
+        color_rgb: Optional[Tuple[float, float, float]] = None,
+        intensity: Optional[float] = None,
+    ) -> int:
+        """Clone a native TFOC FX MIC (MonitorScreen, GlowSphere, FogSheet, Smoke) with TWFC color/intensity."""
+        donor_mic = self.dst.exports[donor_ref - 1]
+        tail_pos, mic_props = parse_props(self.dst, donor_mic.data, 4)
+        mic_tail = donor_mic.data[tail_pos:]
+        mic_buf = bytearray(struct.pack('<i', 0))
+        for nm, tn, sn, ai, raw in mic_props:
+            if nm == 'VectorParameterValues' and tn == 'ArrayProperty' and color_rgb is not None:
+                cnt = struct.unpack_from('<I', raw, 0)[0]
+                ap = 4
+                new_arr = bytearray(struct.pack('<I', cnt))
+                rgba = (float(color_rgb[0]), float(color_rgb[1]), float(color_rgb[2]), 1.0)
+                for _ in range(cnt):
+                    ap, sub = parse_props(self.dst, raw, ap)
+                    for snm, stn, ssn, sai, sraw in sub:
+                        if snm == 'ParameterValue' and stn == 'StructProperty' and ssn == 'LinearColor':
+                            new_arr.extend(write_prop_struct(self.dst, snm, ssn, struct.pack('<4f', *rgba), sai))
+                        elif stn == 'NameProperty':
+                            ni, nnum = struct.unpack_from('<ii', sraw, 0)
+                            new_arr.extend(write_prop_name(self.dst, snm, self.dst.names[ni][0], nnum, sai))
+                        elif stn == 'StructProperty':
+                            new_arr.extend(write_prop_struct(self.dst, snm, ssn, sraw, sai))
+                    new_arr.extend(write_prop_none(self.dst))
+                mic_buf.extend(write_prop_array(self.dst, nm, bytes(new_arr), ai))
+            elif nm == 'ScalarParameterValues' and tn == 'ArrayProperty' and intensity is not None:
+                cnt = struct.unpack_from('<I', raw, 0)[0]
+                ap = 4
+                new_arr = bytearray(struct.pack('<I', cnt))
+                for _ in range(cnt):
+                    ap, sub = parse_props(self.dst, raw, ap)
+                    spd = props_to_dict(sub)
+                    pname_l = ''
+                    if 'ParameterName' in spd:
+                        pname_l = self.dst.names[struct.unpack_from('<i', spd['ParameterName'][3], 0)[0]][0].lower()
+                    for snm, stn, ssn, sai, sraw in sub:
+                        if snm == 'ParameterValue' and stn == 'FloatProperty' and ('intens' in pname_l):
+                            new_arr.extend(write_prop_float(self.dst, snm, float(intensity), sai))
+                        elif stn == 'FloatProperty':
+                            new_arr.extend(write_prop_float(self.dst, snm, struct.unpack_from('<f', sraw, 0)[0], sai))
+                        elif stn == 'NameProperty':
+                            ni, nnum = struct.unpack_from('<ii', sraw, 0)
+                            new_arr.extend(write_prop_name(self.dst, snm, self.dst.names[ni][0], nnum, sai))
+                        elif stn == 'StructProperty':
+                            new_arr.extend(write_prop_struct(self.dst, snm, ssn, sraw, sai))
+                    new_arr.extend(write_prop_none(self.dst))
+                mic_buf.extend(write_prop_array(self.dst, nm, bytes(new_arr), ai))
+            elif tn == 'StructProperty':
+                mic_buf.extend(write_prop_struct(self.dst, nm, sn, raw, ai))
+            elif tn == 'ArrayProperty':
+                mic_buf.extend(write_prop_array(self.dst, nm, raw, ai))
+            elif tn == 'ObjectProperty':
+                mic_buf.extend(write_prop_obj(self.dst, nm, struct.unpack_from('<i', raw, 0)[0], ai))
+            elif tn == 'BoolProperty':
+                mic_buf.extend(write_prop_bool(self.dst, nm, bool(raw), ai))
+            elif tn == 'FloatProperty':
+                mic_buf.extend(write_prop_float(self.dst, nm, struct.unpack_from('<f', raw, 0)[0], ai))
+            elif tn == 'IntProperty':
+                mic_buf.extend(write_prop_int(self.dst, nm, struct.unpack_from('<i', raw, 0)[0], ai))
+        mic_buf.extend(write_prop_none(self.dst))
+        mic_buf.extend(mic_tail)
+        return self.dst.add_export(
+            class_index=donor_mic.class_index,
+            super_index=0,
+            outer_index=self.twfc_group_ref,
+            obj_name=f'TWFC_FXMIC_{src_name}_{src_ref}',
             object_flags=0x000F000400000000,
             data=bytes(mic_buf),
         )
@@ -1455,11 +1748,16 @@ class AssetConverter:
             imp_name = self.src.obj_name(src_ref)
             imp_low = imp_name.lower()
             if imp_name == 'DefaultMaterial' or any(
-                k in imp_low for k in ('smoke', 'fog', 'steam', 'spark', 'forcefield', 'hidistort', 'distort', 'refractive_glass', 'blastburn', 'lightvolume', 'lightrays')
+                k in imp_low for k in ('smoke', 'fog', 'steam', 'spark', 'forcefield', 'hidistort', 'distort', 'refractive_glass', 'blastburn')
             ):
                 self.hidden_mats.add(src_ref)
                 self.mat_cache[src_ref] = self.fallback_mat_ref or 0
                 return self.mat_cache[src_ref]
+            if any(k in imp_low for k in ('lightvolume', 'lightrays', 'glowsphere', 'lightflare')) and self.donor_glow_mic_ref:
+                new_mic = self._clone_fx_mic(imp_name, 1000000 - src_ref, self.donor_glow_mic_ref, None, 0.35)
+                self.mat_cache[src_ref] = new_mic
+                self.stat_mat_tpv += 1
+                return new_mic
             outer = root_outer_pkg_name(self.src, src_ref)
             ext_mic = self._resolve_external_texset_mat(imp_name, 1000000 - src_ref, outer)
             if ext_mic:
@@ -1474,16 +1772,43 @@ class AssetConverter:
         low = src_name.lower()
         bm = self._get_blend_mode(src_ref)
         is_trans = bm in ('BLEND_Translucent', 'BLEND_Additive', 'BLEND_Modulate')
+        twfc_vecs, twfc_scalars, twfc_parents = self._extract_twfc_mic_params(src_ref)
+        parents_low = ' '.join(twfc_parents).lower()
 
-        # Never map pure procedural fog/smoke/glow/glass-distortion cards, DefaultMaterial, or BLEND_Modulate grime decals to opaque geometry
+        # Never map broken procedural distortion/modulate cards or DefaultMaterial to opaque geometry
         if src_name == 'DefaultMaterial' or bm == 'BLEND_Modulate' or any(
             k in low for k in (
-                'fogsheet', 'smokecool', 'fogvolume', 'brightsmoke', 'coolsmoke',
-                'bcksillouhettesmoke', 'steam_mat', 'forcefield', 'hidistort',
+                'steam_mat', 'forcefield', 'hidistort',
                 'refractive_glass', 'iac_glass_matinst', 'cboard', 'groundblobs',
-                'transparency_mat',
+                'transparency_mat', 'bcksillouhettesmoke',
             )
         ):
+            self.hidden_mats.add(src_ref)
+
+        # Native TFOC MonitorScreen shader
+        if ('monitorscreen' in parents_low or 'monitorscreen' in low) and self.donor_monitor_mic_ref and src_ref not in self.hidden_mats:
+            tint = self._extract_mat_tint_rgb(src_ref)
+            new_mic = self._clone_fx_mic(src_name, src_ref, self.donor_monitor_mic_ref, tint, None)
+            self.mat_cache[src_ref] = new_mic
+            self.stat_mat_tpv += 1
+            return new_mic
+
+        # Native TFOC FogSheet / Smoke FX shaders (hide if donor lacks them so no opaque cards appear)
+        if any(k in low or k in parents_low for k in ('fogsheet', 'fogvolume')):
+            if self.donor_fogsheet_mic_ref and src_ref not in self.hidden_mats:
+                tint = self._extract_mat_tint_rgb(src_ref)
+                new_mic = self._clone_fx_mic(src_name, src_ref, self.donor_fogsheet_mic_ref, tint, None)
+                self.mat_cache[src_ref] = new_mic
+                self.stat_mat_tpv += 1
+                return new_mic
+            self.hidden_mats.add(src_ref)
+        elif any(k in low or k in parents_low for k in ('smokecool', 'brightsmoke', 'coolsmoke')):
+            if self.donor_smoke_mic_ref and src_ref not in self.hidden_mats:
+                tint = self._extract_mat_tint_rgb(src_ref)
+                new_mic = self._clone_fx_mic(src_name, src_ref, self.donor_smoke_mic_ref, tint, 2.0)
+                self.mat_cache[src_ref] = new_mic
+                self.stat_mat_tpv += 1
+                return new_mic
             self.hidden_mats.add(src_ref)
 
         ts_pair = self._extract_twfc_textureset(src_ref)
@@ -1491,7 +1816,14 @@ class AssetConverter:
             c_dst = self.convert_texture2d(ts_pair[0])
             m_dst = self.convert_texture2d(ts_pair[1]) if ts_pair[1] > 0 else None
             if c_dst:
-                new_mic = self._clone_brdf_mic(src_name, src_ref, c_dst, m_dst)
+                use_donor = self.donor_brdf_mic_ref
+                use_tail_offs = None
+                if bm == 'BLEND_Masked' and self.donor_masked_mic_ref:
+                    use_donor = self.donor_masked_mic_ref
+                    use_tail_offs = self.donor_masked_tail_ts_offs
+                elif 'env_core_base_shader' in parents_low and self.donor_core_mic_ref:
+                    use_donor = self.donor_core_mic_ref
+                new_mic = self._clone_brdf_mic(src_name, src_ref, c_dst, m_dst, donor_ref=use_donor, tail_ts_offs=use_tail_offs)
                 self.mat_cache[src_ref] = new_mic
                 self.stat_mat_ts += 1
                 return new_mic
@@ -1519,6 +1851,14 @@ class AssetConverter:
                     self.stat_mat_ts += 1
                     return ext_mic
 
+        is_glow_fx = any(k in low or k in parents_low for k in ('lightvolume', 'lightray', 'lightbeam', 'glowsphere', 'lightflare', 'pinlight'))
+        if not tex_dst_ref and src_ref not in self.hidden_mats and is_glow_fx and self.donor_glow_mic_ref:
+            tint = self._extract_mat_tint_rgb(src_ref)
+            new_mic = self._clone_fx_mic(src_name, src_ref, self.donor_glow_mic_ref, tint, 0.35)
+            self.mat_cache[src_ref] = new_mic
+            self.stat_mat_tpv += 1
+            return new_mic
+
         is_emiss_name = ('emiss' in low and 'noemiss' not in low and 'no_emiss' not in low)
         if not tex_dst_ref and src_ref not in self.hidden_mats:
             if is_trans or any(k in low for k in ('glass', 'smoke', 'fog', 'distort', 'forcefield')):
@@ -1528,12 +1868,13 @@ class AssetConverter:
                 if solid_rgb is not None:
                     tex_dst_ref = self._create_solid_dxt1_texture(src_name, src_ref, solid_rgb)
         if tex_dst_ref and src_ref not in self.hidden_mats:
-            is_unlit = is_trans or is_emiss_name or any(
-                k in low for k in ('sky', 'sign', 'logo', 'holo', 'hallogram', 'glow', 'lightvolume', 'lightray', 'lightbeam', 'pinlight', 'beam', 'screen', 'monitor', 'fence', 'circuit', 'waterfall', 'river')
+            is_unlit = is_trans or is_emiss_name or is_glow_fx or any(
+                k in low for k in ('sky', 'sign', 'logo', 'holo', 'hallogram', 'glow', 'beam', 'screen', 'monitor', 'fence', 'circuit', 'waterfall', 'river')
             )
             if is_unlit and self.donor_unlit_mic_ref:
                 tex_dst_ref = self._prepare_unlit_texture(src_ref, src_name, tex_dst_ref)
-                new_mic = self._clone_unlit_mic(src_name, src_ref, tex_dst_ref)
+                em_int = 0.65 if is_glow_fx else 1.0
+                new_mic = self._clone_unlit_mic(src_name, src_ref, tex_dst_ref, emissive_intensity=em_int)
             elif self.donor_brdf_mic_ref and self.donor_ts_ref:
                 new_mic = self._clone_brdf_mic(src_name, src_ref, tex_dst_ref, None)
             else:

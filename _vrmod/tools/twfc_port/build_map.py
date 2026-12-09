@@ -11,7 +11,7 @@ import sys
 import math
 import struct
 import hashlib
-from typing import Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Set, Tuple
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from upk_io import UPKPackage
@@ -186,7 +186,7 @@ def _inject_standalone_smas(
     en = '>' if be else '<'
     items = []
     for idx, e in enumerate(src_art.exports):
-        if src_art.export_class_name(e) != 'StaticMeshActor' or e.outer_index != src_pl:
+        if src_art.export_class_name(e) not in ('StaticMeshActor', 'StaticInterpActor', 'InterpActor') or e.outer_index != src_pl:
             continue
         pd = _resolve_prop_chain(src_art, idx + 1)
         if 'StaticMeshComponent' not in pd:
@@ -396,7 +396,9 @@ def patch_actor_loc_rot(
     has_hid = False
     has_cp = False
     for nm, tn, sn, ai, raw in props:
-        if nm == 'Location' and tn == 'StructProperty':
+        if nm in ('Base', 'NavConnections'):
+            continue
+        elif nm == 'Location' and tn == 'StructProperty':
             buf.extend(write_prop_struct(pkg, 'Location', 'Vector', struct.pack('<3f', *loc), ai))
             has_loc = True
         elif nm == 'Rotation' and tn == 'StructProperty' and rot is not None:
@@ -436,15 +438,104 @@ def _rotator_from_dir_matrix(mat16: Tuple[float, ...]) -> Tuple[int, int, int]:
     return (pitch, yaw, 0)
 
 
-def _port_twfc_lighting(src_pkgs: List[UPKPackage], dst_art: UPKPackage) -> Tuple[int, Optional[int]]:
+def _disable_donor_lights_in_pkg(pkg: UPKPackage, keep_dominant_dir: bool = False) -> None:
+    """Disable all donor light components (bEnabled=False, Brightness=0.0) so leftover TFOC lights never flood the map."""
+    target_cls = {'PointLightComponent', 'SpotLightComponent', 'DirectionalLightComponent', 'SkyLightComponent'}
+    if not keep_dominant_dir:
+        target_cls.add('DominantDirectionalLightComponent')
+    for e in pkg.exports:
+        cn = pkg.export_class_name(e)
+        if cn not in target_cls:
+            continue
+        try:
+            st = find_props_start(pkg, e.data)
+            tp, props = parse_props(pkg, e.data, st)
+            tail = e.data[tp:]
+            buf = bytearray(e.data[:st])
+            saw_en = saw_br = False
+            for nm, tn, sn, ai, raw in props:
+                if nm == 'bEnabled' and tn == 'BoolProperty':
+                    buf.extend(write_prop_bool(pkg, 'bEnabled', False, ai))
+                    saw_en = True
+                elif nm == 'Brightness' and tn == 'FloatProperty':
+                    buf.extend(write_prop_float(pkg, 'Brightness', 0.0, ai))
+                    saw_br = True
+                else:
+                    buf.extend(_write_prop_passthrough(pkg, nm, tn, sn, ai, raw))
+            if not saw_en:
+                buf.extend(write_prop_bool(pkg, 'bEnabled', False))
+            if not saw_br:
+                buf.extend(write_prop_float(pkg, 'Brightness', 0.0))
+            buf.extend(write_prop_none(pkg))
+            buf.extend(tail)
+            e.data = bytes(buf)
+        except Exception:
+            pass
+
+
+def _patch_post_process_volumes(pkg: UPKPackage, twfc_pp: Dict[str, Any]) -> None:
+    """Patch donor PostProcessVolume.Settings with TWFC Bloom_Scale / Scene_* color grading."""
+    if not twfc_pp:
+        return
+    for e in pkg.exports:
+        if pkg.export_class_name(e) != 'PostProcessVolume':
+            continue
+        try:
+            st = find_props_start(pkg, e.data)
+            tp, props = parse_props(pkg, e.data, st)
+            tail = e.data[tp:]
+            buf = bytearray(e.data[:st])
+            changed = False
+            for nm, tn, sn, ai, raw in props:
+                if nm == 'Settings' and tn == 'StructProperty' and isinstance(raw, bytes):
+                    _, sprops = parse_props(pkg, raw, 0)
+                    sbuf = bytearray()
+                    seen = set()
+                    for snm, stn, ssn, sai, sraw in sprops:
+                        if snm in twfc_pp:
+                            seen.add(snm)
+                            v = twfc_pp[snm]
+                            if stn == 'FloatProperty':
+                                sbuf.extend(write_prop_float(pkg, snm, float(v), sai))
+                            elif stn == 'StructProperty' and ssn == 'Vector':
+                                sbuf.extend(write_prop_struct(pkg, snm, 'Vector', struct.pack('<3f', *v), sai))
+                            else:
+                                sbuf.extend(_write_prop_passthrough(pkg, snm, stn, ssn, sai, sraw))
+                        else:
+                            sbuf.extend(_write_prop_passthrough(pkg, snm, stn, ssn, sai, sraw))
+                    for k, v in twfc_pp.items():
+                        if k not in seen:
+                            if isinstance(v, tuple):
+                                sbuf.extend(write_prop_struct(pkg, k, 'Vector', struct.pack('<3f', *v)))
+                            else:
+                                sbuf.extend(write_prop_float(pkg, k, float(v)))
+                    sbuf.extend(write_prop_none(pkg))
+                    buf.extend(write_prop_struct(pkg, nm, sn, bytes(sbuf), ai))
+                    changed = True
+                else:
+                    buf.extend(_write_prop_passthrough(pkg, nm, tn, sn, ai, raw))
+            if changed:
+                buf.extend(write_prop_none(pkg))
+                buf.extend(tail)
+                e.data = bytes(buf)
+        except Exception:
+            pass
+
+
+def _port_twfc_lighting(src_pkgs: List[UPKPackage], dst_art: UPKPackage) -> Tuple[int, Optional[int], List[int], Dict[str, Any]]:
     """
-    Extract TWFC PointLightComponent/SpotLightComponent, DirectionalLightComponent,
-    and HeightFogComponent across src_pkgs and write them cleanly into dst_art.
-    Returns (num_lights_ported, slca_actor_ref_to_keep).
+    Extract TWFC PointLightComponent/SpotLightComponent, DirectionalLightComponent, SkyLightComponent,
+    HeightFogComponent/PostProcessVolumeHeightFogComponent, and PostProcessVolume.Settings across
+    src_pkgs and write them cleanly into dst_art with 1:1 WFC mood and zero leftover donor lights.
     """
+    # 0. Kill ALL leftover donor lights in dst_art before injecting TWFC lighting
+    _disable_donor_lights_in_pkg(dst_art, keep_dominant_dir=True)
+
     twfc_lights = []  # (mat16, radius, brightness, color4)
     best_dir = None   # (br, mat16, color4)
-    best_fog = None   # (dens, height, color4)
+    best_sky = None   # (br, col4, lower_br, lower_col4)
+    best_fog = None   # (dens, height, color4, start_dist)
+    twfc_pp: Dict[str, Any] = {}
 
     for src in src_pkgs:
         en = '>' if src.big_endian else '<'
@@ -478,7 +569,7 @@ def _port_twfc_lighting(src_pkgs: List[UPKPackage], dst_art: UPKPackage) -> Tupl
                 if not (rad > 16.0 and br > 0.01):
                     continue
                 col4 = pd['LightColor'][3][:4] if ('LightColor' in pd and isinstance(pd['LightColor'][3], bytes) and len(pd['LightColor'][3]) >= 4) else b'\xff\xff\xff\x00'
-                twfc_lights.append((mat16, min(float(rad), 24000.0), min(float(br) * 1.25, 25.0), col4))
+                twfc_lights.append((mat16, min(float(rad), 16000.0), float(br), col4))
             elif cn == 'DirectionalLightComponent':
                 _, pr = parse_props(src, e.data, find_props_start(src, e.data))
                 pd = props_to_dict(pr)
@@ -489,32 +580,78 @@ def _port_twfc_lighting(src_pkgs: List[UPKPackage], dst_art: UPKPackage) -> Tupl
                 col4 = pd['LightColor'][3][:4] if ('LightColor' in pd and isinstance(pd['LightColor'][3], bytes) and len(pd['LightColor'][3]) >= 4) else b'\xd0\xdf\xea\x00'
                 if best_dir is None or br > best_dir[0]:
                     best_dir = (float(br), mat16, col4)
-            elif cn == 'HeightFogComponent':
+            elif cn == 'SkyLightComponent':
                 _, pr = parse_props(src, e.data, find_props_start(src, e.data))
                 pd = props_to_dict(pr)
-                dens = struct.unpack_from(en + 'f', pd['Density'][3], 0)[0] if 'Density' in pd else 0.00005
-                h = struct.unpack_from(en + 'f', pd['Height'][3], 0)[0] if 'Height' in pd else 0.0
-                col4 = pd['LightColor'][3][:4] if ('LightColor' in pd and isinstance(pd['LightColor'][3], bytes) and len(pd['LightColor'][3]) >= 4) else b'\xca\x93\x71\x00'
+                br = struct.unpack_from(en + 'f', pd['Brightness'][3], 0)[0] if 'Brightness' in pd else 0.15
+                col4 = pd['LightColor'][3][:4] if ('LightColor' in pd and isinstance(pd['LightColor'][3], bytes) and len(pd['LightColor'][3]) >= 4) else b'\xb0\xc0\xd0\xff'
+                lbr = struct.unpack_from(en + 'f', pd['LowerBrightness'][3], 0)[0] if 'LowerBrightness' in pd else br * 0.65
+                lcol4 = pd['LowerColor'][3][:4] if ('LowerColor' in pd and isinstance(pd['LowerColor'][3], bytes) and len(pd['LowerColor'][3]) >= 4) else bytes([int(col4[0]*0.6), int(col4[1]*0.6), int(col4[2]*0.6), 255])
+                if best_sky is None or br > best_sky[0]:
+                    best_sky = (float(br), col4, float(lbr), lcol4)
+            elif cn in ('HeightFogComponent', 'PostProcessVolumeHeightFogComponent'):
+                _, pr = parse_props(src, e.data, find_props_start(src, e.data))
+                pd = props_to_dict(pr)
+                dens_k = 'Density' if 'Density' in pd else ('FogDensity' if 'FogDensity' in pd else None)
+                h_k = 'Height' if 'Height' in pd else ('FogHeight' if 'FogHeight' in pd else None)
+                dens = struct.unpack_from(en + 'f', pd[dens_k][3], 0)[0] if dens_k else 0.00004
+                h = struct.unpack_from(en + 'f', pd[h_k][3], 0)[0] if h_k else 0.0
+                sd = struct.unpack_from(en + 'f', pd['StartDistance'][3], 0)[0] if 'StartDistance' in pd else 0.0
+                col4 = b'\x90\x80\x78\x00'
+                for ck in ('LightColor', 'OppositeLightColor', 'FogInscatteringColor'):
+                    if ck in pd and isinstance(pd[ck][3], bytes) and len(pd[ck][3]) >= 4:
+                        col4 = pd[ck][3][:4]
+                        break
                 if best_fog is None or dens > best_fog[0]:
-                    best_fog = (float(dens), float(h), col4)
+                    best_fog = (float(dens), float(h), col4, float(sd))
+            elif cn == 'PostProcessVolume' and not twfc_pp:
+                try:
+                    _, pr = parse_props(src, e.data, find_props_start(src, e.data))
+                    pd = props_to_dict(pr)
+                    if 'Settings' in pd and isinstance(pd['Settings'][3], bytes):
+                        _, sprops = parse_props(src, pd['Settings'][3], 0)
+                        spd = props_to_dict(sprops)
+                        for fk in ('Bloom_Scale', 'Scene_Desaturation'):
+                            if fk in spd and len(spd[fk][3]) >= 4:
+                                twfc_pp[fk] = struct.unpack_from(en + 'f', spd[fk][3], 0)[0]
+                        for vk in ('Scene_HighLights', 'Scene_MidTones', 'Scene_Shadows'):
+                            if vk in spd and len(spd[vk][3]) >= 12:
+                                twfc_pp[vk] = struct.unpack_from(en + '3f', spd[vk][3], 0)
+                except Exception:
+                    pass
 
-    # 1. Patch DominantDirectionalLight & Component
-    if best_dir is not None:
-        br, mat16, col4 = best_dir
-        dir_rot = _rotator_from_dir_matrix(mat16) if mat16 else None
-        for i, e in enumerate(dst_art.exports):
-            cn = dst_art.export_class_name(e)
-            if cn == 'DominantDirectionalLight' and dir_rot is not None:
-                patch_actor_loc_rot(dst_art, i + 1, (0.0, 0.0, 10000.0), dir_rot)
-            elif cn == 'DominantDirectionalLightComponent':
-                st = find_props_start(dst_art, e.data)
-                tp, props = parse_props(dst_art, e.data, st)
-                tail = e.data[tp:]
-                buf = bytearray(e.data[:st])
+    # 1. Patch DominantDirectionalLight & Component (or disable if TWFC has no DirectionalLight)
+    for i, e in enumerate(dst_art.exports):
+        cn = dst_art.export_class_name(e)
+        if cn == 'DominantDirectionalLight' and best_dir is not None and best_dir[1] is not None:
+            patch_actor_loc_rot(dst_art, i + 1, (0.0, 0.0, 10000.0), _rotator_from_dir_matrix(best_dir[1]))
+        elif cn == 'DominantDirectionalLightComponent':
+            st = find_props_start(dst_art, e.data)
+            tp, props = parse_props(dst_art, e.data, st)
+            tail = e.data[tp:]
+            buf = bytearray(e.data[:st])
+            if best_dir is None:
+                saw_en = saw_br = False
+                for nm, tn, sn, ai, raw in props:
+                    if nm == 'bEnabled' and tn == 'BoolProperty':
+                        buf.extend(write_prop_bool(dst_art, 'bEnabled', False, ai))
+                        saw_en = True
+                    elif nm == 'Brightness' and tn == 'FloatProperty':
+                        buf.extend(write_prop_float(dst_art, 'Brightness', 0.0, ai))
+                        saw_br = True
+                    else:
+                        buf.extend(_write_prop_passthrough(dst_art, nm, tn, sn, ai, raw))
+                if not saw_en:
+                    buf.extend(write_prop_bool(dst_art, 'bEnabled', False))
+                if not saw_br:
+                    buf.extend(write_prop_float(dst_art, 'Brightness', 0.0))
+            else:
+                br, _, col4 = best_dir
+                cal_br = max(0.35, min(br * 0.9, 2.6))
                 saw_br = saw_col = saw_hm = False
                 for nm, tn, sn, ai, raw in props:
                     if nm == 'Brightness' and tn == 'FloatProperty':
-                        buf.extend(write_prop_float(dst_art, 'Brightness', max(2.2, min(br * 1.25, 6.0)), ai))
+                        buf.extend(write_prop_float(dst_art, 'Brightness', cal_br, ai))
                         saw_br = True
                     elif nm == 'LightColor' and tn == 'StructProperty':
                         buf.extend(write_prop_struct(dst_art, 'LightColor', 'Color', col4, ai))
@@ -529,38 +666,47 @@ def _port_twfc_lighting(src_pkgs: List[UPKPackage], dst_art: UPKPackage) -> Tupl
                     else:
                         buf.extend(_write_prop_passthrough(dst_art, nm, tn, sn, ai, raw))
                 if not saw_br:
-                    buf.extend(write_prop_float(dst_art, 'Brightness', max(1.8, min(br * 1.15, 6.0))))
+                    buf.extend(write_prop_float(dst_art, 'Brightness', cal_br))
                 if not saw_col:
                     buf.extend(write_prop_struct(dst_art, 'LightColor', 'Color', col4))
                 if not saw_hm:
                     buf.extend(write_prop_bool(dst_art, 'bHasLightEverBeenBuiltIntoLightMap', False))
-                buf.extend(write_prop_none(dst_art))
-                buf.extend(tail)
-                e.data = bytes(buf)
+            buf.extend(write_prop_none(dst_art))
+            buf.extend(tail)
+            e.data = bytes(buf)
 
-    # 2. Patch HeightFog cleanly
-    if best_fog is not None:
-        dens, fh, col4 = best_fog
-        safe_dens = min(0.00014, max(0.00003, dens * 0.9))
-        for e in dst_art.exports:
-            cn = dst_art.export_class_name(e)
-            if cn in ('ExponentialHeightFogComponent', 'HeightFogComponent'):
-                st = find_props_start(dst_art, e.data)
-                tp, props = parse_props(dst_art, e.data, st)
-                tail = e.data[tp:]
-                buf = bytearray(e.data[:st])
-                for nm, tn, sn, ai, raw in props:
-                    if nm in ('FogDensity', 'Density') and tn == 'FloatProperty':
-                        buf.extend(write_prop_float(dst_art, nm, safe_dens, ai))
-                    elif nm in ('FogHeight', 'Height') and tn == 'FloatProperty':
-                        buf.extend(write_prop_float(dst_art, nm, fh, ai))
-                    elif nm in ('OppositeLightColor', 'LightInscatteringColor', 'LightColor') and tn == 'StructProperty':
-                        buf.extend(write_prop_struct(dst_art, nm, 'Color', col4, ai))
-                    else:
-                        buf.extend(_write_prop_passthrough(dst_art, nm, tn, sn, ai, raw))
-                buf.extend(write_prop_none(dst_art))
-                buf.extend(tail)
-                e.data = bytes(buf)
+    # 2. Patch HeightFog cleanly (ExponentialHeightFog is ~4x thicker than legacy HeightFog; clamp density & opacity so low-Z maps like Streets stay crisp)
+    safe_dens = min(0.000035, max(0.000010, best_fog[0] * 0.25)) if best_fog is not None else 0.00001
+    for e in dst_art.exports:
+        cn = dst_art.export_class_name(e)
+        if cn in ('ExponentialHeightFogComponent', 'HeightFogComponent'):
+            st = find_props_start(dst_art, e.data)
+            tp, props = parse_props(dst_art, e.data, st)
+            tail = e.data[tp:]
+            buf = bytearray(e.data[:st])
+            saw_maxop = False
+            for nm, tn, sn, ai, raw in props:
+                if nm in ('FogDensity', 'Density') and tn == 'FloatProperty':
+                    buf.extend(write_prop_float(dst_art, nm, safe_dens, ai))
+                elif nm == 'FogMaxOpacity' and tn == 'FloatProperty':
+                    buf.extend(write_prop_float(dst_art, nm, 0.45, ai))
+                    saw_maxop = True
+                elif best_fog is not None and nm in ('FogHeight', 'Height') and tn == 'FloatProperty':
+                    buf.extend(write_prop_float(dst_art, nm, best_fog[1], ai))
+                elif best_fog is not None and nm in ('OppositeLightColor', 'LightInscatteringColor', 'LightColor') and tn == 'StructProperty':
+                    buf.extend(write_prop_struct(dst_art, nm, 'Color', best_fog[2], ai))
+                elif best_fog is not None and nm == 'StartDistance' and tn == 'FloatProperty':
+                    buf.extend(write_prop_float(dst_art, nm, best_fog[3], ai))
+                else:
+                    buf.extend(_write_prop_passthrough(dst_art, nm, tn, sn, ai, raw))
+            if cn == 'ExponentialHeightFogComponent' and not saw_maxop:
+                buf.extend(write_prop_float(dst_art, 'FogMaxOpacity', 0.45))
+            buf.extend(write_prop_none(dst_art))
+            buf.extend(tail)
+            e.data = bytes(buf)
+
+    # 2b. Patch PostProcessVolume.Settings in dst_art
+    _patch_post_process_volumes(dst_art, twfc_pp)
 
     # 3. Repopulate StaticLightCollectionActor with dynamic non-shadow PointLightComponents
     slca_ref = dst_art.find_export('StaticLightCollectionActor', 'StaticLightCollectionActor')
@@ -570,12 +716,12 @@ def _port_twfc_lighting(src_pkgs: List[UPKPackage], dst_art: UPKPackage) -> Tupl
                 slca_ref = i + 1
                 break
     if slca_ref is None or not twfc_lights:
-        return 0, slca_ref, []
+        return 0, slca_ref, [], twfc_pp
 
     plc_cls = dst_art.find_import('PointLightComponent', 'Class')
     plc_arch = dst_art.find_import('PointLightComponent0', 'PointLightComponent') or 0
     if plc_cls is None:
-        return 0, None, []
+        return 0, None, [], twfc_pp
     for e in dst_art.exports:
         if dst_art.export_class_name(e) == 'PointLightComponent' and e.archetype_index != 0:
             plc_arch = e.archetype_index
@@ -592,10 +738,10 @@ def _port_twfc_lighting(src_pkgs: List[UPKPackage], dst_art: UPKPackage) -> Tupl
         mat_bytes = struct.pack('<16f', *mat16)
         lbuf = bytearray(struct.pack('<2i', 0, 0))
         lbuf.extend(write_prop_float(dst_art, 'Radius', rad))
-        lbuf.extend(write_prop_float(dst_art, 'FalloffExponent', 2.0))
+        lbuf.extend(write_prop_float(dst_art, 'FalloffExponent', 2.2))
         lbuf.extend(write_prop_struct(dst_art, 'CachedParentToWorld', 'Matrix', mat_bytes))
         lbuf.extend(write_prop_struct(dst_art, 'LightGuid', 'Guid', guid))
-        lbuf.extend(write_prop_float(dst_art, 'Brightness', br))
+        lbuf.extend(write_prop_float(dst_art, 'Brightness', min(br * 0.75, 10.0)))
         lbuf.extend(write_prop_struct(dst_art, 'LightColor', 'Color', col4))
         lbuf.extend(write_prop_bool(dst_art, 'CastShadows', False))
         lbuf.extend(write_prop_bool(dst_art, 'CastStaticShadows', False))
@@ -617,7 +763,18 @@ def _port_twfc_lighting(src_pkgs: List[UPKPackage], dst_art: UPKPackage) -> Tupl
         new_lc_refs.append(lref)
         lc_mats.extend(mat_bytes)
 
-    # Add dynamic SkyLightComponent in SLCA (matches TFOC MP_Array_ART_m) so shaded ceilings & overhangs get bounce fill
+    # Calibrate SkyLight from TWFC SkyLightComponent (or very dim mood-matched fill for underground maps)
+    if best_sky is not None:
+        sky_br = max(0.16, min(best_sky[0] * 1.8, 0.45))
+        sky_col = best_sky[1]
+        sky_lbr = sky_br * 0.65
+        sky_lcol = best_sky[3]
+    else:
+        sky_br = 0.10
+        sky_lbr = 0.08
+        sky_col = best_fog[2] if best_fog is not None else (twfc_lights[0][3] if twfc_lights else b'\x60\x68\x78\xff')
+        sky_lcol = bytes([int(sky_col[0] * 0.55), int(sky_col[1] * 0.55), int(sky_col[2] * 0.55), 255])
+
     eng_imp = dst_art.find_import('Engine', 'Package')
     if eng_imp:
         sky_cls = dst_art.find_import('SkyLightComponent', 'Class')
@@ -631,10 +788,10 @@ def _port_twfc_lighting(src_pkgs: List[UPKPackage], dst_art: UPKPackage) -> Tupl
             sky_arch = dst_art.add_import('Engine', 'SkyLightComponent', def_sky, 'SkyLightComponent0')
         if sky_cls and sky_arch:
             sbuf_l = bytearray(struct.pack('<2i', 0, 0))
-            sbuf_l.extend(write_prop_float(dst_art, 'Brightness', 0.70))
-            sbuf_l.extend(write_prop_struct(dst_art, 'LightColor', 'Color', b'\xe4\xec\xf8\xff'))
-            sbuf_l.extend(write_prop_float(dst_art, 'LowerBrightness', 0.65))
-            sbuf_l.extend(write_prop_struct(dst_art, 'LowerColor', 'Color', b'\x98\xa8\xbe\xff'))
+            sbuf_l.extend(write_prop_float(dst_art, 'Brightness', sky_br))
+            sbuf_l.extend(write_prop_struct(dst_art, 'LightColor', 'Color', sky_col))
+            sbuf_l.extend(write_prop_float(dst_art, 'LowerBrightness', sky_lbr))
+            sbuf_l.extend(write_prop_struct(dst_art, 'LowerColor', 'Color', sky_lcol))
             sbuf_l.extend(write_prop_bool(dst_art, 'bEnabled', True))
             sbuf_l.extend(write_prop_none(dst_art))
             sbuf_l.extend(b'\x00' * 8)
@@ -657,8 +814,7 @@ def _port_twfc_lighting(src_pkgs: List[UPKPackage], dst_art: UPKPackage) -> Tupl
     sbuf.extend(lc_mats)
     slca_exp.data = bytes(sbuf)
 
-    # 4. Also spawn standalone SkyLight + spatially distributed PointLight actors in PersistentLevel
-    # (StaticLightCollectionActor in UE3 only feeds baked lightmaps; real ALight actors in Level.Actors dynamically light ceilings & shaded rooms!)
+    # 4. Spawn standalone SkyLight + spatially distributed PointLight actors in PersistentLevel
     extra_light_actors: List[int] = []
     pl_ref = dst_art.find_export('PersistentLevel', 'Level')
     if pl_ref and eng_imp:
@@ -675,10 +831,10 @@ def _port_twfc_lighting(src_pkgs: List[UPKPackage], dst_art: UPKPackage) -> Tupl
                 object_flags=0x0007000100000000, data=b'',
             )
             sc_buf = bytearray(struct.pack('<2i', 0, 0))
-            sc_buf.extend(write_prop_float(dst_art, 'Brightness', 0.65))
-            sc_buf.extend(write_prop_struct(dst_art, 'LightColor', 'Color', b'\xe4\xec\xf8\xff'))
-            sc_buf.extend(write_prop_float(dst_art, 'LowerBrightness', 0.70))
-            sc_buf.extend(write_prop_struct(dst_art, 'LowerColor', 'Color', b'\xa8\xb8\xd0\xff'))
+            sc_buf.extend(write_prop_float(dst_art, 'Brightness', sky_br))
+            sc_buf.extend(write_prop_struct(dst_art, 'LightColor', 'Color', sky_col))
+            sc_buf.extend(write_prop_float(dst_art, 'LowerBrightness', sky_lbr))
+            sc_buf.extend(write_prop_struct(dst_art, 'LowerColor', 'Color', sky_lcol))
             sc_buf.extend(write_prop_bool(dst_art, 'bEnabled', True))
             sc_buf.extend(write_prop_none(dst_art))
             sc_buf.extend(b'\x00' * 8)
@@ -701,13 +857,12 @@ def _port_twfc_lighting(src_pkgs: List[UPKPackage], dst_art: UPKPackage) -> Tupl
         if def_pl is None:
             def_pl = dst_art.add_import('Engine', 'PointLight', eng_imp, 'Default__PointLight')
         if pl_actor_cls and plc_cls and plc_arch and def_pl:
-            # Pick up to 48 spatially separated PointLights (min ~800uu spacing first, then remaining highest impact)
             chosen_pls = []
             for item in twfc_lights:
                 lx, ly, lz = item[0][12], item[0][13], item[0][14]
-                if all((lx - c[0][12])**2 + (ly - c[0][13])**2 + (lz - c[0][14])**2 > 850.0**2 for c in chosen_pls):
+                if all((lx - c[0][12])**2 + (ly - c[0][13])**2 + (lz - c[0][14])**2 > 650.0**2 for c in chosen_pls):
                     chosen_pls.append(item)
-                    if len(chosen_pls) >= 48:
+                    if len(chosen_pls) >= 64:
                         break
             for d_idx, (mat16, rad, br, col4) in enumerate(chosen_pls):
                 lx, ly, lz = mat16[12], mat16[13], mat16[14]
@@ -719,11 +874,11 @@ def _port_twfc_lighting(src_pkgs: List[UPKPackage], dst_art: UPKPackage) -> Tupl
                 unit_m = struct.pack('<16f', 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, lx, ly, lz, 1.0)
                 guid = hashlib.md5(f'TWFC_DPL_{d_idx}_{lx:.1f}_{ly:.1f}'.encode()).digest()
                 pc_buf = bytearray(struct.pack('<2i', 0, 0))
-                pc_buf.extend(write_prop_float(dst_art, 'Radius', min(max(rad, 600.0), 4500.0)))
-                pc_buf.extend(write_prop_float(dst_art, 'FalloffExponent', 2.0))
+                pc_buf.extend(write_prop_float(dst_art, 'Radius', min(max(rad * 0.85, 450.0), 3200.0)))
+                pc_buf.extend(write_prop_float(dst_art, 'FalloffExponent', 2.5))
                 pc_buf.extend(write_prop_struct(dst_art, 'CachedParentToWorld', 'Matrix', unit_m))
                 pc_buf.extend(write_prop_struct(dst_art, 'LightGuid', 'Guid', guid))
-                pc_buf.extend(write_prop_float(dst_art, 'Brightness', min(max(br, 1.5), 5.0)))
+                pc_buf.extend(write_prop_float(dst_art, 'Brightness', min(max(br * 0.6, 0.45), 2.6)))
                 pc_buf.extend(write_prop_struct(dst_art, 'LightColor', 'Color', col4))
                 pc_buf.extend(write_prop_bool(dst_art, 'CastShadows', False))
                 pc_buf.extend(write_prop_bool(dst_art, 'CastStaticShadows', False))
@@ -744,7 +899,7 @@ def _port_twfc_lighting(src_pkgs: List[UPKPackage], dst_art: UPKPackage) -> Tupl
                 dst_art.exports[pa_ref - 1].data = bytes(pa_buf)
                 extra_light_actors.append(pa_ref)
 
-    return len(new_lc_refs), slca_ref, extra_light_actors
+    return len(new_lc_refs), slca_ref, extra_light_actors, twfc_pp
 
 
 def soften_donor_fog(pkg: UPKPackage) -> None:
@@ -855,11 +1010,11 @@ def inject_twfc_art(
     dst_art: UPKPackage,
     tfc: TFCIndex,
     src_base: Optional[UPKPackage] = None,
-    max_tex_dim: int = 512,
-) -> Dict[str, int]:
+    max_tex_dim: int = 1024,
+) -> Dict[str, Any]:
     """
     Wipe donor BSP/Havok geometry and inject ALL TWFC StaticMeshCollectionActors,
-    standalone StaticMeshActors, BSP UModel geometry, and BlockingVolumes.
+    standalone StaticMeshActors/StaticInterpActors, BSP UModel geometry, and BlockingVolumes.
     """
     wipe_donor_level_geometry(dst_art)
     soften_donor_fog(dst_art)
@@ -873,6 +1028,10 @@ def inject_twfc_art(
         'ModelComponent',
         'BRUSH',
         'Terrain',
+        'DirectionalLight',
+        'PointLight',
+        'SpotLight',
+        'SkyLight',
     }
     HIDE_ART_CLASSES = {
         'StaticInterpActor',
@@ -883,7 +1042,7 @@ def inject_twfc_art(
         'StaticMeshActor',
     }
     src_pkgs = [UPKPackage.load(p) for p in src_art_paths]
-    num_lights, keep_slca, extra_light_actors = _port_twfc_lighting(src_pkgs, dst_art)
+    num_lights, keep_slca, extra_light_actors, twfc_pp = _port_twfc_lighting(src_pkgs, dst_art)
 
     old_actors = get_level_actors(dst_art, pl_ref)
     new_actors = []
@@ -916,7 +1075,7 @@ def inject_twfc_art(
     stats = {
         'smcas': 0, 'smcs': 0, 'smas': 0, 'bsp_meshes': 0, 'blk_meshes': 0,
         'tex_ext': 0, 'tex_inl': 0, 'mat_ts': 0, 'mat_tpv': 0, 'mat_fb': 0,
-        'bs_conv': 0, 'bs_gen': 0, 'lights': num_lights,
+        'bs_conv': 0, 'bs_gen': 0, 'lights': num_lights, 'twfc_pp': twfc_pp,
     }
 
     last_conv = None
@@ -1081,6 +1240,222 @@ def _extract_team_idx(pkg: UPKPackage, exp_ref: int) -> int:
     return 0
 
 
+def _rewrite_props_refs_and_overrides(
+    pkg: UPKPackage,
+    data: bytes,
+    ref_map: Dict[int, int],
+    strip_names: Set[str],
+    loc: Optional[Tuple[float, float, float]] = None,
+    rot: Optional[Tuple[int, int, int]] = None,
+    hidden: Optional[bool] = None,
+    extra_center_point: bool = False,
+    extra_props: Optional[Dict[str, Tuple[str, Any]]] = None,
+) -> bytes:
+    """Rewrite internal ObjectProperty/Components refs via ref_map, strip unwanted props, and apply overrides."""
+    start = find_props_start(pkg, data)
+    tail_pos, props = parse_props(pkg, data, start)
+    tail = data[tail_pos:]
+    buf = bytearray(data[:start])
+    seen = set()
+    for nm, tn, sn, ai, raw in props:
+        if nm in strip_names:
+            continue
+        if nm == 'Location' and tn == 'StructProperty' and loc is not None:
+            buf.extend(write_prop_struct(pkg, 'Location', 'Vector', struct.pack('<3f', *loc), ai))
+            seen.add('Location')
+        elif nm == 'Rotation' and tn == 'StructProperty' and rot is not None:
+            buf.extend(write_prop_struct(pkg, 'Rotation', 'Rotator', struct.pack('<3i', *rot), ai))
+            seen.add('Rotation')
+        elif nm == 'bHidden' and tn == 'BoolProperty' and hidden is not None:
+            buf.extend(write_prop_bool(pkg, 'bHidden', hidden, ai))
+            seen.add('bHidden')
+        elif nm == '_CenterPoint' and tn == 'StructProperty' and extra_center_point and loc is not None:
+            buf.extend(write_prop_struct(pkg, '_CenterPoint', 'Vector', struct.pack('<3f', *loc), ai))
+            seen.add('_CenterPoint')
+        elif extra_props and nm in extra_props:
+            etn, eval_v = extra_props[nm]
+            if etn == 'ArrayProperty':
+                buf.extend(write_prop_array(pkg, nm, eval_v, ai))
+            elif etn == 'ByteEnum':
+                buf.extend(write_prop_byte_enum(pkg, nm, eval_v, ai))
+            elif etn == 'IntProperty':
+                buf.extend(write_prop_int(pkg, nm, int(eval_v), ai))
+            elif etn == 'BoolProperty':
+                buf.extend(write_prop_bool(pkg, nm, bool(eval_v), ai))
+            else:
+                buf.extend(_write_prop_passthrough(pkg, nm, tn, sn, ai, raw))
+            seen.add(nm)
+        elif tn == 'ObjectProperty' and isinstance(raw, bytes) and len(raw) >= 4:
+            old_r = struct.unpack_from('<i', raw, 0)[0]
+            buf.extend(write_prop_obj(pkg, nm, ref_map.get(old_r, old_r), ai))
+        elif tn == 'ArrayProperty' and nm == 'Components' and isinstance(raw, bytes) and len(raw) >= 4:
+            cnt = struct.unpack_from('<I', raw, 0)[0]
+            if len(raw) == 4 + cnt * 4:
+                refs = [ref_map.get(r, r) for r in struct.unpack_from(f'<{cnt}i', raw, 4)]
+                buf.extend(write_prop_array(pkg, nm, struct.pack(f'<I{cnt}i', cnt, *refs), ai))
+            else:
+                buf.extend(write_prop_array(pkg, nm, raw, ai))
+        else:
+            buf.extend(_write_prop_passthrough(pkg, nm, tn, sn, ai, raw))
+    if loc is not None and 'Location' not in seen:
+        buf.extend(write_prop_struct(pkg, 'Location', 'Vector', struct.pack('<3f', *loc)))
+    if rot is not None and 'Rotation' not in seen:
+        buf.extend(write_prop_struct(pkg, 'Rotation', 'Rotator', struct.pack('<3i', *rot)))
+    if hidden is not None and 'bHidden' not in seen:
+        buf.extend(write_prop_bool(pkg, 'bHidden', hidden))
+    if extra_center_point and loc is not None and '_CenterPoint' not in seen:
+        buf.extend(write_prop_struct(pkg, '_CenterPoint', 'Vector', struct.pack('<3f', *loc)))
+    if extra_props:
+        for nm, (etn, eval_v) in extra_props.items():
+            if nm not in seen:
+                if etn == 'ArrayProperty':
+                    buf.extend(write_prop_array(pkg, nm, eval_v))
+                elif etn == 'ByteEnum':
+                    buf.extend(write_prop_byte_enum(pkg, nm, eval_v))
+                elif etn == 'IntProperty':
+                    buf.extend(write_prop_int(pkg, nm, int(eval_v)))
+                elif etn == 'BoolProperty':
+                    buf.extend(write_prop_bool(pkg, nm, bool(eval_v)))
+    buf.extend(write_prop_none(pkg))
+    buf.extend(tail)
+    return bytes(buf)
+
+
+def clone_actor_with_subobjects(
+    pkg: UPKPackage,
+    src_aref: int,
+    new_name: str,
+    loc: Tuple[float, float, float],
+    rot: Optional[Tuple[int, int, int]] = None,
+    extra_props: Optional[Dict[str, Tuple[str, Any]]] = None,
+    extra_center_point: bool = False,
+) -> int:
+    """Clone an actor export and its entire child subobject tree, remapping internal refs cleanly."""
+    # BFS all descendants of src_aref
+    children_by_outer: Dict[int, List[int]] = {}
+    for idx, e in enumerate(pkg.exports):
+        children_by_outer.setdefault(e.outer_index, []).append(idx + 1)
+
+    subtree = [src_aref]
+    q = [src_aref]
+    while q:
+        cur = q.pop(0)
+        for ch in children_by_outer.get(cur, []):
+            subtree.append(ch)
+            q.append(ch)
+
+    old_to_new: Dict[int, int] = {}
+    for k, old_ref in enumerate(subtree):
+        src_e = pkg.exports[old_ref - 1]
+        new_outer = src_e.outer_index if old_ref == src_aref else old_to_new[src_e.outer_index]
+        nm = new_name if old_ref == src_aref else f'{new_name}_c{k}'
+        new_ref = pkg.add_export(
+            class_index=src_e.class_index,
+            super_index=src_e.super_index,
+            outer_index=new_outer,
+            obj_name=nm,
+            archetype_index=src_e.archetype_index,
+            object_flags=src_e.object_flags,
+            data=src_e.data,
+        )
+        old_to_new[old_ref] = new_ref
+
+    # Rewrite actor root and children
+    for old_ref in subtree:
+        new_ref = old_to_new[old_ref]
+        new_e = pkg.exports[new_ref - 1]
+        if old_ref == src_aref:
+            new_e.data = _rewrite_props_refs_and_overrides(
+                pkg, new_e.data, old_to_new,
+                strip_names={'Base', 'NavConnections'},
+                loc=loc, rot=rot, hidden=False,
+                extra_center_point=extra_center_point,
+                extra_props=extra_props,
+            )
+        else:
+            try:
+                new_e.data = _rewrite_props_refs_and_overrides(
+                    pkg, new_e.data, old_to_new, strip_names=set(),
+                )
+            except Exception:
+                pass  # Non-property binary subobjects (e.g. UModel) keep exact bytes
+    return old_to_new[src_aref]
+
+
+def patch_actor_with_extra(
+    pkg: UPKPackage,
+    exp_ref: int,
+    loc: Tuple[float, float, float],
+    rot: Optional[Tuple[int, int, int]] = None,
+    hidden: Optional[bool] = None,
+    extra_center_point: bool = False,
+    extra_props: Optional[Dict[str, Tuple[str, Any]]] = None,
+) -> None:
+    exp = pkg.exports[exp_ref - 1]
+    exp.data = _rewrite_props_refs_and_overrides(
+        pkg, exp.data, {},
+        strip_names={'Base', 'NavConnections'},
+        loc=loc, rot=rot, hidden=hidden,
+        extra_center_point=extra_center_point,
+        extra_props=extra_props,
+    )
+
+
+def _sync_actor_pool(
+    dst_base: UPKPackage,
+    donor_refs: List[int],
+    twfc_items: List[Tuple[Tuple[float, float, float], Tuple[int, int, int]]],
+    new_actors: List[int],
+    prefix: str,
+    z_offset: float = 0.0,
+    extra_center_point: bool = False,
+    per_item_extra: Optional[List[Optional[Dict[str, Tuple[str, Any]]]]] = None,
+) -> List[int]:
+    """
+    Map donor_refs 1:1 onto twfc_items with zero modulo-stacking:
+    - Relocate donor_refs[i] for i < len(donor_refs)
+    - Clone donor_refs[0] for i >= len(donor_refs) and append to new_actors
+    - Hide unused donor_refs[len(twfc_items):] at -500000 Z
+    """
+    active_refs: List[int] = []
+    if not donor_refs:
+        return active_refs
+    for i, (loc, rot) in enumerate(twfc_items):
+        ploc = (loc[0], loc[1], loc[2] + z_offset)
+        ex = per_item_extra[i] if (per_item_extra and i < len(per_item_extra)) else None
+        if i < len(donor_refs):
+            aref = donor_refs[i]
+            patch_actor_with_extra(
+                dst_base, aref, ploc, rot, hidden=False,
+                extra_center_point=extra_center_point, extra_props=ex,
+            )
+            active_refs.append(aref)
+        else:
+            cref = clone_actor_with_subobjects(
+                dst_base, donor_refs[0], f'TWFC_{prefix}_{i}',
+                ploc, rot, extra_props=ex, extra_center_point=extra_center_point,
+            )
+            new_actors.append(cref)
+            active_refs.append(cref)
+    for aref in donor_refs[len(twfc_items):]:
+        patch_actor_loc_rot(dst_base, aref, (0.0, 0.0, -500000.0), hidden=True)
+    return active_refs
+
+
+def _extract_inventory_type_name(pkg: UPKPackage, exp_ref: int) -> Optional[str]:
+    exp = pkg.exports[exp_ref - 1]
+    en = '>' if pkg.big_endian else '<'
+    try:
+        _, props = parse_props(pkg, exp.data, find_props_start(pkg, exp.data))
+        pd = props_to_dict(props)
+        for k in ('InventoryType', 'WeaponClass', 'PickupClass', 'DefaultInventoryType'):
+            if k in pd and len(pd[k][3]) >= 4:
+                return pkg.obj_name(struct.unpack_from(en + 'i', pd[k][3], 0)[0])
+    except Exception:
+        pass
+    return None
+
+
 def build_mp_map(
     twfc_base_path: str,
     twfc_art_paths: List[str],
@@ -1088,9 +1463,9 @@ def build_mp_map(
     cooked_pc_dir: str = r'TransGame\CookedPC',
     donor_base_path: str = r'TransGame\CookedPC\MP_Launch_BASE_m.xxx',
     donor_art_path: str = r'TransGame\CookedPC\MP_Launch_ART_m.xxx',
-    max_tex_dim: int = 512,
+    max_tex_dim: int = 1024,
 ) -> None:
-    """Build MP_TWFC_<Name>_BASE_m.xxx and MP_TWFC_<Name>_ART_m.xxx."""
+    """Build MP_TWFC_<Name>_BASE_m.xxx and MP_TWFC_<Name>_ART_m.xxx with 1:1 spawns, pickups, objectives & lighting."""
     tfc = TFCIndex()
     src_base = UPKPackage.load(twfc_base_path)
 
@@ -1115,6 +1490,8 @@ def build_mp_map(
     print(f'[{out_prefix}] Building BASE -> {out_base_path}')
     dst_base = UPKPackage.load(donor_base_path)
     wipe_donor_level_geometry(dst_base)
+    _disable_donor_lights_in_pkg(dst_base, keep_dominant_dir=False)
+    _patch_post_process_volumes(dst_base, st.get('twfc_pp', {}))
 
     for idx, (nm, fl) in enumerate(dst_base.names):
         if nm == 'MP_Launch_ART_m':
@@ -1122,10 +1499,10 @@ def build_mp_map(
     dst_base.rebuild_name_index()
 
     twfc_cam = None
-    twfc_spawns_t0 = []
+    twfc_spawns_t0 = []  # (src_ref, loc, rot)
     twfc_spawns_t1 = []
     twfc_ffa_spawns = []
-    twfc_clusters_t0 = []  # (cluster_loc, cluster_rot, [(sp_loc, sp_rot), ...])
+    twfc_clusters_t0 = []  # (cluster_loc, cluster_rot, [src_sp_ref, ...])
     twfc_clusters_t1 = []
     twfc_dom = []
     twfc_flag = []
@@ -1146,16 +1523,16 @@ def build_mp_map(
         elif cn == 'TnTeamPlayerStart':
             lr = extract_actor_loc_rot(src_base, i + 1)
             if _extract_team_idx(src_base, i + 1) == 1:
-                twfc_spawns_t1.append(lr)
+                twfc_spawns_t1.append((i + 1, lr[0], lr[1]))
             else:
-                twfc_spawns_t0.append(lr)
+                twfc_spawns_t0.append((i + 1, lr[0], lr[1]))
         elif cn in ('TnFreeForAllPlayerStart', 'PlayerStart'):
-            twfc_ffa_spawns.append(extract_actor_loc_rot(src_base, i + 1))
+            twfc_ffa_spawns.append((i + 1, *extract_actor_loc_rot(src_base, i + 1)))
         elif cn == 'TnSpawnCluster':
             lr = extract_actor_loc_rot(src_base, i + 1)
             _, cpr = parse_props(src_base, e.data, find_props_start(src_base, e.data))
             cpd = props_to_dict(cpr)
-            sp_list = []
+            sp_refs = []
             c_team = 0
             if 'SpawnPoints' in cpd:
                 sraw = cpd['SpawnPoints'][3]
@@ -1164,8 +1541,8 @@ def build_mp_map(
                     if sref > 0:
                         if _extract_team_idx(src_base, sref) == 1:
                             c_team = 1
-                        sp_list.append(extract_actor_loc_rot(src_base, sref))
-            (twfc_clusters_t1 if c_team == 1 else twfc_clusters_t0).append((lr[0], lr[1], sp_list))
+                        sp_refs.append(sref)
+            (twfc_clusters_t1 if c_team == 1 else twfc_clusters_t0).append((lr[0], lr[1], sp_refs))
         elif cn == 'TnDominationPoint':
             twfc_dom.append(extract_actor_loc_rot(src_base, i + 1))
         elif cn in ('TnFlagCapturePoint', 'TnGameObjectivePickupFactoryFlag'):
@@ -1185,47 +1562,26 @@ def build_mp_map(
         twfc_spawns_t1 = twfc_ffa_spawns[len(twfc_ffa_spawns) // 2:] or twfc_spawns_t0[len(twfc_spawns_t0) // 2:] or twfc_spawns_t0
     if not twfc_spawns_t0:
         twfc_spawns_t0 = twfc_spawns_t1
-    all_spawns = twfc_spawns_t0 + twfc_spawns_t1
 
-    # Match donor TnSpawnClusters + their child SpawnPoints coherently by team
     dst_pl = dst_base.find_export('PersistentLevel', 'Level')
     old_actors = get_level_actors(dst_base, dst_pl)
-    mapped_ps: Dict[int, Tuple[Tuple[float, float, float], Tuple[int, int, int]]] = {}
-    c_ct0 = c_ct1 = 0
-    for aref in old_actors:
-        if aref <= 0 or dst_base.export_class_name(dst_base.exports[aref - 1]) != 'TnSpawnCluster':
-            continue
-        ce = dst_base.exports[aref - 1]
-        _, cpr = parse_props(dst_base, ce.data, find_props_start(dst_base, ce.data))
-        cpd = props_to_dict(cpr)
-        d_srefs = []
-        d_team = 0
-        if 'SpawnPoints' in cpd:
-            sraw = cpd['SpawnPoints'][3]
-            scnt = struct.unpack_from('<I', sraw, 0)[0]
-            d_srefs = list(struct.unpack_from(f'<{scnt}i', sraw, 4))
-            for r in d_srefs:
-                if r > 0 and _extract_team_idx(dst_base, r) == 1:
-                    d_team = 1
-                    break
-        src_pool = twfc_clusters_t1 if (d_team == 1 and twfc_clusters_t1) else (twfc_clusters_t0 if twfc_clusters_t0 else twfc_clusters_t1)
-        if src_pool:
-            if d_team == 1:
-                cloc, crot, sp_list = src_pool[c_ct1 % len(src_pool)]
-                c_ct1 += 1
-            else:
-                cloc, crot, sp_list = src_pool[c_ct0 % len(src_pool)]
-                c_ct0 += 1
-            patch_actor_loc_rot(dst_base, aref, (cloc[0], cloc[1], cloc[2] + 45.0), crot, extra_center_point=True)
-            if sp_list:
-                for k_s, sref in enumerate(d_srefs):
-                    if sref > 0 and sref not in mapped_ps:
-                        mapped_ps[sref] = sp_list[k_s % len(sp_list)]
 
-    HIDE_BASE_CLASSES = {'BlockingVolume', 'HmPlayerOnlyBlockingVolume', 'TnJumpPad', 'DynamicBlockingVolume'}
-    new_actors = []
+    HIDE_BASE_CLASSES = {
+        'BlockingVolume', 'HmPlayerOnlyBlockingVolume', 'TnJumpPad', 'DynamicBlockingVolume',
+        'PointLight', 'SpotLight', 'DirectionalLight', 'SkyLight', 'DominantDirectionalLight',
+        'PointLightToggleable', 'StaticLightCollectionActor',
+    }
+    new_actors: List[int] = []
+    donor_ps_t0: List[int] = []
+    donor_ps_t1: List[int] = []
+    donor_clusters: List[int] = []
+    donor_dom: List[int] = []
+    donor_flag: List[int] = []
+    donor_hh: List[int] = []
+    donor_hp: List[int] = []
+    donor_am: List[int] = []
+    donor_pf: List[int] = []
 
-    c_t0 = c_t1 = c_dom = c_flag = c_hh = c_hp = c_am = c_pf = 0
     for aref in old_actors:
         if aref <= 0:
             new_actors.append(aref)
@@ -1237,52 +1593,98 @@ def build_mp_map(
             continue
         if cn == 'CameraActor' and twfc_cam:
             patch_actor_loc_rot(dst_base, aref, twfc_cam[0], twfc_cam[1])
-        elif cn == 'TnTeamPlayerStart' and all_spawns:
-            if aref in mapped_ps:
-                loc, rot = mapped_ps[aref]
-            elif _extract_team_idx(dst_base, aref) == 1:
-                loc, rot = twfc_spawns_t1[c_t1 % len(twfc_spawns_t1)]
-                c_t1 += 1
-            else:
-                loc, rot = twfc_spawns_t0[c_t0 % len(twfc_spawns_t0)]
-                c_t0 += 1
-            patch_actor_loc_rot(dst_base, aref, (loc[0], loc[1], loc[2] + 45.0), rot)
+        elif cn == 'TnTeamPlayerStart':
+            (donor_ps_t1 if _extract_team_idx(dst_base, aref) == 1 else donor_ps_t0).append(aref)
         elif cn == 'TnSpawnCluster':
-            pass  # already cluster-mapped above
-        elif cn == 'TnDominationPoint' and twfc_dom:
-            loc, rot = twfc_dom[c_dom % len(twfc_dom)]
-            patch_actor_loc_rot(dst_base, aref, loc, rot)
-            c_dom += 1
-        elif cn == 'TnFlagPoint' and twfc_flag:
-            loc, rot = twfc_flag[c_flag % len(twfc_flag)]
-            patch_actor_loc_rot(dst_base, aref, loc, rot)
-            c_flag += 1
-        elif cn == 'TnHeadHunterReturnPoint' and twfc_koth:
-            loc, rot = twfc_koth[c_hh % len(twfc_koth)]
-            patch_actor_loc_rot(dst_base, aref, loc, rot)
-            c_hh += 1
-        elif cn == 'TnHealthPickupFactory' and twfc_health:
-            loc, rot = twfc_health[c_hp % len(twfc_health)]
-            patch_actor_loc_rot(dst_base, aref, loc, rot)
-            c_hp += 1
-        elif cn == 'TnAmmoCratePickupFactory' and twfc_ammo:
-            loc, rot = twfc_ammo[c_am % len(twfc_ammo)]
-            patch_actor_loc_rot(dst_base, aref, loc, rot)
-            c_am += 1
-        elif cn == 'TnPickupFactory' and twfc_os:
-            loc, rot = twfc_os[c_pf % len(twfc_os)]
-            patch_actor_loc_rot(dst_base, aref, loc, rot)
-            c_pf += 1
+            donor_clusters.append(aref)
+        elif cn == 'TnDominationPoint':
+            donor_dom.append(aref)
+        elif cn == 'TnFlagPoint':
+            donor_flag.append(aref)
+        elif cn == 'TnHeadHunterReturnPoint':
+            donor_hh.append(aref)
+        elif cn == 'TnHealthPickupFactory':
+            donor_hp.append(aref)
+        elif cn == 'TnAmmoCratePickupFactory':
+            donor_am.append(aref)
+        elif cn == 'TnPickupFactory':
+            donor_pf.append(aref)
         new_actors.append(aref)
+
+    # Prefer TnEquipmentPickupHealthRegen as first template for OverShield
+    donor_pf.sort(key=lambda r: 0 if 'HealthRegen' in (_extract_inventory_type_name(dst_base, r) or '') else 1)
+
+    # 1:1 Team 0 & Team 1 PlayerStarts
+    act_t0 = _sync_actor_pool(
+        dst_base, donor_ps_t0, [(l, r) for _, l, r in twfc_spawns_t0],
+        new_actors, 'PS_T0', z_offset=45.0,
+    )
+    act_t1 = _sync_actor_pool(
+        dst_base, donor_ps_t1, [(l, r) for _, l, r in twfc_spawns_t1],
+        new_actors, 'PS_T1', z_offset=45.0,
+    )
+    src_sp_to_dst: Dict[int, int] = {}
+    for (sref, _, _), dref in zip(twfc_spawns_t0, act_t0):
+        src_sp_to_dst[sref] = dref
+    for (sref, _, _), dref in zip(twfc_spawns_t1, act_t1):
+        src_sp_to_dst[sref] = dref
+
+    # 1:1 TnSpawnClusters with exact child SpawnPoints refs
+    all_clusters = twfc_clusters_t0 + twfc_clusters_t1
+    cluster_extras: List[Optional[Dict[str, Tuple[str, Any]]]] = []
+    for _, _, sp_refs in all_clusters:
+        mapped = [src_sp_to_dst[r] for r in sp_refs if r in src_sp_to_dst]
+        if mapped:
+            cluster_extras.append({'SpawnPoints': ('ArrayProperty', struct.pack(f'<I{len(mapped)}i', len(mapped), *mapped))})
+        else:
+            cluster_extras.append(None)
+    _sync_actor_pool(
+        dst_base, donor_clusters, [(cl, cr) for cl, cr, _ in all_clusters],
+        new_actors, 'Cluster', z_offset=45.0, extra_center_point=True,
+        per_item_extra=cluster_extras,
+    )
+
+    # 1:1 Pickups & Objectives (exact WFC coordinates, Z offset = 0.0!)
+    act_hp = _sync_actor_pool(dst_base, donor_hp, twfc_health, new_actors, 'HP', z_offset=0.0)
+    act_am = _sync_actor_pool(dst_base, donor_am, twfc_ammo, new_actors, 'AMMO', z_offset=0.0)
+    act_os = _sync_actor_pool(dst_base, donor_pf, twfc_os, new_actors, 'OS', z_offset=0.0)
+    act_dom = _sync_actor_pool(dst_base, donor_dom, twfc_dom, new_actors, 'DOM', z_offset=0.0)
+    act_flag = _sync_actor_pool(dst_base, donor_flag, twfc_flag, new_actors, 'FLAG', z_offset=0.0)
+    act_hh = _sync_actor_pool(dst_base, donor_hh, twfc_koth, new_actors, 'KOTH', z_offset=0.0)
 
     patch_level_actors(dst_base, dst_pl, new_actors)
 
+    all_spawns = twfc_spawns_t0 + twfc_spawns_t1
     if all_spawns:
-        min_z = min(loc[2] for loc, _ in all_spawns)
+        min_z = min(loc[2] for _, loc, _ in all_spawns)
         patch_world_killz(dst_base, min_z - 2500.0)
 
     dst_base.save_tfoc(out_base_path)
-    print(f'[{out_prefix}] BASE saved: t0={c_t0} t1={c_t1} dom={c_dom} flag={c_flag} hp={c_hp} ammo={c_am} size={os.path.getsize(out_base_path) / (1024*1024):.1f} MB')
+    print(
+        f'[{out_prefix}] BASE saved: t0={len(act_t0)} t1={len(act_t1)} clusters={len(all_clusters)} '
+        f'dom={len(act_dom)} flag={len(act_flag)} hp={len(act_hp)} ammo={len(act_am)} os={len(act_os)} '
+        f'size={os.path.getsize(out_base_path) / (1024*1024):.1f} MB'
+    )
+
+
+_ESC_WEAPON_ROLE_MAP = {
+    'TnWeaponHeavyMG': ['TnWeaponHeavyMG', 'TnWeaponAssaultRifle'],
+    'TnWeaponBurstRifle': ['TnWeaponBurstRifle', 'TnWeaponAssaultRifle'],
+    'TnWeaponGrenadeLauncher': ['TnWeaponGrenadeLauncher', 'TnWeaponClusterCannon'],
+    'TnWeaponRocketLauncher': ['TnWeaponRocketLauncher', 'TnWeaponBazooka'],
+    'TnWeaponHeavyRocketTurret': ['TnWeaponRocketLauncher', 'TnWeaponBazooka'],
+    'TnWeaponShotgun': ['TnWeaponShotgun'],
+    'TnWeaponEmpShotgun': ['TnWeaponIonBlaster', 'TnWeaponAoESlow', 'TnWeaponShotgun'],
+    'TnWeaponSniperRifle': ['TnWeaponSniperRifle'],
+    'TnWeaponHeavyPistol': ['TnWeaponHeavyPistol', 'TnWeaponAssaultRifle'],
+    'TnWeaponGatlingGun': ['TnWeaponHeavyMG', 'TnWeaponAssaultRifle'],
+    'TnWeaponPlasmaCannon': ['TnWeaponClusterCannon', 'TnWeaponBazooka'],
+    'TnWeaponRepairRay': ['TnWeaponDrainGun'],
+    'TnWeaponFlakGrenades': ['TnEquipmentPickupMinePooper', 'TnWeaponGrenadeLauncher'],
+    'TnWeaponFlashBangs': ['TnEquipmentPickupFastAbilityCooldown', 'TnEquipmentPickupRollerSphereGravityAura'],
+    'TnWeaponHealGrenades': ['TnEquipmentPickupHealthRegen'],
+    'TnWeaponKamikazeMines': ['TnEquipmentPickupMinePooper'],
+}
 
 
 def build_esc_map(
@@ -1291,19 +1693,17 @@ def build_esc_map(
     out_prefix: str,
     autobot_players: bool = True,
     cooked_pc_dir: str = r'TransGame\CookedPC',
-    max_tex_dim: int = 512,
+    max_tex_dim: int = 1024,
 ) -> None:
     """
-    Build ESC_TWFC_<Name>_BASE_m.xxx and ESC_TWFC_<Name>_ART_m.xxx.
-    autobot_players=True  -> clones ESC_Gladiator (Decepticon waves: Leaper jackhammer bots, Guard, Heavy, etc.)
-    autobot_players=False -> clones ESC_Iacon (Autobot waves: Titan, Heavy, Rocket, Flyer, etc.)
+    Build ESC_TWFC_<Name>_BASE_m.xxx and ESC_TWFC_<Name>_ART_m.xxx with 1:1 WFC stations, spawns & lighting.
+    autobot_players=True  -> clones ESC_Gladiator (Decepticon waves)
+    autobot_players=False -> clones ESC_Iacon (Autobot waves)
     """
     tfc = TFCIndex()
     src_base = UPKPackage.load(twfc_base_path)
     donor_prefix = 'ESC_Gladiator' if autobot_players else 'ESC_Iacon'
     donor_base_path = os.path.join(cooked_pc_dir, f'{donor_prefix}_BASE_m.xxx')
-    # ESC_Iacon_ART_m carries clean EnergonSigns_CLR_Mat (additive unlit) and
-    # RustySurfacePanel_MATINST shaders; ESC_Gladiator_BASE_m has zero ART imports.
     donor_art_path = os.path.join(cooked_pc_dir, 'ESC_Iacon_ART_m.xxx')
     donor_art_name = f'{donor_prefix}_ART_m'
 
@@ -1327,6 +1727,8 @@ def build_esc_map(
     print(f'[{out_prefix}] Building ESC BASE ({donor_prefix}) -> {out_base_path}')
     dst_base = UPKPackage.load(donor_base_path)
     wipe_donor_level_geometry(dst_base)
+    _disable_donor_lights_in_pkg(dst_base, keep_dominant_dir=False)
+    _patch_post_process_volumes(dst_base, st.get('twfc_pp', {}))
 
     for idx, (nm, fl) in enumerate(dst_base.names):
         if nm == donor_art_name:
@@ -1339,8 +1741,7 @@ def build_esc_map(
     twfc_air_nodes = []
     twfc_pathnodes = []
     twfc_tac_nodes = []
-    twfc_weapons = []
-    twfc_ammo_hp = []
+    twfc_stations: List[Tuple[str, Optional[str], Tuple[float, float, float], Tuple[int, int, int]]] = []
 
     src_pl = src_base.find_export('PersistentLevel', 'Level')
     for i, e in enumerate(src_base.exports):
@@ -1359,14 +1760,17 @@ def build_esc_map(
             twfc_pathnodes.append(extract_actor_loc_rot(src_base, i + 1))
         elif cn == 'TnTacticalPathNode':
             twfc_tac_nodes.append(extract_actor_loc_rot(src_base, i + 1))
-        elif cn == 'TnWeaponPickupFactory':
-            twfc_weapons.append(extract_actor_loc_rot(src_base, i + 1))
-        elif cn in ('TnAmmoCratePickupFactory', 'TnHealthPickupFactory'):
-            twfc_ammo_hp.append(extract_actor_loc_rot(src_base, i + 1))
+        elif cn in ('TnWeaponPickupFactory', 'TnAmmoCratePickupFactory', 'TnHealthPickupFactory', 'TnOverShieldPickupFactory', 'TnPickupFactory'):
+            _, ppr = parse_props(src_base, e.data, find_props_start(src_base, e.data))
+            ppd = props_to_dict(ppr)
+            if 'bHidden' in ppd and bool(ppd['bHidden'][3]):
+                continue
+            loc, rot = extract_actor_loc_rot(src_base, i + 1)
+            inv = _extract_inventory_type_name(src_base, i + 1)
+            twfc_stations.append((cn, inv, loc, rot))
 
     if not twfc_pstarts and twfc_surv_spawns:
         twfc_pstarts = [twfc_surv_spawns[0]]
-    all_kiosks = twfc_weapons + twfc_ammo_hp
 
     med_z = sorted(loc[2] for loc, _ in twfc_pstarts)[len(twfc_pstarts) // 2]
     ground_ssps = [s for s in twfc_surv_spawns if abs(s[0][2] - med_z) <= 1800.0]
@@ -1377,8 +1781,6 @@ def build_esc_map(
     dst_pl = dst_base.find_export('PersistentLevel', 'Level')
     old_actors = get_level_actors(dst_base, dst_pl)
 
-    # Identify player-start survival cluster (sid=None closest to donor TnTeamPlayerStart)
-    # and air clusters (sid=3) so players never spawn on edge/rooftop AI drop points.
     donor_ps_loc = (0.0, 0.0, 0.0)
     for aref in old_actors:
         if aref > 0 and dst_base.export_class_name(dst_base.exports[aref - 1]) == 'TnTeamPlayerStart':
@@ -1426,15 +1828,28 @@ def build_esc_map(
         'SkeletalMeshActor',
         'TnStaticDestructibleActor',
         'Emitter',
+        'PointLight',
+        'SpotLight',
+        'DirectionalLight',
+        'SkyLight',
+        'DominantDirectionalLight',
         'PointLightToggleable',
+        'StaticLightCollectionActor',
         'TnInteractCurrencyReceptacle',
         'TnInteractCurrencyReceptacleMultiUse',
+        'TnInteractLootBox',
+        'TnInteractSurvivalWeaponUpgradeConsole',
     }
-    new_actors = []
+    new_actors: List[int] = []
     placed_loc_by_ref: Dict[int, Tuple[float, float, float]] = {}
     cluster_refs: List[int] = []
+    donor_kiosks_by_inv: Dict[str, List[int]] = {}
+    all_donor_kiosks: List[int] = []
+    donor_player_ssps: List[int] = []
+    donor_air_ssps: List[int] = []
+    donor_ground_ssps: List[int] = []
 
-    c_ps = c_psp = c_sc = c_sp = c_asp = c_pn = c_tac = c_kiosk = c_loot = 0
+    c_ps = c_asp = c_pn = c_tac = 0
     for aref in old_actors:
         if aref <= 0:
             continue
@@ -1451,20 +1866,13 @@ def build_esc_map(
             c_ps += 1
         elif cn == 'TnSpawnClusterSurvival':
             cluster_refs.append(aref)
-        elif cn == 'TnSurvivalSpawnPoint' and twfc_surv_spawns:
-            if aref in player_ssp_refs and twfc_pstarts:
-                loc, rot = twfc_pstarts[c_psp % len(twfc_pstarts)]
-                c_psp += 1
-            elif aref in air_ssp_refs and (twfc_air_nodes or high_ssps):
-                src_air = twfc_air_nodes if twfc_air_nodes else high_ssps
-                loc, rot = src_air[c_asp % len(src_air)]
-                c_asp += 1
+        elif cn == 'TnSurvivalSpawnPoint':
+            if aref in player_ssp_refs:
+                donor_player_ssps.append(aref)
+            elif aref in air_ssp_refs:
+                donor_air_ssps.append(aref)
             else:
-                loc, rot = ground_ssps[c_sp % len(ground_ssps)]
-                c_sp += 1
-            nloc = (loc[0], loc[1], loc[2] + 45.0)
-            patch_actor_loc_rot(dst_base, aref, nloc, rot)
-            placed_loc_by_ref[aref] = nloc
+                donor_ground_ssps.append(aref)
         elif cn == 'TnSurvivalAirSpawnPoint' and (twfc_air_nodes or high_ssps or twfc_surv_spawns):
             src_list = twfc_air_nodes if twfc_air_nodes else (high_ssps if high_ssps else twfc_surv_spawns)
             loc, rot = src_list[c_asp % len(src_list)]
@@ -1482,20 +1890,71 @@ def build_esc_map(
             loc, rot = twfc_tac_nodes[c_tac % len(twfc_tac_nodes)]
             patch_actor_loc_rot(dst_base, aref, loc, rot)
             c_tac += 1
-        elif cn == 'TnPickupFactoryPurchasable' and all_kiosks:
-            loc, rot = all_kiosks[c_kiosk % len(all_kiosks)]
-            patch_actor_loc_rot(dst_base, aref, loc, rot)
-            c_kiosk += 1
-        elif cn == 'TnInteractSurvivalWeaponUpgradeConsole' and twfc_pstarts:
-            loc, rot = twfc_pstarts[0]
-            patch_actor_loc_rot(dst_base, aref, (loc[0] + 120.0, loc[1], loc[2]), rot)
-        elif cn == 'TnInteractLootBox' and twfc_ammo_hp:
-            loc, rot = twfc_ammo_hp[c_loot % len(twfc_ammo_hp)]
-            patch_actor_loc_rot(dst_base, aref, loc, rot)
-            c_loot += 1
+        elif cn == 'TnPickupFactoryPurchasable':
+            inv = _extract_inventory_type_name(dst_base, aref) or 'Unknown'
+            donor_kiosks_by_inv.setdefault(inv, []).append(aref)
+            all_donor_kiosks.append(aref)
         new_actors.append(aref)
 
-    # Place each TnSpawnClusterSurvival at the centroid of its own SpawnPoints (not all stacked on player!)
+    # 1:1 PlayerStart SurvivalSpawnPoints (no duplicates!)
+    act_pssp = _sync_actor_pool(dst_base, donor_player_ssps, twfc_pstarts, new_actors, 'PSSP', z_offset=45.0)
+    for r, (loc, _) in zip(act_pssp, twfc_pstarts):
+        placed_loc_by_ref[r] = (loc[0], loc[1], loc[2] + 45.0)
+
+    # 1:1 Ground AI SurvivalSpawnPoints (no modulo-stacking!)
+    act_gssp = _sync_actor_pool(dst_base, donor_ground_ssps, ground_ssps, new_actors, 'GSSP', z_offset=45.0)
+    for r, (loc, _) in zip(act_gssp, ground_ssps):
+        placed_loc_by_ref[r] = (loc[0], loc[1], loc[2] + 45.0)
+
+    # 1:1 Air AI SurvivalSpawnPoints
+    src_air = twfc_air_nodes if twfc_air_nodes else high_ssps
+    act_assp = _sync_actor_pool(dst_base, donor_air_ssps, src_air, new_actors, 'ASSP', z_offset=150.0)
+    for r, (loc, _) in zip(act_assp, src_air):
+        placed_loc_by_ref[r] = (loc[0], loc[1], loc[2] + 150.0)
+
+    # 1:1 Typed Escalation Stations (match by InventoryType, clone when needed, hide unused!)
+    templates_by_inv = {k: v[0] for k, v in donor_kiosks_by_inv.items() if v}
+    free_by_inv = {k: list(v) for k, v in donor_kiosks_by_inv.items()}
+    used_kiosks: Set[int] = set()
+    c_kiosk = 0
+
+    def _resolve_donor_inv(src_cn: str, src_inv: Optional[str]) -> Optional[str]:
+        if src_cn == 'TnAmmoCratePickupFactory':
+            cands = ['TnAmmoCratePickup', 'TnAmmoCratePickupHeavy']
+        elif src_cn == 'TnHealthPickupFactory':
+            cands = ['TnHealthPickup']
+        elif src_cn == 'TnOverShieldPickupFactory':
+            cands = ['TnEquipmentPickupBarrier', 'TnEquipmentPickupHealthRegen']
+        else:
+            cands = _ESC_WEAPON_ROLE_MAP.get(src_inv or '', ['TnWeaponAssaultRifle', 'TnWeaponHeavyMG'])
+        for c in cands:
+            if c in templates_by_inv:
+                return c
+        return next(iter(templates_by_inv.keys()), None)
+
+    for s_idx, (src_cn, src_inv, loc, rot) in enumerate(twfc_stations):
+        d_inv = _resolve_donor_inv(src_cn, src_inv)
+        if not d_inv:
+            continue
+        pool = free_by_inv.get(d_inv, [])
+        if pool:
+            kref = pool.pop(0)
+            patch_actor_loc_rot(dst_base, kref, loc, rot, hidden=False)
+            used_kiosks.add(kref)
+        else:
+            tmpl = templates_by_inv[d_inv]
+            kref = clone_actor_with_subobjects(dst_base, tmpl, f'TWFC_Kiosk_{s_idx}', loc, rot)
+            new_actors.append(kref)
+            used_kiosks.add(kref)
+        c_kiosk += 1
+
+    # Hide all unused donor kiosks so zero phantom stations exist!
+    for kref in all_donor_kiosks:
+        if kref not in used_kiosks:
+            patch_actor_loc_rot(dst_base, kref, (0.0, 0.0, -500000.0), hidden=True)
+
+    # Place each TnSpawnClusterSurvival at centroid of its active SpawnPoints (hide empty clusters)
+    c_sc = 0
     for aref in cluster_refs:
         pts_locs = [placed_loc_by_ref[r] for r in cluster_pts.get(aref, []) if r in placed_loc_by_ref]
         if pts_locs:
@@ -1504,12 +1963,10 @@ def build_esc_map(
                 sum(p[1] for p in pts_locs) / len(pts_locs),
                 sum(p[2] for p in pts_locs) / len(pts_locs),
             )
-            patch_actor_loc_rot(dst_base, aref, cloc, (0, 0, 0), extra_center_point=True)
+            patch_actor_loc_rot(dst_base, aref, cloc, (0, 0, 0), hidden=False, extra_center_point=True)
             c_sc += 1
-        elif ground_ssps:
-            loc, rot = ground_ssps[c_sc % len(ground_ssps)]
-            patch_actor_loc_rot(dst_base, aref, (loc[0], loc[1], loc[2] + 45.0), rot, extra_center_point=True)
-            c_sc += 1
+        else:
+            patch_actor_loc_rot(dst_base, aref, (0.0, 0.0, -500000.0), hidden=True)
 
     patch_level_actors(dst_base, dst_pl, new_actors)
     if twfc_pstarts:
@@ -1517,7 +1974,11 @@ def build_esc_map(
         patch_world_killz(dst_base, min_z - 2500.0)
 
     dst_base.save_tfoc(out_base_path)
-    print(f'[{out_prefix}] ESC BASE saved: pstarts={c_ps}, player_ssp={c_psp}, clusters={c_sc}, surv_spawns={c_sp}, kiosks={c_kiosk}, size={os.path.getsize(out_base_path) / (1024*1024):.1f} MB')
+    print(
+        f'[{out_prefix}] ESC BASE saved: pstarts={len(act_pssp)}, clusters={c_sc}, '
+        f'surv_spawns={len(act_gssp)}, kiosks={c_kiosk}/{len(twfc_stations)}, '
+        f'size={os.path.getsize(out_base_path) / (1024*1024):.1f} MB'
+    )
 
 
 if __name__ == '__main__':
