@@ -1,10 +1,12 @@
 """
-TWFC (UE3 Ver 511/144-145, LE/BE) -> TFOC (UE3 Ver 846/181, LE) Asset Converters:
+TWFC (UE3 Ver 511/144-145, LE/BE) -> TFOC (UE3 Ver 846/181, LE) Asset & Physics Converters:
 - FPropertyTag reader/writer (100% verified 0 failures on TWFC LE/BE and TFOC)
-- UTexture2D converter (inline + .tfc, ZLIB/LZO1X, max 512px cap, BE Xbox360 untiling)
-- UMaterialInstanceConstant / UMaterial -> TFOC TextureSet + BRDF MIC converter
-- UStaticMesh + kDOPTree converter (strips TWFC 4B embedded vertex color, BE->LE swap)
-- Raw triangle soup -> TFOC UStaticMesh + kDOPTree builder (for BSP UModel & BlockingVolumes)
+- Full-Res UTexture2D converter (indexes BOTH *.tfc AND *.xxx via outer package chain, preserves UnpackMin/SRGB, BE Xbox360 untiling)
+- Full UMaterialInstanceConstant / TextureSet converter (Color_NormX + Masks_NormY on neutral ENV_BRDF_A_MAT, plus EnergonSigns_CLR_Mat for unlit/skybox)
+- Full RB_BodySetup converter (AggGeom: ConvexElems, BoxElems, SphereElems, SphylElems -> TFOC runtime Havok cooking)
+- UStaticMesh + kDOPTree + RB_BodySetup converter
+- TWFC BSP UModel -> textured solid TFOC StaticMeshes (+ oriented slab RB_BodySetup + kDOPTree)
+- TWFC BlockingVolume / TnTransformerBlockingVolume -> hidden collision TFOC StaticMeshes (+ RB_BodySetup + kDOPTree)
 """
 import os
 import glob
@@ -131,23 +133,93 @@ def read_frot(raw: bytes, be: bool) -> Tuple[int, int, int]:
     return struct.unpack_from(('>' if be else '<') + '3i', raw, 0)
 
 
+def root_outer_pkg_name(pkg: UPKPackage, ref: int) -> str:
+    """Walk outer_index chain to return the outermost Package name (e.g. ENV_CORE_Deco_p)."""
+    cur = ref
+    last = ''
+    for _ in range(16):
+        if cur == 0:
+            break
+        last = pkg.obj_name(cur)
+        if cur > 0:
+            cur = pkg.exports[cur - 1].outer_index
+        else:
+            cur = pkg.imports[-cur - 1].outer_index
+    return last
+
+
 # ---------------------------------------------------------------------------
-# TFC Index & BulkData Decompression
+# TFC + External XXX BulkData Index & Decompression
 # ---------------------------------------------------------------------------
 class TFCIndex:
     def __init__(self, twfc_root: str = r'C:\Games\Transformers - War for Cybertron'):
-        self.files: Dict[str, str] = {}
+        self.tfc_files: Dict[str, str] = {}
+        self.xxx_files: Dict[str, str] = {}
         for p in glob.glob(os.path.join(twfc_root, '**', '*.tfc'), recursive=True):
             base = os.path.splitext(os.path.basename(p))[0].lower()
-            self.files[base] = p
+            self.tfc_files[base] = p
+        for p in glob.glob(os.path.join(twfc_root, '**', '*.xxx'), recursive=True):
+            base = os.path.splitext(os.path.basename(p))[0].lower()
+            if base not in self.xxx_files:
+                self.xxx_files[base] = p
+        self.files = self.tfc_files
 
-    def read_chunk(self, tfc_name: str, offset: int, size_on_disk: int) -> Optional[bytes]:
-        path = self.files.get(tfc_name.lower())
-        if not path:
+    def read_external_mip(
+        self,
+        tfc_name: Optional[str],
+        outer_pkg_name: Optional[str],
+        src_dir: Optional[str],
+        offset: int,
+        size_on_disk: int,
+        flags: int,
+        be: bool,
+    ) -> Optional[bytes]:
+        """Resolve external bulkdata from .tfc or <outer_pkg>.xxx with UPK_MAGIC validation when compressed."""
+        if offset < 0 or size_on_disk <= 0:
             return None
-        with open(path, 'rb') as f:
-            f.seek(offset)
-            return f.read(size_on_disk)
+        en = '>' if be else '<'
+        need_magic = bool(flags & 0x12)  # ZLIB (0x02) or LZO (0x10)
+        candidates: List[str] = []
+        if tfc_name:
+            k = tfc_name.lower()
+            if src_dir:
+                p_local = os.path.join(src_dir, tfc_name + '.tfc')
+                if os.path.isfile(p_local):
+                    candidates.append(p_local)
+            if k in self.tfc_files:
+                candidates.append(self.tfc_files[k])
+            if k in self.xxx_files:
+                candidates.append(self.xxx_files[k])
+        if outer_pkg_name:
+            k = outer_pkg_name.lower()
+            if src_dir:
+                for ext in ('.xxx', '.tfc'):
+                    p_local = os.path.join(src_dir, outer_pkg_name + ext)
+                    if os.path.isfile(p_local):
+                        candidates.append(p_local)
+            if k in self.xxx_files:
+                candidates.append(self.xxx_files[k])
+            if k in self.tfc_files:
+                candidates.append(self.tfc_files[k])
+
+        seen = set()
+        for path in candidates:
+            if not path or path in seen or not os.path.isfile(path):
+                continue
+            seen.add(path)
+            if os.path.getsize(path) < offset + size_on_disk:
+                continue
+            with open(path, 'rb') as f:
+                f.seek(offset)
+                raw = f.read(size_on_disk)
+            if len(raw) < size_on_disk:
+                continue
+            if need_magic and len(raw) >= 4:
+                m = struct.unpack_from(en + 'I', raw, 0)[0]
+                if m != UPK_MAGIC:
+                    continue
+            return raw
+        return None
 
 
 def decompress_bulk_data(raw: bytes, flags: int, elem_count: int, be: bool) -> bytes:
@@ -159,7 +231,6 @@ def decompress_bulk_data(raw: bytes, flags: int, elem_count: int, be: bool) -> b
     en = '>' if be else '<'
     magic = struct.unpack_from(en + 'I', raw, 0)[0]
     if magic == UPK_MAGIC:
-        # Chunked UE3 bulkdata block: Magic(4), BlockSize(4), TotalComp(4), TotalUncomp(4), then headers
         block_size, tot_comp, tot_uncomp = struct.unpack_from(en + '3I', raw, 4)
         num_blocks = (tot_uncomp + block_size - 1) // block_size if block_size > 0 else 1
         pos = 16
@@ -179,7 +250,6 @@ def decompress_bulk_data(raw: bytes, flags: int, elem_count: int, be: bool) -> b
             else:
                 out.extend(lzo1x_decompress_fast(cdata, bus))
         return bytes(out[:elem_count])
-    # Single raw compressed stream
     if is_zlib:
         return zlib.decompress(raw)[:elem_count]
     return lzo1x_decompress_fast(raw, elem_count)[:elem_count]
@@ -189,10 +259,9 @@ def untile_xbox360_dxt(data: bytes, width: int, height: int, block_bytes: int) -
     """
     Convert Xbox 360 Big-Endian DXT1 (block_bytes=8) or DXT5 (block_bytes=16) mip
     into PC Little-Endian linear DXT.
-    1. 16-bit endian swap every 2 bytes (Xbox 360 DXT words are big-endian u16).
-    2. Xbox 360 XGAddress2DTiledOffset untiling for block-compressed textures.
+    1. 16-bit endian swap every 2 bytes.
+    2. Xbox 360 XGAddress2DTiledOffset untiling when buffer is padded-tiled.
     """
-    # 16-bit byte swap
     n = len(data) & ~1
     swapped = bytearray(n)
     swapped[0::2] = data[1:n:2]
@@ -200,31 +269,190 @@ def untile_xbox360_dxt(data: bytes, width: int, height: int, block_bytes: int) -
 
     bw = max(1, width // 4)
     bh = max(1, height // 4)
-    # Xbox 360 pads tiled textures to multiples of 32 blocks in width/height for macro-tiles
-    # For very small mips (< 4 blocks), linear after 16-bit swap
     if bw < 4 or bh < 4:
         return bytes(swapped[:bw * bh * block_bytes])
 
     tiled_w = (bw + 31) & ~31
     tiled_h = (bh + 31) & ~31
     if len(swapped) < tiled_w * tiled_h * block_bytes:
-        # Not Xbox 360 padded-tiled (already linear BE) -> return 16-bit swapped linear!
         return bytes(swapped[:bw * bh * block_bytes])
 
     log_bpp = 3 if block_bytes == 8 else 4
     out = bytearray(bw * bh * block_bytes)
     for y in range(bh):
         for x in range(bw):
-            # Standard XGAddress2DTiledOffset
             macro = ((x >> 5) + (y >> 5) * (tiled_w >> 5)) << (log_bpp + 7)
             micro = (((x & 7) + ((y & 6) << 2)) << log_bpp)
             offset = macro + ((micro & ~15) << 1) + (micro & 15) + ((y & 8) << (3 + log_bpp)) + ((y & 1) << 4)
             src_off = (((offset & ~511) << 3) + ((offset & 448) << 2) + (offset & 63)
                        + ((y & 16) << 7) + (((((y & 8) >> 2) + (x >> 3)) & 3) << 6))
-            # Convert byte offset
             dst_off = (y * bw + x) * block_bytes
             if src_off + block_bytes <= len(swapped):
                 out[dst_off:dst_off + block_bytes] = swapped[src_off:src_off + block_bytes]
+    return bytes(out)
+
+
+# ---------------------------------------------------------------------------
+# Vector / Matrix Math Helpers (for BSP & BlockingVolume BodySetup generation)
+# ---------------------------------------------------------------------------
+def _vec_sub(a, b):
+    return (a[0] - b[0], a[1] - b[1], a[2] - b[2])
+
+def _vec_dot(a, b):
+    return a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+
+def _vec_cross(a, b):
+    return (a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0])
+
+def _vec_norm(v):
+    l = math.sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2])
+    if l < 1e-6:
+        return (0.0, 0.0, 1.0)
+    return (v[0] / l, v[1] / l, v[2] / l)
+
+def _make_box_elem_props(dst: UPKPackage, mat16: Tuple[float, ...], sx: float, sy: float, sz: float) -> bytes:
+    """Serialize one FKBoxElem inside AggGeom.BoxElems."""
+    buf = bytearray()
+    buf.extend(write_prop_struct(dst, 'TM', 'Matrix', struct.pack('<16f', *mat16)))
+    buf.extend(write_prop_float(dst, 'X', max(sx, 2.0)))
+    buf.extend(write_prop_float(dst, 'Y', max(sy, 2.0)))
+    buf.extend(write_prop_float(dst, 'Z', max(sz, 2.0)))
+    buf.extend(write_prop_none(dst))
+    return bytes(buf)
+
+
+def _oriented_slab_box_for_poly(pts: List[Tuple[float, float, float]], normal: Tuple[float, float, float], thickness: float = 28.0) -> Optional[Tuple[Tuple[float, ...], float, float, float]]:
+    """Build an oriented FKBoxElem (16-float TM, X, Y, Z) aligned to a planar BSP polygon, extruded -thickness along normal."""
+    if len(pts) < 3:
+        return None
+    nz = _vec_norm(normal)
+    e0 = _vec_sub(pts[1], pts[0])
+    if math.sqrt(_vec_dot(e0, e0)) < 1e-3:
+        up = (1.0, 0.0, 0.0) if abs(nz[2]) > 0.9 else (0.0, 0.0, 1.0)
+        tx = _vec_norm(_vec_cross(up, nz))
+    else:
+        tx = _vec_norm(e0)
+    ty = _vec_norm(_vec_cross(nz, tx))
+    tx = _vec_norm(_vec_cross(ty, nz))
+
+    p0 = pts[0]
+    us = [_vec_dot(_vec_sub(p, p0), tx) for p in pts]
+    vs = [_vec_dot(_vec_sub(p, p0), ty) for p in pts]
+    min_u, max_u = min(us), max(us)
+    min_v, max_v = min(vs), max(vs)
+    sx = max_u - min_u
+    sy = max_v - min_v
+    if sx < 4.0 or sy < 4.0:
+        return None
+    cu = 0.5 * (min_u + max_u)
+    cv = 0.5 * (min_v + max_v)
+    cx = p0[0] + tx[0] * cu + ty[0] * cv - nz[0] * (thickness * 0.5)
+    cy = p0[1] + tx[1] * cu + ty[1] * cv - nz[1] * (thickness * 0.5)
+    cz = p0[2] + tx[2] * cu + ty[2] * cv - nz[2] * (thickness * 0.5)
+    mat16 = (
+        tx[0], tx[1], tx[2], 0.0,
+        ty[0], ty[1], ty[2], 0.0,
+        nz[0], nz[1], nz[2], 0.0,
+        cx,    cy,    cz,    1.0,
+    )
+    return (mat16, sx, sy, thickness)
+
+
+def _ue3_rot_matrix(pitch_u: int, yaw_u: int, roll_u: int):
+    """Return 3x3 UE3 rotation axes (X, Y, Z) from Unreal rotator units (65536 = 2*pi)."""
+    k = 2.0 * math.pi / 65536.0
+    p = pitch_u * k
+    y = yaw_u * k
+    r = roll_u * k
+    cp, sp = math.cos(p), math.sin(p)
+    cy, sy = math.cos(y), math.sin(y)
+    cr, sr = math.cos(r), math.sin(r)
+    rx = (cp * cy, cp * sy, sp)
+    ry = (sr * sp * cy - cr * sy, sr * sp * sy + cr * cy, -sr * cp)
+    rz = (-(cr * sp * cy + sr * sy), cy * sr - cr * sp * sy, cr * cp)
+    return rx, ry, rz
+
+
+# ---------------------------------------------------------------------------
+# Recursive FPropertyTag Remapper for RB_BodySetup.AggGeom (TWFC LE/BE -> TFOC LE)
+# ---------------------------------------------------------------------------
+def _remap_agg_geom_raw(src: UPKPackage, dst: UPKPackage, raw: bytes) -> bytes:
+    """Convert TWFC KAggregateGeom struct payload (LE or BE) into TFOC LE KAggregateGeom."""
+    be = src.big_endian
+    en = '>' if be else '<'
+    _, aprops = parse_props(src, raw, 0)
+    out = bytearray()
+
+    for anm, atn, asn, aai, araw in aprops:
+        if atn != 'ArrayProperty' or len(araw) < 4:
+            continue
+        cnt = struct.unpack_from(en + 'I', araw, 0)[0]
+        ap = 4
+        arr_buf = bytearray(struct.pack('<I', cnt))
+
+        if anm == 'ConvexElems':
+            for _ in range(cnt):
+                ap, cprops = parse_props(src, araw, ap)
+                for cnm, ctn, csn, cai, craw in cprops:
+                    if cnm in ('VertexData', 'EdgeDirections', 'FaceNormalDirections') and ctn == 'ArrayProperty':
+                        vc = struct.unpack_from(en + 'I', craw, 0)[0]
+                        if be:
+                            b = bytearray(struct.pack('<I', vc))
+                            for k in range(vc):
+                                b.extend(struct.pack('<3f', *struct.unpack_from('>3f', craw, 4 + k * 12)))
+                            arr_buf.extend(write_prop_array(dst, cnm, bytes(b), cai))
+                        else:
+                            arr_buf.extend(write_prop_array(dst, cnm, craw, cai))
+                    elif cnm in ('PermutedVertexData', 'FacePlaneData') and ctn == 'ArrayProperty':
+                        pc = struct.unpack_from(en + 'I', craw, 0)[0]
+                        if be:
+                            b = bytearray(struct.pack('<I', pc))
+                            for k in range(pc):
+                                b.extend(struct.pack('<4f', *struct.unpack_from('>4f', craw, 4 + k * 16)))
+                            arr_buf.extend(write_prop_array(dst, cnm, bytes(b), cai))
+                        else:
+                            arr_buf.extend(write_prop_array(dst, cnm, craw, cai))
+                    elif cnm == 'FaceTriData' and ctn == 'ArrayProperty':
+                        ic = struct.unpack_from(en + 'I', craw, 0)[0]
+                        if be:
+                            vals = struct.unpack_from(f'>{ic}i', craw, 4)
+                            arr_buf.extend(write_prop_array(dst, cnm, struct.pack(f'<I{ic}i', ic, *vals), cai))
+                        else:
+                            arr_buf.extend(write_prop_array(dst, cnm, craw, cai))
+                    elif cnm in ('ElemBox', 'InnerElemBox') and ctn == 'StructProperty' and len(craw) >= 25:
+                        if be:
+                            vals = struct.unpack_from('>6fB', craw, 0)
+                            arr_buf.extend(write_prop_struct(dst, cnm, 'Box', struct.pack('<6fB', *vals), cai))
+                        else:
+                            arr_buf.extend(write_prop_struct(dst, cnm, 'Box', craw, cai))
+                arr_buf.extend(write_prop_none(dst))
+            out.extend(write_prop_array(dst, 'ConvexElems', bytes(arr_buf), aai))
+
+        elif anm in ('BoxElems', 'SphereElems', 'SphylElems'):
+            for _ in range(cnt):
+                ap, eprops = parse_props(src, araw, ap)
+                for enm, etn, esn, eai, eraw in eprops:
+                    if etn == 'StructProperty' and esn == 'Matrix' and len(eraw) == 64:
+                        if be:
+                            vals = struct.unpack_from('>16f', eraw, 0)
+                            arr_buf.extend(write_prop_struct(dst, enm, 'Matrix', struct.pack('<16f', *vals), eai))
+                        else:
+                            arr_buf.extend(write_prop_struct(dst, enm, 'Matrix', eraw, eai))
+                    elif etn == 'StructProperty' and esn == 'Vector' and len(eraw) == 12:
+                        if be:
+                            vals = struct.unpack_from('>3f', eraw, 0)
+                            arr_buf.extend(write_prop_struct(dst, enm, 'Vector', struct.pack('<3f', *vals), eai))
+                        else:
+                            arr_buf.extend(write_prop_struct(dst, enm, 'Vector', eraw, eai))
+                    elif etn == 'FloatProperty' and len(eraw) == 4:
+                        val = struct.unpack_from(en + 'f', eraw, 0)[0]
+                        arr_buf.extend(write_prop_float(dst, enm, val, eai))
+                    elif etn == 'BoolProperty':
+                        arr_buf.extend(write_prop_bool(dst, enm, bool(eraw), eai))
+                arr_buf.extend(write_prop_none(dst))
+            out.extend(write_prop_array(dst, anm, bytes(arr_buf), aai))
+
+    out.extend(write_prop_none(dst))
     return bytes(out)
 
 
@@ -237,26 +465,44 @@ class AssetConverter:
         self.dst = dst_pkg
         self.tfc = tfc_index
         self.max_tex_dim = max_tex_dim
+        self.src_dir = os.path.dirname(os.path.abspath(src_pkg.path)) if src_pkg.path else None
+
         self.tex_cache: Dict[int, int] = {}
         self.mat_cache: Dict[int, int] = {}
         self.sm_cache: Dict[int, int] = {}
+        self.bs_cache: Dict[int, int] = {}
+        self.hidden_mats: set = set()
 
-        # Find TFOC donor class imports & template exports in dst_pkg
+        # Stats
+        self.stat_tex_ext = 0
+        self.stat_tex_inline = 0
+        self.stat_mat_ts = 0
+        self.stat_mat_tpv = 0
+        self.stat_mat_fallback = 0
+        self.stat_bs_converted = 0
+        self.stat_bs_generated = 0
+
+        # TFOC donor class imports
         self.cls_tex2d = dst_pkg.find_import('Texture2D', 'Class')
         self.cls_mic = dst_pkg.find_import('MaterialInstanceConstant', 'Class')
         self.cls_ts = dst_pkg.find_import('TextureSet', 'Class')
         self.cls_sm = dst_pkg.find_import('StaticMesh', 'Class')
         self.cls_smc = dst_pkg.find_import('StaticMeshComponent', 'Class')
         self.cls_smca = dst_pkg.find_import('StaticMeshCollectionActor', 'Class')
+        self.cls_bs = dst_pkg.find_import('RB_BodySetup', 'Class')
+        self.arch_bs = 0
+        for e in dst_pkg.exports:
+            if dst_pkg.export_class_name(e) == 'RB_BodySetup':
+                self.arch_bs = e.archetype_index
+                break
 
-        # Find donor BRDF MIC, TextureSet, and Unlit MIC in dst_pkg
         self.donor_brdf_mic_ref = None
         self.donor_ts_ref = None
         self.donor_unlit_mic_ref = None
+        self.donor_unlit_tail_tex_off = -1
         self.fallback_mat_ref = None
         self._find_donors()
 
-        # Create a clean Package export in dst_pkg to hold all ported TWFC assets
         pkg_cls = dst_pkg.find_import('Package', 'Class') or 0
         self.twfc_group_ref = dst_pkg.find_export('TWFC_Ported', 'Package')
         if self.twfc_group_ref is None:
@@ -270,35 +516,100 @@ class AssetConverter:
             )
 
     def _find_donors(self):
+        ts_cands = []
+        has_grid_grey = False
+        for i, e in enumerate(self.dst.exports):
+            if self.dst.export_class_name(e) == 'TextureSet':
+                nm = self.dst.names[e.object_name[0]][0]
+                if nm.startswith(('TR_', 'RB_', 'WP_')):
+                    continue
+                try:
+                    _, props = parse_props(self.dst, e.data, 4)
+                    pd = props_to_dict(props)
+                    if 'Blueprint' in pd and 'Intermediates' in pd:
+                        cnt = struct.unpack_from('<I', pd['Intermediates'][3], 0)[0]
+                        bp = self.dst.obj_name(struct.unpack_from('<i', pd['Blueprint'][3], 0)[0])
+                        if cnt >= 2 and 'MainTexSet_BluePrint' in bp:
+                            prio = 100 if 'DefaultTextureSet' in nm else 10
+                            ts_cands.append((prio, i + 1))
+                except Exception:
+                    pass
+        if ts_cands:
+            ts_cands.sort(reverse=True)
+            self.donor_ts_ref = ts_cands[0][1]
+
+        brdf_cands = []
+        unlit_cands = []
+        tex_refs = {i + 1 for i, ex in enumerate(self.dst.exports) if self.dst.export_class_name(ex) == 'Texture2D'}
+        has_grid_grey = False
         for i, e in enumerate(self.dst.exports):
             cn = self.dst.export_class_name(e)
             nm = self.dst.names[e.object_name[0]][0]
             if cn == 'MaterialInstanceConstant':
+                if nm.startswith(('TR_', 'RB_', 'WP_')):
+                    continue
                 if self.fallback_mat_ref is None:
                     self.fallback_mat_ref = i + 1
                 try:
-                    _, props = parse_props(self.dst, e.data)
+                    p, props = parse_props(self.dst, e.data, 4)
                     pd = props_to_dict(props)
-                    if 'Parent' in pd:
-                        pref = struct.unpack_from('<i', pd['Parent'][3], 0)[0]
-                        pname = self.dst.obj_name(pref)
-                        if pname == 'ENV_BRDF_A_MAT' and 'TextureSetParameterValues' in pd and self.donor_brdf_mic_ref is None:
-                            self.donor_brdf_mic_ref = i + 1
-                            # Extract its TextureSet ref
-                            arr = pd['TextureSetParameterValues'][3]
-                            _, sub = parse_props(self.dst, arr, 4)
-                            for snm, stn, _, _, sraw in sub:
-                                if snm == 'ParameterValue' and stn == 'ObjectProperty':
-                                    self.donor_ts_ref = struct.unpack_from('<i', sraw, 0)[0]
-                        elif pname == 'EnergonSigns_CLR_Mat' and 'TextureParameterValues' in pd and self.donor_unlit_mic_ref is None:
-                            self.donor_unlit_mic_ref = i + 1
+                    if 'Parent' not in pd:
+                        continue
+                    pref = struct.unpack_from('<i', pd['Parent'][3], 0)[0]
+                    pname = self.dst.obj_name(pref)
+                    if 'TextureSetParameterValues' in pd and ('BRDF' in pname or 'Base_MATINST' in pname or pname == 'ENV_BRDF_A_MAT'):
+                        if any(bad in (nm + ' ' + pname) for bad in ('Ash_BRDF_Ash', 'DullRusty', 'asH_tower', 'bridgecenter', 'Panner', 'LaserBar')):
+                            continue
+                        tail = e.data[p:]
+                        has_ash = False
+                        for off in range(0, len(tail) - 8, 4):
+                            idx_t, z_t = struct.unpack_from('<II', tail, off)
+                            if z_t == 0 and 0 < idx_t < len(self.dst.names) and 'Ash Clr' in self.dst.names[idx_t][0]:
+                                has_ash = True
+                                break
+                        if has_ash:
+                            continue
+                        vc = struct.unpack_from('<I', pd['VectorParameterValues'][3], 0)[0] if 'VectorParameterValues' in pd else 0
+                        sc = struct.unpack_from('<I', pd['ScalarParameterValues'][3], 0)[0] if 'ScalarParameterValues' in pd else 0
+                        tc = struct.unpack_from('<I', pd['TextureParameterValues'][3], 0)[0] if 'TextureParameterValues' in pd else 0
+                        score = vc * 30 + tc * 15 + sc
+                        if 'Base_MATINST' in pname:
+                            score -= 50
+                        if any(pref_nm in nm for pref_nm in ('RustySurfacePanel', 'MotorWheel', 'ENV_pillar0', 'ENV_ash_VentCoverRust')):
+                            score -= 30
+                        brdf_cands.append((score, i + 1, nm))
+                    elif 'TextureParameterValues' in pd and (
+                        pname == 'EnergonSigns_CLR_Mat' or 'Sign' in pname
+                    ):
+                        tail = e.data[p:]
+                        toff = -1
+                        for off in range(0, len(tail) - 4, 4):
+                            if struct.unpack_from('<i', tail, off)[0] in tex_refs:
+                                toff = off
+                                break
+                        vc = struct.unpack_from('<I', pd['VectorParameterValues'][3], 0)[0] if 'VectorParameterValues' in pd else 0
+                        uscore = vc * 10 + (0 if pname == 'EnergonSigns_CLR_Mat' else 20)
+                        if 'MapExtras' in nm:
+                            uscore -= 50
+                        unlit_cands.append((uscore, i + 1, toff))
                 except Exception:
                     pass
-            elif cn == 'Material' and nm == 'Grid_Grey_Mat' and self.fallback_mat_ref is None:
+            elif cn == 'Material' and nm == 'Grid_Grey_Mat':
                 self.fallback_mat_ref = i + 1
+                has_grid_grey = True
+
+        if unlit_cands:
+            unlit_cands.sort(key=lambda x: x[0])
+            self.donor_unlit_mic_ref = unlit_cands[0][1]
+            self.donor_unlit_tail_tex_off = unlit_cands[0][2]
+        if brdf_cands:
+            brdf_cands.sort(key=lambda x: x[0])
+            self.donor_brdf_mic_ref = brdf_cands[0][1]
+            if not has_grid_grey:
+                self.fallback_mat_ref = self.donor_brdf_mic_ref
 
     # ------------------------------------------------------------------
-    # Texture2D Converter
+    # Texture2D Converter (Full-Res .xxx / .tfc + Inline + UnpackMin)
     # ------------------------------------------------------------------
     def convert_texture2d(self, src_ref: int) -> Optional[int]:
         if src_ref <= 0:
@@ -315,6 +626,7 @@ class AssetConverter:
         be = self.src.big_endian
         en = '>' if be else '<'
         src_name = self.src.names[src_exp.object_name[0]][0]
+        outer_pkg = root_outer_pkg_name(self.src, src_ref)
         p, props = parse_props(self.src, src_exp.data, 4)
         pd = props_to_dict(props)
 
@@ -334,71 +646,88 @@ class AssetConverter:
         if 'SRGB' in pd:
             srgb = bool(pd['SRGB'][3])
 
-        # Parse mipmaps
+        extra_props: List[Tuple[str, str, int, Any]] = []
+        for pnm, ptn, _, pai, praw in props:
+            if pnm in ('UnpackMin', 'UnpackMax') and ptn == 'FloatProperty' and len(praw) == 4:
+                extra_props.append((pnm, ptn, pai, struct.unpack_from(en + 'f', praw, 0)[0]))
+            elif pnm in ('AddressX', 'AddressY') and ptn == 'ByteProperty' and len(praw) >= 8:
+                ei = struct.unpack_from(en + 'ii', praw, 0)[0]
+                if 0 <= ei < len(self.src.names):
+                    extra_props.append((pnm, ptn, pai, self.src.names[ei][0]))
+            elif pnm == 'CompressionNoAlpha' and ptn == 'BoolProperty':
+                extra_props.append((pnm, ptn, pai, bool(praw)))
+
         if p + 4 > len(src_exp.data):
             return None
         mip_count = struct.unpack_from(en + 'I', src_exp.data, p)[0]
         p += 4
+
         mips: List[Tuple[int, int, bytes]] = []
+        used_ext = False
         for _ in range(mip_count):
             if p + 20 > len(src_exp.data):
                 break
             bflags, elem_cnt, sz_disk, off_file, extra = struct.unpack_from(en + 'IiiiI', src_exp.data, p)
             p += 20
-            mip_bytes = None
+            raw_mip = None
+            is_ext = False
             if bflags & 0x20:
-                # BULKDATA_Unused
                 pass
             elif bflags & 0x01:
-                # External TFC
-                if tfc_name and sz_disk > 0 and off_file >= 0:
-                    raw_ext = self.tfc.read_chunk(tfc_name, off_file, sz_disk)
-                    if raw_ext:
-                        try:
-                            mip_bytes = decompress_bulk_data(raw_ext, bflags, elem_cnt, be)
-                        except Exception:
-                            mip_bytes = None
+                is_ext = True
+                raw_mip = self.tfc.read_external_mip(tfc_name, outer_pkg, self.src_dir, off_file, sz_disk, bflags, be)
             else:
-                # Inline
                 if sz_disk > 0 and p + sz_disk <= len(src_exp.data):
-                    raw_in = src_exp.data[p:p + sz_disk]
+                    raw_mip = src_exp.data[p:p + sz_disk]
                     p += sz_disk
-                    try:
-                        mip_bytes = decompress_bulk_data(raw_in, bflags, elem_cnt, be)
-                    except Exception:
-                        mip_bytes = None
             if p + 8 > len(src_exp.data):
                 break
             mx, my = struct.unpack_from(en + '2I', src_exp.data, p)
             p += 8
-            if mip_bytes and mx > 0 and my > 0:
-                if mx <= self.max_tex_dim and my <= self.max_tex_dim:
-                    if be and fmt_name in ('PF_DXT1', 'PF_DXT5'):
-                        bb = 8 if fmt_name == 'PF_DXT1' else 16
-                        mip_bytes = untile_xbox360_dxt(mip_bytes, mx, my, bb)
+
+            if raw_mip and mx > 0 and my > 0 and mx <= self.max_tex_dim and my <= self.max_tex_dim:
+                try:
+                    mip_bytes = decompress_bulk_data(raw_mip, bflags, elem_cnt, be)
+                except Exception:
+                    mip_bytes = None
+                if mip_bytes:
+                    # Definitive DLC BE archives already carry PC-linear LE DXT blocks
+                    # (both inline and in TFCs), so keep mip_bytes untouched.
                     mips.append((mx, my, mip_bytes))
+                    if is_ext:
+                        used_ext = True
 
         if not mips:
             return None
 
+        if used_ext:
+            self.stat_tex_ext += 1
+        else:
+            self.stat_tex_inline += 1
+
         top_w, top_h = mips[0][0], mips[0][1]
-        # Build TFOC Texture2D export
         buf = bytearray()
-        buf.extend(struct.pack('<i', 0))  # NetIndex
+        buf.extend(struct.pack('<i', 0))
         buf.extend(write_prop_int(self.dst, 'SizeX', top_w))
         buf.extend(write_prop_int(self.dst, 'SizeY', top_h))
         buf.extend(write_prop_byte_enum(self.dst, 'Format', fmt_name))
-        buf.extend(write_prop_bool(self.dst, 'SRGB', srgb))
+        if not srgb:
+            buf.extend(write_prop_bool(self.dst, 'SRGB', False))
+        for pnm, ptn, pai, pval in extra_props:
+            if ptn == 'FloatProperty':
+                buf.extend(write_prop_float(self.dst, pnm, pval, pai))
+            elif ptn == 'ByteProperty':
+                buf.extend(write_prop_byte_enum(self.dst, pnm, pval, pai))
+            elif ptn == 'BoolProperty':
+                buf.extend(write_prop_bool(self.dst, pnm, pval, pai))
         buf.extend(write_prop_bool(self.dst, 'NeverStream', True))
         buf.extend(write_prop_int(self.dst, 'MipTailBaseIdx', len(mips) - 1))
         buf.extend(write_prop_none(self.dst))
 
-        # Mips array
         buf.extend(struct.pack('<I', len(mips)))
         patches: List[Tuple[int, int]] = []
         for mx, my, mdata in mips:
             sz = len(mdata)
-            # 20-byte High Moon FUntypedBulkData: Flags(0), ElemCount(sz), SizeOnDisk(sz), Offset(patch), Extra(0)
             offset_field_rel = len(buf) + 12
             data_start_rel = len(buf) + 20
             buf.extend(struct.pack('<IiiiI', 0, sz, sz, 0, 0))
@@ -406,12 +735,11 @@ class AssetConverter:
             buf.extend(struct.pack('<2I', mx, my))
             patches.append((offset_field_rel, data_start_rel))
 
-        # TFOC Texture2D has 0 bytes after mips (verified on DestructiblePillar_Large_TEXSET_Color_NormX)
         dst_ref = self.dst.add_export(
             class_index=self.cls_tex2d,
             super_index=0,
             outer_index=self.twfc_group_ref,
-            obj_name=f'TWFC_{src_name}_{src_ref}',
+            obj_name=f'TWFC_T_{src_name}_{src_ref}',
             object_flags=0x000F000400000000,
             data=bytes(buf),
             bulk_patch_offsets=patches,
@@ -420,22 +748,87 @@ class AssetConverter:
         return dst_ref
 
     # ------------------------------------------------------------------
-    # Material / MIC Converter
+    # Material / TextureSet / MIC Converter
     # ------------------------------------------------------------------
-    def _extract_twfc_diffuse_tex(self, mat_ref: int) -> Optional[int]:
-        """Find best diffuse Texture2D export ref from a TWFC MaterialInstanceConstant or Material."""
-        if mat_ref <= 0:
+    def _extract_twfc_textureset(self, mat_ref: int, depth: int = 0) -> Optional[Tuple[int, int]]:
+        """Extract (Color_NormX_ref, Masks_NormY_ref) from TWFC MaterialInstanceConstant TextureSetParameterValues."""
+        if mat_ref <= 0 or depth > 6:
+            return None
+        exp = self.src.exports[mat_ref - 1]
+        if self.src.export_class_name(exp) != 'MaterialInstanceConstant':
+            return None
+        be = self.src.big_endian
+        en = '>' if be else '<'
+        try:
+            _, props = parse_props(self.src, exp.data, 4)
+            pd = props_to_dict(props)
+            if 'TextureSetParameterValues' in pd:
+                arr = pd['TextureSetParameterValues'][3]
+                cnt = struct.unpack_from(en + 'I', arr, 0)[0]
+                ap = 4
+                for _ in range(cnt):
+                    ap, sub = parse_props(self.src, arr, ap)
+                    for snm, stn, _, _, sraw in sub:
+                        if snm == 'ParameterValue' and stn == 'ObjectProperty':
+                            ts_ref = struct.unpack_from(en + 'i', sraw, 0)[0]
+                            if ts_ref > 0 and self.src.export_class_name(self.src.exports[ts_ref - 1]) == 'TextureSet':
+                                ts_exp = self.src.exports[ts_ref - 1]
+                                _, ts_props = parse_props(self.src, ts_exp.data, find_props_start(self.src, ts_exp.data))
+                                tspd = props_to_dict(ts_props)
+                                if 'Intermediates' in tspd:
+                                    iraw = tspd['Intermediates'][3]
+                                    icnt = struct.unpack_from(en + 'I', iraw, 0)[0]
+                                    if icnt >= 1:
+                                        irefs = struct.unpack_from(en + f'{icnt}i', iraw, 4)
+                                        c_ref = irefs[0] if icnt >= 1 else 0
+                                        m_ref = irefs[1] if icnt >= 2 else 0
+                                        if c_ref > 0:
+                                            return (c_ref, m_ref)
+            if 'Parent' in pd:
+                pref = struct.unpack_from(en + 'i', pd['Parent'][3], 0)[0]
+                if pref > 0 and pref != mat_ref:
+                    return self._extract_twfc_textureset(pref, depth + 1)
+        except Exception:
+            pass
+        return None
+
+    def _get_blend_mode(self, mat_ref: int, depth: int = 0) -> str:
+        """Walk Material/MIC Parent chain to resolve UE3 BlendMode."""
+        if mat_ref <= 0 or depth > 6:
+            return 'BLEND_Opaque'
+        exp = self.src.exports[mat_ref - 1]
+        cn = self.src.export_class_name(exp)
+        if cn not in ('Material', 'MaterialInstanceConstant'):
+            return 'BLEND_Opaque'
+        en = '>' if self.src.big_endian else '<'
+        try:
+            _, props = parse_props(self.src, exp.data, find_props_start(self.src, exp.data))
+            pd = props_to_dict(props)
+            if 'BlendMode' in pd and isinstance(pd['BlendMode'][3], bytes) and len(pd['BlendMode'][3]) >= 4:
+                ni = struct.unpack_from(en + 'i', pd['BlendMode'][3], 0)[0]
+                if 0 <= ni < len(self.src.names):
+                    return self.src.names[ni][0]
+            if 'Parent' in pd:
+                pref = struct.unpack_from(en + 'i', pd['Parent'][3], 0)[0]
+                if pref > 0 and pref != mat_ref:
+                    return self._get_blend_mode(pref, depth + 1)
+        except Exception:
+            pass
+        return 'BLEND_Opaque'
+
+    def _extract_twfc_diffuse_tex(self, mat_ref: int, depth: int = 0) -> Optional[int]:
+        """Fallback: find best diffuse/emissive Texture2D from TextureParameterValues, Material expressions, or Material body."""
+        if mat_ref <= 0 or depth > 6:
             return None
         exp = self.src.exports[mat_ref - 1]
         cn = self.src.export_class_name(exp)
         be = self.src.big_endian
         en = '>' if be else '<'
-
-        candidates: List[Tuple[int, str, int]] = []  # (priority, param_or_tex_name, tex_ref)
+        candidates: List[Tuple[int, str, int]] = []
 
         if cn == 'MaterialInstanceConstant':
             try:
-                _, props = parse_props(self.src, exp.data, 4)
+                _, props = parse_props(self.src, exp.data, find_props_start(self.src, exp.data))
                 pd = props_to_dict(props)
                 if 'TextureParameterValues' in pd:
                     arr = pd['TextureParameterValues'][3]
@@ -453,68 +846,67 @@ class AssetConverter:
                         if tref > 0 and self.src.export_class_name(self.src.exports[tref - 1]) == 'Texture2D':
                             tname = self.src.names[self.src.exports[tref - 1].object_name[0]][0]
                             low = (pname + ' ' + tname).lower()
-                            if any(k in low for k in ('norm', 'nrm', 'bump', 'mask', 'spec', 'detail')):
+                            if any(k in low for k in ('norm', 'nrm', 'bump', 'spec', 'detail', 'reflect', 'noise')):
                                 prio = 1
-                            elif any(k in low for k in ('diff', 'clr', 'color', 'albedo', 'base')):
+                            elif 'mask' in low:
+                                prio = 3
+                            elif any(k in low for k in ('diff', 'clr', 'color', 'albedo', 'base', 'sky', 'sign', 'emis')):
                                 prio = 10
                             else:
-                                prio = 5
+                                prio = 6
                             candidates.append((prio, tname, tref))
+                if not candidates and 'Parent' in pd:
+                    pref = struct.unpack_from(en + 'i', pd['Parent'][3], 0)[0]
+                    if pref > 0 and pref != mat_ref:
+                        return self._extract_twfc_diffuse_tex(pref, depth + 1)
             except Exception:
                 pass
         elif cn == 'Material':
-            # Scan MaterialExpressionTextureSample whose outer is this Material
-            for i, e in enumerate(self.src.exports):
-                if e.outer_index == mat_ref and self.src.export_class_name(e) == 'MaterialExpressionTextureSample':
+            for e in self.src.exports:
+                if e.outer_index == mat_ref and 'TextureSample' in self.src.export_class_name(e):
                     try:
-                        _, props = parse_props(self.src, e.data, 4)
+                        _, props = parse_props(self.src, e.data, find_props_start(self.src, e.data))
                         pd = props_to_dict(props)
                         if 'Texture' in pd:
                             tref = struct.unpack_from(en + 'i', pd['Texture'][3], 0)[0]
                             if tref > 0 and self.src.export_class_name(self.src.exports[tref - 1]) == 'Texture2D':
                                 tname = self.src.names[self.src.exports[tref - 1].object_name[0]][0]
                                 low = tname.lower()
-                                if any(k in low for k in ('norm', 'nrm', 'bump', 'mask', 'spec', 'detail')):
+                                if any(k in low for k in ('norm', 'nrm', 'spec', 'noise')):
                                     prio = 1
-                                elif any(k in low for k in ('diff', 'clr', 'color', 'albedo', 'base')):
+                                elif any(k in low for k in ('clr', 'diff', 'color', 'emis', 'sky', 'sign')):
                                     prio = 10
+                                elif 'mask' in low:
+                                    prio = 4
                                 else:
-                                    prio = 5
+                                    prio = 6
                                 candidates.append((prio, tname, tref))
                     except Exception:
                         pass
+            if not candidates:
+                st = find_props_start(self.src, exp.data)
+                for off in range(st, len(exp.data) - 3, 4):
+                    v = struct.unpack_from(en + 'i', exp.data, off)[0]
+                    if 0 < v <= len(self.src.exports) and self.src.export_class_name(self.src.exports[v - 1]) == 'Texture2D':
+                        tname = self.src.names[self.src.exports[v - 1].object_name[0]][0]
+                        low = tname.lower()
+                        if any(k in low for k in ('norm', 'nrm', 'spec', 'noise')):
+                            prio = 1
+                        elif any(k in low for k in ('clr', 'diff', 'color', 'emis', 'sky', 'sign')):
+                            prio = 9
+                        elif 'mask' in low:
+                            prio = 4
+                        else:
+                            prio = 5
+                        candidates.append((prio, tname, v))
 
         if not candidates:
-            # Follow Parent chain on MaterialInstanceConstant
-            if cn == 'MaterialInstanceConstant':
-                try:
-                    _, props = parse_props(self.src, exp.data, 4)
-                    pd = props_to_dict(props)
-                    if 'Parent' in pd:
-                        pref = struct.unpack_from(en + 'i', pd['Parent'][3], 0)[0]
-                        if pref > 0 and pref != mat_ref:
-                            return self._extract_twfc_diffuse_tex(pref)
-                except Exception:
-                    pass
             return None
         candidates.sort(key=lambda x: x[0], reverse=True)
         return candidates[0][2]
 
-    def convert_material(self, src_ref: int) -> int:
-        if src_ref <= 0:
-            return self.fallback_mat_ref or 0
-        if src_ref in self.mat_cache:
-            return self.mat_cache[src_ref]
-
-        tex_src_ref = self._extract_twfc_diffuse_tex(src_ref)
-        tex_dst_ref = self.convert_texture2d(tex_src_ref) if tex_src_ref else None
-        if tex_dst_ref is None or self.donor_brdf_mic_ref is None or self.donor_ts_ref is None:
-            self.mat_cache[src_ref] = self.fallback_mat_ref or 0
-            return self.mat_cache[src_ref]
-
-        src_name = self.src.names[self.src.exports[src_ref - 1].object_name[0]][0]
-
-        # 1. Clone donor TextureSet and replace Intermediates[0] with tex_dst_ref
+    def _clone_brdf_mic(self, src_name: str, src_ref: int, color_dst_ref: int, masks_dst_ref: Optional[int]) -> int:
+        """Clone donor TFOC TextureSet + neutral ENV_BRDF_A_MAT MIC binding Color_NormX and Masks_NormY."""
         donor_ts = self.dst.exports[self.donor_ts_ref - 1]
         _, ts_props = parse_props(self.dst, donor_ts.data, 4)
         ts_buf = bytearray(struct.pack('<i', 0))
@@ -522,8 +914,10 @@ class AssetConverter:
             if nm == 'Intermediates' and tn == 'ArrayProperty':
                 cnt = struct.unpack_from('<I', raw, 0)[0]
                 refs = list(struct.unpack_from(f'<{cnt}i', raw, 4))
-                if refs:
-                    refs[0] = tex_dst_ref
+                if len(refs) >= 1:
+                    refs[0] = color_dst_ref
+                if len(refs) >= 2 and masks_dst_ref:
+                    refs[1] = masks_dst_ref
                 new_raw = struct.pack(f'<I{len(refs)}i', len(refs), *refs)
                 ts_buf.extend(write_prop_array(self.dst, 'Intermediates', new_raw, ai))
             elif tn == 'ObjectProperty':
@@ -539,16 +933,12 @@ class AssetConverter:
             data=bytes(ts_buf),
         )
 
-        # 2. Clone donor BRDF MaterialInstanceConstant and replace TextureSetParameterValues[0].ParameterValue
         donor_mic = self.dst.exports[self.donor_brdf_mic_ref - 1]
         tail_pos, mic_props = parse_props(self.dst, donor_mic.data, 4)
         mic_tail = donor_mic.data[tail_pos:]
-
-        # Rebuild properties preserving everything except TextureSetParameterValues[0].ParameterValue
         mic_buf = bytearray(struct.pack('<i', 0))
         for nm, tn, sn, ai, raw in mic_props:
             if nm == 'TextureSetParameterValues' and tn == 'ArrayProperty':
-                # Patch the first ObjectProperty (ParameterValue) inside the array
                 cnt = struct.unpack_from('<I', raw, 0)[0]
                 ap = 4
                 new_arr = bytearray(struct.pack('<I', cnt))
@@ -570,6 +960,23 @@ class AssetConverter:
                     else:
                         new_arr.extend(raw[sub_start:ap])
                 mic_buf.extend(write_prop_array(self.dst, nm, bytes(new_arr), ai))
+            elif nm == 'ScalarParameterValues' and tn == 'ArrayProperty':
+                # Normalize emissive intensity (ESC_Iacon uses 3.0 vs MP_Launch 1.5) so additive FX don't blow out white
+                cnt = struct.unpack_from('<I', raw, 0)[0]
+                ap = 4
+                new_arr = bytearray(struct.pack('<I', cnt))
+                for _ in range(cnt):
+                    ap, sub = parse_props(self.dst, raw, ap)
+                    for snm, stn, ssn, sai, sraw in sub:
+                        if snm == 'ParameterValue' and stn == 'FloatProperty':
+                            new_arr.extend(write_prop_float(self.dst, snm, 1.5, sai))
+                        elif stn == 'NameProperty':
+                            ni, nnum = struct.unpack_from('<ii', sraw, 0)
+                            new_arr.extend(write_prop_name(self.dst, snm, self.dst.names[ni][0], nnum, sai))
+                        elif stn == 'StructProperty':
+                            new_arr.extend(write_prop_struct(self.dst, snm, ssn, sraw, sai))
+                    new_arr.extend(write_prop_none(self.dst))
+                mic_buf.extend(write_prop_array(self.dst, nm, bytes(new_arr), ai))
             elif tn == 'StructProperty':
                 mic_buf.extend(write_prop_struct(self.dst, nm, sn, raw, ai))
             elif tn == 'ArrayProperty':
@@ -585,7 +992,7 @@ class AssetConverter:
         mic_buf.extend(write_prop_none(self.dst))
         mic_buf.extend(mic_tail)
 
-        new_mic_ref = self.dst.add_export(
+        return self.dst.add_export(
             class_index=donor_mic.class_index,
             super_index=0,
             outer_index=self.twfc_group_ref,
@@ -593,11 +1000,618 @@ class AssetConverter:
             object_flags=0x000F000400000000,
             data=bytes(mic_buf),
         )
-        self.mat_cache[src_ref] = new_mic_ref
-        return new_mic_ref
+
+    def _clone_unlit_mic(self, src_name: str, src_ref: int, tex_dst_ref: int) -> int:
+        """Clone donor EnergonSigns_CLR_Mat MIC for skyboxes / glowing signs / unlit trims."""
+        donor_mic = self.dst.exports[self.donor_unlit_mic_ref - 1]
+        tail_pos, mic_props = parse_props(self.dst, donor_mic.data, 4)
+        mic_tail = bytearray(donor_mic.data[tail_pos:])
+        if self.donor_unlit_tail_tex_off >= 0 and self.donor_unlit_tail_tex_off + 4 <= len(mic_tail):
+            struct.pack_into('<i', mic_tail, self.donor_unlit_tail_tex_off, tex_dst_ref)
+
+        mic_buf = bytearray(struct.pack('<i', 0))
+        for nm, tn, sn, ai, raw in mic_props:
+            if nm == 'TextureParameterValues' and tn == 'ArrayProperty':
+                cnt = struct.unpack_from('<I', raw, 0)[0]
+                ap = 4
+                new_arr = bytearray(struct.pack('<I', cnt))
+                for k in range(cnt):
+                    sub_start = ap
+                    ap, sub = parse_props(self.dst, raw, ap)
+                    if k == 0:
+                        for snm, stn, ssn, sai, sraw in sub:
+                            if snm == 'ParameterValue' and stn == 'ObjectProperty':
+                                new_arr.extend(write_prop_obj(self.dst, snm, tex_dst_ref, sai))
+                            elif stn == 'NameProperty':
+                                ni, nnum = struct.unpack_from('<ii', sraw, 0)
+                                new_arr.extend(write_prop_name(self.dst, snm, self.dst.names[ni][0], nnum, sai))
+                            elif stn == 'StructProperty':
+                                new_arr.extend(write_prop_struct(self.dst, snm, ssn, sraw, sai))
+                        new_arr.extend(write_prop_none(self.dst))
+                    else:
+                        new_arr.extend(raw[sub_start:ap])
+                mic_buf.extend(write_prop_array(self.dst, nm, bytes(new_arr), ai))
+            elif nm == 'ScalarParameterValues' and tn == 'ArrayProperty':
+                # Normalize emissive intensity (ESC_Iacon uses 3.0 vs MP_Launch 1.5) so additive FX don't blow out white
+                cnt = struct.unpack_from('<I', raw, 0)[0]
+                ap = 4
+                new_arr = bytearray(struct.pack('<I', cnt))
+                for _ in range(cnt):
+                    ap, sub = parse_props(self.dst, raw, ap)
+                    for snm, stn, ssn, sai, sraw in sub:
+                        if snm == 'ParameterValue' and stn == 'FloatProperty':
+                            new_arr.extend(write_prop_float(self.dst, snm, 1.5, sai))
+                        elif stn == 'NameProperty':
+                            ni, nnum = struct.unpack_from('<ii', sraw, 0)
+                            new_arr.extend(write_prop_name(self.dst, snm, self.dst.names[ni][0], nnum, sai))
+                        elif stn == 'StructProperty':
+                            new_arr.extend(write_prop_struct(self.dst, snm, ssn, sraw, sai))
+                    new_arr.extend(write_prop_none(self.dst))
+                mic_buf.extend(write_prop_array(self.dst, nm, bytes(new_arr), ai))
+            elif tn == 'StructProperty':
+                mic_buf.extend(write_prop_struct(self.dst, nm, sn, raw, ai))
+            elif tn == 'ArrayProperty':
+                mic_buf.extend(write_prop_array(self.dst, nm, raw, ai))
+            elif tn == 'ObjectProperty':
+                mic_buf.extend(write_prop_obj(self.dst, nm, struct.unpack_from('<i', raw, 0)[0], ai))
+            elif tn == 'BoolProperty':
+                mic_buf.extend(write_prop_bool(self.dst, nm, bool(raw), ai))
+            elif tn == 'FloatProperty':
+                mic_buf.extend(write_prop_float(self.dst, nm, struct.unpack_from('<f', raw, 0)[0], ai))
+            elif tn == 'IntProperty':
+                mic_buf.extend(write_prop_int(self.dst, nm, struct.unpack_from('<i', raw, 0)[0], ai))
+        mic_buf.extend(write_prop_none(self.dst))
+        mic_buf.extend(mic_tail)
+
+        return self.dst.add_export(
+            class_index=donor_mic.class_index,
+            super_index=0,
+            outer_index=self.twfc_group_ref,
+            obj_name=f'TWFC_UMIC_{src_name}_{src_ref}',
+            object_flags=0x000F000400000000,
+            data=bytes(mic_buf),
+        )
+
+    def _extract_mat_tint_rgb(self, src_ref: int) -> Optional[Tuple[float, float, float]]:
+        """Extract dominant non-black VectorParameterValues LinearColor RGB along MIC parent chain."""
+        en = '>' if self.src.big_endian else '<'
+        cur = src_ref
+        for _ in range(6):
+            if cur <= 0 or cur > len(self.src.exports):
+                break
+            e = self.src.exports[cur - 1]
+            cn = self.src.export_class_name(e)
+            if cn != 'MaterialInstanceConstant':
+                break
+            try:
+                _, props = parse_props(self.src, e.data, find_props_start(self.src, e.data))
+                pd = props_to_dict(props)
+                if 'VectorParameterValues' in pd:
+                    raw = pd['VectorParameterValues'][3]
+                    cnt = struct.unpack_from(en + 'I', raw, 0)[0]
+                    ap = 4
+                    best_rgb = None
+                    best_score = -1.0
+                    for _ in range(cnt):
+                        ap, sprops = parse_props(self.src, raw, ap)
+                        spd = props_to_dict(sprops)
+                        pname = ''
+                        if 'ParameterName' in spd:
+                            ni = struct.unpack_from(en + 'i', spd['ParameterName'][3], 0)[0]
+                            if 0 <= ni < len(self.src.names):
+                                pname = self.src.names[ni][0].lower()
+                        if 'ParameterValue' in spd and len(spd['ParameterValue'][3]) >= 12:
+                            r, g, b = struct.unpack_from(en + '3f', spd['ParameterValue'][3], 0)
+                            peak = max(r, g, b)
+                            if peak > 0.02:
+                                score = peak + (2.0 if any(k in pname for k in ('color', 'tint', 'emiss', 'glow', 'ray', 'beam')) else 0.0)
+                                if score > best_score:
+                                    best_score = score
+                                    best_rgb = (max(0.0, r), max(0.0, g), max(0.0, b))
+                    if best_rgb is not None:
+                        return best_rgb
+                if 'Parent' in pd:
+                    cur = struct.unpack_from(en + 'i', pd['Parent'][3], 0)[0]
+                else:
+                    break
+            except Exception:
+                break
+        return None
+
+    def _encode_dxt1_mip(self, pixels: List[Tuple[int, int, int]], w: int, h: int) -> bytes:
+        """Encode RGBA/RGB pixel list (len w*h, 0..255) into PC LE PF_DXT1 mip bytes."""
+        bw = max(1, (w + 3) // 4)
+        bh = max(1, (h + 3) // 4)
+        out = bytearray(bw * bh * 8)
+        o_pos = 0
+        for by in range(bh):
+            y0 = by * 4
+            for bx in range(bw):
+                x0 = bx * 4
+                blk = []
+                min_y = 100000
+                max_y = -1
+                min_px = (0, 0, 0)
+                max_px = (0, 0, 0)
+                for dy in range(4):
+                    py = min(y0 + dy, h - 1) * w
+                    for dx in range(4):
+                        px = min(x0 + dx, w - 1)
+                        r, g, b = pixels[py + px]
+                        lum = r * 3 + g * 6 + b
+                        blk.append((r, g, b, lum))
+                        if lum < min_y:
+                            min_y = lum
+                            min_px = (r, g, b)
+                        if lum > max_y:
+                            max_y = lum
+                            max_px = (r, g, b)
+                c0 = ((max_px[0] >> 3) << 11) | ((max_px[1] >> 2) << 5) | (max_px[2] >> 3)
+                c1 = ((min_px[0] >> 3) << 11) | ((min_px[1] >> 2) << 5) | (min_px[2] >> 3)
+                if c0 == c1:
+                    struct.pack_into('<HHI', out, o_pos, c0, c1, 0)
+                    o_pos += 8
+                    continue
+                if c0 < c1:
+                    c0, c1 = c1, c0
+                    min_y, max_y = max_y, min_y
+                span = max_y - min_y
+                bits = 0
+                for idx_p, (_, _, _, lum) in enumerate(blk):
+                    t = (lum - min_y) / span if span != 0 else 0.0
+                    # DXT1 (c0>c1): 0=c0(t=0), 2=2/3c0+1/3c1(t=0.33), 3=1/3c0+2/3c1(t=0.67), 1=c1(t=1)
+                    if t < 0.166:
+                        code = 0
+                    elif t < 0.500:
+                        code = 2
+                    elif t < 0.833:
+                        code = 3
+                    else:
+                        code = 1
+                    bits |= (code << (idx_p * 2))
+                struct.pack_into('<HHI', out, o_pos, c0, c1, bits)
+                o_pos += 8
+        return bytes(out)
+
+    def _create_dxt1_tex_from_mip0(self, name: str, pixels: List[Tuple[int, int, int]], w: int, h: int, srgb: bool = True) -> int:
+        """Create an inline PC LE PF_DXT1 Texture2D export with full mipchain from mip0 pixels."""
+        mips: List[Tuple[int, int, bytes]] = []
+        cw, ch = w, h
+        cur = pixels
+        num_mips = max(w, h).bit_length()
+        for _ in range(num_mips):
+            mips.append((max(1, cw), max(1, ch), self._encode_dxt1_mip(cur, max(1, cw), max(1, ch))))
+            if cw <= 1 and ch <= 1:
+                break
+            nw = max(1, cw // 2)
+            nh = max(1, ch // 2)
+            nxt: List[Tuple[int, int, int]] = []
+            for y in range(nh):
+                sy0 = min(y * 2, ch - 1)
+                sy1 = min(sy0 + 1, ch - 1)
+                for x in range(nw):
+                    sx0 = min(x * 2, cw - 1)
+                    sx1 = min(sx0 + 1, cw - 1)
+                    p00 = cur[sy0 * cw + sx0]
+                    p10 = cur[sy0 * cw + sx1]
+                    p01 = cur[sy1 * cw + sx0]
+                    p11 = cur[sy1 * cw + sx1]
+                    nxt.append((
+                        (p00[0] + p10[0] + p01[0] + p11[0]) >> 2,
+                        (p00[1] + p10[1] + p01[1] + p11[1]) >> 2,
+                        (p00[2] + p10[2] + p01[2] + p11[2]) >> 2,
+                    ))
+            cur = nxt
+            cw, ch = nw, nh
+
+        buf = bytearray()
+        buf.extend(struct.pack('<i', 0))
+        buf.extend(write_prop_int(self.dst, 'SizeX', w))
+        buf.extend(write_prop_int(self.dst, 'SizeY', h))
+        buf.extend(write_prop_int(self.dst, 'OriginalSizeX', w))
+        buf.extend(write_prop_int(self.dst, 'OriginalSizeY', h))
+        buf.extend(write_prop_byte_enum(self.dst, 'Format', 'PF_DXT1'))
+        if srgb:
+            buf.extend(write_prop_bool(self.dst, 'SRGB', True))
+        buf.extend(write_prop_byte_enum(self.dst, 'LODGroup', 'TEXTUREGROUP_World'))
+        buf.extend(write_prop_int(self.dst, 'MipTailBaseIdx', len(mips) - 1))
+        buf.extend(write_prop_none(self.dst))
+        buf.extend(struct.pack('<I', len(mips)))
+
+        patch_offs: List[Tuple[int, int]] = []
+        for mw, mh, mb in mips:
+            buf.extend(struct.pack('<3I', 0, len(mb), len(mb)))
+            f_rel = len(buf)
+            patch_offs.append((f_rel, f_rel + 8))
+            buf.extend(struct.pack('<2I', 0, 0))
+            buf.extend(mb)
+            buf.extend(struct.pack('<2I', mw, mh))
+
+        return self.dst.add_export(
+            class_index=self.cls_tex2d,
+            super_index=0,
+            outer_index=self.twfc_group_ref,
+            obj_name=name,
+            object_flags=0x000F000400000000,
+            data=bytes(buf),
+            bulk_patch_offsets=patch_offs,
+        )
+
+    def _prepare_unlit_texture(self, src_ref: int, mat_name: str, tex_dst_ref: int) -> int:
+        """Extract single channel + apply TWFC Vector tint for channel-packed VFX masks."""
+        if not hasattr(self, 'unlit_tex_cache'):
+            self.unlit_tex_cache = {}
+        te = self.dst.exports[tex_dst_ref - 1]
+        tname = self.dst.names[te.object_name[0]][0].lower()
+        mlow = mat_name.lower()
+
+        is_packed_cloud = 'diffclouds' in tname or 'lightvolume' in mlow or 'energonplasma' in mlow
+        is_packed_rays = 'lightrays' in tname or 'lightrays' in mlow
+        is_packed_fence = 'energyfence' in tname or 'energyfence' in mlow
+        is_packed_bridge = 'hallobridge' in tname or 'lasertarget' in mlow
+        is_tintable_mono = any(k in tname for k in ('waterfall', 'pinlights', 'lightbeam_falloff', 'drips_mask', 'chainlinkfence'))
+        if not (is_packed_cloud or is_packed_rays or is_packed_fence or is_packed_bridge or is_tintable_mono):
+            return tex_dst_ref
+
+        tint = self._extract_mat_tint_rgb(src_ref)
+        if 'lightvolume' in mlow and tint is None:
+            tint = (0.85, 0.72, 0.55)
+        elif 'energonplasma' in mlow and tint is None:
+            tint = (0.15, 0.65, 1.0)
+        elif 'lightrays' in mlow and tint is None:
+            tint = (0.95, 0.55, 0.30)
+        elif is_packed_fence and tint is None:
+            tint = (0.85, 0.15, 0.10) if 'purple' not in mlow else (0.28, 0.14, 0.90)
+        elif 'waterfall' in tname and tint is None:
+            tint = (0.10, 0.45, 0.85)
+        if tint is None and not (is_packed_cloud or is_packed_rays or is_packed_fence or is_packed_bridge):
+            return tex_dst_ref
+        if tint is None:
+            tint = (1.0, 1.0, 1.0)
+
+        # Normalize bright HDR tints cleanly & scale additive/volumetric intensity so beams remain translucent
+        peak = max(tint[0], tint[1], tint[2], 0.01)
+        if peak > 1.0:
+            tint = (tint[0] / peak, tint[1] / peak, tint[2] / peak)
+        if 'lightvolume' in mlow:
+            intensity = 0.05
+        elif 'lightrays' in mlow:
+            intensity = 0.08
+        elif is_packed_fence or is_packed_bridge:
+            intensity = 0.50
+        elif 'waterfall' in tname:
+            intensity = 0.60
+        elif 'energonplasma' in mlow:
+            intensity = 0.65
+        else:
+            intensity = 0.90
+
+        ckey = (tex_dst_ref, round(tint[0], 2), round(tint[1], 2), round(tint[2], 2), round(intensity, 2))
+        if ckey in self.unlit_tex_cache:
+            return self.unlit_tex_cache[ckey]
+
+        d = te.data
+        end_p, tprops = parse_props(self.dst, d, find_props_start(self.dst, d))
+        tpd = props_to_dict(tprops)
+        fmt = self.dst.names[struct.unpack_from('<i', tpd['Format'][3], 0)[0]][0]
+        sx = struct.unpack_from('<i', tpd['SizeX'][3], 0)[0]
+        sy = struct.unpack_from('<i', tpd['SizeY'][3], 0)[0]
+        if fmt not in ('PF_DXT1', 'PF_DXT5') or sx > 1024 or sy > 1024 or sx < 4 or sy < 4:
+            return tex_dst_ref
+        fl, ec, sd, _ = struct.unpack_from('<4I', d, end_p + 4)
+        if fl != 0 or sd <= 0 or end_p + 24 + sd > len(d):
+            return tex_dst_ref
+        mb = d[end_p + 24:end_p + 24 + sd]
+
+        is_dxt5 = (fmt == 'PF_DXT5')
+        bsize = 16 if is_dxt5 else 8
+        bw = max(1, sx // 4)
+        pixels: List[Tuple[int, int, int]] = [(0, 0, 0)] * (sx * sy)
+        for py in range(sy):
+            by, iy = py // 4, py % 4
+            for px in range(sx):
+                bx, ix = px // 4, px % 4
+                boff = (by * bw + bx) * bsize + (8 if is_dxt5 else 0)
+                c0, c1, code = struct.unpack_from('<HHI', mb, boff)
+                r0, g0, b0 = ((c0 >> 11) & 31) * 255 // 31, ((c0 >> 5) & 63) * 255 // 63, (c0 & 31) * 255 // 31
+                r1, g1, b1 = ((c1 >> 11) & 31) * 255 // 31, ((c1 >> 5) & 63) * 255 // 63, (c1 & 31) * 255 // 31
+                ci = (code >> (2 * (iy * 4 + ix))) & 3
+                if ci == 0:
+                    r, g, b = r0, g0, b0
+                elif ci == 1:
+                    r, g, b = r1, g1, b1
+                elif c0 > c1 or is_dxt5:
+                    if ci == 2:
+                        r, g, b = (2 * r0 + r1) // 3, (2 * g0 + g1) // 3, (2 * b0 + b1) // 3
+                    else:
+                        r, g, b = (r0 + 2 * r1) // 3, (g0 + 2 * g1) // 3, (b0 + 2 * b1) // 3
+                else:
+                    if ci == 2:
+                        r, g, b = (r0 + r1) // 2, (g0 + g1) // 2, (b0 + b1) // 2
+                    else:
+                        r, g, b = 0, 0, 0
+
+                if is_packed_fence:
+                    m = (r * g) // 255
+                elif is_packed_bridge:
+                    m = max(r, g) if 'laser' in mlow else g
+                elif is_packed_cloud or is_packed_rays:
+                    m = r
+                else:
+                    m = max(r, g, b)
+                sc = m * intensity
+                pixels[py * sx + px] = (
+                    min(255, int(sc * tint[0])),
+                    min(255, int(sc * tint[1])),
+                    min(255, int(sc * tint[2])),
+                )
+
+        new_tex = self._create_dxt1_tex_from_mip0(f'TWFC_TU_{src_ref}_{len(self.unlit_tex_cache)}', pixels, sx, sy)
+        self.unlit_tex_cache[ckey] = new_tex
+        return new_tex
+
+    def _create_solid_dxt1_texture(self, name_hint: str, src_ref: int, rgb: Tuple[float, float, float]) -> int:
+        if not hasattr(self, 'solid_tex_cache'):
+            self.solid_tex_cache = {}
+        r = min(255, max(0, int(rgb[0] * 255)))
+        g = min(255, max(0, int(rgb[1] * 255)))
+        b = min(255, max(0, int(rgb[2] * 255)))
+        key = (r, g, b)
+        if key in self.solid_tex_cache:
+            return self.solid_tex_cache[key]
+        tex_ref = self._create_dxt1_tex_from_mip0(f'TWFC_TSolid_{src_ref}', [key] * 64, 8, 8)
+        self.solid_tex_cache[key] = tex_ref
+        return tex_ref
+
+    def _find_texset_pair_in_pkg(self, pkg: UPKPackage, stem: str) -> Optional[Tuple[int, int]]:
+        """Match a stripped material stem (e.g. 'crater', 'decoplazafloor') to *_Color_NormX / *_Masks_NormY in pkg."""
+        if not stem or len(stem) < 4:
+            return None
+        by_norm: Dict[str, int] = {}
+        cands: List[Tuple[int, str, int]] = []
+        for idx, ex in enumerate(pkg.exports):
+            if pkg.export_class_name(ex) != 'Texture2D':
+                continue
+            tn = pkg.names[ex.object_name[0]][0]
+            tlow = tn.lower()
+            by_norm[tlow] = idx + 1
+            if tlow.endswith('_color_normx'):
+                base = tlow[:-len('_color_normx')]
+                for suf in ('_texset', '_txtset', '_clr', '_dif', '_d'):
+                    if base.endswith(suf):
+                        base = base[:-len(suf)]
+                score = 0
+                if base == stem or base == f'env_{stem}' or base == f'prop_{stem}':
+                    score = 100
+                elif stem in base or base in stem:
+                    score = 50 - abs(len(base) - len(stem))
+                if score > 0:
+                    cands.append((score, tn.lower(), idx + 1))
+        if not cands:
+            return None
+        cands.sort(key=lambda x: x[0], reverse=True)
+        _, c_low, c_ref = cands[0]
+        m_low = c_low[:-len('_color_normx')] + '_masks_normy'
+        m_ref = by_norm.get(m_low, 0)
+        return (c_ref, m_ref)
+
+    def _resolve_external_texset_mat(self, mat_name: str, src_ref: int, outer_name: Optional[str]) -> Optional[int]:
+        """Resolve an imported or parent-inherited material via self.src or TWFC external _p.xxx TextureSet pair."""
+        if not (self.donor_brdf_mic_ref and self.donor_ts_ref):
+            return None
+        stem = mat_name.lower()
+        for tok in ('_matinst_bat', '_matinst', '_matist', '_mat_inst', '_mat', '_inst', '_noemiss', '_noglow', '_bat', '_cool', '_warm', '_off', '_lowspec'):
+            stem = stem.replace(tok, '')
+        stem = stem.strip('_')
+        if stem.endswith('_clr'):
+            stem = stem[:-4]
+
+        # 1. Try matching TextureSet pair directly inside self.src
+        pair = self._find_texset_pair_in_pkg(self.src, stem)
+        if pair:
+            c_dst = self.convert_texture2d(pair[0])
+            m_dst = self.convert_texture2d(pair[1]) if pair[1] > 0 else None
+            if c_dst:
+                return self._clone_brdf_mic(mat_name, src_ref, c_dst, m_dst)
+
+        # 2. Try loading the external TWFC _p.xxx package owning the material import
+        if outer_name:
+            ostem = outer_name.lower()
+            pkg_path = self.tfc.xxx_files.get(ostem)
+            if pkg_path:
+                ext_pkgs = getattr(self, '_ext_pkg_cache', None)
+                if ext_pkgs is None:
+                    ext_pkgs = {}
+                    self._ext_pkg_cache = ext_pkgs
+                ext_caches = getattr(self, '_ext_tex_caches', None)
+                if ext_caches is None:
+                    ext_caches = {}
+                    self._ext_tex_caches = ext_caches
+                if ostem not in ext_pkgs:
+                    ext_pkgs[ostem] = UPKPackage.load(pkg_path)
+                    ext_caches[ostem] = {}
+                ext_pkg = ext_pkgs[ostem]
+                pair = self._find_texset_pair_in_pkg(ext_pkg, stem)
+                if pair:
+                    saved_src, saved_dir, saved_cache = self.src, self.src_dir, self.tex_cache
+                    try:
+                        self.src = ext_pkg
+                        self.src_dir = os.path.dirname(pkg_path)
+                        self.tex_cache = ext_caches[ostem]
+                        c_dst = self.convert_texture2d(pair[0])
+                        m_dst = self.convert_texture2d(pair[1]) if pair[1] > 0 else None
+                    finally:
+                        self.src, self.src_dir, self.tex_cache = saved_src, saved_dir, saved_cache
+                    if c_dst:
+                        return self._clone_brdf_mic(mat_name, src_ref, c_dst, m_dst)
+        return None
+
+    def convert_material(self, src_ref: int) -> int:
+        if src_ref in self.mat_cache:
+            return self.mat_cache[src_ref]
+        if src_ref == 0:
+            return self.fallback_mat_ref or 0
+        if src_ref < 0:
+            imp_name = self.src.obj_name(src_ref)
+            imp_low = imp_name.lower()
+            if imp_name == 'DefaultMaterial' or any(
+                k in imp_low for k in ('smoke', 'fog', 'steam', 'spark', 'forcefield', 'hidistort', 'distort', 'refractive_glass', 'blastburn', 'lightvolume', 'lightrays')
+            ):
+                self.hidden_mats.add(src_ref)
+                self.mat_cache[src_ref] = self.fallback_mat_ref or 0
+                return self.mat_cache[src_ref]
+            outer = root_outer_pkg_name(self.src, src_ref)
+            ext_mic = self._resolve_external_texset_mat(imp_name, 1000000 - src_ref, outer)
+            if ext_mic:
+                self.mat_cache[src_ref] = ext_mic
+                self.stat_mat_ts += 1
+                return ext_mic
+            self.stat_mat_fallback += 1
+            self.mat_cache[src_ref] = self.fallback_mat_ref or 0
+            return self.mat_cache[src_ref]
+
+        src_name = self.src.names[self.src.exports[src_ref - 1].object_name[0]][0]
+        low = src_name.lower()
+        bm = self._get_blend_mode(src_ref)
+        is_trans = bm in ('BLEND_Translucent', 'BLEND_Additive', 'BLEND_Modulate')
+
+        # Never map pure procedural fog/smoke/glow/glass-distortion cards, DefaultMaterial, or BLEND_Modulate grime decals to opaque geometry
+        if src_name == 'DefaultMaterial' or bm == 'BLEND_Modulate' or any(
+            k in low for k in (
+                'fogsheet', 'smokecool', 'fogvolume', 'brightsmoke', 'coolsmoke',
+                'bcksillouhettesmoke', 'steam_mat', 'forcefield', 'hidistort',
+                'refractive_glass', 'iac_glass_matinst', 'cboard', 'groundblobs',
+                'transparency_mat',
+            )
+        ):
+            self.hidden_mats.add(src_ref)
+
+        ts_pair = self._extract_twfc_textureset(src_ref)
+        if ts_pair and self.donor_brdf_mic_ref and self.donor_ts_ref:
+            c_dst = self.convert_texture2d(ts_pair[0])
+            m_dst = self.convert_texture2d(ts_pair[1]) if ts_pair[1] > 0 else None
+            if c_dst:
+                new_mic = self._clone_brdf_mic(src_name, src_ref, c_dst, m_dst)
+                self.mat_cache[src_ref] = new_mic
+                self.stat_mat_ts += 1
+                return new_mic
+
+        tex_src_ref = self._extract_twfc_diffuse_tex(src_ref)
+        tex_dst_ref = self.convert_texture2d(tex_src_ref) if tex_src_ref else None
+
+        # If this local child MIC inherits its TextureSet from an imported parent (e.g. Crater_off_MATINST -> Crater_MATINST),
+        # resolve the external TextureSet before falling back to solid flat color!
+        if not tex_dst_ref and src_ref not in self.hidden_mats:
+            try:
+                en = '>' if self.src.big_endian else '<'
+                _, mprops = parse_props(self.src, self.src.exports[src_ref - 1].data, find_props_start(self.src, self.src.exports[src_ref - 1].data))
+                mpd = props_to_dict(mprops)
+                pref = struct.unpack_from(en + 'i', mpd['Parent'][3], 0)[0] if 'Parent' in mpd else 0
+            except Exception:
+                pref = 0
+            if pref < 0:
+                p_outer = root_outer_pkg_name(self.src, pref)
+                ext_mic = self._resolve_external_texset_mat(src_name, src_ref, p_outer)
+                if not ext_mic:
+                    ext_mic = self._resolve_external_texset_mat(self.src.obj_name(pref), src_ref, p_outer)
+                if ext_mic:
+                    self.mat_cache[src_ref] = ext_mic
+                    self.stat_mat_ts += 1
+                    return ext_mic
+
+        is_emiss_name = ('emiss' in low and 'noemiss' not in low and 'no_emiss' not in low)
+        if not tex_dst_ref and src_ref not in self.hidden_mats:
+            if is_trans or any(k in low for k in ('glass', 'smoke', 'fog', 'distort', 'forcefield')):
+                self.hidden_mats.add(src_ref)
+            else:
+                solid_rgb = self._extract_mat_tint_rgb(src_ref)
+                if solid_rgb is not None:
+                    tex_dst_ref = self._create_solid_dxt1_texture(src_name, src_ref, solid_rgb)
+        if tex_dst_ref and src_ref not in self.hidden_mats:
+            is_unlit = is_trans or is_emiss_name or any(
+                k in low for k in ('sky', 'sign', 'logo', 'holo', 'hallogram', 'glow', 'lightvolume', 'lightray', 'lightbeam', 'pinlight', 'beam', 'screen', 'monitor', 'fence', 'circuit', 'waterfall', 'river')
+            )
+            if is_unlit and self.donor_unlit_mic_ref:
+                tex_dst_ref = self._prepare_unlit_texture(src_ref, src_name, tex_dst_ref)
+                new_mic = self._clone_unlit_mic(src_name, src_ref, tex_dst_ref)
+            elif self.donor_brdf_mic_ref and self.donor_ts_ref:
+                new_mic = self._clone_brdf_mic(src_name, src_ref, tex_dst_ref, None)
+            else:
+                new_mic = self.fallback_mat_ref or 0
+            self.mat_cache[src_ref] = new_mic
+            self.stat_mat_tpv += 1
+            return new_mic
+
+        if is_trans:
+            self.hidden_mats.add(src_ref)
+        self.stat_mat_fallback += 1
+        self.mat_cache[src_ref] = self.fallback_mat_ref or 0
+        return self.mat_cache[src_ref]
 
     # ------------------------------------------------------------------
-    # StaticMesh Converter (TWFC -> TFOC)
+    # RB_BodySetup Converter & Generator
+    # ------------------------------------------------------------------
+    def convert_body_setup(self, src_bs_ref: int, outer_sm_ref: int) -> Optional[int]:
+        if src_bs_ref <= 0 or self.cls_bs is None:
+            return None
+        if src_bs_ref in self.bs_cache:
+            return self.bs_cache[src_bs_ref]
+        src_exp = self.src.exports[src_bs_ref - 1]
+        if self.src.export_class_name(src_exp) != 'RB_BodySetup':
+            return None
+        try:
+            _, props = parse_props(self.src, src_exp.data, find_props_start(self.src, src_exp.data))
+            pd = props_to_dict(props)
+            if 'AggGeom' not in pd:
+                return None
+            agg_le = _remap_agg_geom_raw(self.src, self.dst, pd['AggGeom'][3])
+            buf = bytearray(struct.pack('<i', 0))
+            buf.extend(write_prop_struct(self.dst, 'AggGeom', 'KAggregateGeom', agg_le))
+            buf.extend(write_prop_none(self.dst))
+            buf.extend(struct.pack('<I', 0))
+            dst_ref = self.dst.add_export(
+                class_index=self.cls_bs,
+                super_index=0,
+                outer_index=outer_sm_ref,
+                obj_name=f'TWFC_BS_{src_bs_ref}',
+                archetype_index=self.arch_bs,
+                object_flags=0x000F000400000000,
+                data=bytes(buf),
+            )
+            self.bs_cache[src_bs_ref] = dst_ref
+            self.stat_bs_converted += 1
+            return dst_ref
+        except Exception:
+            return None
+
+    def build_box_body_setup(self, name: str, outer_sm_ref: int, boxes: List[Tuple[Tuple[float, ...], float, float, float]]) -> Optional[int]:
+        """Build a TFOC RB_BodySetup with AggGeom.BoxElems (list of (mat16, sx, sy, sz))."""
+        if not boxes or self.cls_bs is None:
+            return None
+        arr = bytearray(struct.pack('<I', len(boxes)))
+        for mat16, sx, sy, sz in boxes:
+            arr.extend(_make_box_elem_props(self.dst, mat16, sx, sy, sz))
+        agg = bytearray()
+        agg.extend(write_prop_array(self.dst, 'BoxElems', bytes(arr)))
+        agg.extend(write_prop_none(self.dst))
+
+        buf = bytearray(struct.pack('<i', 0))
+        buf.extend(write_prop_struct(self.dst, 'AggGeom', 'KAggregateGeom', bytes(agg)))
+        buf.extend(write_prop_none(self.dst))
+        buf.extend(struct.pack('<I', 0))
+        self.stat_bs_generated += 1
+        return self.dst.add_export(
+            class_index=self.cls_bs,
+            super_index=0,
+            outer_index=outer_sm_ref,
+            obj_name=name,
+            archetype_index=self.arch_bs,
+            object_flags=0x000F000400000000,
+            data=bytes(buf),
+        )
+
+    # ------------------------------------------------------------------
+    # StaticMesh Converter (TWFC -> TFOC with RB_BodySetup!)
     # ------------------------------------------------------------------
     def convert_static_mesh(self, src_ref: int) -> Optional[int]:
         if src_ref <= 0:
@@ -619,7 +1633,6 @@ class AssetConverter:
         p, props = parse_props(self.src, d, 4)
         pd = props_to_dict(props)
 
-        # 1. Read kDOPTree
         node_es, node_cnt = struct.unpack_from(en + '2I', d, p)
         p += 8
         if node_es != 32:
@@ -650,22 +1663,20 @@ class AssetConverter:
             tris_raw = d[p:p + tri_cnt * 8]
             p += tri_cnt * 8
 
-        # 2. Read LODModels (convert LOD 0)
         lod_cnt = struct.unpack_from(en + 'I', d, p)[0]
         p += 4
         if lod_cnt < 1:
             return None
 
-        # RawTriangles (20-byte FUntypedBulkData; skip payload if any)
         rt_flags, rt_ec, rt_sz, rt_off, rt_ex = struct.unpack_from(en + 'IiiiI', d, p)
         p += 20
         if not (rt_flags & 0x20) and not (rt_flags & 0x01) and rt_sz > 0:
             p += rt_sz
 
-        # Elements
         elem_cnt = struct.unpack_from(en + 'I', d, p)[0]
         p += 4
         elements = []
+        any_col = False
         for _ in range(elem_cnt):
             mat_ref, en_col, old_col, shd, first_idx, num_tris, min_v, max_v, mat_idx, frag_cnt = struct.unpack_from(en + 'i8Ii', d, p)
             p += 40
@@ -674,10 +1685,11 @@ class AssetConverter:
                 bi, np_ = struct.unpack_from(en + '2i', d, p)
                 p += 8
                 frags.append((bi, np_))
+            if en_col or old_col:
+                any_col = True
             dst_mat = self.convert_material(mat_ref)
             elements.append((dst_mat, en_col, old_col, shd, first_idx, num_tris, min_v, max_v, mat_idx, frags))
 
-        # PositionVertexBuffer
         pos_stride, pos_num = struct.unpack_from(en + '2I', d, p)
         p += 8
         pos_es, pos_cnt = struct.unpack_from(en + '2I', d, p)
@@ -693,7 +1705,6 @@ class AssetConverter:
             pos_raw = d[p:p + pos_cnt * pos_es]
             p += pos_cnt * pos_es
 
-        # VertexBuffer (FStaticMeshVertexBuffer)
         num_uvs, vb_stride, vb_num, full_uv = struct.unpack_from(en + '4I', d, p)
         p += 16
         vb_es, vb_cnt = struct.unpack_from(en + '2I', d, p)
@@ -708,7 +1719,6 @@ class AssetConverter:
         vb_le = bytearray()
         for vi in range(vb_cnt):
             off = vi * vb_stride
-            # TangentX (4B), TangentZ (4B)
             tx = vb_raw_src[off:off + 4]
             tz = vb_raw_src[off + 4:off + 8]
             if be:
@@ -726,24 +1736,19 @@ class AssetConverter:
                     val = struct.unpack_from(en + 'H', vb_raw_src, uv_off + u * 2)[0]
                     vb_le.extend(struct.pack('<H', val))
 
-        # Skip TWFC ColorVertexBuffer + ExtraVertexBuffer
         cv_stride, cv_num = struct.unpack_from(en + '2I', d, p)
         p += 8
         if cv_num > 0:
             ces, ccnt = struct.unpack_from(en + '2I', d, p)
             p += 8 + ces * ccnt
-        # Check if there is a 2nd 4-byte extra buffer (like PinLight_08_STAT at +0x270)
         ex_stride, ex_num = struct.unpack_from(en + '2I', d, p)
-        if ex_stride == 4 and ex_num == vb_cnt:
-            p += 8
-            ees, ecnt = struct.unpack_from(en + '2I', d, p)
-            p += 8 + ees * ecnt
+        p += 8
+        ees, ecnt = struct.unpack_from(en + '2I', d, p)
+        p += 8 + ees * ecnt
 
-        # NumVertices
         lod_num_verts = struct.unpack_from(en + 'I', d, p)[0]
         p += 4
 
-        # IndexBuffer
         ib_es, ib_cnt = struct.unpack_from(en + '2I', d, p)
         p += 8
         if be:
@@ -758,7 +1763,6 @@ class AssetConverter:
             ib_raw = d[p:p + ib_cnt * ib_es]
             p += ib_cnt * ib_es
 
-        # Compute Bounds (Origin, BoxExtent, SphereRadius) from PositionVertexBuffer
         min_x = min_y = min_z = 1e30
         max_x = max_y = max_z = -1e30
         for vi in range(pos_cnt):
@@ -780,78 +1784,100 @@ class AssetConverter:
             ez_ = (max_z - min_z) * 0.5
             rad = math.sqrt(ex_ * ex_ + ey_ * ey_ + ez_ * ez_)
 
-        # Build TFOC StaticMesh export (matching esign_d2_hex_STAT byte-for-byte!)
-        out = bytearray()
-        out.extend(struct.pack('<i', 0))  # NetIndex
-        # Bounds struct property
-        bounds_sub = bytearray()
-        bounds_sub.extend(write_prop_struct(self.dst, 'Origin', 'Vector', struct.pack('<3f', ox, oy, oz)))
-        bounds_sub.extend(write_prop_struct(self.dst, 'BoxExtent', 'Vector', struct.pack('<3f', ex_, ey_, ez_)))
-        bounds_sub.extend(write_prop_float(self.dst, 'SphereRadius', rad))
-        bounds_sub.extend(write_prop_none(self.dst))
-        out.extend(write_prop_struct(self.dst, 'Bounds', 'BoxSphereBounds', bytes(bounds_sub)))
-        out.extend(write_prop_none(self.dst))
-
-        # kDOPTree
-        out.extend(struct.pack('<2I', 32, node_cnt))
-        out.extend(nodes_raw)
-        out.extend(struct.pack('<2I', 8, tri_cnt))
-        out.extend(tris_raw)
-
-        # LODModels (Num=1)
-        out.extend(struct.pack('<I', 1))
-        # Empty RawTriangles (20B)
-        out.extend(struct.pack('<IiiiI', 0, 0, 0, 0, 0))
-        # Elements
-        out.extend(struct.pack('<I', len(elements)))
-        for dst_mat, en_col, old_col, shd, first_idx, num_tris, min_v, max_v, mat_idx, frags in elements:
-            out.extend(struct.pack('<i8Ii', dst_mat, en_col, old_col, shd, first_idx, num_tris, min_v, max_v, mat_idx, len(frags)))
-            for bi, np_ in frags:
-                out.extend(struct.pack('<2i', bi, np_))
-        # PositionVertexBuffer
-        out.extend(struct.pack('<4I', 12, pos_cnt, 12, pos_cnt))
-        out.extend(pos_raw)
-        # VertexBuffer
-        out.extend(struct.pack('<6I', num_uvs, expected_tfoc_stride, vb_cnt, full_uv, expected_tfoc_stride, vb_cnt))
-        out.extend(vb_le)
-        # Empty ColorVertexBuffer (matches esign_d2_hex_STAT: 0, 0, 4, 0)
-        out.extend(struct.pack('<4I', 0, 0, 4, 0))
-        # NumVertices
-        out.extend(struct.pack('<I', lod_num_verts))
-        # IndexBuffer
-        out.extend(struct.pack('<2I', ib_es, ib_cnt))
-        out.extend(ib_raw)
-        # Empty WireframeIndexBuffer + Edges + 0
-        out.extend(struct.pack('<4I', 2, 0, 0, 0))
-        # TFOC StaticMesh tail: InternalVersion(1) + 0 + Origin(3f) + SphereRadius(f) + LightingGuid(16B)
-        guid = hashlib.md5(f'TWFC_SM_{src_name}_{src_ref}'.encode()).digest()
-        out.extend(struct.pack('<2I4f', 1, 0, ox, oy, oz, rad))
-        out.extend(guid)
-
         dst_ref = self.dst.add_export(
             class_index=self.cls_sm,
             super_index=0,
             outer_index=self.twfc_group_ref,
             obj_name=f'TWFC_SM_{src_name}_{src_ref}',
             object_flags=0x000F000400000000,
-            data=bytes(out),
+            data=b'',
         )
+
+        dst_bs_ref = None
+        if 'BodySetup' in pd:
+            src_bs_ref = struct.unpack_from(en + 'i', pd['BodySetup'][3], 0)[0]
+            if src_bs_ref > 0:
+                dst_bs_ref = self.convert_body_setup(src_bs_ref, dst_ref)
+        elif any_col and pos_cnt >= 3 and 16.0 < rad < 20000.0 and 'sky' not in src_name.lower() and 'fog' not in src_name.lower():
+            mat16 = (
+                1.0, 0.0, 0.0, 0.0,
+                0.0, 1.0, 0.0, 0.0,
+                0.0, 0.0, 1.0, 0.0,
+                ox,  oy,  oz,  1.0,
+            )
+            dst_bs_ref = self.build_box_body_setup(f'TWFC_GenBS_{src_ref}', dst_ref, [(mat16, max(ex_ * 2.0, 8.0), max(ey_ * 2.0, 8.0), max(ez_ * 2.0, 8.0))])
+
+        guid = hashlib.md5(f'TWFC_SM_{src_name}_{src_ref}'.encode()).digest()
+        out = bytearray()
+        out.extend(struct.pack('<i', 0))
+        if dst_bs_ref:
+            out.extend(write_prop_obj(self.dst, 'BodySetup', dst_bs_ref))
+        bounds_sub = bytearray()
+        bounds_sub.extend(write_prop_struct(self.dst, 'Origin', 'Vector', struct.pack('<3f', ox, oy, oz)))
+        bounds_sub.extend(write_prop_struct(self.dst, 'BoxExtent', 'Vector', struct.pack('<3f', ex_, ey_, ez_)))
+        bounds_sub.extend(write_prop_float(self.dst, 'SphereRadius', rad))
+        bounds_sub.extend(write_prop_none(self.dst))
+        out.extend(write_prop_struct(self.dst, 'Bounds', 'BoxSphereBounds', bytes(bounds_sub)))
+        out.extend(write_prop_int(self.dst, 'InternalVersion', 19))
+        out.extend(write_prop_struct(self.dst, 'LightingGuid', 'Guid', guid))
+        out.extend(write_prop_none(self.dst))
+
+        out.extend(struct.pack('<2I', 32, node_cnt))
+        out.extend(nodes_raw)
+        out.extend(struct.pack('<2I', 8, tri_cnt))
+        out.extend(tris_raw)
+
+        out.extend(struct.pack('<I', 1))
+        out.extend(struct.pack('<IiiiI', 0, 0, 0, 0, 0))
+        out.extend(struct.pack('<I', len(elements)))
+        for dst_mat, en_col, old_col, shd, first_idx, num_tris, min_v, max_v, mat_idx, frags in elements:
+            out.extend(struct.pack('<i8Ii', dst_mat, en_col, old_col, shd, first_idx, num_tris, min_v, max_v, mat_idx, len(frags)))
+            for bi, np_ in frags:
+                out.extend(struct.pack('<2i', bi, np_))
+        out.extend(struct.pack('<4I', 12, pos_cnt, 12, pos_cnt))
+        out.extend(pos_raw)
+        out.extend(struct.pack('<6I', num_uvs, expected_tfoc_stride, vb_cnt, full_uv, expected_tfoc_stride, vb_cnt))
+        out.extend(vb_le)
+        out.extend(struct.pack('<4I', 0, 0, 4, 0))
+        out.extend(struct.pack('<I', lod_num_verts))
+        out.extend(struct.pack('<2I', ib_es, ib_cnt))
+        out.extend(ib_raw)
+        out.extend(struct.pack('<4I', 2, 0, 0, 0))
+        out.extend(struct.pack('<2I4f', 1, 0, ox, oy, oz, rad))
+        out.extend(guid)
+
+        self.dst.exports[dst_ref - 1].data = bytes(out)
         self.sm_cache[src_ref] = dst_ref
         return dst_ref
 
     # ------------------------------------------------------------------
-    # Raw Triangle Soup -> TFOC StaticMesh + kDOPTree (for BSP & BlockingVolumes)
+    # Raw Triangle Soup -> TFOC StaticMesh + kDOPTree + RB_BodySetup
     # ------------------------------------------------------------------
     def build_static_mesh_from_tris(
         self,
         name: str,
         verts: List[Tuple[float, float, float]],
+        normals: List[Tuple[float, float, float]],
         uvs: List[Tuple[float, float]],
         tris: List[Tuple[int, int, int]],
         mat_ref: int,
+        box_elems: Optional[List[Tuple[Tuple[float, ...], float, float, float]]] = None,
     ) -> Optional[int]:
         if not verts or not tris or self.cls_sm is None:
             return None
+        if not name.startswith('TWFC_BLK'):
+            fixed_tris: List[Tuple[int, int, int]] = []
+            for a_, b_, c_ in tris:
+                va, vb, vc = verts[a_], verts[b_], verts[c_]
+                cx = (vb[1] - va[1]) * (vc[2] - va[2]) - (vb[2] - va[2]) * (vc[1] - va[1])
+                cy = (vb[2] - va[2]) * (vc[0] - va[0]) - (vb[0] - va[0]) * (vc[2] - va[2])
+                cz = (vb[0] - va[0]) * (vc[1] - va[1]) - (vb[1] - va[1]) * (vc[0] - va[0])
+                na = normals[a_]
+                if cx * na[0] + cy * na[1] + cz * na[2] > 0.0:
+                    fixed_tris.append((a_, c_, b_))
+                else:
+                    fixed_tris.append((a_, b_, c_))
+            tris = fixed_tris
         nv = len(verts)
         nt = len(tris)
         min_x = min(v[0] for v in verts); max_x = max(v[0] for v in verts)
@@ -861,54 +1887,281 @@ class AssetConverter:
         ex_ = (max_x - min_x) * 0.5; ey_ = (max_y - min_y) * 0.5; ez_ = (max_z - min_z) * 0.5
         rad = math.sqrt(ex_ * ex_ + ey_ * ey_ + ez_ * ez_)
 
+        dst_ref = self.dst.add_export(
+            class_index=self.cls_sm,
+            super_index=0,
+            outer_index=self.twfc_group_ref,
+            obj_name=name,
+            object_flags=0x000F000400000000,
+            data=b'',
+        )
+
+        dst_bs_ref = self.build_box_body_setup(f'{name}_BS', dst_ref, box_elems) if box_elems else None
+
+        guid = hashlib.md5(f'TWFC_RAW_{name}'.encode()).digest()
         out = bytearray()
         out.extend(struct.pack('<i', 0))
+        if dst_bs_ref:
+            out.extend(write_prop_obj(self.dst, 'BodySetup', dst_bs_ref))
         bounds_sub = bytearray()
         bounds_sub.extend(write_prop_struct(self.dst, 'Origin', 'Vector', struct.pack('<3f', ox, oy, oz)))
         bounds_sub.extend(write_prop_struct(self.dst, 'BoxExtent', 'Vector', struct.pack('<3f', ex_, ey_, ez_)))
         bounds_sub.extend(write_prop_float(self.dst, 'SphereRadius', rad))
         bounds_sub.extend(write_prop_none(self.dst))
         out.extend(write_prop_struct(self.dst, 'Bounds', 'BoxSphereBounds', bytes(bounds_sub)))
+        out.extend(write_prop_int(self.dst, 'InternalVersion', 19))
+        out.extend(write_prop_struct(self.dst, 'LightingGuid', 'Guid', guid))
         out.extend(write_prop_none(self.dst))
 
-        # Single-leaf kDOPTree covering all triangles
         out.extend(struct.pack('<2I', 32, 1))
         out.extend(struct.pack('<6f2I', min_x, min_y, min_z, max_x, max_y, max_z, nt, 0))
         out.extend(struct.pack('<2I', 8, nt))
         for i0, i1, i2 in tris:
             out.extend(struct.pack('<4H', i0 & 0xFFFF, i1 & 0xFFFF, i2 & 0xFFFF, 0))
 
-        # LODModels (Num=1)
         out.extend(struct.pack('<I', 1))
         out.extend(struct.pack('<IiiiI', 0, 0, 0, 0, 0))
-        # Elements (Num=1)
         out.extend(struct.pack('<I', 1))
         out.extend(struct.pack('<i8Ii2i', mat_ref, 1, 1, 1, 0, nt, 0, nv - 1, 0, 1, 0, nt))
-        # PositionVertexBuffer
         out.extend(struct.pack('<4I', 12, nv, 12, nv))
         for x, y, z in verts:
             out.extend(struct.pack('<3f', x, y, z))
-        # VertexBuffer (1 UV, full precision float2, Stride = 8 + 8 = 16)
         out.extend(struct.pack('<6I', 1, 16, nv, 1, 16, nv))
-        for u, v in uvs:
-            out.extend(struct.pack('<4B4B2f', 255, 127, 127, 0, 127, 127, 255, 255, u, v))
-        # Empty ColorVertexBuffer + NumVertices
+        for (nx, ny, nz), (u, v) in zip(normals, uvs):
+            up = (1.0, 0.0, 0.0) if abs(nz) > 0.9 else (0.0, 0.0, 1.0)
+            tx = _vec_norm(_vec_cross(up, (nx, ny, nz)))
+            def pn(c): return max(0, min(255, int(c * 127.5 + 127.5)))
+            out.extend(struct.pack('<4B4B2f', pn(tx[0]), pn(tx[1]), pn(tx[2]), 127, pn(nx), pn(ny), pn(nz), 255, u, v))
         out.extend(struct.pack('<5I', 0, 0, 4, 0, nv))
-        # IndexBuffer
         out.extend(struct.pack('<2I', 2, nt * 3))
         for i0, i1, i2 in tris:
             out.extend(struct.pack('<3H', i0 & 0xFFFF, i1 & 0xFFFF, i2 & 0xFFFF))
-        # WireframeIndexBuffer + Edges + 0 + tail
         out.extend(struct.pack('<4I', 2, 0, 0, 0))
-        guid = hashlib.md5(f'TWFC_RAW_{name}'.encode()).digest()
         out.extend(struct.pack('<2I4f', 1, 0, ox, oy, oz, rad))
         out.extend(guid)
 
-        return self.dst.add_export(
-            class_index=self.cls_sm,
-            super_index=0,
-            outer_index=self.twfc_group_ref,
-            obj_name=name,
-            object_flags=0x000F000400000000,
-            data=bytes(out),
+        self.dst.exports[dst_ref - 1].data = bytes(out)
+        return dst_ref
+
+    # ------------------------------------------------------------------
+    # TWFC BSP UModel -> Textured Solid TFOC StaticMeshes (+ RB_BodySetup!)
+    # ------------------------------------------------------------------
+    def convert_bsp_model(self, name_prefix: str = 'TWFC_BSP') -> List[Tuple[int, bool]]:
+        """Parse PersistentLevel.Model BSP geometry and emit textured solid StaticMeshes grouped by (material, hidden)."""
+        pl = self.src.find_export('PersistentLevel', 'Level')
+        if pl is None:
+            return []
+        m_ref = self.src.find_export('Model', 'Model', outer=pl)
+        if m_ref is None:
+            return []
+        d = self.src.exports[m_ref - 1].data
+        if len(d) < 200:
+            return []
+        be = self.src.big_endian
+        en = '>' if be else '<'
+
+        try:
+            p = 40
+            ves, vcnt = struct.unpack_from(en + '2I', d, p); p += 8
+            if ves != 12 or vcnt > 500000:
+                return []
+            vectors = [struct.unpack_from(en + '3f', d, p + i * 12) for i in range(vcnt)]
+            p += ves * vcnt
+
+            pes, pcnt = struct.unpack_from(en + '2I', d, p); p += 8
+            if pes != 12 or pcnt > 500000:
+                return []
+            points = [struct.unpack_from(en + '3f', d, p + i * 12) for i in range(pcnt)]
+            p += pes * pcnt
+
+            nes, ncnt = struct.unpack_from(en + '2I', d, p); p += 8
+            if nes != 64 or ncnt == 0 or ncnt > 500000:
+                return []
+            nodes_off = p
+            p += nes * ncnt
+
+            _polys_ref = struct.unpack_from(en + 'i', d, p)[0]; p += 4
+            scnt = struct.unpack_from(en + 'I', d, p)[0]; p += 4
+            surfs_off = p
+            if scnt > 200000 or surfs_off + scnt * 56 + 8 > len(d):
+                return []
+            p = surfs_off + scnt * 56
+
+            vert_es, vert_cnt = struct.unpack_from(en + '2I', d, p); p += 8
+            if vert_es != 24 or vert_cnt == 0 or p + vert_es * vert_cnt > len(d):
+                return []
+            verts_off = p
+        except Exception:
+            return []
+
+        by_mat: Dict[Tuple[int, bool], List[Tuple[List[Tuple[float, float, float]], Tuple[float, float, float], List[Tuple[float, float]], Any]]] = {}
+        for ni in range(ncnt):
+            no = nodes_off + ni * 64
+            i_vert_pool, i_surf = struct.unpack_from(en + '2i', d, no + 16)
+            num_verts = d[no + 54]
+            if num_verts < 3 or i_surf < 0 or i_surf >= scnt:
+                continue
+            if i_vert_pool < 0 or i_vert_pool + num_verts > vert_cnt:
+                continue
+            so = surfs_off + i_surf * 56
+            mat_src, poly_flags, p_base, v_norm, v_tex_u, v_tex_v = struct.unpack_from(en + 'iI4i', d, so)
+            if poly_flags & 0x04000001:
+                continue
+            poly_pts = []
+            valid = True
+            for k in range(num_verts):
+                pv = struct.unpack_from(en + 'i', d, verts_off + (i_vert_pool + k) * 24)[0]
+                if pv < 0 or pv >= pcnt:
+                    valid = False
+                    break
+                poly_pts.append(points[pv])
+            if not valid:
+                continue
+
+            norm = vectors[v_norm] if 0 <= v_norm < vcnt else _vec_norm(_vec_cross(_vec_sub(poly_pts[1], poly_pts[0]), _vec_sub(poly_pts[2], poly_pts[0])))
+            base_pt = points[p_base] if 0 <= p_base < pcnt else poly_pts[0]
+            vec_u = vectors[v_tex_u] if 0 <= v_tex_u < vcnt else (1.0, 0.0, 0.0)
+            vec_v = vectors[v_tex_v] if 0 <= v_tex_v < vcnt else (0.0, 1.0, 0.0)
+
+            dst_mat = self.convert_material(mat_src)
+            # Only DefaultMaterial / hidden materials / PF_Invisible are hidden; pf==0x0 with real materials must render!
+            is_hid_bsp = (mat_src <= 0) or (mat_src in self.hidden_mats)
+            bkey = (dst_mat, is_hid_bsp)
+            poly_uvs = []
+            for pt in poly_pts:
+                rel = _vec_sub(pt, base_pt)
+                poly_uvs.append((_vec_dot(rel, vec_u) / 128.0, _vec_dot(rel, vec_v) / 128.0))
+            box = _oriented_slab_box_for_poly(poly_pts, norm, thickness=28.0)
+            by_mat.setdefault(bkey, []).append((poly_pts, norm, poly_uvs, box))
+
+        out_meshes: List[Tuple[int, bool]] = []
+        chunk_idx = 0
+
+        def _flush_chunk(c_mat: int, c_hid: bool, cv: list, cn: list, cuv: list, ct: list, cb: list) -> None:
+            nonlocal chunk_idx
+            if not ct:
+                return
+            sm_ref = self.build_static_mesh_from_tris(
+                f'{name_prefix}_{chunk_idx}',
+                cv, cn, cuv, ct,
+                c_mat,
+                box_elems=cb,
+            )
+            if sm_ref:
+                out_meshes.append((sm_ref, c_hid))
+                chunk_idx += 1
+
+        for (dst_mat, is_hid_bsp), polys in by_mat.items():
+            c_verts: List[Tuple[float, float, float]] = []
+            c_norms: List[Tuple[float, float, float]] = []
+            c_uvs: List[Tuple[float, float]] = []
+            c_tris: List[Tuple[int, int, int]] = []
+            c_boxes = []
+            for poly_pts, norm, poly_uvs, box in polys:
+                if c_tris and (len(c_verts) + len(poly_pts) > 50000 or len(c_boxes) >= 1500):
+                    _flush_chunk(dst_mat, is_hid_bsp, c_verts, c_norms, c_uvs, c_tris, c_boxes)
+                    c_verts, c_norms, c_uvs, c_tris, c_boxes = [], [], [], [], []
+                base_vi = len(c_verts)
+                for pt, uv in zip(poly_pts, poly_uvs):
+                    c_verts.append(pt)
+                    c_norms.append(norm)
+                    c_uvs.append(uv)
+                for k in range(1, len(poly_pts) - 1):
+                    c_tris.append((base_vi, base_vi + k, base_vi + k + 1))
+                if box:
+                    c_boxes.append(box)
+            _flush_chunk(dst_mat, is_hid_bsp, c_verts, c_norms, c_uvs, c_tris, c_boxes)
+        return out_meshes
+
+    # ------------------------------------------------------------------
+    # TWFC BlockingVolume / TnTransformerBlockingVolume -> Hidden Solid StaticMesh
+    # ------------------------------------------------------------------
+    def convert_blocking_volumes(self, src_pkg: UPKPackage, name_prefix: str = 'TWFC_BLK') -> Optional[int]:
+        """Extract all BlockingVolume / TnTransformerBlockingVolume brushes into a hidden collision StaticMesh."""
+        be = src_pkg.big_endian
+        en = '>' if be else '<'
+        pl = src_pkg.find_export('PersistentLevel', 'Level')
+        if pl is None:
+            return None
+
+        all_verts: List[Tuple[float, float, float]] = []
+        all_norms: List[Tuple[float, float, float]] = []
+        all_uvs: List[Tuple[float, float]] = []
+        all_tris: List[Tuple[int, int, int]] = []
+        all_boxes: List[Tuple[Tuple[float, ...], float, float, float]] = []
+
+        for e in src_pkg.exports:
+            if e.outer_index != pl:
+                continue
+            cn = src_pkg.export_class_name(e)
+            if cn not in ('BlockingVolume', 'TnTransformerBlockingVolume'):
+                continue
+            try:
+                _, props = parse_props(src_pkg, e.data, find_props_start(src_pkg, e.data))
+                pd = props_to_dict(props)
+                bref = struct.unpack_from(en + 'i', pd['BRUSH'][3], 0)[0] if 'BRUSH' in pd else (
+                    struct.unpack_from(en + 'i', pd['Brush'][3], 0)[0] if 'Brush' in pd else 0
+                )
+                if bref <= 0:
+                    continue
+                md = src_pkg.exports[bref - 1].data
+                if len(md) < 56:
+                    continue
+                ox, oy, oz, ex_, ey_, ez_ = struct.unpack_from(en + '6f', md, 12)
+                if ex_ < 1.0 and ey_ < 1.0 and ez_ < 1.0:
+                    continue
+                loc = read_fvec(pd['Location'][3], be) if 'Location' in pd else (0.0, 0.0, 0.0)
+                rot = read_frot(pd['Rotation'][3], be) if 'Rotation' in pd else (0, 0, 0)
+                ds = struct.unpack_from(en + 'f', pd['DrawScale'][3], 0)[0] if 'DrawScale' in pd else 1.0
+                ds3 = read_fvec(pd['DrawScale3D'][3], be) if 'DrawScale3D' in pd else (1.0, 1.0, 1.0)
+                sx = abs(ex_ * 2.0 * ds * ds3[0])
+                sy = abs(ey_ * 2.0 * ds * ds3[1])
+                sz = abs(ez_ * 2.0 * ds * ds3[2])
+                if sx < 4.0 or sy < 4.0 or sz < 4.0 or sx > 50000.0 or sy > 50000.0 or sz > 50000.0:
+                    continue
+                rx, ry, rz = _ue3_rot_matrix(rot[0], rot[1], rot[2])
+                lox, loy, loz = ox * ds * ds3[0], oy * ds * ds3[1], oz * ds * ds3[2]
+                wx = loc[0] + rx[0] * lox + ry[0] * loy + rz[0] * loz
+                wy = loc[1] + rx[1] * lox + ry[1] * loy + rz[1] * loz
+                wz = loc[2] + rx[2] * lox + ry[2] * loy + rz[2] * loz
+                mat16 = (
+                    rx[0], rx[1], rx[2], 0.0,
+                    ry[0], ry[1], ry[2], 0.0,
+                    rz[0], rz[1], rz[2], 0.0,
+                    wx,    wy,    wz,    1.0,
+                )
+                all_boxes.append((mat16, sx, sy, sz))
+
+                hx, hy, hz = sx * 0.5, sy * 0.5, sz * 0.5
+                corners = []
+                for dx_ in (-hx, hx):
+                    for dy_ in (-hy, hy):
+                        for dz_ in (-hz, hz):
+                            corners.append((
+                                wx + rx[0] * dx_ + ry[0] * dy_ + rz[0] * dz_,
+                                wy + rx[1] * dx_ + ry[1] * dy_ + rz[1] * dz_,
+                                wz + rx[2] * dx_ + ry[2] * dy_ + rz[2] * dz_,
+                            ))
+                bi = len(all_verts)
+                for c_ in corners:
+                    all_verts.append(c_)
+                    all_norms.append((0.0, 0.0, 1.0))
+                    all_uvs.append((0.0, 0.0))
+                cube_tris = [
+                    (0, 1, 3), (0, 3, 2), (4, 6, 7), (4, 7, 5),
+                    (0, 4, 5), (0, 5, 1), (2, 3, 7), (2, 7, 6),
+                    (0, 2, 6), (0, 6, 4), (1, 5, 7), (1, 7, 3),
+                ]
+                for a_, b_, c_ in cube_tris:
+                    all_tris.append((bi + a_, bi + b_, bi + c_))
+            except Exception:
+                continue
+
+        if not all_boxes:
+            return None
+        return self.build_static_mesh_from_tris(
+            name_prefix,
+            all_verts, all_norms, all_uvs, all_tris,
+            self.fallback_mat_ref or 0,
+            box_elems=all_boxes[:256],
         )
