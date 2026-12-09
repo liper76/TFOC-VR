@@ -68,21 +68,11 @@ float4 PS(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target {
     float4 s = src.Sample(smp, uv);
     float3 c = s.rgb;
     float a = 1;
-    // Cinematic lateral out-of-focus bokeh blur + subtle edge dim for unselected neighboring robots on Class Overview
+    // Subtle lateral dim for unselected neighboring robots on Class Overview (crisp, no blur)
     if (latBlur > 0.5 && hud < 0.5) {
         float ex = abs(uv.x - 0.5);
-        float bAmt = smoothstep(0.18, 0.36, ex);
-        if (bAmt > 0.001) {
-            float rad = bAmt * 0.013;
-            float3 acc = c * 2.0;
-            [unroll] for (int k = 0; k < 12; ++k) {
-                float ang = k * 0.52359878; // 30 deg steps
-                float r2 = (k & 1) ? rad : (rad * 0.55);
-                float2 off = float2(cos(ang), sin(ang)) * r2;
-                acc += src.Sample(smp, saturate(uv + off)).rgb;
-            }
-            c = (acc / 14.0) * lerp(1.0, 0.72, bAmt);
-        }
+        float dAmt = smoothstep(0.18, 0.36, ex);
+        c *= lerp(1.0, 0.62, dAmt);
     }
     // the HUD layer: drawn onto transparent black with SRCALPHA/INVSRCALPHA, so rgb is premultiplied and alpha ends
     // up as a*a; additive elements may leave alpha at 0, so their brightness counts as coverage
