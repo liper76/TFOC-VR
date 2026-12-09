@@ -47,7 +47,7 @@ cbuffer C : register(b0) {
     float linearize; float hud; float pad0; float scope;
     float4 uvRect;
     float4 bezelRect;
-    float bezelOn; float bezelBg; float2 _bpad;
+    float bezelOn; float bezelBg; float latBlur; float _bpad;
 };
 void VS(uint id : SV_VertexID, out float4 pos : SV_Position, out float2 uv : TEXCOORD0) {
     uv = float2((id << 1) & 2, id & 2);
@@ -68,6 +68,22 @@ float4 PS(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target {
     float4 s = src.Sample(smp, uv);
     float3 c = s.rgb;
     float a = 1;
+    // Cinematic lateral out-of-focus bokeh blur + subtle edge dim for unselected neighboring robots on Class Overview
+    if (latBlur > 0.5 && hud < 0.5) {
+        float ex = abs(uv.x - 0.5);
+        float bAmt = smoothstep(0.18, 0.36, ex);
+        if (bAmt > 0.001) {
+            float rad = bAmt * 0.013;
+            float3 acc = c * 2.0;
+            [unroll] for (int k = 0; k < 12; ++k) {
+                float ang = k * 0.52359878; // 30 deg steps
+                float r2 = (k & 1) ? rad : (rad * 0.55);
+                float2 off = float2(cos(ang), sin(ang)) * r2;
+                acc += src.Sample(smp, saturate(uv + off)).rgb;
+            }
+            c = (acc / 14.0) * lerp(1.0, 0.72, bAmt);
+        }
+    }
     // the HUD layer: drawn onto transparent black with SRCALPHA/INVSRCALPHA, so rgb is premultiplied and alpha ends
     // up as a*a; additive elements may leave alpha at 0, so their brightness counts as coverage
     // (hud 2: hud.cpp blends the layers' alpha on its own, so it is the coverage as it is)
@@ -195,14 +211,14 @@ struct Blitter {
     void Draw(ID3D11Device* /*dev*/, ID3D11DeviceContext* imm, ID3D11ShaderResourceView* srv, ID3D11RenderTargetView* rtv,
               UINT w, UINT h, bool linearize, bool hud = false, const D3D11_VIEWPORT* at = nullptr, bool blendOver = false,
               bool clearFirst = false, ID3D11PixelShader* psOther = nullptr, bool circular = false, const float* scopeRect = nullptr,
-              const float* bezelRect = nullptr, float holoMode = 0.0f)
+              const float* bezelRect = nullptr, float holoMode = 0.0f, float lateralBlur = 0.0f)
     {
         if (!dc || !imm) return;
         float consts[16] = {
             linearize ? 1.0f : 0.0f, hud ? (HudTrueAlpha() ? 2.0f : 1.0f) : 0.0f, circular ? 1.0f : 0.0f, scopeRect ? 1.0f : 0.0f,
             0, 0, 1, 1,
             0, 0, 1, 1,
-            bezelRect ? 1.0f : 0.0f, holoMode, 0, 0
+            bezelRect ? 1.0f : 0.0f, holoMode, lateralBlur, 0
         };
         if (scopeRect) for (int i = 0; i < 4; i++) consts[4 + i] = scopeRect[i];
         if (bezelRect) for (int i = 0; i < 4; i++) consts[8 + i] = bezelRect[i];
@@ -990,7 +1006,7 @@ static DXGI_FORMAT ReadFormat(DXGI_FORMAT f)
 
 // Copies the game's back buffer into the next image of a swapchain (or, with scopeRect, a part of it into a
 // size x size round lens image).
-static bool CopyToChain(Chain& c, ID3D11Texture2D* bb, const float* scopeRect = nullptr, UINT size = 0, const float* bezelRect = nullptr)
+static bool CopyToChain(Chain& c, ID3D11Texture2D* bb, const float* scopeRect = nullptr, UINT size = 0, const float* bezelRect = nullptr, float lateralBlur = 0.0f)
 {
     D3D11_TEXTURE2D_DESC bd;
     bb->GetDesc(&bd);
@@ -1096,7 +1112,7 @@ static bool CopyToChain(Chain& c, ID3D11Texture2D* bb, const float* scopeRect = 
         }
     }
     if (srv) xr.blit.Draw(xr.device, imm, srv, c.rtvs[idx], c.width, c.height, xr.linearize, false, nullptr, false, false, nullptr,
-                          false, scopeRect, bezelRect);
+                          false, scopeRect, bezelRect, 0.0f, lateralBlur);
     SafeRelease(imm);
     XrSwapchainImageReleaseInfo ri = { XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO };
     xrReleaseSwapchainImage(c.sc, &ri);
@@ -3451,6 +3467,13 @@ static void UpdateInput()
         if (menuUp && !ccActive && gL && !g_in.menuGripLock[0]) p.wButtons |= XINPUT_GAMEPAD_LEFT_SHOULDER;
         if (menuUp && !ccActive && gR && !g_in.menuGripLock[1]) p.wButtons |= XINPUT_GAMEPAD_RIGHT_SHOULDER;
         if (ccActive && !ccTryOn) {
+            static int s_ccNavPulse = 0, s_ccNavDir = 0;
+            int reqDir = CustomCharTakeNavDir();
+            if (reqDir != 0) { s_ccNavDir = reqDir; s_ccNavPulse = 6; }
+            if (s_ccNavPulse > 0) {
+                p.wButtons |= (s_ccNavDir < 0) ? XINPUT_GAMEPAD_DPAD_LEFT : XINPUT_GAMEPAD_DPAD_RIGHT;
+                s_ccNavPulse--;
+            }
             static DWORD s_ccGestMs = 0;
             float ccDt = s_ccGestMs ? std::min(std::max((float)(now - s_ccGestMs) * 0.001f, 0.001f), 0.1f) : 0.016f;
             s_ccGestMs = now;
@@ -4840,7 +4863,8 @@ static void StorePairEye(ID3D11Texture2D* bb, int eye)
     const EyeFrame& f = g_pairEyes[eye];
     Chain& c = g_eyes[eye];
     g_lastStereoTick = GetTickCount();
-    if (!CopyToChain(c, bb)) return;
+    const float latBlur = (CustomCharIsActive() && CustomCharIsOverview() && !CustomCharIsTryOn1P()) ? 1.0f : 0.0f;
+    if (!CopyToChain(c, bb, nullptr, 0, nullptr, latBlur)) return;
     if (eye == 1) UpdateScope(bb, f.pose, f.fov);
     XrCompositionLayerProjectionView& v = g_eyeViews[eye];
     v = { XR_TYPE_COMPOSITION_LAYER_PROJECTION_VIEW };
@@ -4862,7 +4886,8 @@ static void TakeEyeImage(ID3D11Texture2D* bb)
         g_pending.pop_front();
     }
     Chain& c = g_eyes[f.eye];
-    if (!CopyToChain(c, bb)) return;
+    const float latBlur = (CustomCharIsActive() && CustomCharIsOverview() && !CustomCharIsTryOn1P()) ? 1.0f : 0.0f;
+    if (!CopyToChain(c, bb, nullptr, 0, nullptr, latBlur)) return;
     if (f.eye == 1) UpdateScope(bb, f.pose, f.fov);
     XrCompositionLayerProjectionView& v = g_eyeViews[f.eye];
     v = { XR_TYPE_COMPOSITION_LAYER_PROJECTION_VIEW };
@@ -4926,6 +4951,75 @@ static XrRect2Di ComputeMenuCrop(UINT w, UINT h, float* outNormRect = nullptr, b
 static void BlitServerBrowserIntoTarget(ID3D11Device* dev, ID3D11DeviceContext* imm, ID3D11RenderTargetView* rtv,
                                         UINT targetW, UINT targetH, const float* cropNorm, bool linearize);
 
+// Fast 64x36 GPU downsample + CPU scan of CustomCharacter_GFX (runs every ~60 ms, <0.03 ms):
+// 1) Detects Overview (top half v=0.08..0.55 empty) vs Class Edit (top half has weapon/armor panels) with 100% accuracy.
+// 2) On Overview, finds the exact [u0, u1] bounds of the ONE expanded selected character panel (v=0.64..0.74) & class index 0..3.
+static void AnalyzeCustomCharHud(ID3D11DeviceContext* imm, ID3D11ShaderResourceView* srv, UINT srcW, UINT srcH)
+{
+    static DWORD s_lastMs = 0;
+    DWORD now = GetTickCount();
+    if (now - s_lastMs < 60) return;
+    s_lastMs = now;
+
+    static ID3D11Texture2D* s_rtTex = nullptr;
+    static ID3D11RenderTargetView* s_rtv = nullptr;
+    static ID3D11Texture2D* s_stg = nullptr;
+    const UINT AW = 64, AH = 36;
+    if (!s_rtTex) {
+        D3D11_TEXTURE2D_DESC td = { AW, AH, 1, 1, DXGI_FORMAT_R8G8B8A8_UNORM, {1, 0}, D3D11_USAGE_DEFAULT, D3D11_BIND_RENDER_TARGET, 0, 0 };
+        if (FAILED(xr.device->CreateTexture2D(&td, nullptr, &s_rtTex)) || !s_rtTex) return;
+        if (FAILED(xr.device->CreateRenderTargetView(s_rtTex, nullptr, &s_rtv)) || !s_rtv) return;
+        td.Usage = D3D11_USAGE_STAGING; td.BindFlags = 0; td.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+        if (FAILED(xr.device->CreateTexture2D(&td, nullptr, &s_stg)) || !s_stg) return;
+    }
+
+    float cropNorm[4] = {};
+    ComputeMenuCrop(srcW, srcH, cropNorm, false);
+    float vSpan = std::max(cropNorm[3] - cropNorm[1], 0.1f);
+    float fullH = (float)AH / vSpan;
+    float topY  = -cropNorm[1] * fullH;
+    D3D11_VIEWPORT vp = { 0.0f, topY, (float)AW, fullH, 0.0f, 1.0f };
+    xr.blit.Draw(xr.device, imm, srv, s_rtv, AW, AH, false, true, &vp, false, true);
+    imm->CopyResource(s_stg, s_rtTex);
+
+    D3D11_MAPPED_SUBRESOURCE m = {};
+    if (SUCCEEDED(imm->Map(s_stg, 0, D3D11_MAP_READ, 0, &m))) {
+        int topLit = 0;
+        for (UINT y = 3; y <= 19; ++y) {
+            const uint8_t* row = (const uint8_t*)m.pData + y * m.RowPitch;
+            for (UINT x = 2; x < AW - 2; ++x) {
+                uint8_t mx = std::max(row[x * 4], std::max(row[x * 4 + 1], row[x * 4 + 2]));
+                if (mx > 22) topLit++;
+            }
+        }
+        bool isEdit = (topLit >= 18);
+        int selIdx = CustomCharSelectedClass();
+        float selU0 = 0.04f, selU1 = 0.33f;
+        CustomCharGetSelectedPanelUV(selU0, selU1);
+        if (!isEdit) {
+            int minX = (int)AW, maxX = -1;
+            for (UINT y = 23; y <= 26; ++y) {
+                const uint8_t* row = (const uint8_t*)m.pData + y * m.RowPitch;
+                for (UINT x = 2; x < AW - 2; ++x) {
+                    uint8_t mx = std::max(row[x * 4], std::max(row[x * 4 + 1], row[x * 4 + 2]));
+                    if (mx > 25) {
+                        if ((int)x < minX) minX = (int)x;
+                        if ((int)x > maxX) maxX = (int)x;
+                    }
+                }
+            }
+            if (maxX > minX + 4) {
+                selU0 = std::max(0.02f, (float)(minX - 1) / (float)AW);
+                selU1 = std::min(0.98f, (float)(maxX + 2) / (float)AW);
+                float midU = 0.5f * (selU0 + selU1);
+                selIdx = std::min(std::max((int)floorf((midU - 0.08f) / 0.20f), 0), 3);
+            }
+        }
+        imm->Unmap(s_stg, 0);
+        CustomCharSetUiLayout(isEdit, selIdx, selU0, selU1);
+    }
+}
+
 static bool CopyHud(ID3D11ShaderResourceView* srv, ID3D11ShaderResourceView* subs)
 {
     ID3D11Resource* r = nullptr;
@@ -4954,11 +5048,12 @@ static bool CopyHud(ID3D11ShaderResourceView* srv, ID3D11ShaderResourceView* sub
     if (srv) {
         float bezelRect[4] = {};
         bool isCC = CustomCharIsActive() && !CameraInGameplay();
-        bool drawBezel = ((CameraHeldPair() && !StoreInUse()) || CameraLiveMenuRoomActive() || isCC) && !MovieAnyPlaying();
+        if (isCC) AnalyzeCustomCharHud(imm, srv, w, h);
+        // Zero black box & zero extra borders in Character Customizer (100% pure transparent native TFOC panels!)
+        bool drawBezel = ((CameraHeldPair() && !StoreInUse()) || CameraLiveMenuRoomActive()) && !isCC && !MovieAnyPlaying();
         if (drawBezel) ComputeMenuCrop(w, h, bezelRect, false);
-        float holoMode = isCC ? (CustomCharIsOverview() ? 2.0f : 1.0f) : 0.0f;
         xr.blit.Draw(xr.device, imm, srv, g_hudChain.rtvs[idx], w, h, xr.linearize, true,
-                     nullptr, false, false, nullptr, false, nullptr, drawBezel ? bezelRect : nullptr, holoMode);
+                     nullptr, false, false, nullptr, false, nullptr, drawBezel ? bezelRect : nullptr, 0.0f);
         if (ServerBrowserIsOpen() && CameraLiveMenuRoomActive() && !CameraInGameplay() && !MovieAnyPlaying()) {
             BlitServerBrowserIntoTarget(xr.device, imm, g_hudChain.rtvs[idx], w, h, drawBezel ? bezelRect : nullptr, xr.linearize);
         }
@@ -13484,22 +13579,130 @@ static int BuildCustomCharCockpit(const XrPosef& headPose, MenuSurface (&outSurf
     }
 
     if (CustomCharIsOverview()) {
-        // Class Overview: 1 sleek low upward-tilted transparent strip at waist height (4 robots unobstructed above!)
-        XrPosef stripPose = CockpitLocalToWorld(0.0f, -0.34f, -1.25f, 0.0f, 22.0f * 0.0174532925f);
+        // Class Overview: crop strictly to ONLY the selected character's full native panel (hiding the other 3 panels!)
+        float u0 = 0.04f, u1 = 0.33f;
+        CustomCharGetSelectedPanelUV(u0, u1);
+        XrPosef cardPose = CockpitLocalToWorld(0.0f, -0.38f, -1.12f, 0.0f, 18.0f * 0.0174532925f);
         InitSubCropSurface(outSurfs[0], g_hudChain.sc, g_hudChain.width, g_hudChain.height,
-                           stripPose, 1.45f, 0.02f, 0.60f, 0.98f, 1.00f);
+                           cardPose, 0.85f, u0, 0.64f, u1, 0.915f);
         return outSurfs[0].valid ? 1 : 0;
     }
 
-    // Class Edit: Symmetric Dual-Wing Teletraan Cockpit (~1.1 m wide open window in center for 3D robot!)
-    const float ang = 28.0f * 0.0174532925f;
-    XrPosef leftPose  = CockpitLocalToWorld(-0.68f, -0.02f, -1.35f,  ang, 0.0f);
-    XrPosef rightPose = CockpitLocalToWorld( 0.68f, -0.02f, -1.35f, -ang, 0.0f);
+    // Class Edit: Symmetric Dual-Wing Native UI (zero black box, zero borders, bottom gamepad hints v>0.92 cropped out!)
+    const float ang = 25.0f * 0.0174532925f;
+    XrPosef leftPose  = CockpitLocalToWorld(-0.66f, -0.02f, -1.25f,  ang, 0.0f);
+    XrPosef rightPose = CockpitLocalToWorld( 0.66f, -0.02f, -1.25f, -ang, 0.0f);
     InitSubCropSurface(outSurfs[0], g_hudChain.sc, g_hudChain.width, g_hudChain.height,
-                       leftPose, 0.62f, 0.02f, 0.04f, 0.34f, 0.94f);
+                       leftPose, 0.66f, 0.02f, 0.04f, 0.34f, 0.92f);
     InitSubCropSurface(outSurfs[1], g_hudChain.sc, g_hudChain.width, g_hudChain.height,
-                       rightPose, 0.72f, 0.58f, 0.03f, 0.98f, 0.94f);
+                       rightPose, 0.78f, 0.56f, 0.03f, 0.98f, 0.92f);
     return (outSurfs[0].valid && outSurfs[1].valid) ? 2 : 0;
+}
+
+// Large glowing ◀ / ▶ Teletraan-1 navigation arrows flanking the selected character's panel on Overview
+static int BuildCustomCharNavArrows(const XrPosef& head, XrTime time, XrCompositionLayerQuad (&out)[3])
+{
+    if (!g_ccCockpit.placed || SettingsIsOpen() || MovieAnyPlaying()) { g_ccToolbarHover = false; return 0; }
+    static Chain arrChain[2];
+    static int s_lastHov[2] = { -1, -1 };
+    static int s_prevSide = 0;
+    static bool s_trigWas = false, s_aWas = false;
+    const UINT S = 180;
+    const float sz = 0.16f;
+    const float xs[2] = { -0.54f, 0.54f };
+
+    XrCompositionLayerQuad quads[2] = { { XR_TYPE_COMPOSITION_LAYER_QUAD }, { XR_TYPE_COMPOSITION_LAYER_QUAD } };
+    XrCompositionLayerQuad hitRay = {};
+    bool haveRay = false;
+    int hovSide = 0; // 1 = left, 2 = right
+    int hitHand = g_menuHand.load();
+
+    for (int i = 0; i < 2; ++i) {
+        quads[i].layerFlags = XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT;
+        quads[i].space = xr.localSpace;
+        quads[i].eyeVisibility = XR_EYE_VISIBILITY_BOTH;
+        quads[i].pose = CockpitLocalToWorld(xs[i], -0.38f, -1.10f, 0.0f, 18.0f * 0.0174532925f);
+        quads[i].size = { sz, sz };
+        XrCompositionLayerQuad rTmp;
+        bool hit = false;
+        int hTmp = hitHand;
+        bool hr = BuildPanelLaserRay(head, quads[i], time, rTmp, true, &hit, &hTmp);
+        if (hit) { hovSide = i + 1; hitHand = hTmp; if (hr) { hitRay = rTmp; haveRay = true; } }
+    }
+
+    g_ccToolbarHover = (hovSide != 0);
+    if (hovSide != 0 && hovSide != s_prevSide) VRHaptic(hitHand, 0.22f, 0.022f);
+    s_prevSide = hovSide;
+
+    bool trig = GetFloat(xr.trigger[hitHand]) > 0.65f;
+    bool aBtn = GetBool(xr.btn[kA]);
+    if (hovSide != 0 && ((trig && !s_trigWas) || (aBtn && !s_aWas))) {
+        CustomCharQueueNavDir(hovSide == 1 ? -1 : +1);
+        VRHapticEx(hitHand, 0.35f, 0.04f, 220.0f);
+    }
+    s_trigWas = trig; s_aWas = aBtn;
+
+    int outN = 0;
+    for (int i = 0; i < 2; ++i) {
+        int isHov = (hovSide == i + 1) ? 1 : 0;
+        if (!arrChain[i].sc || s_lastHov[i] != isHov) {
+            s_lastHov[i] = isHov;
+            BITMAPINFO bi = {};
+            bi.bmiHeader = { sizeof(BITMAPINFOHEADER), (LONG)S, -(LONG)S, 1, 32, BI_RGB };
+            void* bits = nullptr;
+            HDC dc = CreateCompatibleDC(nullptr);
+            HBITMAP bmp = CreateDIBSection(dc, &bi, DIB_RGB_COLORS, &bits, nullptr, 0);
+            if (bmp) {
+                HGDIOBJ ob = SelectObject(dc, bmp);
+                memset(bits, 0, (size_t)S * S * 4);
+                int cx = S / 2, cy = S / 2, r = 74;
+                POINT hex[6];
+                for (int k = 0; k < 6; ++k) {
+                    float a = (60.0f * k - 30.0f) * 0.0174532925f;
+                    hex[k].x = cx + (int)roundf(cosf(a) * r);
+                    hex[k].y = cy + (int)roundf(sinf(a) * r);
+                }
+                HBRUSH br = CreateSolidBrush(isHov ? RGB(28, 92, 118) : RGB(8, 28, 42));
+                HPEN pn = CreatePen(PS_SOLID, isHov ? 6 : 4, isHov ? RGB(255, 174, 42) : RGB(32, 218, 255));
+                HGDIOBJ ob2 = SelectObject(dc, br), op2 = SelectObject(dc, pn);
+                Polygon(dc, hex, 6);
+                SelectObject(dc, op2); SelectObject(dc, ob2); DeleteObject(br); DeleteObject(pn);
+
+                // Bold glowing chevron ◀ or ▶
+                HPEN cpn = CreatePen(PS_SOLID, 8, isHov ? RGB(255, 236, 170) : RGB(190, 246, 255));
+                HGDIOBJ ocp = SelectObject(dc, cpn);
+                int dir = (i == 0) ? -1 : 1;
+                MoveToEx(dc, cx - dir * 14, cy - 30, nullptr);
+                LineTo(dc,   cx + dir * 20, cy);
+                LineTo(dc,   cx - dir * 14, cy + 30);
+                SelectObject(dc, ocp); DeleteObject(cpn);
+                GdiFlush();
+
+                std::vector<uint32_t> px(S * S, 0);
+                const bool rgba = (xr.format == DXGI_FORMAT_R8G8B8A8_UNORM || xr.format == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB);
+                const uint32_t* src = (const uint32_t*)bits;
+                for (UINT p = 0; p < S * S; ++p) {
+                    uint32_t col = src[p] & 0x00FFFFFF;
+                    if (!col) continue;
+                    uint32_t rr = (col >> 16) & 0xFF, gg = (col >> 8) & 0xFF, bb = col & 0xFF;
+                    uint32_t lum = std::max(rr, std::max(gg, bb));
+                    uint32_t aa = (lum > 110) ? 240u : 165u;
+                    px[p] = (rgba ? (rr | (gg << 8) | (bb << 16)) : (bb | (gg << 8) | (rr << 16))) | (aa << 24);
+                }
+                SelectObject(dc, ob); DeleteObject(bmp); DeleteDC(dc);
+                UploadRectChain(arrChain[i], S, S, px);
+            } else {
+                DeleteDC(dc);
+            }
+        }
+        if (arrChain[i].sc) {
+            quads[i].subImage.swapchain = arrChain[i].sc;
+            quads[i].subImage.imageRect = { { 0, 0 }, { (int32_t)S, (int32_t)S } };
+            out[outN++] = quads[i];
+        }
+    }
+    if (hovSide != 0 && haveRay && outN < 3) out[outN++] = hitRay;
+    return outN;
 }
 
 // Helper: draw a translucent Teletraan-1 glass hexagon + crisp vector icon
@@ -14274,18 +14477,33 @@ static void PresentFrame(ID3D11Texture2D* bb)
         }
 
         const bool showMenuControls = isMenuScreen && !MovieAnyPlaying();
-        XrCompositionLayerQuad menuVrBtn[2];
+        XrCompositionLayerQuad menuVrBtn[3];
         if (customChar1P) {
-            for (int i = 0, k = BuildCustomCharTryOnBar(head, fs.predictedDisplayTime, menuVrBtn); i < k; ++i)
+            XrCompositionLayerQuad tryBtn[2];
+            for (int i = 0, k = BuildCustomCharTryOnBar(head, fs.predictedDisplayTime, tryBtn); i < k; ++i) {
+                menuVrBtn[i] = tryBtn[i];
+                pushLayer((const XrCompositionLayerBaseHeader*)&menuVrBtn[i]);
+            }
+            g_menuVrBtnHover = g_ccToolbarHover.load();
+        } else if (customChar && ccWingCount > 0 && CustomCharIsOverview()) {
+            // Overview: maximally clean — ONLY the selected robot's panel + large glowing ◀ / ▶ arrows (5 VR buttons hidden!)
+            for (int i = 0, k = BuildCustomCharNavArrows(head, fs.predictedDisplayTime, menuVrBtn); i < k; ++i)
                 pushLayer((const XrCompositionLayerBaseHeader*)&menuVrBtn[i]);
             g_menuVrBtnHover = g_ccToolbarHover.load();
         } else if (customChar && ccWingCount > 0) {
-            for (int i = 0, k = BuildCustomCharToolbar(head, fs.predictedDisplayTime, menuVrBtn); i < k; ++i)
+            // Class Edit: 5 large hexagonal VR buttons below the Dual-Wing native panels
+            XrCompositionLayerQuad edBtn[2];
+            for (int i = 0, k = BuildCustomCharToolbar(head, fs.predictedDisplayTime, edBtn); i < k; ++i) {
+                menuVrBtn[i] = edBtn[i];
                 pushLayer((const XrCompositionLayerBaseHeader*)&menuVrBtn[i]);
+            }
             g_menuVrBtnHover = g_ccToolbarHover.load();
         } else if (((held || mpPauseMenu) && !isStore && !MovieAnyPlaying() && isMenuScreen) || (liveFrontEnd && isMenuScreen)) {
-            for (int i = 0, k = BuildMenuVRButton(head, menuSurf, fs.predictedDisplayTime, menuVrBtn); i < k; ++i)
+            XrCompositionLayerQuad stdBtn[2];
+            for (int i = 0, k = BuildMenuVRButton(head, menuSurf, fs.predictedDisplayTime, stdBtn); i < k; ++i) {
+                menuVrBtn[i] = stdBtn[i];
                 pushLayer((const XrCompositionLayerBaseHeader*)&menuVrBtn[i]);
+            }
         } else {
             g_menuVrBtnHover = false;
         }

@@ -31,7 +31,12 @@ constexpr float kMaxScaleFactor = 1.35f;        // ~5.1 m giant
 std::atomic<bool>      g_movieActive{ false };
 std::atomic<bool>      g_forceMovie{ false };
 std::atomic<bool>      g_active{ false };
-std::atomic<bool>      g_isOverview{ false };
+std::atomic<bool>      g_isOverview{ true };
+std::atomic<bool>      g_uiEditMode{ false };
+std::atomic<int>       g_selClassIdx{ 0 };
+std::atomic<float>     g_selU0{ 0.04f };
+std::atomic<float>     g_selU1{ 0.33f };
+std::atomic<int>       g_navDirReq{ 0 };
 std::atomic<bool>      g_tryOn1P{ false };
 std::atomic<bool>      g_focusOn{ false };
 std::atomic<bool>      g_inVehicle{ false };
@@ -168,12 +173,28 @@ static uintptr_t FindActiveCustomPawn(const float rawPos[3], int rawYaw, int raw
     outVisCount = (int)ctx.list.size();
     if (ctx.list.empty()) return 0;
 
+    // Sort visible pawns left-to-right by Location.Y ascending (UE3 left-handed: facing -X -> -Y is left, +Y is right)
+    std::sort(ctx.list.begin(), ctx.list.end(), [](const PawnCandidate& a, const PawnCandidate& b) {
+        return a.loc[1] < b.loc[1];
+    });
+
     for (const auto& cand : ctx.list) {
         outGroupCenter[0] += cand.loc[0];
         outGroupCenter[1] += cand.loc[1];
         outGroupCenter[2] += cand.loc[2];
     }
     for (int k = 0; k < 3; ++k) outGroupCenter[k] /= (float)outVisCount;
+
+    // When multiple pawns are visible (Overview or Edit), lock directly onto the UI-selected class index!
+    if (outVisCount >= 2) {
+        int idx = std::min(std::max(g_selClassIdx.load(std::memory_order_relaxed), 0), outVisCount - 1);
+        const PawnCandidate& sel = ctx.list[idx];
+        float dx = sel.loc[0] - rawPos[0], dy = sel.loc[1] - rawPos[1], dz = sel.loc[2] - rawPos[2];
+        outBestDist = sqrtf(dx * dx + dy * dy + dz * dz);
+        memcpy(outLoc, sel.loc, 12);
+        memcpy(outRot, sel.rot, 12);
+        return sel.ptr;
+    }
 
     // Camera forward vector in UE3 coords
     float yr = (float)(rawYaw & 0xFFFF) * (2.0f * kPi / 65536.0f);
@@ -260,7 +281,7 @@ void ResetAllState()
 }  // namespace
 
 bool CustomCharIsActive()           { return g_active.load(std::memory_order_acquire); }
-bool CustomCharIsOverview()         { return g_active.load(std::memory_order_acquire) && g_isOverview.load(std::memory_order_acquire); }
+bool CustomCharIsOverview()         { return g_active.load(std::memory_order_acquire) && !g_uiEditMode.load(std::memory_order_acquire); }
 bool CustomCharIsTryOn1P()          { return g_active.load(std::memory_order_acquire) && g_tryOn1P.load(std::memory_order_acquire); }
 bool CustomCharIsFocusOn()          { return g_focusOn.load(std::memory_order_relaxed); }
 bool CustomCharIsFigurine()         { return g_targetScaleFactor.load(std::memory_order_relaxed) < 0.55f; }
@@ -268,6 +289,25 @@ float CustomCharWorldScale()        { return g_worldScale.load(std::memory_order
 uintptr_t CustomCharTryOnPawn()     { return CustomCharIsTryOn1P() ? g_activePawn.load(std::memory_order_acquire) : 0; }
 uintptr_t CustomCharTryOnMeshComp() { return CustomCharIsTryOn1P() ? g_activeMeshComp.load(std::memory_order_acquire) : 0; }
 bool CustomCharTryOnInVehicle()     { return g_inVehicle.load(std::memory_order_relaxed); }
+
+void CustomCharSetUiLayout(bool isEditMode, int selClassIdx, float selU0, float selU1)
+{
+    g_uiEditMode.store(isEditMode, std::memory_order_release);
+    if (!isEditMode) {
+        g_selClassIdx.store(std::min(std::max(selClassIdx, 0), 3), std::memory_order_relaxed);
+        g_selU0.store(ClampF(selU0, 0.02f, 0.80f), std::memory_order_relaxed);
+        g_selU1.store(ClampF(selU1, 0.20f, 0.98f), std::memory_order_relaxed);
+    }
+}
+int CustomCharSelectedClass() { return g_selClassIdx.load(std::memory_order_relaxed); }
+void CustomCharGetSelectedPanelUV(float& u0, float& u1)
+{
+    u0 = g_selU0.load(std::memory_order_relaxed);
+    u1 = g_selU1.load(std::memory_order_relaxed);
+    if (u1 - u0 < 0.16f) { u0 = 0.04f; u1 = 0.33f; }
+}
+void CustomCharQueueNavDir(int dir) { g_navDirReq.store(dir, std::memory_order_release); }
+int  CustomCharTakeNavDir()         { return g_navDirReq.exchange(0, std::memory_order_acq_rel); }
 
 void CustomCharSetMovieActive(bool active)
 {
@@ -466,7 +506,7 @@ bool CustomCharUpdateCamera(const float rawPos[3], int rawPitch, int rawYaw, int
         }
         return false;
     }
-    const bool isOverview = (visCount > 1) && (bestDist > 520.0f);
+    const bool isOverview = !g_uiEditMode.load(std::memory_order_acquire);
     g_isOverview.store(isOverview, std::memory_order_release);
 
     const DWORD now = GetTickCount();
@@ -534,15 +574,14 @@ bool CustomCharUpdateCamera(const float rawPos[3], int rawPitch, int rawYaw, int
         }
     }
 
-    // Smooth podium center (Overview = 4-robot squad midpoint; Class Edit = selected pawn)
-    const float* desiredCenter = isOverview ? groupCenter : pawnLoc;
+    // Smooth podium center: always center directly on the focused/selected character!
     if (!g_centerInit) {
-        memcpy(g_smoothCenter, desiredCenter, 12);
-        g_smoothFocusZ = desiredCenter[2];
+        memcpy(g_smoothCenter, pawnLoc, 12);
+        g_smoothFocusZ = pawnLoc[2];
         g_centerInit = true;
     } else {
         float k = 1.0f - expf(-dt * 6.5f);
-        for (int i = 0; i < 3; ++i) g_smoothCenter[i] += (desiredCenter[i] - g_smoothCenter[i]) * k;
+        for (int i = 0; i < 3; ++i) g_smoothCenter[i] += (pawnLoc[i] - g_smoothCenter[i]) * k;
     }
 
     // Smooth scale factor interpolation
@@ -604,11 +643,9 @@ bool CustomCharUpdateCamera(const float rawPos[3], int rawPitch, int rawYaw, int
     }
     g_smoothFocusZ += (targetZ - g_smoothFocusZ) * (1.0f - expf(-dt * 7.0f));
 
-    // Player stands along +X looking toward -X (yaw = 32768 = 180 deg) at the podium(s)
+    // Player stands along +X looking toward -X (yaw = 32768 = 180 deg) directly in front of the focused robot
     const bool focus = g_focusOn.load(std::memory_order_relaxed);
-    float distM = isOverview
-        ? ((curScale < 0.5f) ? 1.45f : 4.55f)
-        : ((curScale < 0.5f) ? 1.05f : 3.25f);
+    float distM = (curScale < 0.5f) ? 1.05f : 3.25f;
     if (focus && !isOverview) distM *= 0.58f;
     float distUU = distM * ws;
 
@@ -631,8 +668,9 @@ bool CustomCharUpdateCamera(const float rawPos[3], int rawPitch, int rawYaw, int
 void CustomCharDebugCmd(const char* args)
 {
     if (!args || !*args || !_stricmp(args, "status")) {
-        Log("customchar: active=%d overview=%d movie=%d tryOn1P=%d focus=%d fig=%d veh=%d scale=%.2f ws=%.1f yaw=%.1fdeg pawn=%08X",
-            (int)CustomCharIsActive(), (int)CustomCharIsOverview(), (int)g_movieActive.load(), (int)CustomCharIsTryOn1P(),
+        Log("customchar: active=%d overview=%d sel=%d uv=[%.2f..%.2f] tryOn1P=%d focus=%d fig=%d veh=%d scale=%.2f ws=%.1f yaw=%.1fdeg pawn=%08X",
+            (int)CustomCharIsActive(), (int)CustomCharIsOverview(), CustomCharSelectedClass(),
+            g_selU0.load(), g_selU1.load(), (int)CustomCharIsTryOn1P(),
             (int)CustomCharIsFocusOn(), (int)CustomCharIsFigurine(), (int)CustomCharTryOnInVehicle(),
             g_curScaleFactor.load(), CustomCharWorldScale(), g_userYawRad.load() * kRadToDeg,
             (unsigned)g_activePawn.load());
