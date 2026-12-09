@@ -5825,3 +5825,21 @@ void NetGetLocalVoiceContext(float headPos[3], float headRight[3], int& teamId, 
     teamId = g_vcTeamId;
     inLobby = g_vcInLobby;
 }
+
+bool NetHostReturnAllToLobby()
+{
+    if (!NetIsHostingServer() || LiveGameNetMode() != 2 || EngineInServerTravel()) return false;
+    uintptr_t pc = CameraPlayerController();
+    char ppath[160] = "";
+    if (!pc || !ObjPath(pc, ppath, sizeof ppath)) return false;
+    const bool isMp  = !_strnicmp(ppath, "MP_", 3);
+    const bool isEsc = !_strnicmp(ppath, "ESC_", 4);
+    if (!isMp && !isEsc) return false;
+    const char* lobbyUrl = isEsc
+        ? "UI_Lobby_ESC_m?game=TransContent.TnLobbyGame?GameTeamStatus=2?listen"
+        : "UI_Lobby_m?game=TransContent.TnLobbyGame?GameTeamStatus=3?listen";
+    TextChatPushSystem("Host is returning all players to lobby...");
+    Log("net: host requested early return to lobby (%s)", lobbyUrl);
+    GfxQueueServerTravel(lobbyUrl);
+    return true;
+}

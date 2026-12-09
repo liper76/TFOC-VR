@@ -132,6 +132,7 @@ void NetApplyLiveHostOptions();               // netui: max players / access app
 // beacon's migr=, the Steam lobby's "migr" tag) and join it: the server and its admin rights go on with the new host.
 void NetMigrTick();                           // netui (game thread), once a second
 void NetUiStopServer();                       // the host ends the server for everyone (no hand-over)
+bool NetHostReturnAllToLobby();               // the host returns everyone from an active match to the shared Game Lobby early
 uint64_t NetMigrSuccessor();                  // the host's current successor (0 none: leaving ends the server)
 std::wstring NetMigrNote(bool en = false);    // the migration's status line ("" none)
 

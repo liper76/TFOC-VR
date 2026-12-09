@@ -2677,6 +2677,12 @@ std::string PmHostMenu(void* view, const std::string& A, uintptr_t pc)
     PmItem(view, A, st, Fmt(NuTr(kTxtSrvHereRu, kTxtSrvHereEn), hi.gamePort, hi.queryPort));
     PmItem(view, A, st, hi.steamLobby ? NuTr(kTxtPmSteamYesRu, kTxtPmSteamYesEn) : NuTr(kTxtPmSteamNoRu, kTxtPmSteamNoEn));
 
+    {
+        char ppath[160] = "";
+        if (pc && ObjPath(pc, ppath, sizeof ppath) && (!_strnicmp(ppath, "MP_", 3) || !_strnicmp(ppath, "ESC_", 4))) {
+            PmItem(view, A, m, en ? L"Return All to Lobby" : L"\x0412 \x043B\x043E\x0431\x0431\x0438 \x0441\x043E \x0432\x0441\x0435\x043C\x0438", "tolobby");
+        }
+    }
     if (hi.steamLobby) PmItem(view, A, m, NuTr(kTxtPmInviteRu, kTxtPmInviteEn), "invite");
     PmItem(view, A, m, NetUiUseEnglish() ? L"Change Nickname" : L"\x0421\x043C\x0435\x043D\x0438\x0442\x044C \x043D\x0438\x043A", "nick");
     PmItem(view, A, m, NetUiUseEnglish() ? L"Text Chat" : L"\x0422\x0435\x043A\x0441\x0442\x043E\x0432\x044B\x0439 \x0447\x0430\x0442", "chat");
@@ -2873,6 +2879,11 @@ bool SrvRun(const std::string& cmd, uintptr_t cur)
     }
     if (!_stricmp(c, "leave")) { Log("netui: srv: leaving the server"); NetUiLeave(); return true; }
     if (nm != 2) { Log("netui: srv %s: not the host (net mode %d)", cmd.c_str(), nm); return true; }
+    if (!_stricmp(c, "tolobby")) {
+        Log("netui: srv: host returning all players to lobby early");
+        NetHostReturnAllToLobby();
+        return true;
+    }
 
     NetHostOptions o = NetGetHostOptions();
     const NetHostInfo hi = NetGetHostInfo();
