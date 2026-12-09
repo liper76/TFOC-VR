@@ -5043,8 +5043,21 @@ bool EngineInjectStreamingLevel(uintptr_t worldInfo, const wchar_t* levelPkgName
     const uintptr_t base = g_imgLo;
     const uintptr_t fnConstructAddr = base + 0x359D80u;
     const uintptr_t fnFNameAddr = base + 0x8C13E0u;
+    const uintptr_t fnLoadPkgAddr = base + 0x702A50u;
     const uintptr_t gErrorPtr = base + 0x15117A0u;
     const uintptr_t gMallocPtr = base + 0x15117B8u;
+
+    // Preload the map package on cold boot so `streamlevel in <pkg>` binds immediately without timing out.
+    if (!FindObject("UI_CustomCharacter_m.TheWorld.PersistentLevel")) {
+        typedef uintptr_t(__cdecl* LoadPackageFn)(uintptr_t inOuter, const wchar_t* filename, uint32_t loadFlags);
+        uintptr_t pkg = 0;
+        __try {
+            pkg = ((LoadPackageFn)fnLoadPkgAddr)(0, levelPkgName, 0);
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+            pkg = 0;
+        }
+        Log("engine: preloaded %ls package -> %08X", levelPkgName, (unsigned)pkg);
+    }
 
     uintptr_t gError = U32(gErrorPtr);
     uintptr_t gMalloc = U32(gMallocPtr);

@@ -7679,21 +7679,22 @@ static bool TryLiveCustomCharHangar(void* self, uintptr_t cam, TPOV* pov)
 static bool TryLiveFrontEndHangar(void* self, uintptr_t cam, TPOV* pov)
 {
     static bool s_tried = false, s_failed = false, s_found = false;
-    static int s_lastMapMode = 0;
-    static DWORD s_lobbySince = 0, s_streamAt = 0, s_scanAt = 0;
+    static int s_lastMapMode = 0, s_retries = 0;
+    static DWORD s_lobbySince = 0, s_streamAt = 0, s_scanAt = 0, s_movieEndAt = 0;
     static float s_hangarPos[3] = { 260.0f, 0.0f, 300.0f };
 
     // Live 3D UI_CustomCharacter_m rotunda hangar on BOTH Main Menu (UI_FrontEnd_m) AND MP/Escalation lobbies (UI_Lobby_m / UI_Lobby_ESC_m).
     // Falls back seamlessly to the D3D11 VR room (ark_hangar.jpg = UI_CustomCharacter_m 360 rotunda) if streaming is unavailable.
     const int mapMode = g_isLobbyOrCustomMap ? 2 : (g_isFrontEndMap ? 1 : 0);
     if (mapMode == 0 || g_cfg.menuRoomMode != 1 || MovieAnyPlaying() || g_panoCap.active) {
-        if (mapMode == 0) { s_tried = false; s_failed = false; s_found = false; s_lobbySince = 0; s_lastMapMode = 0; }
+        if (mapMode == 0) { s_tried = false; s_failed = false; s_found = false; s_lobbySince = 0; s_lastMapMode = 0; s_retries = 0; s_movieEndAt = 0; }
+        else if (MovieAnyPlaying()) { s_movieEndAt = GetTickCount(); }
         g_liveHangarActive = false;
         return false;
     }
     if (mapMode != s_lastMapMode) {
         s_lastMapMode = mapMode;
-        s_tried = false; s_failed = false; s_found = false; s_lobbySince = 0; s_streamAt = 0; s_scanAt = 0;
+        s_tried = false; s_failed = false; s_found = false; s_lobbySince = 0; s_streamAt = 0; s_scanAt = 0; s_retries = 0;
     }
     DWORD now = GetTickCount();
     if (!s_lobbySince) s_lobbySince = now;
@@ -7716,26 +7717,32 @@ static bool TryLiveFrontEndHangar(void* self, uintptr_t cam, TPOV* pov)
                 s_found = true;
                 Log("camera: live 3D UI_CustomCharacter_m lobby hangar active at %.0f %.0f %.0f",
                     s_hangarPos[0], s_hangarPos[1], s_hangarPos[2]);
-            } else if (!s_tried && (now - s_lobbySince >= 250)) {
-                uintptr_t pc = ReadU32(cam + g_pad.pcOwner);
-                if (pc && IsLiveObject(pc)) {
-                    s_tried = true;
-                    s_streamAt = now;
-                    if (mapMode == 1) {
-                        static int oWi = -2;
-                        if (oWi == -2) oWi = PropOffset("Engine.Actor.WorldInfo");
-                        uintptr_t wi = (oWi > 0) ? ReadU32(pc + oWi) : 0;
-                        if (!wi && oWi > 0) wi = ReadU32(cam + oWi);
-                        if (wi && IsLiveObject(wi)) {
-                            EngineInjectStreamingLevel(wi, L"UI_CustomCharacter_m");
+            } else {
+                const bool postMovieOk = (s_movieEndAt == 0) || (now - s_movieEndAt >= 400);
+                const bool wantTry = (!s_tried && (now - s_lobbySince >= 250) && postMovieOk) ||
+                                     (s_tried && mapMode == 1 && s_retries < 3 && (now - s_streamAt >= 3000) && postMovieOk);
+                if (wantTry) {
+                    uintptr_t pc = ReadU32(cam + g_pad.pcOwner);
+                    if (pc && IsLiveObject(pc)) {
+                        if (s_tried) s_retries++;
+                        s_tried = true;
+                        s_streamAt = now;
+                        if (mapMode == 1) {
+                            static int oWi = -2;
+                            if (oWi == -2) oWi = PropOffset("Engine.Actor.WorldInfo");
+                            uintptr_t wi = (oWi > 0) ? ReadU32(pc + oWi) : 0;
+                            if (!wi && oWi > 0) wi = ReadU32(cam + oWi);
+                            if (wi && IsLiveObject(wi)) {
+                                EngineInjectStreamingLevel(wi, L"UI_CustomCharacter_m");
+                            }
                         }
+                        Log("camera: lobby live hangar - requesting streamlevel in UI_CustomCharacter_m (mapMode=%d, try=%d)", mapMode, s_retries + 1);
+                        EngineConsoleCommand(pc, "streamlevel in UI_CustomCharacter_m");
                     }
-                    Log("camera: lobby live hangar - requesting streamlevel in UI_CustomCharacter_m (mapMode=%d)", mapMode);
-                    EngineConsoleCommand(pc, "streamlevel in UI_CustomCharacter_m");
+                } else if (s_tried && (now - s_streamAt > 6000) && (mapMode != 1 || s_retries >= 3)) {
+                    s_failed = true;
+                    Log("camera: live UI_CustomCharacter_m unavailable on this lobby -> D3D11 VR rotunda room active");
                 }
-            } else if (s_tried && (now - s_streamAt > 6000)) {
-                s_failed = true;
-                Log("camera: live UI_CustomCharacter_m unavailable on this lobby -> D3D11 VR rotunda room active");
             }
         }
         if (!s_found) { g_liveHangarActive = false; return false; }
@@ -7904,6 +7911,30 @@ static void __fastcall HookFillCameraCache(void* self, void* edx, TPOV* pov)
     if (gameplayCam) {
         g_liveHangarActive = false;
         g_gameplayTick = GetTickCount();
+        // Compensate UE3 LOD distance for wide VR FOV (~105 deg vs 70 deg flatscreen) so meshes don't pop to low-poly LODs up close
+        {
+            static int oLodDist = -2, oWi = -2, oAggLod = -1, oDropDet = -1;
+            static uint32_t mAggLod = 0, mDropDet = 0;
+            static uintptr_t s_lodPc = 0;
+            if (oLodDist == -2) {
+                oLodDist = PropOffset("Engine.PlayerController.LODDistanceFactor");
+                oWi = PropOffset("Engine.Actor.WorldInfo");
+                oAggLod = PropOffset("Engine.WorldInfo.bAggressiveLOD", &mAggLod);
+                oDropDet = PropOffset("Engine.WorldInfo.bDropDetail", &mDropDet);
+            }
+            uintptr_t pc = ReadU32((uintptr_t)self + g_pad.pcOwner);
+            if (pc && IsLiveObject(pc) && pc != s_lodPc) {
+                s_lodPc = pc;
+                if (oLodDist > 0) *(volatile float*)(pc + oLodDist) = 0.50f;
+                uintptr_t wi = (oWi > 0) ? ReadU32(pc + oWi) : 0;
+                if (wi && IsLiveObject(wi)) {
+                    if (oAggLod > 0 && mAggLod) *(volatile uint32_t*)(wi + oAggLod) &= ~mAggLod;
+                    if (oDropDet > 0 && mDropDet) *(volatile uint32_t*)(wi + oDropDet) &= ~mDropDet;
+                }
+                Log("camera: VR LOD compensation active (LODDistanceFactor=%.2f off=+%X, bAggressiveLOD=0, bDropDetail=0)",
+                    oLodDist > 0 ? 0.50f : -1.0f, oLodDist);
+            }
+        }
         // Feed live 3D head position, right-axis, team, and lobby flag to proximity voice chat
         {
             float hp[3] = { pov->x, pov->y, pov->z };

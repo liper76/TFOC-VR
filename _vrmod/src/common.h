@@ -614,7 +614,8 @@ bool VRHandsSwapped();                 // vr.cpp: the controllers' roles are swa
 bool BodyRightHandFree();
 bool BodyWeaponMuzzleOffset(float outRightUpFwdM[3]);              // body.cpp: auto-aligned muzzle offset in hand frame
 bool BodyWeaponMuzzleWorld(float outWorld[3]);
-bool BodyWeaponMuzzleWorldTransform(float outPos[3], int outRot[3], float outAxes[9]);                     // body.cpp: exact live 3D world muzzle tip of posed gun
+bool BodyWeaponMuzzleWorldTransform(float outPos[3], int outRot[3], float outAxes[9]);
+bool BodyIsManagedWeaponFX(uintptr_t psc);                     // body.cpp: exact live 3D world muzzle tip of posed gun
 bool BodyExecutionAnimActive(uintptr_t pawn); // body.cpp: true while Grimlock/robot plays a native Grapple_Execution/Assassinate custom anim
 void BodyTriggerSwordHitStop(float durationSec, float drag01 = 0.18f); // body.cpp: brief blade-bite hit-stop on Grimlock sword hit
 float CameraHealthFraction();          // camera.cpp: player health / max health (0..1, 1.0 when unknown/full)

@@ -1323,14 +1323,23 @@ static void StickToShorts(XrVector2f s, SHORT& outX, SHORT& outY, bool antiDeadz
     float r = sqrtf(s.x * s.x + s.y * s.y);
     if (r <= dz || r < 1e-5f) { outX = 0; outY = 0; return; }
     float t = std::min((r - dz) / (outer - dz), 1.0f);
-    float outMag = antiDeadzone ? (0.26f + 0.74f * t) : t;
     float ux = s.x / r, uy = s.y / r;
+    if (antiDeadzone) {
+        // Compensate TFOC's per-axis XInput deadzone (~0.24) per active axis so diagonals (forward+right)
+        // never lose their secondary axis or bend toward cardinal directions.
+        const float ax = fabsf(ux) * t, ay = fabsf(uy) * t;
+        const float ox = (ax > 0.02f) ? ((ux < 0.0f ? -1.0f : 1.0f) * (0.24f + 0.76f * ax)) : 0.0f;
+        const float oy = (ay > 0.02f) ? ((uy < 0.0f ? -1.0f : 1.0f) * (0.24f + 0.76f * ay)) : 0.0f;
+        outX = (SHORT)std::min(std::max((int)lroundf(ox * 32767.0f), -32767), 32767);
+        outY = (SHORT)std::min(std::max((int)lroundf(oy * 32767.0f), -32767), 32767);
+        return;
+    }
     if (menuSquare && t > 0.55f) {
         float m = std::max(fabsf(ux), fabsf(uy));
         if (m > 1e-4f) { ux /= m; uy /= m; }
     }
-    int ix = (int)lroundf(ux * outMag * 32767.0f);
-    int iy = (int)lroundf(uy * outMag * 32767.0f);
+    int ix = (int)lroundf(ux * t * 32767.0f);
+    int iy = (int)lroundf(uy * t * 32767.0f);
     outX = (SHORT)std::min(std::max(ix, -32767), 32767);
     outY = (SHORT)std::min(std::max(iy, -32767), 32767);
 }

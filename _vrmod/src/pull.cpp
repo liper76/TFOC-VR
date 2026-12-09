@@ -1145,6 +1145,25 @@ void StartFlight(int i)
             }
         };
         appendCompsFrom(g_off.comps);
+        if (g_off.allComps < 0 && nc > 0) {
+            // Auto-discover native AActor::AllComponents TArray (right beside Actor.Components +0x4C)
+            for (int probe = 0x34; probe <= 0x78; probe += 4) {
+                if (probe == g_off.comps) continue;
+                uint32_t a3[3] = {};
+                if (Read(p.actor + probe, a3, 12) && a3[0] >= 0x10000 && a3[1] >= (uint32_t)nc && a3[1] <= a3[2] && a3[2] <= 64) {
+                    uint32_t tmp[64] = {};
+                    if (Read(a3[0], tmp, a3[1] * 4)) {
+                        bool hasFirst = false;
+                        for (uint32_t k = 0; k < a3[1]; ++k) if (tmp[k] == comps[0]) { hasFirst = true; break; }
+                        if (hasFirst) {
+                            g_off.allComps = probe;
+                            Log("pull: discovered native Actor.AllComponents at +0x%X (n=%u)", probe, a3[1]);
+                            break;
+                        }
+                    }
+                }
+            }
+        }
         appendCompsFrom(g_off.allComps);
         if (bm) {
             bool dup = false;
@@ -1154,22 +1173,42 @@ void StartFlight(int i)
         auto pmHidden = [&](uintptr_t c) -> bool {
             return g_off.hidden >= 0 && g_off.hiddenMask && (ReadU32(c + g_off.hidden) & g_off.hiddenMask);
         };
-        if ((!pm || !IsLiveObject(pm) || !ObjClass(pm) || pmHidden(pm)) && nc > 0) {
+        auto pmHasWorldPos = [&](uintptr_t c) -> bool {
+            Vec3f wp = {}, ws0 = {};
+            int wr0[3] = {};
+            if (!ExtractCompWorldTransform(c, wp, wr0, ws0)) return false;
+            float dx = wp.x - p.aim.x, dy = wp.y - p.aim.y, dz = wp.z - p.aim.z;
+            return (wp.x * wp.x + wp.y * wp.y + wp.z * wp.z) > 1.0f && (dx * dx + dy * dy + dz * dz) < 600.0f * 600.0f;
+        };
+        bool pmAttached = false;
+        if (pm && IsLiveObject(pm) && ObjClass(pm) && !pmHidden(pm)) {
+            float pb[7] = {};
+            bool vb = Read(pm + g_off.bounds, pb, sizeof pb) && pb[6] > 1.0f && isfinite(pb[0]);
+            bool inC = false;
+            for (int k = 0; k < nc; k++) if (comps[k] == pm) { inC = true; break; }
+            pmAttached = vb || inC || pmHasWorldPos(pm);
+        }
+        if (!pmAttached && nc > 0) {
             uintptr_t bestMesh = 0;
             int visMeshes = 0;
             float bestZ = -1e9f;
             char mcn[96] = "";
             for (int k = 0; k < nc; k++) {
                 uintptr_t c = comps[k];
-                if (!c || !IsLiveObject(c) || !ClassName(c, mcn, sizeof mcn) || !strstr(mcn, "MeshComponent") || pmHidden(c)) continue;
-                visMeshes++;
+                if (!c || !IsLiveObject(c) || !ClassName(c, mcn, sizeof mcn) || pmHidden(c)) continue;
+                bool isMesh = strstr(mcn, "MeshComponent") != nullptr;
+                bool isPsc = strstr(mcn, "ParticleSystemComponent") != nullptr;
+                if (!isMesh && !isPsc) continue;
+                if (isMesh) visMeshes++;
                 if (bm && c == bm) continue;
                 float mb[7] = {};
                 if (Read(c + g_off.bounds, mb, sizeof mb) && mb[6] > 1.0f && isfinite(mb[2])) {
                     if (!bestMesh || mb[2] > bestZ) { bestMesh = c; bestZ = mb[2]; }
+                } else if (!bestMesh && pmHasWorldPos(c)) {
+                    bestMesh = c;
                 }
             }
-            if (visMeshes >= 2 && bestMesh) pm = bestMesh;
+            if ((visMeshes >= 2 || bm) && bestMesh) pm = bestMesh;
         }
         if (pm && IsLiveObject(pm) && ObjClass(pm)) {
             bool hiddenPm = pmHidden(pm);
@@ -1177,6 +1216,7 @@ void StartFlight(int i)
             bool validBounds = Read(pm + g_off.bounds, b, sizeof b) && b[6] > 1.0f && isfinite(b[0]) && isfinite(b[1]) && isfinite(b[2]);
             bool inComps = false;
             for (int k = 0; k < nc; k++) if (comps[k] == pm) { inComps = true; break; }
+            bool hasL2W = pmHasWorldPos(pm);
             // Count visible non-pm pedestal meshes FIRST: only use meshOnly when a pedestal exists!
             // Ground weapon pickup factories (nBase == 0) must move the whole actor so the weapon flies straight into the palm.
             uintptr_t tmpBase[8] = {};
@@ -1191,7 +1231,7 @@ void StartFlight(int i)
                     tmpBase[tmpNBase++] = c;
                 }
             }
-            if (!hiddenPm && tmpNBase > 0 && (validBounds || inComps)) {
+            if (!hiddenPm && tmpNBase > 0 && (validBounds || inComps || hasL2W)) {
                 g_fly.pickupMesh = pm;
                 g_fly.absT0 = ReadU32(pm + g_off.absT);
                 ReadVec(pm + g_off.translation, g_fly.meshTrans0);

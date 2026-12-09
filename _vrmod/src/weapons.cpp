@@ -694,18 +694,24 @@ static void FlashScan(uintptr_t pawn, bool robot, uintptr_t formObj)
             float was = *(float*)(o + scaleOff);
             if (fabsf(was - targetScale) > 0.02f) *(float*)(o + scaleOff) = targetScale;
         }
+        if (BodyIsManagedWeaponFX(o)) return;
         if (haveMuz && transOff > 0 && rotOff > 0 && l2wOff > 0) {
             float effSc = *(float*)(o + scaleOff);
             if (!(effSc > 0.01f && effSc < 10.0f)) effSc = targetScale;
+            float tipP[3] = {
+                muzP[0] + muzAxes[0] * 4.0f,
+                muzP[1] + muzAxes[1] * 4.0f,
+                muzP[2] + muzAxes[2] * 4.0f
+            };
             if (absTOff > 0 && absTMask) *(volatile uint32_t*)(o + absTOff) = ReadU32(o + absTOff) | absTMask;
             if (absROff > 0 && absRMask) *(volatile uint32_t*)(o + absROff) = ReadU32(o + absROff) | absRMask;
-            memcpy((void*)(o + transOff), muzP, 12);
+            memcpy((void*)(o + transOff), tipP, 12);
             memcpy((void*)(o + rotOff), muzR, 12);
             float l2w[16] = {
                 muzAxes[0] * effSc, muzAxes[1] * effSc, muzAxes[2] * effSc, 0.0f,
                 muzAxes[3] * effSc, muzAxes[4] * effSc, muzAxes[5] * effSc, 0.0f,
                 muzAxes[6] * effSc, muzAxes[7] * effSc, muzAxes[8] * effSc, 0.0f,
-                muzP[0],            muzP[1],            muzP[2],            1.0f
+                tipP[0],            tipP[1],            tipP[2],            1.0f
             };
             memcpy((void*)(o + l2wOff), l2w, sizeof l2w);
             if (utAddr) CallFlashUpdateTransformSafe(utAddr, o);

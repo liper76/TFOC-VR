@@ -2167,9 +2167,11 @@ void PlaceGunPieces(float* a, int elbow, int weapon, float k, bool nativeAnim = 
             }
             return;
         }
-        const GunPiece* src = haveRest ? g_gunShape : g_gunPiece;
+        // When drawing/switching to a weapon (!holstering), ALWAYS use the live animated `g_gunPiece`
+        // directly in `wr`/`wp` (the aligned VR hand weapon frame) so TFOC's Cybertronian arm-to-gun unfold
+        // animation plays smoothly on EVERY switch with ZERO teleport!
         for (int j = 0; j < g_gunPieceN; ++j) {
-            const GunPiece& g = src[j];
+            const GunPiece& g = g_gunPiece[j];
             float* b = a + g.bone * 8;
             SetBoneRot(b, Mul(wr, g.rot));
             Vec3 gunPos = Add(wp, Scl(Mul(wr, g.pos), k));
@@ -2286,11 +2288,142 @@ static uintptr_t GetUpdateTransformAddr()
     return addr;
 }
 
-// Align TnWeaponSawblade._SawBladeEffects (SawBlade_Weapon_FX, attached to R/L_Arm03_Elbow_XB in
-// WM.AnimatedMesh.Mesh->Attachments) to the placed 3D Sawblade weapon model so charging discs lock
-// onto the launcher muzzle slots instead of floating off the forearm.
-static void AlignSawbladeChargeFX(uintptr_t weapon, int elbowBone, const Mat3& gunRot, const Vec3& grip,
-                                  float wScale, const CompFrame& cf)
+struct ManagedWeaponFxEntry {
+    uintptr_t smc, psc, cls;
+    uint32_t name04, idx18;
+    float origLoc[3];
+    int origRot[3];
+    bool isMuzzle;
+};
+static ManagedWeaponFxEntry g_managedFx[32] = {};
+static int g_managedFxN = 0;
+
+// Universal post-SizeLimbs weapon FX attachment sync:
+// Updates SkeletalMeshComponent->Attachments (+0x2F8, stride 0x30) RelativeLocation (+0x0C) and
+// RelativeRotation (+0x18) directly in the active arm's FINAL post-SizeLimbs elbow bone space so
+// UE3's own UpdateChildComponents places ALL weapon FX (muzzle flashes, Sawblade/GearShredder charging
+// discs, TracerDart idle/muzzle FX, plasma glows) strictly on the 3D VR gun barrel with ZERO lag and
+// ZERO opposite-direction elbow swing!
+static void SyncWeaponAttachedFX(uintptr_t comp, uintptr_t weapon, int gunSide, const float* a, int n,
+                                 const Vec3& muzComp, const Mat3& muzRotComp)
+{
+    if (!weapon || !IsLiveObject(weapon) || g_isBruticus || !a || n <= 0) return;
+    const int side = (gunSide == 0) ? 0 : 1;
+    const int elbowBone = g_arm[side].elbow;
+    const int wpnBone = g_arm[side].weapon;
+    if (elbowBone < 0 || elbowBone >= n || wpnBone < 0 || wpnBone >= n) return;
+
+    static int s_init = 0, s_tmplOff = -1, s_absTOff = -1, s_absROff = -1;
+    static uint32_t s_absTMask = 0, s_absRMask = 0;
+    static uintptr_t s_pscCls = 0;
+    if (!s_init) {
+        s_init = 1;
+        s_pscCls  = FindObject("Engine.ParticleSystemComponent");
+        s_tmplOff = PropOffset("Engine.ParticleSystemComponent.Template");
+        s_absTOff = PropOffset("Engine.PrimitiveComponent.AbsoluteTranslation", &s_absTMask);
+        s_absROff = PropOffset("Engine.PrimitiveComponent.AbsoluteRotation", &s_absRMask);
+    }
+    if (!s_pscCls || s_tmplOff < 0) return;
+
+    const char* elbowName = g_sk.name[elbowBone];
+    const float* eb = a + elbowBone * 8;
+    const Mat3 bRot = BoneRot(eb);
+    const Vec3 bPos = V3(eb + 4);
+    const float bScale = (eb[7] > 0.05f && eb[7] < 10.0f) ? eb[7] : 1.0f;
+    const Mat3 bRotT = Tr(bRot);
+
+    const float* wb = a + wpnBone * 8;
+    const Mat3 wpnR = BoneRot(wb);
+    const Vec3 wpnP = V3(wb + 4);
+    const float wScale = (wb[7] > 0.05f && wb[7] < 10.0f) ? wb[7] : 1.0f;
+
+    const bool haveFrozen = (g_gunShapeN > 0 && g_gunShapeWeapon == weapon && g_gunShapeSide == side);
+    const Mat3& restElbR = haveFrozen ? g_gunShapeElbowRot : g_gunPieceElbowRot;
+    const Vec3& restElbP = haveFrozen ? g_gunShapeElbowPos : g_gunPieceElbowPos;
+
+    uintptr_t comps[18] = {};
+    int nc = 0;
+    if (comp && IsLiveObject(comp)) comps[nc++] = comp;
+    int ngm = GunMeshComps(weapon, comps + nc, 16);
+    if (ngm > 0) nc += ngm;
+
+    for (int ci = 0; ci < nc; ++ci) {
+        uintptr_t smc = comps[ci];
+        if (!smc || !IsLiveObject(smc)) continue;
+        uintptr_t attData = ReadU32(smc + 0x2F8);
+        uint32_t attNum = ReadU32(smc + 0x2F8 + 4);
+        if (attData < 0x10000 || attNum == 0 || attNum > 64) continue;
+        for (uint32_t i = 0; i < attNum; ++i) {
+            uintptr_t entry = attData + i * 0x30;
+            uintptr_t psc = ReadU32(entry + 0x00);
+            if (!psc || !IsLiveObject(psc) || !IsA(psc, s_pscCls)) continue;
+            char bn[64] = "";
+            if (!FNameStr(ReadU32(entry + 0x04), bn, sizeof bn) || _stricmp(bn, elbowName) != 0) continue;
+
+            uintptr_t pCls = ObjClass(psc);
+            uint32_t pN04 = ReadU32(psc + 0x04), pIdx18 = ReadU32(psc + 0x18);
+            ManagedWeaponFxEntry* ce = nullptr;
+            for (int k = 0; k < g_managedFxN; ++k) {
+                auto& c = g_managedFx[k];
+                if (c.smc == smc && c.psc == psc && c.cls == pCls && c.name04 == pN04 && c.idx18 == pIdx18) {
+                    ce = &c;
+                    break;
+                }
+            }
+            if (!ce) {
+                float origLoc[3] = {};
+                int origRot[3] = {};
+                if (!ReadMem(entry + 0x0C, origLoc, sizeof origLoc) || !ReadMem(entry + 0x18, origRot, sizeof origRot)) continue;
+                uintptr_t tmpl = ReadU32(psc + s_tmplOff);
+                char tn[96] = "";
+                if (tmpl && IsLiveObject(tmpl)) ObjName(tmpl, tn, sizeof tn);
+                bool isMuz = (ContainsCI(tn, "Muzzle") || ContainsCI(tn, "Flash")) &&
+                             !ContainsCI(tn, "Tracer") && !ContainsCI(tn, "Hit") && !ContainsCI(tn, "Impact") && !ContainsCI(tn, "Explosion");
+                int slot = (g_managedFxN < 32) ? g_managedFxN++ : (g_managedFxN - 1);
+                ce = &g_managedFx[slot];
+                *ce = {};
+                ce->smc = smc; ce->psc = psc; ce->cls = pCls; ce->name04 = pN04; ce->idx18 = pIdx18;
+                memcpy(ce->origLoc, origLoc, sizeof origLoc);
+                memcpy(ce->origRot, origRot, sizeof origRot);
+                ce->isMuzzle = isMuz;
+                Log("body: weapon FX attachment %08X (%s on %s, %s) synced to VR barrel",
+                    (unsigned)psc, tn[0] ? tn : "?", bn, isMuz ? "muzzle" : "weapon-part");
+            }
+
+            // Clear AbsoluteTranslation/Rotation so UE3's own UpdateChildComponents drives this PSC cleanly from Attachments[]
+            if (s_absTOff > 0 && s_absTMask) *(volatile uint32_t*)(psc + s_absTOff) = ReadU32(psc + s_absTOff) & ~s_absTMask;
+            if (s_absROff > 0 && s_absRMask) *(volatile uint32_t*)(psc + s_absROff) = ReadU32(psc + s_absROff) & ~s_absRMask;
+
+            Vec3 inCompP;
+            Mat3 inCompR;
+            if (ce->isMuzzle) {
+                inCompP = Add(muzComp, Scl(muzRotComp.col(0), 4.0f));
+                inCompR = muzRotComp;
+            } else {
+                Mat3 origR = RotatorToMat(ce->origRot[0], ce->origRot[1], ce->origRot[2]);
+                Vec3 origP = { ce->origLoc[0], ce->origLoc[1], ce->origLoc[2] };
+                Mat3 inWpnR = Mul(restElbR, origR);
+                Vec3 inWpnP = Add(restElbP, Mul(restElbR, origP));
+                inCompR = Mul(wpnR, inWpnR);
+                inCompP = Add(wpnP, Scl(Mul(wpnR, inWpnP), wScale));
+            }
+
+            Vec3 relLoc = Scl(Mul(bRotT, Sub(inCompP, bPos)), 1.0f / bScale);
+            Mat3 relRot = Mul(bRotT, inCompR);
+            int rr[3] = {};
+            MatToRotator(relRot, rr[0], rr[1], rr[2]);
+            float rl[3] = { relLoc.x, relLoc.y, relLoc.z };
+            __try {
+                memcpy((void*)(entry + 0x0C), rl, 12);
+                memcpy((void*)(entry + 0x18), rr, 12);
+            } __except (EXCEPTION_EXECUTE_HANDLER) {}
+        }
+    }
+}
+
+// Align TnWeaponSawblade._SawBladeEffects (legacy no-op: superseded by universal SyncWeaponAttachedFX post-SizeLimbs)
+static void AlignSawbladeChargeFX(uintptr_t, int, const Mat3&, const Vec3&, float, const CompFrame&) {}
+#if 0
 {
     if (!weapon || !IsLiveObject(weapon) || g_isBruticus || g_gunShapeN <= 0 ||
         elbowBone < 0 || elbowBone >= g_sk.n) return;
@@ -2413,6 +2546,7 @@ static void AlignSawbladeChargeFX(uintptr_t weapon, int elbowBone, const Mat3& g
         }
     }
 }
+#endif
 
 static bool IsWeaponCustomSlotReloading(uintptr_t comp)
 {
@@ -5043,6 +5177,8 @@ static Mat3 Orthonormal(const Mat3& r)
     return o;
 }
 static struct { uintptr_t mesh; int bone; bool rest; Mat3 rot; Vec3 pos; DWORD settleAt, at; } g_seatRest;
+static struct VehSeatRestCache { uintptr_t mesh; int bone; Vec3 pos; Mat3 rot; bool settled; DWORD levelMs; } g_vehRestCache[8];
+static int g_vehRestCacheN = 0;
 static struct { float shift[3]; DWORD tick; float rot[9]; DWORD rotTick; } g_seatShift;
 static void VehicleSeatCompose(uintptr_t comp, const float* a, int n)
 {
@@ -5074,7 +5210,7 @@ static void VehicleSeatCompose(uintptr_t comp, const float* a, int n)
     bool haveSeat = CameraVehicleSeatNow(seat);
     bool on = wantRot && l2wOff > 0 && n == g_vsk.n &&
               g_seatRest.bone < n && !CameraSceneOn() && ReadPawnPlace(pawn, loc, &yaw);
-    if (!on || WeaponsTransforming()) { g_seatRest.rest = false; g_seatRest.settleAt = 0; return; }
+    if (!on || WeaponsTransforming()) { g_seatRest.rest = false; g_seatRest.settleAt = 0; g_seatShift.tick = 0; return; }
     // Use live LocalToWorld when it already advanced past g_vehDrawn.l2w during dives/climbs; otherwise predict with VehicleFrameNow.
     float m[16], mc[16];
     for (int i = 0; i < 16; i++) { uint32_t u = ReadU32(comp + l2wOff + i * 4); memcpy(&mc[i], &u, 4); }
@@ -5118,36 +5254,70 @@ static void VehicleSeatCompose(uintptr_t comp, const float* a, int n)
     float l2wPDeg = fabsf((short)(uint16_t)l2wP * degPerUU);
     float l2wRDeg = fabsf((short)(uint16_t)l2wR * degPerUU);
     bool level = bonePitchDeg < 6.0f && boneRollDeg < 6.0f;
+    VehSeatRestCache* vCache = nullptr;
+    for (int ci = 0; ci < g_vehRestCacheN; ++ci) {
+        if (g_vehRestCache[ci].mesh == g_vsk.mesh && g_vehRestCache[ci].bone == g_seatRest.bone) { vCache = &g_vehRestCache[ci]; break; }
+    }
     if (!g_seatRest.rest) {
-        if (!g_seatRest.settleAt) g_seatRest.settleAt = now;
-        const DWORD settleMs = isFlying ? 80u : 400u;
-        if (now - g_seatRest.settleAt < settleMs) return;
-        // Strip terrain slope / mid-dive hull pitch & roll from l2w before capturing bone rest pose,
-        // while preserving genuine >65 deg mesh-axis bind orientations or >45 deg skeletal bind orientations.
-        Mat3 l2wLevel = (l2wPDeg <= 65.0f && l2wRDeg <= 65.0f) ? RotatorToMat(0, l2wY, 0) : l2wInYaw;
-        Mat3 boneOnly = isSwoop ? l2wLevel : Mul(l2wLevel, BoneRot(ba));
-        int bP = 0, bY = 0, bR = 0;
-        MatToRotator(boneOnly, bP, bY, bR);
-        float bPDeg = fabsf((short)(uint16_t)bP * degPerUU);
-        float bRDeg = fabsf((short)(uint16_t)bR * degPerUU);
-        bool boneAxis = !isSwoop && (bPDeg > 45.0f || bRDeg > 45.0f);
-        g_seatRest.rot = (boneAxis || still) ? boneOnly : RotatorToMat(0, bY, 0);
-        g_seatRest.pos = pr;
-        g_seatRest.rest = true;
-        g_seatRest.at = now;
-        float rel[3], ax[3][3];
-        Vec3 ey = { 0, 0, 0 };
-        if (CameraHeadPose(rel, ax)) ey = Mul(ryT, Vec3{ rel[0], rel[1], rel[2] });
-        Log("body: the seat's rest on the vehicle taken (%s, l2w=%.0f/%.0f deg): the bone %.0f %.0f %.0f from the pawn (forward right up), the seat "
-            "%.0f %.0f %.0f, the eyes %.0f %.0f %.0f", still ? "standing still" : "moving - again once still", l2wPDeg, l2wRDeg, pr.x, pr.y, pr.z,
-            sy.x, sy.y, sy.z, ey.x, ey.y, ey.z);
-    } else if (still && level && l2wPDeg < 4.0f && l2wRDeg < 4.0f) {
-        float dt = (now - g_seatRest.at) * 0.001f;
+        if (isFlying && vCache && vCache->settled) {
+            g_seatRest.pos = vCache->pos;
+            g_seatRest.rot = vCache->rot;
+            g_seatRest.rest = true;
+            g_seatRest.at = now;
+        } else {
+            if (!g_seatRest.settleAt) g_seatRest.settleAt = now;
+            const DWORD settleMs = isFlying ? 80u : 400u;
+            if (now - g_seatRest.settleAt < settleMs) return;
+            // Strip terrain slope / mid-dive hull pitch & roll from l2w before capturing bone rest pose,
+            // while preserving genuine >65 deg mesh-axis bind orientations or >45 deg skeletal bind orientations.
+            Mat3 l2wLevel = (l2wPDeg <= 65.0f && l2wRDeg <= 65.0f) ? RotatorToMat(0, l2wY, 0) : l2wInYaw;
+            Mat3 boneOnly = isSwoop ? l2wLevel : Mul(l2wLevel, BoneRot(ba));
+            int bP = 0, bY = 0, bR = 0;
+            MatToRotator(boneOnly, bP, bY, bR);
+            float bPDeg = fabsf((short)(uint16_t)bP * degPerUU);
+            float bRDeg = fabsf((short)(uint16_t)bR * degPerUU);
+            bool boneAxis = !isSwoop && (bPDeg > 45.0f || bRDeg > 45.0f);
+            g_seatRest.rot = (boneAxis || still) ? boneOnly : RotatorToMat(0, bY, 0);
+            // For flying jets entering mid-pitch/mid-bank, un-rotate hull pitch/roll out of pr so the rest offset is level!
+            Vec3 prInit = pr;
+            if (isFlying && (l2wPDeg > 2.0f || l2wRDeg > 2.0f) && l2wPDeg <= 65.0f && l2wRDeg <= 65.0f) {
+                Mat3 hullTilt = Mul(l2wInYaw, Tr(l2wLevel));
+                prInit = Mul(Tr(hullTilt), pr);
+            }
+            g_seatRest.pos = prInit;
+            g_seatRest.rest = true;
+            g_seatRest.at = now;
+            if (isFlying && !vCache) {
+                int slot = (g_vehRestCacheN < 8) ? g_vehRestCacheN++ : 7;
+                vCache = &g_vehRestCache[slot];
+                *vCache = { g_vsk.mesh, g_seatRest.bone, g_seatRest.pos, g_seatRest.rot, false, 0 };
+            }
+            float rel[3], ax[3][3];
+            Vec3 ey = { 0, 0, 0 };
+            if (CameraHeadPose(rel, ax)) ey = Mul(ryT, Vec3{ rel[0], rel[1], rel[2] });
+            Log("body: the seat's rest on the vehicle taken (%s, l2w=%.0f/%.0f deg): the bone %.0f %.0f %.0f from the pawn (forward right up), the seat "
+                "%.0f %.0f %.0f, the eyes %.0f %.0f %.0f", still ? "standing still" : "moving - again once still", l2wPDeg, l2wRDeg, prInit.x, prInit.y, prInit.z,
+                sy.x, sy.y, sy.z, ey.x, ey.y, ey.z);
+        }
+    } else if ((still && level && l2wPDeg < 4.0f && l2wRDeg < 4.0f) ||
+               (isFlying && vCache && !vCache->settled && l2wPDeg < 3.0f && l2wRDeg < 3.0f && bonePitchDeg < 3.0f && boneRollDeg < 3.0f)) {
+        DWORD dtMs = now - g_seatRest.at;
+        float dt = dtMs * 0.001f;
         float k = 1.0f - expf(-(dt < 0.1f ? dt : 0.1f) / 0.5f);
         g_seatRest.pos = Add(g_seatRest.pos, Scl(Sub(pr, g_seatRest.pos), k));
         Mat3 bl;
         for (int r = 0; r < 3; r++) for (int c = 0; c < 3; c++) bl.m[r][c] = g_seatRest.rot.m[r][c] + (rr.m[r][c] - g_seatRest.rot.m[r][c]) * k;
         g_seatRest.rot = Orthonormal(bl);
+        if (isFlying && vCache) {
+            vCache->pos = g_seatRest.pos;
+            vCache->rot = g_seatRest.rot;
+            vCache->levelMs += (dtMs < 100u ? dtMs : 100u);
+            if (vCache->levelMs >= 500u) {
+                vCache->settled = true;
+                Log("body: flying vehicle seat rest locked permanently for mesh %08X (pos %.0f %.0f %.0f)",
+                    (unsigned)g_vsk.mesh, vCache->pos.x, vCache->pos.y, vCache->pos.z);
+            }
+        }
     }
     g_seatRest.at = now;
     Mat3 t = Mul(rr, Tr(g_seatRest.rot));   // the hull/bone's turn since its rest (in pawn yaw frame)
@@ -7227,7 +7397,10 @@ static void RunRobotVRIK(uintptr_t comp, float* a, int n, bool liveDrawRefresh)
     g_syncValid = false;
     ArmsIK(comp, a, n, liveDrawRefresh);
     SizeLimbs(a, n);
-    if (g_syncValid) SyncWeaponMuzzleSockets(g_syncWep, g_syncGunSide, a, n, g_syncMuzComp, g_syncMuzRotComp);
+    if (g_syncValid) {
+        SyncWeaponMuzzleSockets(g_syncWep, g_syncGunSide, a, n, g_syncMuzComp, g_syncMuzRotComp);
+        SyncWeaponAttachedFX(comp, g_syncWep, g_syncGunSide, a, n, g_syncMuzComp, g_syncMuzRotComp);
+    }
     ApplyGrimlockSwordPose(a, n, liveDrawRefresh);
     ApplyBruticusFlamethrowerBarrel(a, n, liveDrawRefresh);
     if (!liveDrawRefresh) AlignBruticusFlamethrowerFX(comp, a, n, s_brutFlameNozzleBone);
@@ -10892,6 +11065,15 @@ bool BodyWeaponMuzzleWorldTransform(float outPos[3], int outRot[3], float outAxe
         for (int i = 0; i < 9; ++i) outAxes[i] = g_liveMuzzleAxes[i].load(std::memory_order_relaxed);
     }
     return true;
+}
+
+bool BodyIsManagedWeaponFX(uintptr_t psc)
+{
+    if (!psc) return false;
+    for (int i = 0; i < g_managedFxN; ++i) {
+        if (g_managedFx[i].psc == psc) return true;
+    }
+    return false;
 }
 // (not posed for half a second - vehicle form, a scene, no body: the right hand)
 int BodyGunSide() { return GetTickCount() - g_gunSideAt < 500 ? g_gunSideSeen : 1; }

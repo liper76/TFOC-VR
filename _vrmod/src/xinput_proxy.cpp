@@ -80,9 +80,16 @@ static void RouteTurning(XINPUT_GAMEPAD& g)
     float d = LeverInteractionActive() ? 0.0f : CameraMoveYawDelta();
     if (d != 0.0f && (g.sThumbLX || g.sThumbLY)) {
         float x = g.sThumbLX, y = g.sThumbLY, c = cosf(d), s = sinf(d);
-        auto clampS = [](float v) { return (SHORT)(v > 32767.0f ? 32767 : v < -32768.0f ? -32768 : v); };
-        g.sThumbLX = clampS(x * c + y * s);
-        g.sThumbLY = clampS(y * c - x * s);
+        float rx = x * c + y * s;
+        float ry = y * c - x * s;
+        float maxAbs = fmaxf(fabsf(rx), fabsf(ry));
+        if (maxAbs > 32767.0f) {
+            float sc = 32767.0f / maxAbs;
+            rx *= sc;
+            ry *= sc;
+        }
+        g.sThumbLX = (SHORT)lroundf(rx);
+        g.sThumbLY = (SHORT)lroundf(ry);
     }
 }
 
