@@ -353,6 +353,92 @@ struct VrNetSdkPkt {
 #pragma pack(pop)
 static_assert(sizeof(VrNetSdkPkt) == 96, "VrNetSdkPkt must be 96 bytes");
 
+// Proximity Voice & Chest Radio (Channel 2 'TVRV', 192 bytes fixed: 32B header + 160B IMA-ADPCM 16kHz 20ms mono)
+constexpr uint32_t kVrVoiceMagic = 0x56525654u; // 'TVRV'
+enum VrVoiceFlags : uint8_t {
+    kVrVoiceRadio = 1 << 0,   // chest radio PTT -> teammates across entire map
+    kVrVoiceLobby = 1 << 1,   // in lobby -> everyone hears everyone clearly
+};
+#pragma pack(push, 1)
+struct VrNetVoicePkt {
+    uint32_t magic;        // 'TVRV'
+    uint8_t  flags;        // VrVoiceFlags
+    uint8_t  teamId;       // 0=Autobot, 1=Decepticon, 255=none/FFA
+    uint16_t seq;
+    uint64_t senderId;     // offset +8 (stamped by steam_bridge host)
+    float    pos[3];       // UE3 world coords of speaker head
+    int16_t  adpcmPrev;    // IMA-ADPCM predictor state
+    uint8_t  adpcmIdx;     // IMA-ADPCM step index
+    uint8_t  payloadLen;   // <= 160 bytes (320 samples @ 16kHz = 20ms)
+    uint8_t  payload[160];
+};
+#pragma pack(pop)
+static_assert(sizeof(VrNetVoicePkt) == 192, "VrNetVoicePkt must be 192 bytes");
+
+// Text Chat (Channel 2 'TVRT', 208 bytes fixed, reliable)
+constexpr uint32_t kVrTextMagic = 0x54525654u; // 'TVRT'
+#pragma pack(push, 1)
+struct VrNetTextPkt {
+    uint32_t magic;        // 'TVRT'
+    uint8_t  flags;        // bit0 = teamOnly
+    uint8_t  teamId;       // sender team
+    uint16_t seq;
+    uint64_t senderId;     // offset +8
+    char     senderName[32];
+    char     text[160];    // UTF-8 null-terminated
+};
+#pragma pack(pop)
+static_assert(sizeof(VrNetTextPkt) == 208, "VrNetTextPkt must be 208 bytes");
+
+// Player Nickname & Class Level Sync (Channel 2 'TVRN', 80 bytes fixed, reliable)
+constexpr uint32_t kVrNameMagic = 0x4E525654u; // 'TVRN'
+#pragma pack(push, 1)
+struct VrNetNamePkt {
+    uint32_t magic;        // 'TVRN'
+    uint8_t  flags;
+    uint8_t  teamId;
+    uint16_t seq;
+    uint64_t senderId;     // offset +8
+    uint8_t  classLvl[4];  // Scout, Destroyer, Scientist, Titan levels (1..25)
+    char     name[60];     // UTF-8 null-terminated
+};
+#pragma pack(pop)
+static_assert(sizeof(VrNetNamePkt) == 80, "VrNetNamePkt must be 80 bytes");
+
+// Post-Match Lobby State & Team Switch Sync (Channel 2 'TVRL', 96 bytes fixed, reliable)
+constexpr uint32_t kVrLobbyMagic = 0x4C525654u; // 'TVRL'
+enum VrLobbyFlags : uint8_t {
+    kVrLobbyHostState     = 1 << 0, // host -> clients: mode/map/options
+    kVrLobbyClientTeamReq = 1 << 1, // client -> host: request team switch
+};
+#pragma pack(push, 1)
+struct VrNetLobbyPkt {
+    uint32_t magic;        // 'TVRL'
+    uint8_t  flags;        // VrLobbyFlags
+    uint8_t  teamId;       // requested team (0/1) for ClientTeamReq
+    uint16_t seq;
+    uint64_t senderId;     // offset +8
+    int32_t  mapId;
+    uint8_t  maxPlayers;
+    uint8_t  bossSel;
+    uint8_t  access;
+    uint8_t  reserved;
+    char     modeTag[16];
+    char     mapPkg[56];
+};
+#pragma pack(pop)
+static_assert(sizeof(VrNetLobbyPkt) == 96, "VrNetLobbyPkt must be 96 bytes");
+
+// Channel 2 queue helpers for Voice / Text / Name / Lobby
+void NetQueueVoicePkt(const VrNetVoicePkt& pkt);
+void NetQueueTextPkt(const VrNetTextPkt& pkt);
+void NetQueueNamePkt(const VrNetNamePkt& pkt);
+void NetQueueLobbyPkt(const VrNetLobbyPkt& pkt);
+std::string NetLookupPeerName(uint64_t senderId);
+void NetSetLocalVoiceContext(const float headPos[3], const float headRight[3], int teamId, bool inLobby);
+void NetGetLocalVoiceContext(float headPos[3], float headRight[3], int& teamId, bool& inLobby);
+
+
 void NetPublishSdkState(const VrNetSdkPkt& pkt);
 bool NetGetLatestHostSdkPkt(VrNetSdkPkt& out);
 int  NetGetRemoteSdkPkts(VrNetSdkPkt* out, int maxCount);

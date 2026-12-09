@@ -24,6 +24,7 @@
 //   call <obj> <func> [args]   a UFunction called on the game thread, outputs logged ("quoted strings" kept whole)
 #include "common.h"
 #include "vrkeyboard.h"
+#include "voice.h"
 #include "net.h"
 #include "netui.h"
 #include "serverbrowser.h"
@@ -2714,9 +2715,59 @@ void PauseMenuBuild(void* binding, uintptr_t pc, int nm)
         nm == 2 ? "server control added" : "server info added", g_pmSeq);
 }
 
+// Native Voice Chat submenu builder (injected inside native SettingsMenu_GFX & PauseMenu_GFX — NOT overlaid!)
+std::string PmVoiceMenu(void* view, const std::string& A, const std::string& parentArr)
+{
+    const bool en = NetUiUseEnglish();
+    std::string root;
+    const std::string sub = PmSub(view, A, parentArr, en ? L"Voice Chat" : L"\x0413\x043E\x043B\x043E\x0441\x043E\x0432\x043E\x0439 \x0447\x0430\x0442", &root);
+    if (sub.empty()) return {};
+    PmItem(view, A, sub, (en ? L"Voice Chat: " : L"\x0413\x043E\x043B\x043E\x0441\x043E\x0432\x043E\x0439 \x0447\x0430\x0442: ") + std::wstring(g_cfg.voiceEnabled ? (en ? L"ON" : L"\x0412\x041A\x041B") : (en ? L"OFF" : L"\x0412\x042B\x041A\x041B")), "voice toggle");
+    std::wstring devW = g_cfg.voiceDevice[0] ? W(g_cfg.voiceDevice) : (en ? L"Default" : L"\x041F\x043E \x0443\x043C\x043E\x043B\x0447\x0430\x043D\x0438\x044E");
+    if (devW.size() > 26) devW = devW.substr(0, 26) + L"...";
+    PmItem(view, A, sub, (en ? L"Mic: " : L"\x041C\x0438\x043A\x0440\x043E\x0444\x043E\x043D: ") + devW, "voice mic");
+    PmItem(view, A, sub, (en ? L"Proximity: " : L"\x041F\x0440\x043E\x043A\x0441\x0438\x043C\x0438\x0442\x0438: ") + std::wstring(g_cfg.voiceProxOpen ? (en ? L"Open Mic (25m)" : L"\x0412\x0441\x0435\x0433\x0434\x0430 \x0432\x043A\x043B (25\x043C)") : (en ? L"Radio Only" : L"\x0422\x043E\x043B\x044C\x043A\x043E \x0440\x0430\x0446\x0438\x044F")), "voice prox");
+    PmItem(view, A, sub, Fmt(en ? L"Voice Volume: %d%%" : L"\x0413\x0440\x043E\x043C\x043A\x043E\x0441\x0442\x044C: %d%%", g_cfg.voiceVolume), "voice vol");
+    PmItem(view, A, sub, Fmt(en ? L"Mic Gain: %d%%" : L"\x0423\x0441\x0438\x043B\x0435\x043D\x0438\x0435 \x043C\x0438\x043A: %d%%", g_cfg.voiceMicGain), "voice gain");
+    const wchar_t* vadLbl = g_cfg.voiceVad == 0 ? (en ? L"Low" : L"\x041D\x0438\x0437\x043A\x0438\x0439") : (g_cfg.voiceVad == 2 ? (en ? L"High" : L"\x0412\x044B\x0441\x043E\x043A\x0438\x0439") : (en ? L"Medium" : L"\x0421\x0440\x0435\x0434\x043D\x0438\x0439"));
+    PmItem(view, A, sub, (en ? L"Noise Gate: " : L"\x0428\x0443\x043C\x043E\x0434\x0430\x0432: ") + std::wstring(vadLbl), "voice vad");
+    PmItem(view, A, sub, (en ? L"Radio FX: " : L"\x042D\x0444\x0444\x0435\x043A\x0442 \x0440\x0430\x0446\x0438\x0438: ") + std::wstring(g_cfg.voiceRadioFx ? (en ? L"ON" : L"\x0412\x041A\x041B") : (en ? L"OFF" : L"\x0412\x042B\x041A\x041B")), "voice fx");
+    PmItem(view, A, sub, (en ? L"Mute Mic: " : L"\x041C\x0438\x043A\x0440\x043E\x0444\x043E\x043D: ") + std::wstring(g_cfg.voiceMuted ? (en ? L"MUTED" : L"\x041E\x0422\x041A\x041B") : (en ? L"ACTIVE" : L"\x0410\x041A\x0422\x0418\x0412\x0415\x041D")), "voice mute");
+    PmItem(view, A, sub, (en ? L"Change Nickname: " : L"\x0421\x043C\x0435\x043D\x0438\x0442\x044C \x043D\x0438\x043A: ") + W(NetGetPlayerName()), "nick");
+    return root;
+}
+
+// ReadValue(<Strings:UIText.Shared.Settings>): inject Voice Chat & Nickname natively into TFOC's SettingsMenu_GFX!
+bool SettingsMenuHook(void* obj, void* func, void* parms, void* result)
+{
+    if (StrArg(kFnReadValue, parms) != "<Strings:UIText.Shared.Settings>") return false;
+    NetCallOrigProcessEvent(obj, func, parms, result);
+    void* view = PauseView(obj);
+    if (!view) return true;
+    static const char* const kSetAnchors[] = {
+        "_root.shellAnchor_mc.shell_mc.menuAnchor_mc",
+        "_root.menuAnchor_mc",
+        "_root"
+    };
+    const char* A = nullptr;
+    double len = 0;
+    for (const char* a : kSetAnchors) {
+        if (GfxReadNum(view, (std::string(a) + ".RootMenuProvider.length").c_str(), &len) && len >= 1) { A = a; break; }
+    }
+    if (!A) return true;
+    g_pmSeq = 0;
+    const std::string item = PmVoiceMenu(view, A, "");
+    if (!item.empty()) {
+        PmInsert(view, std::string(A) + ".RootMenuProvider", item);
+        Log("netui: SettingsMenu_GFX injected native Voice Chat + Nickname submenu");
+    }
+    return true;
+}
+
 // ReadValue(<Strings:UIText.Pause.Paused>): the pause menu opens - the title read, our item put in
 bool PauseMenuHook(void* obj, void* func, void* parms, void* result)
 {
+    if (SettingsMenuHook(obj, func, parms, result)) return true;
     if (StrArg(kFnReadValue, parms) != kPauseTitle) return false;
     const uintptr_t pc = CameraPlayerController();
     const int nm = NetModeOf(pc);
@@ -2748,6 +2799,19 @@ bool SrvRun(const std::string& cmd, uintptr_t cur)
         return true;
     }
     if (!_stricmp(c, "nick")) { VrKeyboardOpenNickname(false); return true; }
+    if (!_stricmp(c, "voice") && tk.size() >= 2) {
+        const char* sub = tk[1].c_str();
+        if (!_stricmp(sub, "toggle")) { g_cfg.voiceEnabled = g_cfg.voiceEnabled ? 0 : 1; ConfigWriteKey(L"Voice", L"Enabled", g_cfg.voiceEnabled ? L"1" : L"0"); VoiceApplyConfig(); }
+        else if (!_stricmp(sub, "mic")) { VoiceCycleCaptureDevice(); }
+        else if (!_stricmp(sub, "prox")) { g_cfg.voiceProxOpen = g_cfg.voiceProxOpen ? 0 : 1; ConfigWriteKey(L"Voice", L"ProxOpen", g_cfg.voiceProxOpen ? L"1" : L"0"); }
+        else if (!_stricmp(sub, "vol")) { g_cfg.voiceVolume = (g_cfg.voiceVolume + 25) % 175; ConfigWriteKey(L"Voice", L"Volume", std::to_wstring(g_cfg.voiceVolume).c_str()); }
+        else if (!_stricmp(sub, "gain")) { g_cfg.voiceMicGain = (g_cfg.voiceMicGain >= 200) ? 50 : (g_cfg.voiceMicGain + 25); ConfigWriteKey(L"Voice", L"MicGain", std::to_wstring(g_cfg.voiceMicGain).c_str()); }
+        else if (!_stricmp(sub, "vad")) { g_cfg.voiceVad = (g_cfg.voiceVad + 1) % 3; ConfigWriteKey(L"Voice", L"Vad", std::to_wstring(g_cfg.voiceVad).c_str()); }
+        else if (!_stricmp(sub, "fx")) { g_cfg.voiceRadioFx = g_cfg.voiceRadioFx ? 0 : 1; ConfigWriteKey(L"Voice", L"RadioFx", g_cfg.voiceRadioFx ? L"1" : L"0"); }
+        else if (!_stricmp(sub, "mute")) { g_cfg.voiceMuted = g_cfg.voiceMuted ? 0 : 1; ConfigWriteKey(L"Voice", L"Muted", g_cfg.voiceMuted ? L"1" : L"0"); }
+        Log("netui: voice setting '%s' updated", sub);
+        return true;
+    }
     if (!_stricmp(c, "leave")) { Log("netui: srv: leaving the server"); NetUiLeave(); return true; }
     if (nm != 2) { Log("netui: srv %s: not the host (net mode %d)", cmd.c_str(), nm); return true; }
 

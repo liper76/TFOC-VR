@@ -8,6 +8,7 @@
 #include "common.h"
 #include "customchar.h"
 #include "vrkeyboard.h"
+#include "voice.h"
 #include "menuroom.h"
 #include "net.h"
 #include "serverbrowser.h"
@@ -4070,10 +4071,53 @@ static void UpdateInput()
             if (fuseFeedback >= 0) VRHaptic(fuseFeedback, fuseUse ? 0.65f : 0.35f, fuseUse ? 0.10f : 0.045f);
             if (fuseUse) p.wButtons |= XINPUT_GAMEPAD_X;
         }
-        bool useOk = g_cfg.gripUse && !WheelIsOpen() && WeaponsRobotForm() && !PlantBlocksUse() && !onTurret && !leverAhead && !fuseGrip;
+        // Contractors VR style left-chest/collarbone Grip Radio PTT (team-wide tactical radio)
+        static bool g_radioPttHeld = false;
+        static int  g_radioPttHand = -1;
+        {
+            XrPosef headR = {};
+            bool wantRadio = false;
+            int radioH = -1;
+            const XrTime rt = g_lastDisplayTime.load();
+            if (g_cfg.voiceEnabled && !g_cfg.voiceMuted && rt && LocateSpace(xr.viewSpace, rt, headR)) {
+                XrVector3f fwdR = QRot(headR.orientation, { 0, 0, -1 });
+                float hYaw = atan2f(-fwdR.x, -fwdR.z);
+                XrQuaternionf qHeadYaw = { 0.0f, sinf(hYaw * 0.5f), 0.0f, cosf(hYaw * 0.5f) };
+                XrVector3f chestOff = QRot(qHeadYaw, { VRHandsSwapped() ? 0.14f : -0.14f, -0.22f, -0.10f });
+                XrVector3f chestPos = { headR.position.x + chestOff.x, headR.position.y + chestOff.y, headR.position.z + chestOff.z };
+                for (int h = 0; h < 2; ++h) {
+                    const bool gDownH = (h == 0) ? gripDown : grip1Down;
+                    if (!gDownH) continue;
+                    if (h == 0 && (twoHand || bombL || g_in.equipHeld || g_desigHeld || onTurret || fuseGrip || leverAhead || PullHoldingProp(0))) continue;
+                    if (h == 1 && (bombR || onTurret || fuseGrip || leverAhead || PullHoldingProp(1))) continue;
+                    XrPosef hp = {};
+                    if (LocateSpace(xr.gripSpace[h], rt, hp)) {
+                        float dx = hp.position.x - chestPos.x, dy = hp.position.y - chestPos.y, dz = hp.position.z - chestPos.z;
+                        float rLim = (g_radioPttHeld && g_radioPttHand == h) ? 0.22f : 0.14f;
+                        if (dx * dx + dy * dy + dz * dz <= rLim * rLim) {
+                            wantRadio = true;
+                            radioH = h;
+                            break;
+                        }
+                    }
+                }
+            }
+            if (wantRadio && !g_radioPttHeld) {
+                VRHapticEx(radioH, 0.35f, 0.03f, 260.0f);
+                g_radioPttHand = radioH;
+            } else if (!wantRadio && g_radioPttHeld) {
+                if (g_radioPttHand >= 0) VRHapticEx(g_radioPttHand, 0.20f, 0.02f, 180.0f);
+                g_radioPttHand = -1;
+            }
+            g_radioPttHeld = wantRadio;
+            VoiceSetRadioPtt(wantRadio);
+        }
+        const bool radioL = g_radioPttHeld && g_radioPttHand == 0;
+        const bool radioR = g_radioPttHeld && g_radioPttHand == 1;
+        bool useOk = g_cfg.gripUse && !WheelIsOpen() && WeaponsRobotForm() && !PlantBlocksUse() && !onTurret && !leverAhead && !fuseGrip && !g_radioPttHeld;
         // (a free hand pointing at a pickup pulls it instead: pull.cpp — enabled for Bruticus too!)
-        bool pulled0 = !fuseGrip && gripDown && !g_in.gripWas && !twoHand && !bombL && !onTurret && !driving && !g_in.equipHeld && !g_desigHeld && !WheelIsOpen() && !g_brutShieldActive.load() && !PullHoldingProp(0) && !PullCanGrabProp(0) && PullGrab(0);
-        bool pulled1 = !fuseGrip && grip1Down && !g_in.grip1Was && !bombR && !onTurret && !driving && !WheelIsOpen() && ((!isBrut && !isGrim) || VRRightEmpty()) && !PullHoldingProp(1) && !PullCanGrabProp(1) && PullGrab(1);
+        bool pulled0 = !fuseGrip && !radioL && gripDown && !g_in.gripWas && !twoHand && !bombL && !onTurret && !driving && !g_in.equipHeld && !g_desigHeld && !WheelIsOpen() && !g_brutShieldActive.load() && !PullHoldingProp(0) && !PullCanGrabProp(0) && PullGrab(0);
+        bool pulled1 = !fuseGrip && !radioR && grip1Down && !g_in.grip1Was && !bombR && !onTurret && !driving && !WheelIsOpen() && ((!isBrut && !isGrim) || VRRightEmpty()) && !PullHoldingProp(1) && !PullCanGrabProp(1) && PullGrab(1);
         if (pulled0) g_in.pullLatched[0] = true;
         if (!gripDown) g_in.pullLatched[0] = false;
         if (pulled1) g_in.pullLatched[1] = true;
@@ -14907,6 +14951,10 @@ static void FlatOverlayPresent(IDXGISwapChain* sc)
     HWND rootWnd = sd.OutputWindow ? GetAncestor(sd.OutputWindow, GA_ROOT) : nullptr;
     if (!rootWnd) rootWnd = sd.OutputWindow;
     const bool fgOk = (!rootWnd || g_cfg.alwaysFocused || GetForegroundWindow() == rootWnd);
+    if (!VRIsRunning()) {
+        bool vKey = fgOk && !VrKeyboardIsOpen() && ((GetAsyncKeyState('V') & 0x8000) != 0);
+        VoiceSetRadioPtt(vKey);
+    }
     bool f9 = fgOk && ((GetAsyncKeyState(VK_F9) & 0x8000) != 0);
     bool esc = fgOk && ((GetAsyncKeyState(VK_ESCAPE) & 0x8000) != 0);
     long dbgSet = InterlockedExchange(&g_dbgSettings, -1);

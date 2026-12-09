@@ -5,6 +5,7 @@
 //    Lobby browser & P2P/Relay UDP tunnel).
 #include "common.h"
 #include "net.h"
+#include "voice.h"
 #include "bossmode.h"
 #include "netui.h"
 #include "MinHook.h"
@@ -19,6 +20,7 @@
 #include <mutex>
 #include <queue>
 #include <deque>
+#include <map>
 #include <unordered_map>
 #include <algorithm>
 
@@ -2505,8 +2507,25 @@ static bool ValidateAndSanitizeBossPkt(VrNetBossPkt& b)
     return true;
 }
 
+// Channel 2 queues & peer name table for Voice ('TVRV'), Text Chat ('TVRT'), Nickname ('TVRN'), Lobby ('TVRL')
+static std::mutex g_ch2ExtraMu;
+static std::deque<VrNetVoicePkt> g_voiceTxQ;
+static std::deque<VrNetTextPkt>  g_textTxQ;
+static std::deque<VrNetNamePkt>  g_nameTxQ;
+static std::deque<VrNetLobbyPkt> g_lobbyTxQ;
+static std::map<uint64_t, std::string> g_peerNames;
+static std::mutex g_voiceCtxMu;
+static float g_vcHeadPos[3] = {};
+static float g_vcHeadRight[3] = { 0.0f, 1.0f, 0.0f };
+static int   g_vcTeamId = 255;
+static bool  g_vcInLobby = false;
+
+void (*g_onTextChatRx)(const VrNetTextPkt&) = nullptr;
+void (*g_onLobbySyncRx)(const VrNetLobbyPkt&) = nullptr;
+
 DWORD WINAPI NetPoseThread(LPVOID)
 {
+    VoiceStart();
     WSADATA wsa = {};
     WSAStartup(MAKEWORD(2, 2), &wsa);
     SOCKET ps = INVALID_SOCKET;
@@ -2657,7 +2676,7 @@ DWORD WINAPI NetPoseThread(LPVOID)
 
         if (ps != INVALID_SOCKET) {
             for (int r = 0; r < 48; ++r) {
-                char rbuf[512];
+                char rbuf[2048];
                 sockaddr_in from = {}; int flen = sizeof(from);
                 int got = recvfrom(ps, rbuf, sizeof(rbuf), 0, (sockaddr*)&from, &flen);
                 if (got <= 0) break;
@@ -2836,6 +2855,72 @@ DWORD WINAPI NetPoseThread(LPVOID)
                             fromBridge ? "Steam" : "LAN", (unsigned long long)pkt.senderId, pkt.propId, pkt.state);
                     }
                     if (hostActive) {
+                        sendToLanPeers(rbuf, got, !fromBridge, pKey);
+                        if (!fromBridge && role == "HOST") sendToBridgePose(rbuf, got);
+                    }
+                    continue;
+                }
+
+                // Voice ('TVRV', 192 B), Text ('TVRT', 208 B), Nickname ('TVRN', 80 B), Lobby ('TVRL', 96 B)
+                if (got == (int)sizeof(VrNetVoicePkt) && *(uint32_t*)rbuf == kVrVoiceMagic) {
+                    VrNetVoicePkt vp = {};
+                    memcpy(&vp, rbuf, sizeof(vp));
+                    if (vp.senderId == myId && !loopOk) continue;
+                    if (!loopOk && !acceptClientSrc(from, fromBridge)) continue;
+                    const uint64_t pKey = ((uint64_t)from.sin_addr.s_addr << 16) | (uint64_t)from.sin_port;
+                    if (hostActive && !fromBridge && !registerLanPeer(pKey, from, vp.senderId, false)) continue;
+                    VoiceOnRemotePacket(vp);
+                    if (hostActive) {
+                        sendToLanPeers(rbuf, got, !fromBridge, pKey);
+                        if (!fromBridge && role == "HOST") sendToBridgePose(rbuf, got);
+                    }
+                    continue;
+                }
+                if (got == (int)sizeof(VrNetTextPkt) && *(uint32_t*)rbuf == kVrTextMagic) {
+                    VrNetTextPkt tp = {};
+                    memcpy(&tp, rbuf, sizeof(tp));
+                    tp.senderName[sizeof(tp.senderName) - 1] = '\0';
+                    tp.text[sizeof(tp.text) - 1] = '\0';
+                    if (tp.senderId == myId && !loopOk) continue;
+                    if (!loopOk && !acceptClientSrc(from, fromBridge)) continue;
+                    const uint64_t pKey = ((uint64_t)from.sin_addr.s_addr << 16) | (uint64_t)from.sin_port;
+                    if (hostActive && !fromBridge && !registerLanPeer(pKey, from, tp.senderId, false)) continue;
+                    if (g_onTextChatRx) g_onTextChatRx(tp);
+                    if (hostActive) {
+                        sendToLanPeers(rbuf, got, !fromBridge, pKey);
+                        if (!fromBridge && role == "HOST") sendToBridgePose(rbuf, got);
+                    }
+                    continue;
+                }
+                if (got == (int)sizeof(VrNetNamePkt) && *(uint32_t*)rbuf == kVrNameMagic) {
+                    VrNetNamePkt np = {};
+                    memcpy(&np, rbuf, sizeof(np));
+                    np.name[sizeof(np.name) - 1] = '\0';
+                    if (np.senderId == myId && !loopOk) continue;
+                    if (!loopOk && !acceptClientSrc(from, fromBridge)) continue;
+                    const uint64_t pKey = ((uint64_t)from.sin_addr.s_addr << 16) | (uint64_t)from.sin_port;
+                    if (hostActive && !fromBridge && !registerLanPeer(pKey, from, np.senderId, false)) continue;
+                    if (np.name[0]) {
+                        std::lock_guard<std::mutex> lk(g_ch2ExtraMu);
+                        g_peerNames[np.senderId] = np.name;
+                    }
+                    if (hostActive) {
+                        sendToLanPeers(rbuf, got, !fromBridge, pKey);
+                        if (!fromBridge && role == "HOST") sendToBridgePose(rbuf, got);
+                    }
+                    continue;
+                }
+                if (got == (int)sizeof(VrNetLobbyPkt) && *(uint32_t*)rbuf == kVrLobbyMagic) {
+                    VrNetLobbyPkt lp = {};
+                    memcpy(&lp, rbuf, sizeof(lp));
+                    lp.modeTag[sizeof(lp.modeTag) - 1] = '\0';
+                    lp.mapPkg[sizeof(lp.mapPkg) - 1] = '\0';
+                    if (lp.senderId == myId && !loopOk) continue;
+                    if (!loopOk && !acceptClientSrc(from, fromBridge)) continue;
+                    const uint64_t pKey = ((uint64_t)from.sin_addr.s_addr << 16) | (uint64_t)from.sin_port;
+                    if (hostActive && !fromBridge && !registerLanPeer(pKey, from, lp.senderId, false)) continue;
+                    if (g_onLobbySyncRx) g_onLobbySyncRx(lp);
+                    if (hostActive && (lp.flags & kVrLobbyHostState)) {
                         sendToLanPeers(rbuf, got, !fromBridge, pKey);
                         if (!fromBridge && role == "HOST") sendToBridgePose(rbuf, got);
                     }
@@ -3035,6 +3120,38 @@ DWORD WINAPI NetPoseThread(LPVOID)
                     }
                 }
                 if (sendSdk) dispatchLocalCh2(&sp, sizeof(sp));
+            }
+
+            // Outbound Voice ('TVRV'), Text ('TVRT'), Nickname ('TVRN'), Lobby ('TVRL') queues
+            {
+                std::deque<VrNetVoicePkt> vq;
+                std::deque<VrNetTextPkt>  tq;
+                std::deque<VrNetNamePkt>  nq;
+                std::deque<VrNetLobbyPkt> lq;
+                {
+                    std::lock_guard<std::mutex> lk(g_ch2ExtraMu);
+                    vq.swap(g_voiceTxQ);
+                    tq.swap(g_textTxQ);
+                    nq.swap(g_nameTxQ);
+                    lq.swap(g_lobbyTxQ);
+                }
+                for (auto& p : vq) { p.magic = kVrVoiceMagic; p.senderId = myId; dispatchLocalCh2(&p, sizeof(p)); }
+                for (auto& p : tq) { p.magic = kVrTextMagic;  p.senderId = myId; dispatchLocalCh2(&p, sizeof(p)); }
+                for (auto& p : nq) { p.magic = kVrNameMagic;  p.senderId = myId; dispatchLocalCh2(&p, sizeof(p)); }
+                for (auto& p : lq) { p.magic = kVrLobbyMagic; p.senderId = myId; dispatchLocalCh2(&p, sizeof(p)); }
+
+                static DWORD s_lastNameBc = 0;
+                if (now - s_lastNameBc >= 2000u) {
+                    s_lastNameBc = now;
+                    std::string nm = NetGetPlayerName();
+                    if (!nm.empty()) {
+                        VrNetNamePkt np = {};
+                        np.magic = kVrNameMagic;
+                        np.senderId = myId;
+                        strncpy_s(np.name, nm.c_str(), _TRUNCATE);
+                        dispatchLocalCh2(&np, sizeof(np));
+                    }
+                }
             }
         }
 
@@ -5651,4 +5768,56 @@ void NetSetPlayerName(const std::string& utf8Name, bool customOverride)
 void NetOnChatSubmitted(const std::string& utf8Text, bool teamOnly)
 {
     Log("chat: local submit (team=%d): %s", (int)teamOnly, utf8Text.c_str());
+}
+
+void NetQueueVoicePkt(const VrNetVoicePkt& pkt)
+{
+    std::lock_guard<std::mutex> lk(g_ch2ExtraMu);
+    if (g_voiceTxQ.size() < 24) g_voiceTxQ.push_back(pkt);
+}
+
+void NetQueueTextPkt(const VrNetTextPkt& pkt)
+{
+    std::lock_guard<std::mutex> lk(g_ch2ExtraMu);
+    if (g_textTxQ.size() < 32) g_textTxQ.push_back(pkt);
+}
+
+void NetQueueNamePkt(const VrNetNamePkt& pkt)
+{
+    std::lock_guard<std::mutex> lk(g_ch2ExtraMu);
+    if (g_nameTxQ.size() < 16) g_nameTxQ.push_back(pkt);
+}
+
+void NetQueueLobbyPkt(const VrNetLobbyPkt& pkt)
+{
+    std::lock_guard<std::mutex> lk(g_ch2ExtraMu);
+    if (g_lobbyTxQ.size() < 16) g_lobbyTxQ.push_back(pkt);
+}
+
+std::string NetLookupPeerName(uint64_t senderId)
+{
+    std::lock_guard<std::mutex> lk(g_ch2ExtraMu);
+    auto it = g_peerNames.find(senderId);
+    if (it != g_peerNames.end() && !it->second.empty()) return it->second;
+    char buf[32];
+    _snprintf_s(buf, _TRUNCATE, "Player_%04X", (unsigned)(senderId & 0xFFFFu));
+    return buf;
+}
+
+void NetSetLocalVoiceContext(const float headPos[3], const float headRight[3], int teamId, bool inLobby)
+{
+    std::lock_guard<std::mutex> lk(g_voiceCtxMu);
+    if (headPos) memcpy(g_vcHeadPos, headPos, 12);
+    if (headRight) memcpy(g_vcHeadRight, headRight, 12);
+    g_vcTeamId = teamId;
+    g_vcInLobby = inLobby;
+}
+
+void NetGetLocalVoiceContext(float headPos[3], float headRight[3], int& teamId, bool& inLobby)
+{
+    std::lock_guard<std::mutex> lk(g_voiceCtxMu);
+    if (headPos) memcpy(headPos, g_vcHeadPos, 12);
+    if (headRight) memcpy(headRight, g_vcHeadRight, 12);
+    teamId = g_vcTeamId;
+    inLobby = g_vcInLobby;
 }

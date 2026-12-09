@@ -814,7 +814,7 @@ static void PumpTunnel()
 
     // 3) Steam P2P Channel 2 (VR IK Pose Sync 124/136 B 'TVRP', Boss State Sync 64/88 B 'TVRB', host migration 96 B 'TVRM',
     //    prop physics sync 68 B 'TVRO') <-> local UDP poseSock
-    for (int lim2 = 0; lim2 < 32 && net->IsP2PPacketAvailable(&msgSz, 2); ++lim2) {
+    for (int lim2 = 0; lim2 < 96 && net->IsP2PPacketAvailable(&msgSz, 2); ++lim2) {
         if (msgSz > sizeof(buf)) {
             std::vector<uint8_t> drain(std::min<uint32_t>(msgSz, 65536u));
             net->ReadP2PPacket(drain.data(), (uint32_t)drain.size(), &msgSz, &sender, 2);
@@ -827,25 +827,29 @@ static void PumpTunnel()
             const bool isBossClientGrab = (msgSz == 88 && magic == 0x42525654u && (buf[14] & 0x24u) != 0);
             const bool isMigr = (msgSz == 96  && magic == 0x4D525654u);
             const bool isProp = ((msgSz == 68 || msgSz == 88) && magic == 0x4F525654u);
-            const bool isSdk  = (msgSz == 96  && magic == 0x53525654u);
-            if (!isPose && !isBoss && !isMigr && !isProp && !isSdk) continue;
+            const bool isSdk   = (msgSz == 96  && magic == 0x53525654u);
+            const bool isVoice = (msgSz == 192 && magic == 0x56525654u);
+            const bool isText  = (msgSz == 208 && magic == 0x54525654u);
+            const bool isName  = (msgSz == 80  && magic == 0x4E525654u);
+            const bool isLobby = (msgSz == 96  && magic == 0x4C525654u);
+            if (!isPose && !isBoss && !isMigr && !isProp && !isSdk && !isVoice && !isText && !isName && !isLobby) continue;
             uint64_t sid = sender.ConvertToUint64();
             if (g_st.role == kHost && (!IsLobbyMember(sid) || (isBoss && !isBossClientGrab))) continue;   // host accepts only client-boss grab packets from clients
             if (g_st.role == kClient && sid != g_st.hostId) continue;
-            if (g_st.role == kHost && (isPose || isMigr || isProp || isSdk)) memcpy(buf + 8, &sid, sizeof(sid));   // stamp authoritative Steam senderId
+            if (g_st.role == kHost && (isPose || isMigr || isProp || isSdk || isVoice || isText || isName || isLobby)) memcpy(buf + 8, &sid, sizeof(sid));   // stamp authoritative Steam senderId
             g_st.poseRx++;
             if (g_st.poseSock != INVALID_SOCKET && g_st.poseClientKnown) {
                 sendto(g_st.poseSock, (const char*)buf, (int)msgSz, 0,
                        (const sockaddr*)&g_st.poseClientAddr, sizeof(g_st.poseClientAddr));
             }
-            if (g_st.role == kHost && (isPose || isProp || isSdk)) {
-                const EP2PSend how = (isSdk || (isProp && buf[5] >= 4 && buf[5] <= 6)) ? k_EP2PSendReliable : k_EP2PSendUnreliableNoDelay;
+            if (g_st.role == kHost && (isPose || isProp || isSdk || isVoice || isText || isName || isLobby)) {
+                const EP2PSend how = (isSdk || isText || isName || isLobby || (isProp && buf[5] >= 4 && buf[5] <= 6)) ? k_EP2PSendReliable : k_EP2PSendUnreliableNoDelay;
                 RelayCh2ToLobbyMembers(net, now, buf, msgSz, how, sid, true);
             }
         }
     }
     if (g_st.poseSock != INVALID_SOCKET) {
-        for (int n = 0; n < 32; ++n) {
+        for (int n = 0; n < 96; ++n) {
             sockaddr_in from = {}; int flen = sizeof(from);
             int r = recvfrom(g_st.poseSock, (char*)buf, sizeof(buf), 0, (sockaddr*)&from, &flen);
             if (r <= 0) break;
@@ -859,20 +863,24 @@ static void PumpTunnel()
             const bool isBoss = isBossHost || isBossClientGrab;
             const bool isMigr = (r == 96  && magic == 0x4D525654u);
             const bool isProp = ((r == 68 || r == 88) && magic == 0x4F525654u);
-            const bool isSdk  = (r == 96  && magic == 0x53525654u);
+            const bool isSdk   = (r == 96  && magic == 0x53525654u);
+            const bool isVoice = (r == 192 && magic == 0x56525654u);
+            const bool isText  = (r == 208 && magic == 0x54525654u);
+            const bool isName  = (r == 80  && magic == 0x4E525654u);
+            const bool isLobby = (r == 96  && magic == 0x4C525654u);
             if (isMigr) {   // reliable: the host's last plan when it leaves must get through
                 if (g_st.role == kHost) {
                     RelayCh2ToLobbyMembers(net, now, buf, (uint32_t)r, k_EP2PSendReliable, 0, false);
                 } else if (g_st.role == kClient && g_st.hostId) {
                     net->SendP2PPacket(CSteamID(g_st.hostId), buf, (uint32_t)r, k_EP2PSendReliable, 2);
                 }
-            } else if (isPose || isBoss || isProp || isSdk) {
+            } else if (isPose || isBoss || isProp || isSdk || isVoice || isText || isName || isLobby) {
                 // Only send Boss packets reliably on escape (0x20) or match-end phase (>= 3), avoiding Channel 2 head-of-line stalls!
                 const bool reliableBoss = isBoss && (((buf[14] & 0x20u) != 0) || (r >= 6 && buf[5] >= 3));
-                const EP2PSend how = (isSdk || reliableBoss || (isProp && buf[5] >= 4 && buf[5] <= 6)) ? k_EP2PSendReliable : k_EP2PSendUnreliableNoDelay;
+                const EP2PSend how = (isSdk || isText || isName || isLobby || reliableBoss || (isProp && buf[5] >= 4 && buf[5] <= 6)) ? k_EP2PSendReliable : k_EP2PSendUnreliableNoDelay;
                 if (g_st.role == kHost) {
                     RelayCh2ToLobbyMembers(net, now, buf, (uint32_t)r, how, 0, true);
-                } else if (g_st.role == kClient && g_st.hostId && (isPose || isProp || isSdk || isBossClientGrab)) {
+                } else if (g_st.role == kClient && g_st.hostId && (isPose || isProp || isSdk || isVoice || isText || isName || isLobby || isBossClientGrab)) {
                     net->SendP2PPacket(CSteamID(g_st.hostId), buf, (uint32_t)r, how, 2);
                     g_st.poseTx++;
                 }
