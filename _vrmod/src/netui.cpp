@@ -25,6 +25,7 @@
 #include "common.h"
 #include "vrkeyboard.h"
 #include "voice.h"
+#include "progression.h"
 #include "net.h"
 #include "netui.h"
 #include "serverbrowser.h"
@@ -1122,6 +1123,7 @@ void LobbyWatch()
     }
     if (!_stricmp(sn, "PartyHost") && !g_refreshedInLobby) {
         g_refreshedInLobby = true;
+        ProgressionTick(true, false);
         static bool s_nickPrompted = false;
         if (NetNeedsNicknamePrompt() && !s_nickPrompted) {
             s_nickPrompted = true;

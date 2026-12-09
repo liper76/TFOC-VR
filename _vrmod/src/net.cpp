@@ -7,6 +7,7 @@
 #include "net.h"
 #include "voice.h"
 #include "textchat.h"
+#include "progression.h"
 #include "bossmode.h"
 #include "netui.h"
 #include "MinHook.h"
@@ -2528,6 +2529,7 @@ DWORD WINAPI NetPoseThread(LPVOID)
 {
     VoiceStart();
     TextChatInit();
+    ProgressionInit();
     WSADATA wsa = {};
     WSAStartup(MAKEWORD(2, 2), &wsa);
     SOCKET ps = INVALID_SOCKET;

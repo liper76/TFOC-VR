@@ -30,6 +30,7 @@
 #include "vrkeyboard.h"
 #include "voice.h"
 #include "textchat.h"
+#include "progression.h"
 #include "sdk_mods.h"
 #include "serverbrowser.h"
 #include <stdio.h>
@@ -1656,12 +1657,13 @@ static void RunLine(const char* line)
         GfxQueue(line);
     } else if (!strncmp(line, "cc ", 3) || !_stricmp(line, "cc")) {
         CustomCharDebugCmd(line[2] == ' ' ? line + 3 : "");
-    } else if (!strncmp(line, "vrkb ", 5) || !_stricmp(line, "vrkb")) {
-        VrKeyboardDebugCmd(line[4] == ' ' ? line + 5 : "");
-    } else if (!strncmp(line, "voice ", 6) || !_stricmp(line, "voice")) {
-        VoiceDebugCmd(line[5] == ' ' ? line + 6 : "");
-    } else if (!strncmp(line, "chat ", 5)) {
-        TextChatDebugCmd(line + 5);
+    } else if (!strncmp(line, "vrkb ", 5) || !_stricmp(line, "vrkb") ||
+               !strncmp(line, "voice ", 6) || !_stricmp(line, "voice") ||
+               !strncmp(line, "chat ", 5) || !strncmp(line, "xp ", 3) || !_stricmp(line, "xp")) {
+        if (!strncmp(line, "vrkb", 4)) VrKeyboardDebugCmd(line[4] == ' ' ? line + 5 : "");
+        else if (!strncmp(line, "voice", 5)) VoiceDebugCmd(line[5] == ' ' ? line + 6 : "");
+        else if (!strncmp(line, "chat ", 5)) TextChatDebugCmd(line + 5);
+        else ProgressionDebugCmd(line[2] == ' ' ? line + 3 : "");
     } else if (!strncmp(line, "mp ", 3) || !_stricmp(line, "mp")) {
         NetHandleCommand(line + (strlen(line) >= 3 ? 3 : 2));
     } else if (sscanf_s(line, "switchlevel %255s", a, 256u) == 1) {
