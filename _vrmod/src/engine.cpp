@@ -2430,6 +2430,7 @@ static void (__fastcall* g_origFn872AA0)(void* self, void*) = nullptr;
 static uint32_t (__fastcall* g_origFn7560B0)(void* self, void*) = nullptr;
 static void (__fastcall* g_origFn620930)(void* comp, void*, uint32_t bWillReattach) = nullptr;
 static void (__fastcall* g_origFn851CF0)(void* self, void*, void* a1, void* a2) = nullptr;
+static void (__fastcall* g_origFn4D1710)(void* self, void*, void* inScene, void* inOwner, void* l2w) = nullptr;
 
 static bool InExeImg(uintptr_t p)
 {
@@ -2521,6 +2522,32 @@ static void __fastcall HookFn851CF0(void* self, void*, void* a1, void* a2)
         return;
     }
     g_origFn851CF0(self, nullptr, a1, a2);
+}
+static void __fastcall HookFn4D1710(void* self, void*, void* inScene, void* inOwner, void* l2w)
+{
+    uintptr_t obj = (uintptr_t)self;
+    if (!obj || obj < 0x10000u || (obj & 3u) != 0) {
+        static DWORD s_lastLog = 0;
+        DWORD now = GetTickCount();
+        if (now - s_lastLog > 500) {
+            s_lastLog = now;
+            Log("engine: guarded invalid UActorComponent %08X (owner=%08X) at +0x4D1710",
+                (unsigned)obj, (unsigned)(uintptr_t)inOwner);
+        }
+        return;
+    }
+    uintptr_t vt = U32(obj);
+    if (!InExeImg(vt)) {
+        static DWORD s_lastLog = 0;
+        DWORD now = GetTickCount();
+        if (now - s_lastLog > 500) {
+            s_lastLog = now;
+            Log("engine: guarded freed/corrupt UActorComponent %08X (vt=%08X, owner=%08X) at +0x4D1710",
+                (unsigned)obj, (unsigned)vt, (unsigned)(uintptr_t)inOwner);
+        }
+        return;
+    }
+    g_origFn4D1710(self, nullptr, inScene, inOwner, l2w);
 }
 static void __fastcall HookFn872AA0(void* self, void*)
 {
@@ -2864,9 +2891,23 @@ void EngineInstallTravelGuards()
             }
         }
     }
-    Log("engine: ServerTravel/Checkpoint crash guards (+0x872AA0=%s, +0x7560B0=%s, +0x952920=%s, +0x620930=%s, +0x851CF0=%s, +0x593520=%s, +0x4CECDF=%s, +0x15FEC0=%s, +0x8C30C0=%s)",
+    bool ok10 = false;
+    {
+        constexpr uint32_t kRvaCompCondAttach4D1710 = 0x4D1710u;
+        static const uint8_t kSig10[14] = {
+            0x56, 0x8B, 0xF1, 0xF6, 0x46, 0x38, 0x01, 0x74, 0x05, 0xE8, 0xE2, 0xD6, 0x1D, 0x00
+        };
+        uint8_t got10[14] = {};
+        if (Rd((uintptr_t)(base + kRvaCompCondAttach4D1710), got10, sizeof got10) &&
+            !memcmp(got10, kSig10, sizeof kSig10)) {
+            MH_STATUS s = MH_CreateHook(base + kRvaCompCondAttach4D1710, (void*)HookFn4D1710, (void**)&g_origFn4D1710);
+            if (s == MH_OK) s = MH_EnableHook(base + kRvaCompCondAttach4D1710);
+            ok10 = (s == MH_OK);
+        }
+    }
+    Log("engine: ServerTravel/Checkpoint crash guards (+0x872AA0=%s, +0x7560B0=%s, +0x952920=%s, +0x620930=%s, +0x851CF0=%s, +0x593520=%s, +0x4CECDF=%s, +0x15FEC0=%s, +0x8C30C0=%s, +0x4D1710=%s)",
         ok1 ? "ok" : "skip", ok2 ? "ok" : "skip", ok3 ? "ok" : "skip", ok4 ? "ok" : "skip", ok5 ? "ok" : "skip", ok6 ? "ok" : "skip", ok7 ? "ok" : "skip",
-        ok8 ? "ok" : "skip", ok9 ? "ok" : "skip");
+        ok8 ? "ok" : "skip", ok9 ? "ok" : "skip", ok10 ? "ok" : "skip");
 }
 
 int EngineWorldNetMode(uintptr_t actor)

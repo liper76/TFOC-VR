@@ -7710,6 +7710,7 @@ static bool TryLiveFrontEndHangar(void* self, uintptr_t cam, TPOV* pov)
     if (!s_lobbySince) s_lobbySince = now;
     if (s_failed) { g_liveHangarActive = false; return false; }
 
+    PullEnsureLevelArrays(cam);
     if (!s_found) {
         if (now - s_scanAt >= 200) {
             s_scanAt = now;
