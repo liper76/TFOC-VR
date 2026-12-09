@@ -2625,6 +2625,7 @@ std::string PmHostMenu(void* view, const std::string& A, uintptr_t pc)
 
     if (hi.steamLobby) PmItem(view, A, m, NuTr(kTxtPmInviteRu, kTxtPmInviteEn), "invite");
     PmItem(view, A, m, NetUiUseEnglish() ? L"Change Nickname" : L"\x0421\x043C\x0435\x043D\x0438\x0442\x044C \x043D\x0438\x043A", "nick");
+    PmItem(view, A, m, NetUiUseEnglish() ? L"Text Chat" : L"\x0422\x0435\x043A\x0441\x0442\x043E\x0432\x044B\x0439 \x0447\x0430\x0442", "chat");
     // a successor named (a player whose game takes servers over): leaving hands the server to it, "stop" ends it
     if (NetMigrSuccessor()) {
         PmItem(view, A, m, NuTr(kTxtPmHandRu, kTxtPmHandEn), "leave");
@@ -2668,6 +2669,7 @@ std::string PmClientMenu(void* view, const std::string& A, uintptr_t pc)
     const std::string ip = NetConnectedServerIp();
     PmItem(view, A, m, NuTr(kTxtPmAddrRu, kTxtPmAddrEn) + (ip.empty() ? std::wstring(NuTr(kTxtPmViaSteamRu, kTxtPmViaSteamEn)) : W(ip)));
     PmItem(view, A, m, NetUiUseEnglish() ? L"Change Nickname" : L"\x0421\x043C\x0435\x043D\x0438\x0442\x044C \x043D\x0438\x043A", "nick");
+    PmItem(view, A, m, NetUiUseEnglish() ? L"Text Chat" : L"\x0422\x0435\x043A\x0441\x0442\x043E\x0432\x044B\x0439 \x0447\x0430\x0442", "chat");
     PmItem(view, A, m, NuTr(kTxtPmLeaveRu, kTxtPmLeaveEn), "leave");
     return root;
 }
@@ -2799,6 +2801,7 @@ bool SrvRun(const std::string& cmd, uintptr_t cur)
         return true;
     }
     if (!_stricmp(c, "nick")) { VrKeyboardOpenNickname(false); return true; }
+    if (!_stricmp(c, "chat")) { VrKeyboardOpenChat(false); return true; }
     if (!_stricmp(c, "voice") && tk.size() >= 2) {
         const char* sub = tk[1].c_str();
         if (!_stricmp(sub, "toggle")) { g_cfg.voiceEnabled = g_cfg.voiceEnabled ? 0 : 1; ConfigWriteKey(L"Voice", L"Enabled", g_cfg.voiceEnabled ? L"1" : L"0"); VoiceApplyConfig(); }

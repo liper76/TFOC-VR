@@ -6,6 +6,7 @@
 #include "common.h"
 #include "net.h"
 #include "voice.h"
+#include "textchat.h"
 #include "bossmode.h"
 #include "netui.h"
 #include "MinHook.h"
@@ -2526,6 +2527,7 @@ void (*g_onLobbySyncRx)(const VrNetLobbyPkt&) = nullptr;
 DWORD WINAPI NetPoseThread(LPVOID)
 {
     VoiceStart();
+    TextChatInit();
     WSADATA wsa = {};
     WSAStartup(MAKEWORD(2, 2), &wsa);
     SOCKET ps = INVALID_SOCKET;
@@ -2885,7 +2887,7 @@ DWORD WINAPI NetPoseThread(LPVOID)
                     if (!loopOk && !acceptClientSrc(from, fromBridge)) continue;
                     const uint64_t pKey = ((uint64_t)from.sin_addr.s_addr << 16) | (uint64_t)from.sin_port;
                     if (hostActive && !fromBridge && !registerLanPeer(pKey, from, tp.senderId, false)) continue;
-                    if (g_onTextChatRx) g_onTextChatRx(tp);
+                    TextChatOnRemotePacket(tp);
                     if (hostActive) {
                         sendToLanPeers(rbuf, got, !fromBridge, pKey);
                         if (!fromBridge && role == "HOST") sendToBridgePose(rbuf, got);
@@ -5767,7 +5769,7 @@ void NetSetPlayerName(const std::string& utf8Name, bool customOverride)
 
 void NetOnChatSubmitted(const std::string& utf8Text, bool teamOnly)
 {
-    Log("chat: local submit (team=%d): %s", (int)teamOnly, utf8Text.c_str());
+    TextChatSendLocal(utf8Text, teamOnly);
 }
 
 void NetQueueVoicePkt(const VrNetVoicePkt& pkt)

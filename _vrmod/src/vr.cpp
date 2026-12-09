@@ -9,6 +9,7 @@
 #include "customchar.h"
 #include "vrkeyboard.h"
 #include "voice.h"
+#include "textchat.h"
 #include "menuroom.h"
 #include "net.h"
 #include "serverbrowser.h"
@@ -14389,6 +14390,66 @@ static bool RenderMenuRoomProjection(ID3D11Texture2D* bb, XrTime displayTime, co
     return true;
 }
 
+static Chain g_chatChain;
+static bool  g_chatUploaded = false;
+
+static bool BuildTextChatHud(const XrPosef& head, XrCompositionLayerQuad& out)
+{
+    int cw = 0, ch = 0;
+    bool dirty = false;
+    const uint32_t* px = TextChatPixels(cw, ch, dirty, VrKeyboardIsOpen());
+    if (!px || cw <= 0 || ch <= 0) return false;
+    if (!g_chatChain.sc && !CreateChain(g_chatChain, (uint32_t)cw, (uint32_t)ch)) return false;
+    if (dirty || !g_chatUploaded) {
+        XrSwapchainImageAcquireInfo ai = { XR_TYPE_SWAPCHAIN_IMAGE_ACQUIRE_INFO };
+        XrSwapchainImageWaitInfo wi = { XR_TYPE_SWAPCHAIN_IMAGE_WAIT_INFO };
+        wi.timeout = XR_INFINITE_DURATION;
+        uint32_t idx = 0;
+        if (XR_FAILED(xrAcquireSwapchainImage(g_chatChain.sc, &ai, &idx))) return false;
+        xrWaitSwapchainImage(g_chatChain.sc, &wi);
+        bool rgba = xr.format == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB || xr.format == DXGI_FORMAT_R8G8B8A8_UNORM;
+        ID3D11DeviceContext* imm = nullptr;
+        xr.device->GetImmediateContext(&imm);
+        if (rgba) {
+            static std::vector<uint32_t> tmp;
+            tmp.resize((size_t)cw * (size_t)ch);
+            for (size_t i = 0; i < tmp.size(); ++i) {
+                uint32_t c = px[i];
+                tmp[i] = (c & 0xFF00FF00u) | ((c & 0xFFu) << 16) | ((c >> 16) & 0xFFu);
+            }
+            imm->UpdateSubresource(g_chatChain.images[idx].texture, 0, nullptr, tmp.data(), (UINT)cw * 4u, 0);
+        } else {
+            imm->UpdateSubresource(g_chatChain.images[idx].texture, 0, nullptr, px, (UINT)cw * 4u, 0);
+        }
+        imm->Release();
+        XrSwapchainImageReleaseInfo ri = { XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO };
+        xrReleaseSwapchainImage(g_chatChain.sc, &ri);
+        g_chatUploaded = true;
+    }
+    XrVector3f fwd = QRot(head.orientation, { 0, 0, -1 });
+    float yaw = atan2f(-fwd.x, -fwd.z);
+    XrQuaternionf qYaw = { 0.0f, sinf(yaw * 0.5f), 0.0f, cosf(yaw * 0.5f) };
+    XrVector3f dir = QRot(qYaw, { 0, 0, -1 });
+    XrVector3f rgt = QRot(qYaw, { 1, 0, 0 });
+    const float dist = 1.25f;
+    XrVector3f pos = {
+        head.position.x + dir.x * dist - rgt.x * 0.34f,
+        head.position.y - 0.28f,
+        head.position.z + dir.z * dist - rgt.z * 0.34f
+    };
+    const float w = 0.62f;
+    const float h = w * ((float)ch / (float)cw);
+    out = { XR_TYPE_COMPOSITION_LAYER_QUAD };
+    out.layerFlags = XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT;
+    out.space = xr.localSpace;
+    out.eyeVisibility = XR_EYE_VISIBILITY_BOTH;
+    out.subImage.swapchain = g_chatChain.sc;
+    out.subImage.imageRect = { { 0, 0 }, { cw, ch } };
+    out.pose = { qYaw, pos };
+    out.size = { w, h };
+    return true;
+}
+
 static Chain g_vrKbChain;
 static bool  g_vrKbUploaded = false;
 static float g_vrKbYaw = 0.0f;
@@ -14709,6 +14770,8 @@ static void PresentFrame(ID3D11Texture2D* bb)
             if (BuildPanelLaserRay(head, vrKb, fs.predictedDisplayTime, vrKbRay, false))
                 pushLayer((const XrCompositionLayerBaseHeader*)&vrKbRay);
         }
+        XrCompositionLayerQuad chatHud;
+        if (BuildTextChatHud(head, chatHud)) pushLayer((const XrCompositionLayerBaseHeader*)&chatHud);
         XrCompositionLayerQuad bossHud;
         if (playMarks && BuildBossHud(head, bossHud)) pushLayer((const XrCompositionLayerBaseHeader*)&bossHud);
         XrCompositionLayerQuad qteHud;
@@ -14815,6 +14878,10 @@ static void PresentFrame(ID3D11Texture2D* bb)
         pushT((const XrCompositionLayerBaseHeader*)&theaterKb);
         if (BuildPanelLaserRay(headPose, theaterKb, fs.predictedDisplayTime, theaterKbRay, false))
             pushT((const XrCompositionLayerBaseHeader*)&theaterKbRay);
+    }
+    XrCompositionLayerQuad theaterChat = {};
+    if (BuildTextChatHud(headPose, theaterChat)) {
+        pushT((const XrCompositionLayerBaseHeader*)&theaterChat);
     }
     XrFrameEndInfo ei = { XR_TYPE_FRAME_END_INFO };
     ei.displayTime = fs.predictedDisplayTime;
@@ -14954,6 +15021,12 @@ static void FlatOverlayPresent(IDXGISwapChain* sc)
     if (!VRIsRunning()) {
         bool vKey = fgOk && !VrKeyboardIsOpen() && ((GetAsyncKeyState('V') & 0x8000) != 0);
         VoiceSetRadioPtt(vKey);
+        static bool s_tWas = false, s_yWas = false;
+        bool tKey = fgOk && !VrKeyboardIsOpen() && !g_set.open && !ServerBrowserIsOpen() && ((GetAsyncKeyState('T') & 0x8000) != 0);
+        bool yKey = fgOk && !VrKeyboardIsOpen() && !g_set.open && !ServerBrowserIsOpen() && ((GetAsyncKeyState('Y') & 0x8000) != 0);
+        if (tKey && !s_tWas) VrKeyboardOpenChat(false);
+        else if (yKey && !s_yWas) VrKeyboardOpenChat(true);
+        s_tWas = tKey; s_yWas = yKey;
     }
     bool f9 = fgOk && ((GetAsyncKeyState(VK_F9) & 0x8000) != 0);
     bool esc = fgOk && ((GetAsyncKeyState(VK_ESCAPE) & 0x8000) != 0);
@@ -15070,6 +15143,25 @@ static void FlatOverlayPresent(IDXGISwapChain* sc)
         }
 
         // 1.75) Virtual Keyboard / Nickname Prompt overlay (flatscreen PC mode)
+        {
+            static ID3D11Texture2D* fChatTex = nullptr;
+            static ID3D11ShaderResourceView* fChatSrv = nullptr;
+            int cw = 0, ch = 0; bool cDirty = false;
+            const uint32_t* cpx = TextChatPixels(cw, ch, cDirty, kbOpen);
+            if (cpx && cw > 0 && ch > 0) {
+                if (!fChatTex) {
+                    D3D11_TEXTURE2D_DESC td = { (UINT)cw, (UINT)ch, 1, 1, DXGI_FORMAT_B8G8R8A8_UNORM, {1,0}, D3D11_USAGE_DEFAULT, D3D11_BIND_SHADER_RESOURCE, 0, 0 };
+                    if (SUCCEEDED(dev->CreateTexture2D(&td, nullptr, &fChatTex)) && fChatTex) dev->CreateShaderResourceView(fChatTex, nullptr, &fChatSrv);
+                }
+                if (fChatTex && fChatSrv) {
+                    if (cDirty) imm->UpdateSubresource(fChatTex, 0, nullptr, cpx, (UINT)cw * 4u, 0);
+                    float pw = std::min((float)bd.Width * 0.36f, 520.0f);
+                    float ph = pw * ((float)ch / (float)cw);
+                    D3D11_VIEWPORT vp = { 24.0f, (float)bd.Height - ph - 32.0f, pw, ph, 0.0f, 1.0f };
+                    fBlit.Draw(dev, imm, fChatSrv, rtv, bd.Width, bd.Height, isLinear, true, &vp, true);
+                }
+            }
+        }
         if (kbOpen) {
             static ID3D11Texture2D* fKbTex = nullptr;
             static ID3D11ShaderResourceView* fKbSrv = nullptr;

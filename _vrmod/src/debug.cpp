@@ -29,6 +29,7 @@
 #include "customchar.h"
 #include "vrkeyboard.h"
 #include "voice.h"
+#include "textchat.h"
 #include "sdk_mods.h"
 #include "serverbrowser.h"
 #include <stdio.h>
@@ -1659,6 +1660,8 @@ static void RunLine(const char* line)
         VrKeyboardDebugCmd(line[4] == ' ' ? line + 5 : "");
     } else if (!strncmp(line, "voice ", 6) || !_stricmp(line, "voice")) {
         VoiceDebugCmd(line[5] == ' ' ? line + 6 : "");
+    } else if (!strncmp(line, "chat ", 5)) {
+        TextChatDebugCmd(line + 5);
     } else if (!strncmp(line, "mp ", 3) || !_stricmp(line, "mp")) {
         NetHandleCommand(line + (strlen(line) >= 3 ? 3 : 2));
     } else if (sscanf_s(line, "switchlevel %255s", a, 256u) == 1) {
