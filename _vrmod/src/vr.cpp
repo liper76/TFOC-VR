@@ -13516,56 +13516,59 @@ static void DrawTeletraanHexIcon(HDC dc, int cx, int cy, int r, int iconKind, bo
     COLORREF iconCol = isHov ? RGB(255, 240, 195) : (isAct ? RGB(255, 210, 110) : RGB(180, 244, 255));
 
     HBRUSH br = CreateSolidBrush(fillCol);
-    HPEN pn = CreatePen(PS_SOLID, isHov ? 4 : 3, edgeCol);
+    HPEN pn = CreatePen(PS_SOLID, isHov ? 5 : 4, edgeCol);
     HGDIOBJ ob = SelectObject(dc, br), op = SelectObject(dc, pn);
     Polygon(dc, hex, 6);
     SelectObject(dc, op); SelectObject(dc, ob); DeleteObject(br); DeleteObject(pn);
 
-    // Vector icon inside hexagon
-    HPEN ipn = CreatePen(PS_SOLID, 3, iconCol);
+    // Vector icon inside hexagon (scaled proportionally with radius r)
+    const float s = (float)r / 52.0f;
+    auto sx = [&](float v) { return cx + (int)roundf(v * s); };
+    auto sy = [&](float v) { return cy + (int)roundf(v * s); };
+    HPEN ipn = CreatePen(PS_SOLID, 4, iconCol);
     HGDIOBJ oip = SelectObject(dc, ipn);
     HBRUSH nullBr = (HBRUSH)GetStockObject(NULL_BRUSH);
     HGDIOBJ oib = SelectObject(dc, nullBr);
     switch (iconKind) {
-        case 0: // Scale (Figurine <-> Full Size): two vertical bars + diagonal expand arrow
-            Rectangle(dc, cx - 18, cy + 2, cx - 6, cy + 18);
-            Rectangle(dc, cx + 2, cy - 16, cx + 18, cy + 18);
-            MoveToEx(dc, cx - 14, cy - 6, nullptr); LineTo(dc, cx - 4, cy - 16);
-            MoveToEx(dc, cx - 12, cy - 16, nullptr); LineTo(dc, cx - 4, cy - 16); LineTo(dc, cx - 4, cy - 8);
+        case 0: // Scale (Figurine <-> Full Size)
+            Rectangle(dc, sx(-18), sy(2), sx(-6), sy(18));
+            Rectangle(dc, sx(2), sy(-16), sx(18), sy(18));
+            MoveToEx(dc, sx(-14), sy(-6), nullptr); LineTo(dc, sx(-4), sy(-16));
+            MoveToEx(dc, sx(-12), sy(-16), nullptr); LineTo(dc, sx(-4), sy(-16)); LineTo(dc, sx(-4), sy(-8));
             break;
         case 1: // Focus: reticle circle + 4 crosshair ticks
-            Ellipse(dc, cx - 15, cy - 15, cx + 15, cy + 15);
-            MoveToEx(dc, cx - 22, cy, nullptr); LineTo(dc, cx - 10, cy);
-            MoveToEx(dc, cx + 10, cy, nullptr); LineTo(dc, cx + 22, cy);
-            MoveToEx(dc, cx, cy - 22, nullptr); LineTo(dc, cx, cy - 10);
-            MoveToEx(dc, cx, cy + 10, nullptr); LineTo(dc, cx, cy + 22);
+            Ellipse(dc, sx(-15), sy(-15), sx(15), sy(15));
+            MoveToEx(dc, sx(-22), sy(0), nullptr); LineTo(dc, sx(-10), sy(0));
+            MoveToEx(dc, sx(10), sy(0), nullptr); LineTo(dc, sx(22), sy(0));
+            MoveToEx(dc, sx(0), sy(-22), nullptr); LineTo(dc, sx(0), sy(-10));
+            MoveToEx(dc, sx(0), sy(10), nullptr); LineTo(dc, sx(0), sy(22));
             break;
         case 2: // Transform: Cybertronian twin shifting chevrons
-            MoveToEx(dc, cx - 18, cy - 6, nullptr); LineTo(dc, cx, cy - 18); LineTo(dc, cx + 18, cy - 6);
-            MoveToEx(dc, cx - 18, cy + 6, nullptr); LineTo(dc, cx, cy + 18); LineTo(dc, cx + 18, cy + 6);
-            MoveToEx(dc, cx - 10, cy, nullptr); LineTo(dc, cx + 10, cy);
+            MoveToEx(dc, sx(-18), sy(-6), nullptr); LineTo(dc, sx(0), sy(-18)); LineTo(dc, sx(18), sy(-6));
+            MoveToEx(dc, sx(-18), sy(6), nullptr); LineTo(dc, sx(0), sy(18)); LineTo(dc, sx(18), sy(6));
+            MoveToEx(dc, sx(-10), sy(0), nullptr); LineTo(dc, sx(10), sy(0));
             break;
         case 3: // 1P Try-On: VR visor helmet silhouette
             {
-                POINT helm[6] = { {cx - 16, cy - 10}, {cx, cy - 20}, {cx + 16, cy - 10},
-                                  {cx + 14, cy + 14}, {cx, cy + 18}, {cx - 14, cy + 14} };
+                POINT helm[6] = { {sx(-16), sy(-10)}, {sx(0), sy(-20)}, {sx(16), sy(-10)},
+                                  {sx(14), sy(14)}, {sx(0), sy(18)}, {sx(-14), sy(14)} };
                 Polygon(dc, helm, 6);
-                Rectangle(dc, cx - 12, cy - 4, cx + 12, cy + 5);
+                Rectangle(dc, sx(-12), sy(-4), sx(12), sy(5));
             }
             break;
         case 4: // Reset: circular arrow
-            Arc(dc, cx - 15, cy - 15, cx + 15, cy + 15, cx + 12, cy - 10, cx - 14, cy - 4);
-            MoveToEx(dc, cx - 16, cy - 12, nullptr); LineTo(dc, cx - 14, cy - 2); LineTo(dc, cx - 5, cy - 5);
+            Arc(dc, sx(-15), sy(-15), sx(15), sy(15), sx(12), sy(-10), sx(-14), sy(-4));
+            MoveToEx(dc, sx(-16), sy(-12), nullptr); LineTo(dc, sx(-14), sy(-2)); LineTo(dc, sx(-5), sy(-5));
             break;
         case 5: // Back [B]: sleek left return arrow
-            MoveToEx(dc, cx + 16, cy, nullptr); LineTo(dc, cx - 14, cy);
-            MoveToEx(dc, cx - 2, cy - 13, nullptr); LineTo(dc, cx - 15, cy); LineTo(dc, cx - 2, cy + 13);
+            MoveToEx(dc, sx(16), sy(0), nullptr); LineTo(dc, sx(-14), sy(0));
+            MoveToEx(dc, sx(-2), sy(-13), nullptr); LineTo(dc, sx(-15), sy(0)); LineTo(dc, sx(-2), sy(13));
             break;
     }
     SelectObject(dc, oib); SelectObject(dc, oip); DeleteObject(ipn);
 
     SetTextColor(dc, isHov ? RGB(255, 224, 130) : (isAct ? RGB(255, 198, 90) : RGB(150, 228, 245)));
-    RECT rc = { cx - 98, cy + r + 4, cx + 98, cy + r + 32 };
+    RECT rc = { cx - 115, cy + r + 6, cx + 115, cy + r + 44 };
     DrawTextW(dc, caption, -1, &rc, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
 }
 
@@ -13574,16 +13577,16 @@ static int BuildCustomCharToolbar(const XrPosef& head, XrTime time, XrCompositio
 {
     if (!g_ccCockpit.placed || SettingsIsOpen() || MovieAnyPlaying()) { g_ccToolbarHover = false; return 0; }
     static Chain tbChain;
-    const UINT W = 1100, H = 160;
+    const UINT W = 1200, H = 210;
     static int s_lastKey = -1, s_prevIdx = -1;
     static bool s_trigWas = false, s_aWas = false;
 
-    const float bw = 0.78f, bh = bw * ((float)H / (float)W);
+    const float bw = 1.24f, bh = bw * ((float)H / (float)W);
     XrCompositionLayerQuad bar = { XR_TYPE_COMPOSITION_LAYER_QUAD };
     bar.layerFlags = XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT;
     bar.space = xr.localSpace;
     bar.eyeVisibility = XR_EYE_VISIBILITY_BOTH;
-    bar.pose = CockpitLocalToWorld(0.0f, -0.55f, -1.00f, 0.0f, 25.0f * 0.0174532925f);
+    bar.pose = CockpitLocalToWorld(0.0f, -0.52f, -0.96f, 0.0f, 25.0f * 0.0174532925f);
     bar.size = { bw, bh };
 
     XrCompositionLayerQuad ray;
@@ -13624,7 +13627,7 @@ static int BuildCustomCharToolbar(const XrPosef& head, XrTime time, XrCompositio
         if (!bmp) { DeleteDC(dc); return 0; }
         HGDIOBJ ob = SelectObject(dc, bmp);
         memset(bits, 0, (size_t)W * H * 4);
-        HFONT fn = CreateFontW(-22, 0, 0, 0, FW_BOLD, 0, 0, 0, DEFAULT_CHARSET, 0, 0, ANTIALIASED_QUALITY, 0, L"Bahnschrift SemiBold Condensed");
+        HFONT fn = CreateFontW(-30, 0, 0, 0, FW_BOLD, 0, 0, 0, DEFAULT_CHARSET, 0, 0, ANTIALIASED_QUALITY, 0, L"Bahnschrift SemiBold Condensed");
         HGDIOBJ of = SelectObject(dc, fn);
         SetBkMode(dc, TRANSPARENT);
         const wchar_t* labels[5] = {
@@ -13636,8 +13639,8 @@ static int BuildCustomCharToolbar(const XrPosef& head, XrTime time, XrCompositio
         };
         const bool activeFlags[5] = { isFig, isFoc, isVeh, false, false };
         for (int i = 0; i < 5; ++i) {
-            int cx = 110 + i * 220;
-            DrawTeletraanHexIcon(dc, cx, 64, 52, i, hovIdx == i, activeFlags[i], labels[i]);
+            int cx = 120 + i * 240;
+            DrawTeletraanHexIcon(dc, cx, 78, 68, i, hovIdx == i, activeFlags[i], labels[i]);
         }
         GdiFlush();
         std::vector<uint32_t> px(W * H, 0);
@@ -13665,7 +13668,7 @@ static int BuildCustomCharToolbar(const XrPosef& head, XrTime time, XrCompositio
 static int BuildCustomCharTryOnBar(const XrPosef& head, XrTime time, XrCompositionLayerQuad (&out)[2])
 {
     static Chain tryChain;
-    const UINT W = 460, H = 160;
+    const UINT W = 520, H = 210;
     static int s_lastKey = -1, s_prevIdx = -1;
     static bool s_trigWas = false, s_aWas = false;
 
@@ -13677,11 +13680,11 @@ static int BuildCustomCharTryOnBar(const XrPosef& head, XrTime time, XrCompositi
     bar.layerFlags = XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT;
     bar.space = xr.localSpace;
     bar.eyeVisibility = XR_EYE_VISIBILITY_BOTH;
-    bar.pose.position = { head.position.x + f.x * 0.92f, head.position.y - 0.44f, head.position.z + f.z * 0.92f };
+    bar.pose.position = { head.position.x + f.x * 0.88f, head.position.y - 0.42f, head.position.z + f.z * 0.88f };
     XrQuaternionf qYaw = { 0, sinf(yaw * 0.5f), 0, cosf(yaw * 0.5f) };
     XrQuaternionf qTilt = { sinf(25.0f * 0.5f * 0.0174532925f), 0, 0, cosf(25.0f * 0.5f * 0.0174532925f) };
     bar.pose.orientation = QMul(qYaw, qTilt);
-    bar.size = { 0.36f, 0.36f * ((float)H / (float)W) };
+    bar.size = { 0.56f, 0.56f * ((float)H / (float)W) };
 
     XrCompositionLayerQuad ray;
     bool rawHit = false;
@@ -13713,12 +13716,12 @@ static int BuildCustomCharTryOnBar(const XrPosef& head, XrTime time, XrCompositi
         if (!bmp) { DeleteDC(dc); return 0; }
         HGDIOBJ ob = SelectObject(dc, bmp);
         memset(bits, 0, (size_t)W * H * 4);
-        HFONT fn = CreateFontW(-22, 0, 0, 0, FW_BOLD, 0, 0, 0, DEFAULT_CHARSET, 0, 0, ANTIALIASED_QUALITY, 0, L"Bahnschrift SemiBold Condensed");
+        HFONT fn = CreateFontW(-30, 0, 0, 0, FW_BOLD, 0, 0, 0, DEFAULT_CHARSET, 0, 0, ANTIALIASED_QUALITY, 0, L"Bahnschrift SemiBold Condensed");
         HGDIOBJ of = SelectObject(dc, fn);
         SetBkMode(dc, TRANSPARENT);
-        DrawTeletraanHexIcon(dc, 120, 64, 52, 2, hovIdx == 0, isVeh,
+        DrawTeletraanHexIcon(dc, 135, 78, 68, 2, hovIdx == 0, isVeh,
             g_cfg.english ? (isVeh ? L"ROBOT" : L"TRANSFORM") : (isVeh ? L"\u0420\u041E\u0411\u041E\u0422" : L"\u0422\u0420\u0410\u041D\u0421\u0424\u041E\u0420\u041C"));
-        DrawTeletraanHexIcon(dc, 340, 64, 52, 5, hovIdx == 1, false,
+        DrawTeletraanHexIcon(dc, 385, 78, 68, 5, hovIdx == 1, false,
             g_cfg.english ? L"BACK [B]" : L"\u041D\u0410\u0417\u0410\u0414 [B]");
         GdiFlush();
         std::vector<uint32_t> px(W * H, 0);
