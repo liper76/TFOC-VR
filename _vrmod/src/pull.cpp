@@ -99,7 +99,7 @@ uintptr_t g_exe;
 struct {
     bool ready, failed;
     int location, rotation, deleteMe, bHidden, comps, allComps, bounds, l2w, hidden, pickupHidden;
-    int pickupMesh, baseMesh, pickupEffect, absT, absR, absS, translation, compRot, compScale, compScale3D, reattach, needsUpdXform;
+    int pickupMesh, baseMesh, pickupEffect, customPickupEffect, absT, absR, absS, translation, compRot, compScale, compScale3D, reattach, needsUpdXform;
     uint32_t deleteMeMask, bHiddenMask, hiddenMask, pickupHiddenMask, absTMask, absRMask, absSMask, reattachMask, needsUpdXformMask;
     int worldLevels = -1, levelActors = -1;   // found at run time
 } g_off;
@@ -139,8 +139,10 @@ bool InitOffsets()
     g_off.hidden = PropOffset("Engine.PrimitiveComponent.HiddenGame", &g_off.hiddenMask);
     g_off.pickupHidden = PropOffset("Engine.PickupFactory.bPickupHidden", &g_off.pickupHiddenMask);
     g_off.pickupMesh = PropOffset("Engine.PickupFactory.PickupMesh");
-    g_off.baseMesh = PropOffset("Engine.PickupFactory.BaseMesh");
+    g_off.baseMesh = PropOffset("TransGame.TnPickupFactory.OptionalBaseMesh");
+    if (g_off.baseMesh < 0) g_off.baseMesh = PropOffset("Engine.PickupFactory.BaseMesh");
     g_off.pickupEffect = PropOffset("TransGame.TnPickupFactory.PickupEffect");
+    g_off.customPickupEffect = PropOffset("TransGame.TnPickupFactory.CustomPickupEffect");
     g_off.absT = PropOffset("Engine.PrimitiveComponent.AbsoluteTranslation", &g_off.absTMask);
     g_off.absR = PropOffset("Engine.PrimitiveComponent.AbsoluteRotation", &g_off.absRMask);
     g_off.absS = PropOffset("Engine.PrimitiveComponent.AbsoluteScale", &g_off.absSMask);
@@ -156,8 +158,8 @@ bool InitOffsets()
         return false;
     }
     g_off.ready = true;
-    Log("pull: Location +0x%X, Components +0x%X, Bounds +0x%X, bPickupHidden +0x%X/%X, PickupMesh +0x%X", g_off.location, g_off.comps,
-        g_off.bounds, g_off.pickupHidden, g_off.pickupHiddenMask, g_off.pickupMesh);
+    Log("pull: Location +0x%X, Components +0x%X, Bounds +0x%X, bPickupHidden +0x%X/%X, PickupMesh +0x%X, OptionalBaseMesh +0x%X, CustomPickupEffect +0x%X",
+        g_off.location, g_off.comps, g_off.bounds, g_off.pickupHidden, g_off.pickupHiddenMask, g_off.pickupMesh, g_off.baseMesh, g_off.customPickupEffect);
     return true;
 }
 
@@ -1225,7 +1227,16 @@ void StartFlight(int i)
                     uintptr_t pe = ReadU32(p.actor + g_off.pickupEffect);
                     if (pe && IsLiveObject(pe) && pe != pm) g_fly.pickupEffect = pe;
                 }
+                if (g_off.customPickupEffect >= 0) {
+                    uintptr_t cpe = ReadU32(p.actor + g_off.customPickupEffect);
+                    if (cpe && IsLiveObject(cpe) && cpe != pm && cpe != g_fly.pickupEffect && tmpNBase < 8)
+                        tmpBase[tmpNBase++] = cpe;
+                }
                 for (int k = 0; k < tmpNBase; k++) g_fly.baseMeshes[g_fly.nBase++] = tmpBase[k];
+            } else if (p.factory) {
+                Log("pull: factory %08X wholeActor diag: pm=%08X (hid=%d, vb=%d, inC=%d) bm=%08X nc=%d nBase=%d",
+                    (unsigned)p.actor, (unsigned)pm, hiddenPm ? 1 : 0, validBounds ? 1 : 0, inComps ? 1 : 0,
+                    (unsigned)bm, nc, tmpNBase);
             }
         }
     }

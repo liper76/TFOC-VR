@@ -7721,10 +7721,19 @@ static bool TryLiveFrontEndHangar(void* self, uintptr_t cam, TPOV* pov)
                 if (pc && IsLiveObject(pc)) {
                     s_tried = true;
                     s_streamAt = now;
-                    Log("camera: lobby live hangar - requesting streamlevel in UI_CustomCharacter_m");
+                    if (mapMode == 1) {
+                        static int oWi = -2;
+                        if (oWi == -2) oWi = PropOffset("Engine.Actor.WorldInfo");
+                        uintptr_t wi = (oWi > 0) ? ReadU32(pc + oWi) : 0;
+                        if (!wi && oWi > 0) wi = ReadU32(cam + oWi);
+                        if (wi && IsLiveObject(wi)) {
+                            EngineInjectStreamingLevel(wi, L"UI_CustomCharacter_m");
+                        }
+                    }
+                    Log("camera: lobby live hangar - requesting streamlevel in UI_CustomCharacter_m (mapMode=%d)", mapMode);
                     EngineConsoleCommand(pc, "streamlevel in UI_CustomCharacter_m");
                 }
-            } else if (s_tried && (now - s_streamAt > 3000)) {
+            } else if (s_tried && (now - s_streamAt > 6000)) {
                 s_failed = true;
                 Log("camera: live UI_CustomCharacter_m unavailable on this lobby -> D3D11 VR rotunda room active");
             }

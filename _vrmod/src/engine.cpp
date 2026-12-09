@@ -5028,3 +5028,103 @@ void EngineDestroyNativeEmitter(uintptr_t& emitterAct, uintptr_t& psc)
     emitterAct = 0;
     psc = 0;
 }
+
+bool EngineInjectStreamingLevel(uintptr_t worldInfo, const wchar_t* levelPkgName)
+{
+    if (!worldInfo || !IsObj(worldInfo) || !levelPkgName || !levelPkgName[0] || !g_imgLo) return false;
+    static int oStreamLevels = -2, oPkgName = -1, oTargetState = -1;
+    if (oStreamLevels == -2) {
+        oStreamLevels = PropOffset("Engine.WorldInfo.StreamingLevels");
+        oPkgName = PropOffset("Engine.LevelStreaming.PackageName");
+        oTargetState = PropOffset("Engine.LevelStreaming.LevelTargetState");
+    }
+    if (oStreamLevels <= 0 || oPkgName <= 0) return false;
+
+    const uintptr_t base = g_imgLo;
+    const uintptr_t fnConstructAddr = base + 0x359D80u;
+    const uintptr_t fnFNameAddr = base + 0x8C13E0u;
+    const uintptr_t gErrorPtr = base + 0x15117A0u;
+    const uintptr_t gMallocPtr = base + 0x15117B8u;
+
+    uintptr_t gError = U32(gErrorPtr);
+    uintptr_t gMalloc = U32(gMallocPtr);
+    if (!gError || !gMalloc) return false;
+
+    uintptr_t lsCls = FindObject("Engine.LevelStreamingAlwaysLoaded");
+    uintptr_t fnCtorAddr = base + 0x189060u;
+    if (!lsCls || !IsObj(lsCls)) {
+        lsCls = FindObject("Engine.LevelStreamingKismet");
+        fnCtorAddr = base + 0x1DBC30u;
+    }
+    if (!lsCls || !IsObj(lsCls)) return false;
+
+    const uint8_t kCtorSig[9] = { 0x56, 0x8B, 0x74, 0x24, 0x08, 0x85, 0xF6, 0x74, 0x0D };
+    uint8_t ctorBytes[9] = {};
+    if (!Rd(fnCtorAddr, ctorBytes, sizeof ctorBytes) || memcmp(ctorBytes, kCtorSig, sizeof kCtorSig) != 0) {
+        Log("engine: EngineInjectStreamingLevel ctor sig mismatch at %08X", (unsigned)fnCtorAddr);
+        return false;
+    }
+
+    typedef void(__thiscall* FNameCtorFn)(uint32_t* outFName, const wchar_t* name, int findType, int bSplit);
+    typedef uintptr_t(__cdecl* StaticAllocateObjectFn)(
+        uintptr_t inClass, uintptr_t inOuter, uint32_t inName,
+        uint32_t flagsLo, uint32_t flagsHi, uintptr_t inTemplate,
+        uintptr_t inError, uintptr_t subobjRoot, uintptr_t instGraph, int assumeArch);
+    typedef void(__cdecl* InternalCtorFn)(void* obj);
+    typedef void* (__thiscall* FMallocReallocFn)(void* thisPtr, void* orig, uint32_t bytes, uint32_t align);
+
+    uint32_t pkgFName = 0;
+    __try {
+        ((FNameCtorFn)fnFNameAddr)(&pkgFName, levelPkgName, 1, 1);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+    if (!pkgFName) return false;
+
+    uintptr_t data = U32(worldInfo + oStreamLevels);
+    uint32_t num = U32(worldInfo + oStreamLevels + 4);
+    uint32_t max = U32(worldInfo + oStreamLevels + 8);
+    if (num > max || max > 256) return false;
+
+    for (uint32_t i = 0; data && i < num; ++i) {
+        uintptr_t ex = U32(data + i * 4);
+        if (ex && IsObj(ex) && U32(ex + oPkgName) == pkgFName) {
+            return true;
+        }
+    }
+
+    uintptr_t ls = 0;
+    __try {
+        ls = ((StaticAllocateObjectFn)fnConstructAddr)(lsCls, worldInfo, 0, 0, 0, 0, gError, 0, 0, 0);
+        if (ls) ((InternalCtorFn)fnCtorAddr)((void*)ls);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+    if (!ls || !IsObj(ls)) return false;
+
+    __try {
+        *(uint32_t*)(ls + oPkgName) = pkgFName;
+        if (oTargetState > 0) *(uint8_t*)(ls + oTargetState) = 2;
+        if (num >= max) {
+            uint32_t newMax = max ? (max * 2u) : 4u;
+            uintptr_t vtbl = U32(gMalloc);
+            if (!vtbl) return false;
+            FMallocReallocFn fnRealloc = (FMallocReallocFn)U32(vtbl + 0x0Cu);
+            if (!fnRealloc) return false;
+            void* newData = fnRealloc((void*)gMalloc, (void*)data, newMax * 4u, 8u);
+            if (!newData) return false;
+            data = (uintptr_t)newData;
+            max = newMax;
+            *(uint32_t*)(worldInfo + oStreamLevels) = (uint32_t)data;
+            *(uint32_t*)(worldInfo + oStreamLevels + 8) = max;
+        }
+        ((uint32_t*)data)[num] = (uint32_t)ls;
+        *(uint32_t*)(worldInfo + oStreamLevels + 4) = num + 1u;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+
+    Log("engine: injected LevelStreaming %08X for %ls into WorldInfo %08X (num=%u, fname=%08X)",
+        (unsigned)ls, levelPkgName, (unsigned)worldInfo, num + 1u, pkgFName);
+    return true;
+}

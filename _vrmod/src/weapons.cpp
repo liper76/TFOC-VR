@@ -616,21 +616,52 @@ static int g_handVersion;        // changes with it
 static char g_formName[160];     // the vehicle form ("<class>" or "<class>.<archetype>"; "" in robot form)
 static int g_formVersion;        // changes with it
 
+static void CallFlashUpdateTransformSafe(uintptr_t utAddr, uintptr_t primComp)
+{
+    __try {
+        typedef void(__thiscall* PFN_UpdateTransform)(void* primComp);
+        ((PFN_UpdateTransform)utAddr)((void*)primComp);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {}
+}
+
+static uintptr_t GetFlashUpdateTransformAddr()
+{
+    static int checked = 0;
+    static uintptr_t addr = 0;
+    if (!checked) {
+        checked = 1;
+        uintptr_t base = (uintptr_t)GetModuleHandleW(nullptr);
+        uintptr_t ut = base ? (base + 0x337770u) : 0;
+        const uint8_t kUtSig[6] = { 0x83, 0xEC, 0x1C, 0x56, 0x8B, 0xF1 };
+        if (ut && memcmp((const void*)ut, kUtSig, sizeof kUtSig) == 0) addr = ut;
+    }
+    return addr;
+}
+
 // ---- the muzzle flash: a particle effect right at the gun's muzzle, in front of the eyes ----
 // The flash is a HmParticleSystemComponent spawned under the pawn by its HmParticleEffectManagerComponent (it is in
-// none of the actor's component arrays); its Template (+0x1E4) is named "...MuzzleFlash...". Found by a sliced scan of
-// the object list (a few objects per camera update) and scaled once - the component keeps the scale.
+// none of the actor's component arrays); its Template (+0x1E4) is named "...MuzzleFlash...". Discovered once and
+// pinned strictly to BodyWeaponMuzzleWorldTransform on EVERY frame (AbsoluteTranslation|Rotation + LocalToWorld +
+// UpdateTransform) so muzzle flashes ALWAYS appear right at the 3D gun barrel tip!
 static void FlashScan(uintptr_t pawn, bool robot, uintptr_t formObj)
 {
-    if (g_cfg.muzzleFlashScale <= 0.0f || fabsf(g_cfg.muzzleFlashScale - 1.0f) < 0.01f) return;
-    static int tmplOff = -2, scaleOff = -2;
+    static int tmplOff = -2, scaleOff = -2, transOff = -1, rotOff = -1, l2wOff = -1;
+    static int absTOff = -1, absROff = -1, reattOff = -1;
+    static uint32_t absTMask = 0, absRMask = 0, reattMask = 0;
     static uintptr_t cls;
     if (tmplOff == -2) {
-        tmplOff = PropOffset("Engine.ParticleSystemComponent.Template");
+        tmplOff  = PropOffset("Engine.ParticleSystemComponent.Template");
         scaleOff = PropOffset("Engine.PrimitiveComponent.Scale");
+        transOff = PropOffset("Engine.PrimitiveComponent.Translation");
+        rotOff   = PropOffset("Engine.PrimitiveComponent.Rotation");
+        l2wOff   = PropOffset("Engine.PrimitiveComponent.LocalToWorld");
+        absTOff  = PropOffset("Engine.PrimitiveComponent.AbsoluteTranslation", &absTMask);
+        absROff  = PropOffset("Engine.PrimitiveComponent.AbsoluteRotation", &absRMask);
+        reattOff = PropOffset("Engine.ActorComponent.bNeedsReattach", &reattMask);
         if (tmplOff <= 0) tmplOff = 0x1E4;
         if (scaleOff <= 0) scaleOff = 0x1A8;
-        Log("weapons: muzzle flash: Template +%X, Scale +%X", tmplOff, scaleOff);
+        Log("weapons: muzzle flash: Template +%X, Scale +%X, Trans +%X, Rot +%X, L2W +%X",
+            tmplOff, scaleOff, transOff, rotOff, l2wOff);
     }
     static DWORD s_clsTryAt = 0;
     if (!cls) {
@@ -645,26 +676,59 @@ static void FlashScan(uintptr_t pawn, bool robot, uintptr_t formObj)
     static DWORD s_scanUntil = 0;
     const DWORD now = GetTickCount();
     uintptr_t curWep = (uintptr_t)CurrentWeapon(pawn);
-    if (pawn != lastPawn) { lastPawn = pawn; cursor = 0; s_lastScanWep = curWep; s_scanUntil = now + 2000; }
-    else if (curWep != s_lastScanWep) { s_lastScanWep = curWep; s_scanUntil = now + 2000; }
-    const bool wantScan = !robot || WeaponsAnimActive() || (s_scanUntil && (int)(s_scanUntil - now) > 0);
-    if (!wantScan) return;
-    uint32_t n = ObjCount();
-    const float targetRobot = fminf(fmaxf(g_cfg.muzzleFlashScale, 0.05f), 2.0f);
+    if (pawn != lastPawn) { lastPawn = pawn; cursor = 0; s_lastScanWep = curWep; s_scanUntil = now + 3000; }
+    else if (curWep != s_lastScanWep) { s_lastScanWep = curWep; s_scanUntil = now + 3000; }
+
+    const bool applyScale = (g_cfg.muzzleFlashScale > 0.0f && fabsf(g_cfg.muzzleFlashScale - 1.0f) >= 0.01f);
+    const float targetRobot = applyScale ? fminf(fmaxf(g_cfg.muzzleFlashScale, 0.05f), 2.0f) : 1.0f;
     // Vehicle / Swindle turret flashes sit close to the seat/hood and blind in VR: cap them aggressively
     const float targetScale = robot ? targetRobot : fminf(targetRobot, 0.18f);
-    static uintptr_t loggedT[8];
+
+    float muzP[3] = {}, muzAxes[9] = {};
+    int muzR[3] = {};
+    const bool haveMuz = robot && BodyWeaponMuzzleWorldTransform(muzP, muzR, muzAxes);
+    const uintptr_t utAddr = GetFlashUpdateTransformAddr();
+
+    auto pinFlashComp = [&](uintptr_t o, bool firstSeen) {
+        if (applyScale || !robot) {
+            float was = *(float*)(o + scaleOff);
+            if (fabsf(was - targetScale) > 0.02f) *(float*)(o + scaleOff) = targetScale;
+        }
+        if (haveMuz && transOff > 0 && rotOff > 0 && l2wOff > 0) {
+            float effSc = *(float*)(o + scaleOff);
+            if (!(effSc > 0.01f && effSc < 10.0f)) effSc = targetScale;
+            if (absTOff > 0 && absTMask) *(volatile uint32_t*)(o + absTOff) = ReadU32(o + absTOff) | absTMask;
+            if (absROff > 0 && absRMask) *(volatile uint32_t*)(o + absROff) = ReadU32(o + absROff) | absRMask;
+            memcpy((void*)(o + transOff), muzP, 12);
+            memcpy((void*)(o + rotOff), muzR, 12);
+            float l2w[16] = {
+                muzAxes[0] * effSc, muzAxes[1] * effSc, muzAxes[2] * effSc, 0.0f,
+                muzAxes[3] * effSc, muzAxes[4] * effSc, muzAxes[5] * effSc, 0.0f,
+                muzAxes[6] * effSc, muzAxes[7] * effSc, muzAxes[8] * effSc, 0.0f,
+                muzP[0],            muzP[1],            muzP[2],            1.0f
+            };
+            memcpy((void*)(o + l2wOff), l2w, sizeof l2w);
+            if (utAddr) CallFlashUpdateTransformSafe(utAddr, o);
+            else if (firstSeen && reattOff > 0 && reattMask) *(volatile uint32_t*)(o + reattOff) = ReadU32(o + reattOff) | reattMask;
+        }
+    };
+
+    static uintptr_t loggedT[16];
     static int loggedN = 0;
     static uintptr_t cachedComps[32];
     static int cachedN = 0;
-    // Keep previously discovered pooled muzzle flash components clamped while active
+    // Keep EVERY previously discovered pooled muzzle flash component pinned to the barrel tip on EVERY frame!
     for (int ci = 0; ci < cachedN; ci++) {
         uintptr_t o = cachedComps[ci];
         if (!o || !IsLiveObject(o) || ObjClass(o) != cls) continue;
-        float was = *(float*)(o + scaleOff);
-        if (fabsf(was - targetScale) > 0.02f) *(float*)(o + scaleOff) = targetScale;
+        pinFlashComp(o, false);
     }
-    for (int k = 0; k < 256 && cursor < n; k++, cursor++) {
+
+    const bool wantScan = !robot || WeaponsAnimActive() || (s_scanUntil && (int)(s_scanUntil - now) > 0) || cachedN == 0;
+    if (!wantScan) return;
+    uint32_t n = ObjCount();
+    const int budget = WeaponsAnimActive() ? 512 : 256;
+    for (int k = 0; k < budget && cursor < n; k++, cursor++) {
         uintptr_t o = ObjAt(cursor);
         if (!o || ObjClass(o) != cls) continue;
         uintptr_t outer = ObjOuter(o);
@@ -672,7 +736,8 @@ static void FlashScan(uintptr_t pawn, bool robot, uintptr_t formObj)
         uintptr_t t = ReadU32(o + tmplOff);
         char name[128] = "";
         if (!t || !ObjName(t, name, sizeof name)) continue;
-        bool isFlash = strstr(name, "Muzzle") || strstr(name, "Flash");
+        bool isFlash = (strstr(name, "Muzzle") || strstr(name, "Flash")) &&
+                       !strstr(name, "Tracer") && !strstr(name, "Hit") && !strstr(name, "Impact") && !strstr(name, "Explosion");
         if (!isFlash && !robot)
             isFlash = strstr(name, "Turret") || strstr(name, "Tracer") || strstr(name, "Auto") ||
                       strstr(name, "Cannon") || strstr(name, "Fire");
@@ -682,14 +747,13 @@ static void FlashScan(uintptr_t pawn, bool robot, uintptr_t formObj)
         if (!known && cachedN < 32) cachedComps[cachedN++] = o;
         if (!IsLiveObject(o)) continue;
         float was = *(float*)(o + scaleOff);
-        if (fabsf(was - targetScale) > 0.02f) {
-            *(float*)(o + scaleOff) = targetScale;
-            bool seen = false;
-            for (int li = 0; li < loggedN; li++) if (loggedT[li] == t) { seen = true; break; }
-            if (!seen && loggedN < 8) {
-                loggedT[loggedN++] = t;
-                Log("weapons: muzzle flash %s (%s): scale %.2f -> %.2f", name, robot ? "robot" : "vehicle", was, targetScale);
-            }
+        pinFlashComp(o, !known);
+        bool seen = false;
+        for (int li = 0; li < loggedN; li++) if (loggedT[li] == t) { seen = true; break; }
+        if (!seen && loggedN < 16) {
+            loggedT[loggedN++] = t;
+            Log("weapons: muzzle flash %s (%s) pinned to barrel tip (scale %.2f -> %.2f)",
+                name, robot ? "robot" : "vehicle", was, targetScale);
         }
     }
     if (cursor >= n) cursor = 0;
