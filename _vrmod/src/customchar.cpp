@@ -173,9 +173,9 @@ static uintptr_t FindActiveCustomPawn(const float rawPos[3], int rawYaw, int raw
     outVisCount = (int)ctx.list.size();
     if (ctx.list.empty()) return 0;
 
-    // Sort visible pawns left-to-right by Location.Y ascending (UE3 left-handed: facing -X -> -Y is left, +Y is right)
+    // Sort visible pawns left-to-right by Location.Y descending (UE3 left-handed: facing -X -> +Y is left, -Y is right)
     std::sort(ctx.list.begin(), ctx.list.end(), [](const PawnCandidate& a, const PawnCandidate& b) {
-        return a.loc[1] < b.loc[1];
+        return a.loc[1] > b.loc[1];
     });
 
     for (const auto& cand : ctx.list) {
