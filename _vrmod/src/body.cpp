@@ -8805,57 +8805,87 @@ static void ApplyGrabbedStrugglePose(uintptr_t comp, float* a, int n, const Remo
 void __fastcall HookCompose(void* comp, void* edx, float arg)
 {
     g_origCompose(comp, edx, arg);
-    if (CustomCharIsTryOn1P() && g_off.ready && (uintptr_t)comp == CustomCharTryOnMeshComp()) {
-        float* a = (float*)ReadU32((uintptr_t)comp + g_off.spaceBases);
-        int n = (int)ReadU32((uintptr_t)comp + g_off.spaceBases + 4);
-        uintptr_t sm = ReadU32((uintptr_t)comp + g_off.skelMesh);
-        if (a && n > 0 && n <= kMaxBones && sm) {
-            const RemoteSkel* rsk = ResolveRemoteSkel(sm);
-            if (rsk && rsk->valid && rsk->n == n) {
-                if (!CustomCharTryOnInVehicle()) {
-                    VrNetPosePkt pkt = {};
-                    pkt.standEyeM = g_cfg.playerHeight > 0.5f ? g_cfg.playerHeight : 1.60f;
-                    const float ws = CustomCharWorldScale() > 10.0f ? CustomCharWorldScale() : 160.0f;
-                    float hr[3] = {}, hax[3][3] = {};
-                    if (CameraHeadPose(hr, hax)) {
-                        pkt.flags |= kVrPoseHeadOk;
-                        Mat3 hm = FromCols(V3(hax[0]), V3(hax[1]), V3(hax[2]));
-                        SetBoneRot(pkt.headQ, hm);
-                    } else {
-                        pkt.headQ[3] = 1.0f;
+    if (CustomCharIsTryOn1P() && g_off.ready) {
+        uintptr_t tryPawn = CustomCharTryOnPawn();
+        uintptr_t masterComp = CustomCharTryOnMeshComp();
+        const bool isMaster = (masterComp && (uintptr_t)comp == masterComp);
+        const bool isChild  = (!isMaster && tryPawn && ObjOuter((uintptr_t)comp) == tryPawn);
+        if (isMaster || isChild) {
+            float* a = (float*)ReadU32((uintptr_t)comp + g_off.spaceBases);
+            int n = (int)ReadU32((uintptr_t)comp + g_off.spaceBases + 4);
+            uintptr_t sm = ReadU32((uintptr_t)comp + g_off.skelMesh);
+            if (a && n > 0 && n <= kMaxBones && sm) {
+                if (isChild) {
+                    // Hide modular head/helmet/neck/chest-collar child SkeletalMeshComponents on all 4 classes (incl. Scout!)
+                    char mn[128] = "";
+                    ObjName(sm, mn, sizeof mn);
+                    for (char* p = mn; *p; ++p) *p = (char)tolower((unsigned char)*p);
+                    if (strstr(mn, "head") || strstr(mn, "helm") || strstr(mn, "face") ||
+                        strstr(mn, "neck") || strstr(mn, "visor") || strstr(mn, "collar")) {
+                        for (int i = 0; i < n; ++i) a[i * 8 + 7] *= 0.0001f;
                     }
-                    const bool swapped = VRHandsSwapped();
-                    for (int s = 0; s < 2; ++s) {
-                        int ctl = swapped ? (1 - s) : s;
-                        float rel[3] = {}, ax[3][3] = {};
-                        if (CameraRawHandPose(ctl, rel, ax)) {
-                            pkt.flags |= (s == 0 ? kVrPoseLeftOk : kVrPoseRightOk);
-                            for (int k = 0; k < 3; ++k) pkt.handFromHeadM[s][k] = (rel[k] - hr[k]) / ws;
-                            Mat3 cm = FromCols(V3(ax[0]), V3(ax[1]), V3(ax[2]));
-                            SetBoneRot(pkt.handQ[s], cm);
-                            float fc[4] = {};
-                            VRFingerCurls(ctl, fc);
-                            for (int f = 0; f < 4; ++f) pkt.fingerCurl[s][f] = (uint8_t)(fminf(fmaxf(fc[f], 0.0f), 1.0f) * 255.0f + 0.5f);
-                        }
-                    }
-                    ApplyRemoteVRIK((uintptr_t)comp, a, n, *rsk, pkt);
+                    return;
                 }
-                // Hide head bone + all descendants so helmet never clips 1P stereo eyes
-                if (rsk->head >= 0 && rsk->head < n) {
-                    Vec3 hp = V3(a + rsk->head * 8 + 4);
-                    for (int i = 0; i < n; ++i) {
-                        bool isHead = (i == rsk->head);
-                        for (int p = rsk->parent[i], d = 0; !isHead && p >= 0 && p < n && d < 32; p = rsk->parent[p], ++d)
-                            if (p == rsk->head) isHead = true;
-                        if (isHead) {
-                            a[i * 8 + 4] = hp.x; a[i * 8 + 5] = hp.y; a[i * 8 + 6] = hp.z;
-                            a[i * 8 + 7] *= 0.0001f;
+                const RemoteSkel* rsk = ResolveRemoteSkel(sm);
+                if (rsk && rsk->valid && rsk->n == n) {
+                    if (!CustomCharTryOnInVehicle()) {
+                        VrNetPosePkt pkt = {};
+                        pkt.standEyeM = g_cfg.playerHeight > 0.5f ? g_cfg.playerHeight : 1.60f;
+                        const float ws = CustomCharWorldScale() > 10.0f ? CustomCharWorldScale() : 160.0f;
+                        float hr[3] = {}, hax[3][3] = {};
+                        if (CameraHeadPose(hr, hax)) {
+                            pkt.flags |= kVrPoseHeadOk;
+                            Mat3 hm = FromCols(V3(hax[0]), V3(hax[1]), V3(hax[2]));
+                            SetBoneRot(pkt.headQ, hm);
+                        } else {
+                            pkt.headQ[3] = 1.0f;
+                        }
+                        const bool swapped = VRHandsSwapped();
+                        for (int s = 0; s < 2; ++s) {
+                            int ctl = swapped ? (1 - s) : s;
+                            float rel[3] = {}, ax[3][3] = {};
+                            if (CameraRawHandPose(ctl, rel, ax)) {
+                                pkt.flags |= (s == 0 ? kVrPoseLeftOk : kVrPoseRightOk);
+                                for (int k = 0; k < 3; ++k) pkt.handFromHeadM[s][k] = (rel[k] - hr[k]) / ws;
+                                Mat3 cm = FromCols(V3(ax[0]), V3(ax[1]), V3(ax[2]));
+                                SetBoneRot(pkt.handQ[s], cm);
+                                float fc[4] = {};
+                                VRFingerCurls(ctl, fc);
+                                for (int f = 0; f < 4; ++f) pkt.fingerCurl[s][f] = (uint8_t)(fminf(fmaxf(fc[f], 0.0f), 1.0f) * 255.0f + 0.5f);
+                            }
+                        }
+                        ApplyRemoteVRIK((uintptr_t)comp, a, n, *rsk, pkt);
+                    }
+                    // Hide head bone + descendants + any non-arm bone within 48 UU of head so ZERO helmet/neck clips 1P stereo eyes
+                    if (rsk->head >= 0 && rsk->head < n) {
+                        Vec3 hp = V3(a + rsk->head * 8 + 4);
+                        for (int i = 0; i < n; ++i) {
+                            bool isHead = (i == rsk->head);
+                            for (int p = rsk->parent[i], d = 0; !isHead && p >= 0 && p < n && d < 32; p = rsk->parent[p], ++d)
+                                if (p == rsk->head) isHead = true;
+                            if (!isHead) {
+                                // Skip arm/hand bones so VR arms stay 100% visible
+                                bool isArm = false;
+                                for (int s = 0; s < 2 && !isArm; ++s) {
+                                    int sh = rsk->arm[s].shoulder;
+                                    if (sh >= 0) {
+                                        if (i == sh) isArm = true;
+                                        for (int p = rsk->parent[i], d = 0; !isArm && p >= 0 && p < n && d < 32; p = rsk->parent[p], ++d)
+                                            if (p == sh) isArm = true;
+                                    }
+                                }
+                                if (!isArm && Len(Sub(V3(a + i * 8 + 4), hp)) < 48.0f) isHead = true;
+                            }
+                            if (isHead) {
+                                a[i * 8 + 4] = hp.x; a[i * 8 + 5] = hp.y; a[i * 8 + 6] = hp.z;
+                                a[i * 8 + 7] *= 0.0001f;
+                            }
                         }
                     }
                 }
             }
+            return;
         }
-        return;
     }
     if ((uintptr_t)comp == g_grimShieldComp && g_isGrimlock && !WeaponsTRexForm() && g_dbgVrik3P <= 0 && g_off.ready) {
         g_grimShieldComposeAt = GetTickCount();
@@ -10914,9 +10944,9 @@ bool BodyGetCustomCharHeadWorld(uintptr_t pawn, float outEyePos[3], float outFwd
     Vec3 hc = V3(a + rsk->head * 8 + 4);
     Vec3 hw = Add(pos, Scl(Mul(rot, hc), sc));
     Vec3 fwd = Nrm(rx);
-    outEyePos[0] = hw.x + fwd.x * 12.0f;
-    outEyePos[1] = hw.y + fwd.y * 12.0f;
-    outEyePos[2] = hw.z + 8.0f;
+    outEyePos[0] = hw.x + fwd.x * 28.0f;
+    outEyePos[1] = hw.y + fwd.y * 28.0f;
+    outEyePos[2] = hw.z + 18.0f;
     outFwd[0] = fwd.x; outFwd[1] = fwd.y; outFwd[2] = fwd.z;
     outFeetZ = pos.z;
     return true;

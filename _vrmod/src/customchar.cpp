@@ -31,6 +31,7 @@ constexpr float kMaxScaleFactor = 1.35f;        // ~5.1 m giant
 std::atomic<bool>      g_movieActive{ false };
 std::atomic<bool>      g_forceMovie{ false };
 std::atomic<bool>      g_active{ false };
+std::atomic<bool>      g_isOverview{ false };
 std::atomic<bool>      g_tryOn1P{ false };
 std::atomic<bool>      g_focusOn{ false };
 std::atomic<bool>      g_inVehicle{ false };
@@ -132,9 +133,12 @@ struct PawnCandidate {
 };
 
 static uintptr_t FindActiveCustomPawn(const float rawPos[3], int rawYaw, int rawPitch,
-                                      float outLoc[3], int outRot[3], int& outVisCount)
+                                      float outLoc[3], int outRot[3], int& outVisCount,
+                                      float outGroupCenter[3], float& outBestDist)
 {
     outVisCount = 0;
+    outBestDist = 9999.0f;
+    outGroupCenter[0] = outGroupCenter[1] = outGroupCenter[2] = 0.0f;
     if (!ResolveOffsets()) return 0;
     if (!g_off.pawnCls || !IsLiveObject(g_off.pawnCls)) {
         g_off.pawnCls = FindObject("TransGame.TnCustomizationPawnBase");
@@ -164,12 +168,20 @@ static uintptr_t FindActiveCustomPawn(const float rawPos[3], int rawYaw, int raw
     outVisCount = (int)ctx.list.size();
     if (ctx.list.empty()) return 0;
 
+    for (const auto& cand : ctx.list) {
+        outGroupCenter[0] += cand.loc[0];
+        outGroupCenter[1] += cand.loc[1];
+        outGroupCenter[2] += cand.loc[2];
+    }
+    for (int k = 0; k < 3; ++k) outGroupCenter[k] /= (float)outVisCount;
+
     // Camera forward vector in UE3 coords
     float yr = (float)(rawYaw & 0xFFFF) * (2.0f * kPi / 65536.0f);
     float pr = (float)(short)(uint16_t)rawPitch * (2.0f * kPi / 65536.0f);
     float fx = cosf(pr) * cosf(yr), fy = cosf(pr) * sinf(yr), fz = sinf(pr);
 
     float bestScore = 1e30f;
+    float bestDist = 9999.0f;
     const PawnCandidate* best = &ctx.list[0];
     for (const auto& cand : ctx.list) {
         float dx = cand.loc[0] - rawPos[0];
@@ -180,8 +192,9 @@ static uintptr_t FindActiveCustomPawn(const float rawPos[3], int rawYaw, int raw
         float dot = (dx * fx + dy * fy + dz * fz) * invD;
         // Prefer pawn closest to camera center ray and closest in distance
         float score = dist * (1.25f - 0.65f * ClampF(dot, -1.0f, 1.0f));
-        if (score < bestScore) { bestScore = score; best = &cand; }
+        if (score < bestScore) { bestScore = score; bestDist = dist; best = &cand; }
     }
+    outBestDist = bestDist;
     memcpy(outLoc, best->loc, 12);
     memcpy(outRot, best->rot, 12);
     return best->ptr;
@@ -247,6 +260,7 @@ void ResetAllState()
 }  // namespace
 
 bool CustomCharIsActive()           { return g_active.load(std::memory_order_acquire); }
+bool CustomCharIsOverview()         { return g_active.load(std::memory_order_acquire) && g_isOverview.load(std::memory_order_acquire); }
 bool CustomCharIsTryOn1P()          { return g_active.load(std::memory_order_acquire) && g_tryOn1P.load(std::memory_order_acquire); }
 bool CustomCharIsFocusOn()          { return g_focusOn.load(std::memory_order_relaxed); }
 bool CustomCharIsFigurine()         { return g_targetScaleFactor.load(std::memory_order_relaxed) < 0.55f; }
@@ -433,15 +447,17 @@ bool CustomCharUpdateCamera(const float rawPos[3], int rawPitch, int rawYaw, int
     }
     s_idleScanAt = scanNow;
 
-    float pawnLoc[3] = {};
+    float pawnLoc[3] = {}, groupCenter[3] = {};
     int pawnRot[3] = {};
     int visCount = 0;
-    uintptr_t pawn = FindActiveCustomPawn(rawPos, rawYaw, rawPitch, pawnLoc, pawnRot, visCount);
+    float bestDist = 9999.0f;
+    uintptr_t pawn = FindActiveCustomPawn(rawPos, rawYaw, rawPitch, pawnLoc, pawnRot, visCount, groupCenter, bestDist);
     if (!pawn) {
         if (g_wasActive) {
             Log("customchar: deactivated (all customization pawns hidden)");
             g_wasActive = false;
             g_active.store(false, std::memory_order_release);
+            g_isOverview.store(false, std::memory_order_release);
             g_tryOn1P.store(false, std::memory_order_release);
             g_activePawn.store(0, std::memory_order_release);
             g_activeMeshComp.store(0, std::memory_order_release);
@@ -450,6 +466,8 @@ bool CustomCharUpdateCamera(const float rawPos[3], int rawPitch, int rawYaw, int
         }
         return false;
     }
+    const bool isOverview = (visCount > 1) && (bestDist > 520.0f);
+    g_isOverview.store(isOverview, std::memory_order_release);
 
     const DWORD now = GetTickCount();
     float dt = g_lastTickMs ? ClampF((float)(now - g_lastTickMs) * 0.001f, 0.001f, 0.1f) : 0.016f;
@@ -470,10 +488,13 @@ bool CustomCharUpdateCamera(const float rawPos[3], int rawPitch, int rawYaw, int
     if (meshComp && !IsLiveObject(meshComp)) meshComp = 0;
     g_activeMeshComp.store(meshComp, std::memory_order_release);
 
-    // Track active pawn changes (class switch)
+    // Track active pawn changes (class switch) -> reset user turntable yaw to 0 deg cleanly
     if (pawn != g_lastPawn) {
         g_lastPawn = pawn;
         g_basePawnYaw = pawnRot[1];
+        g_userYawRad.store(0.0f, std::memory_order_relaxed);
+        g_userYawVel.store(0.0f, std::memory_order_relaxed);
+        g_autoTurnYawRad = 0.0f;
         g_lastPartsHash = HashPawnParts(pawn);
         g_lastTargetForm = SafeReadU8(pawn + g_off.targetFormOff);
         g_inVehicle.store(g_lastTargetForm != 0, std::memory_order_relaxed);
@@ -513,14 +534,15 @@ bool CustomCharUpdateCamera(const float rawPos[3], int rawPitch, int rawYaw, int
         }
     }
 
-    // Smooth podium center (zero snaps when switching classes)
+    // Smooth podium center (Overview = 4-robot squad midpoint; Class Edit = selected pawn)
+    const float* desiredCenter = isOverview ? groupCenter : pawnLoc;
     if (!g_centerInit) {
-        memcpy(g_smoothCenter, pawnLoc, 12);
-        g_smoothFocusZ = pawnLoc[2];
+        memcpy(g_smoothCenter, desiredCenter, 12);
+        g_smoothFocusZ = desiredCenter[2];
         g_centerInit = true;
     } else {
-        float k = 1.0f - expf(-dt * 7.5f);
-        for (int i = 0; i < 3; ++i) g_smoothCenter[i] += (pawnLoc[i] - g_smoothCenter[i]) * k;
+        float k = 1.0f - expf(-dt * 6.5f);
+        for (int i = 0; i < 3; ++i) g_smoothCenter[i] += (desiredCenter[i] - g_smoothCenter[i]) * k;
     }
 
     // Smooth scale factor interpolation
@@ -582,10 +604,12 @@ bool CustomCharUpdateCamera(const float rawPos[3], int rawPitch, int rawYaw, int
     }
     g_smoothFocusZ += (targetZ - g_smoothFocusZ) * (1.0f - expf(-dt * 7.0f));
 
-    // Player stands along +X looking toward -X (yaw = 32768 = 180 deg) at the podium
+    // Player stands along +X looking toward -X (yaw = 32768 = 180 deg) at the podium(s)
     const bool focus = g_focusOn.load(std::memory_order_relaxed);
-    float distM = (curScale < 0.5f) ? 1.05f : 3.25f;
-    if (focus) distM *= 0.58f;
+    float distM = isOverview
+        ? ((curScale < 0.5f) ? 1.45f : 4.55f)
+        : ((curScale < 0.5f) ? 1.05f : 3.25f);
+    if (focus && !isOverview) distM *= 0.58f;
     float distUU = distM * ws;
 
     // Eye height: at full size (~3.8m), stand on hangar floor (~1.6m above feet);
@@ -607,8 +631,8 @@ bool CustomCharUpdateCamera(const float rawPos[3], int rawPitch, int rawYaw, int
 void CustomCharDebugCmd(const char* args)
 {
     if (!args || !*args || !_stricmp(args, "status")) {
-        Log("customchar: active=%d movie=%d tryOn1P=%d focus=%d fig=%d veh=%d scale=%.2f ws=%.1f yaw=%.1fdeg pawn=%08X",
-            (int)CustomCharIsActive(), (int)g_movieActive.load(), (int)CustomCharIsTryOn1P(),
+        Log("customchar: active=%d overview=%d movie=%d tryOn1P=%d focus=%d fig=%d veh=%d scale=%.2f ws=%.1f yaw=%.1fdeg pawn=%08X",
+            (int)CustomCharIsActive(), (int)CustomCharIsOverview(), (int)g_movieActive.load(), (int)CustomCharIsTryOn1P(),
             (int)CustomCharIsFocusOn(), (int)CustomCharIsFigurine(), (int)CustomCharTryOnInVehicle(),
             g_curScaleFactor.load(), CustomCharWorldScale(), g_userYawRad.load() * kRadToDeg,
             (unsigned)g_activePawn.load());

@@ -4,6 +4,7 @@
 
 // Thread-safe state queries (callable from game thread or OpenXR render thread).
 bool      CustomCharIsActive();
+bool      CustomCharIsOverview();
 bool      CustomCharIsTryOn1P();
 bool      CustomCharIsFocusOn();
 bool      CustomCharIsFigurine();

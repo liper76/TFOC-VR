@@ -79,24 +79,37 @@ float4 PS(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target {
         float2 buv = (uv - bezelRect.xy) / bsz;
         if (buv.x >= 0.0 && buv.x <= 1.0 && buv.y >= 0.0 && buv.y <= 1.0) {
             if (bezelBg > 0.5) {
-                // Sleek dark Cybertronian translucent Teletraan backdrop for 100% text readability
-                float3 bgCol = float3(0.014, 0.036, 0.062);
-                float bgA = 0.78;
-                c = c + bgCol * (1.0 - a) * bgA;
-                a = saturate(a + bgA * (1.0 - a));
-            }
-            float dx = min(buv.x, 1.0 - buv.x);
-            float dy = min(buv.y, 1.0 - buv.y) * (bsz.y / bsz.x);
-            float edge = min(dx, dy);
-            float maxCorner = max(dx, dy);
-            if (edge < 0.0022) {
-                bool isCorner = maxCorner < 0.048;
-                float3 bcol = isCorner ? float3(1.0, 0.60, 0.14) : float3(0.16, 0.78, 1.0);
-                c = bcol;
-                a = 0.94;
-            } else if (edge < 0.0042) {
-                c = lerp(c, float3(0.02, 0.05, 0.08), 0.75);
-                a = max(a, 0.72);
+                // 100% transparent air + crisp glowing Teletraan-1 corner L-brackets ONLY (no solid box, no dark fill!)
+                float4 r0 = (bezelBg > 1.5) ? float4(0.02, 0.60, 0.98, 0.99) : float4(0.02, 0.04, 0.34, 0.94);
+                float4 r1 = (bezelBg > 1.5) ? float4(0.0, 0.0, 0.0, 0.0)     : float4(0.58, 0.03, 0.98, 0.94);
+                [unroll] for (int bi = 0; bi < 2; ++bi) {
+                    float4 rr = (bi == 0) ? r0 : r1;
+                    if (rr.z > rr.x && buv.x >= rr.x && buv.x <= rr.z && buv.y >= rr.y && buv.y <= rr.w) {
+                        float dx = min(buv.x - rr.x, rr.z - buv.x);
+                        float dy = min(buv.y - rr.y, rr.w - buv.y) * (bsz.y / bsz.x);
+                        float edge = min(dx, dy);
+                        float along = max(dx, dy);
+                        if (edge < 0.0026 && along < 0.034) {
+                            bool tip = along < 0.009;
+                            c = tip ? float3(1.0, 0.65, 0.16) : float3(0.14, 0.86, 1.0);
+                            a = max(a, tip ? 0.96 : 0.88);
+                        }
+                    }
+                }
+            } else {
+                float dx = min(buv.x, 1.0 - buv.x);
+                float dy = min(buv.y, 1.0 - buv.y) * (bsz.y / bsz.x);
+                float edge = min(dx, dy);
+                float maxCorner = max(dx, dy);
+                if (edge < 0.0022) {
+                    bool isCorner = maxCorner < 0.048;
+                    float3 bcol = isCorner ? float3(1.0, 0.60, 0.14) : float3(0.16, 0.78, 1.0);
+                    c = bcol;
+                    a = 0.94;
+                } else if (edge < 0.0042) {
+                    c = lerp(c, float3(0.02, 0.05, 0.08), 0.75);
+                    a = max(a, 0.72);
+                }
             }
         }
     }
@@ -182,14 +195,14 @@ struct Blitter {
     void Draw(ID3D11Device* /*dev*/, ID3D11DeviceContext* imm, ID3D11ShaderResourceView* srv, ID3D11RenderTargetView* rtv,
               UINT w, UINT h, bool linearize, bool hud = false, const D3D11_VIEWPORT* at = nullptr, bool blendOver = false,
               bool clearFirst = false, ID3D11PixelShader* psOther = nullptr, bool circular = false, const float* scopeRect = nullptr,
-              const float* bezelRect = nullptr, bool darkBackdrop = false)
+              const float* bezelRect = nullptr, float holoMode = 0.0f)
     {
         if (!dc || !imm) return;
         float consts[16] = {
             linearize ? 1.0f : 0.0f, hud ? (HudTrueAlpha() ? 2.0f : 1.0f) : 0.0f, circular ? 1.0f : 0.0f, scopeRect ? 1.0f : 0.0f,
             0, 0, 1, 1,
             0, 0, 1, 1,
-            bezelRect ? 1.0f : 0.0f, darkBackdrop ? 1.0f : 0.0f, 0, 0
+            bezelRect ? 1.0f : 0.0f, holoMode, 0, 0
         };
         if (scopeRect) for (int i = 0; i < 4; i++) consts[4 + i] = scopeRect[i];
         if (bezelRect) for (int i = 0; i < 4; i++) consts[8 + i] = bezelRect[i];
@@ -3402,7 +3415,7 @@ static void UpdateInput()
     // L3 click recenters the world-locked Main/Pause Menu screen in front of the player
     {
         static bool s_lClickMenuWas = false;
-        if (gameMenu && !SettingsIsOpen() && lClick) {
+        if ((gameMenu || customCharMenu) && !SettingsIsOpen() && lClick) {
             if (!s_lClickMenuWas) g_menuRecenterReq = true;
             lClick = false;
         }
@@ -4943,8 +4956,9 @@ static bool CopyHud(ID3D11ShaderResourceView* srv, ID3D11ShaderResourceView* sub
         bool isCC = CustomCharIsActive() && !CameraInGameplay();
         bool drawBezel = ((CameraHeldPair() && !StoreInUse()) || CameraLiveMenuRoomActive() || isCC) && !MovieAnyPlaying();
         if (drawBezel) ComputeMenuCrop(w, h, bezelRect, false);
+        float holoMode = isCC ? (CustomCharIsOverview() ? 2.0f : 1.0f) : 0.0f;
         xr.blit.Draw(xr.device, imm, srv, g_hudChain.rtvs[idx], w, h, xr.linearize, true,
-                     nullptr, false, false, nullptr, false, nullptr, drawBezel ? bezelRect : nullptr, isCC);
+                     nullptr, false, false, nullptr, false, nullptr, drawBezel ? bezelRect : nullptr, holoMode);
         if (ServerBrowserIsOpen() && CameraLiveMenuRoomActive() && !CameraInGameplay() && !MovieAnyPlaying()) {
             BlitServerBrowserIntoTarget(xr.device, imm, g_hudChain.rtvs[idx], w, h, drawBezel ? bezelRect : nullptr, xr.linearize);
         }
@@ -13409,173 +13423,167 @@ static int BuildMenuVRButton(const XrPosef& head, const MenuSurface& menuSurf, X
     return 1;
 }
 
-// ---- Immersive VR Character Creator Hangar: Grabbable Left-Angled Teletraan Console & VR Action Bars ----
-std::atomic<bool> g_ccConsoleGrabbed{ false };
+// ---- Immersive VR Character Creator Hangar: Teletraan-1 Dual-Wing Holographic Cockpit & Hexagonal Icon Docks ----
+std::atomic<bool> g_ccConsoleGrabbed{ false };   // kept false (recenter via L3, no grab bar)
 static std::atomic<bool> g_ccToolbarHover{ false };
 static struct {
     bool placed = false;
-    XrPosef pose = { {0,0,0,1}, {0,0,0} };
-    int grabHand = -1;
-    XrQuaternionf grabRelOri = {0,0,0,1};
-    XrVector3f grabRelPos = {0,0,0};
-} g_ccConsole;
+    XrVector3f origin = { 0, 0, 0 };
+    float yaw = 0.0f;
+} g_ccCockpit;
 
-static bool BuildCustomCharConsole(const XrPosef& headPose, XrTime time, MenuSurface& surf, XrCompositionLayerQuad& outHandle, bool& outHaveHandle)
+static void InitSubCropSurface(MenuSurface& surf, XrSwapchain sc, uint32_t texW, uint32_t texH,
+                               const XrPosef& pose, float widthM,
+                               float u0, float v0, float u1, float v1)
 {
-    outHaveHandle = false;
-    if (!g_hudHasImage) { g_ccConsoleGrabbed = false; return false; }
-    if (!g_ccConsole.placed || CustomCharConsumeConsoleReset()) {
-        // Place left-angled (~30 deg inward, ~1.1 m away, chest/waist height) leaving 3D robot unobstructed
+    XrRect2Di baseCrop = ComputeMenuCrop(texW, texH, nullptr, false);
+    int32_t x0 = baseCrop.offset.x + (int32_t)(baseCrop.extent.width * u0);
+    int32_t y0 = baseCrop.offset.y + (int32_t)(baseCrop.extent.height * v0);
+    int32_t cw = std::max(16, (int32_t)(baseCrop.extent.width * (u1 - u0)));
+    int32_t ch = std::max(16, (int32_t)(baseCrop.extent.height * (v1 - v0)));
+    if (x0 + cw > (int32_t)texW) cw = (int32_t)texW - x0;
+    if (y0 + ch > (int32_t)texH) ch = (int32_t)texH - y0;
+
+    surf = {};
+    surf.valid = (sc != XR_NULL_HANDLE && cw > 0 && ch > 0);
+    surf.curved = false;
+    surf.blendAlpha = true;
+    surf.sc = sc;
+    surf.texW = texW;
+    surf.texH = texH;
+    surf.crop = { { x0, y0 }, { cw, ch } };
+    surf.screenPose = pose;
+    surf.layerPose = pose;
+    surf.width = widthM;
+    surf.height = widthM * ((float)ch / (float)cw);
+}
+
+static XrPosef CockpitLocalToWorld(float lx, float ly, float lz, float relYawRad, float tiltXRad)
+{
+    XrQuaternionf qBase = { 0.0f, sinf(g_ccCockpit.yaw * 0.5f), 0.0f, cosf(g_ccCockpit.yaw * 0.5f) };
+    XrVector3f off = QRot(qBase, { lx, ly, lz });
+    XrPosef p = {};
+    p.position = { g_ccCockpit.origin.x + off.x, g_ccCockpit.origin.y + off.y, g_ccCockpit.origin.z + off.z };
+    XrQuaternionf qRelY = { 0.0f, sinf(relYawRad * 0.5f), 0.0f, cosf(relYawRad * 0.5f) };
+    XrQuaternionf qTilt = { sinf(tiltXRad * 0.5f), 0.0f, 0.0f, cosf(tiltXRad * 0.5f) };
+    p.orientation = QMul(QMul(qBase, qRelY), qTilt);
+    return p;
+}
+
+static int BuildCustomCharCockpit(const XrPosef& headPose, MenuSurface (&outSurfs)[2])
+{
+    if (!g_hudHasImage) return 0;
+    const bool recenter = CustomCharConsumeConsoleReset() || g_menuRecenterReq.exchange(false);
+    if (!g_ccCockpit.placed || recenter) {
         XrVector3f f = QRot(headPose.orientation, { 0, 0, -1 });
         float fl = sqrtf(f.x * f.x + f.z * f.z);
         f = fl > 1e-3f ? XrVector3f{ f.x / fl, 0, f.z / fl } : XrVector3f{ 0, 0, -1 };
-        XrVector3f r = { -f.z, 0, f.x };  // right
-        g_ccConsole.pose.position = {
-            headPose.position.x + f.x * 1.08f - r.x * 0.52f,
-            headPose.position.y - 0.06f,
-            headPose.position.z + f.z * 1.08f - r.z * 0.52f
-        };
-        float baseYaw = atan2f(-f.x, -f.z);
-        float yaw = baseYaw - (30.0f * 0.0174532925f);  // angled +30 deg inward toward player
-        g_ccConsole.pose.orientation = { 0.0f, sinf(yaw * 0.5f), 0.0f, cosf(yaw * 0.5f) };
-        g_ccConsole.placed = true;
-        g_ccConsole.grabHand = -1;
-        g_ccConsoleGrabbed = false;
+        g_ccCockpit.origin = headPose.position;
+        g_ccCockpit.yaw = atan2f(-f.x, -f.z);
+        g_ccCockpit.placed = true;
     }
 
-    const float consoleW = 1.05f;
-    if (!InitMenuSurface(surf, g_hudChain.sc, g_hudChain.width, g_hudChain.height,
-                         g_ccConsole.pose, consoleW, 0.0f, true)) {
-        g_ccConsoleGrabbed = false;
-        return false;
+    if (CustomCharIsOverview()) {
+        // Class Overview: 1 sleek low upward-tilted transparent strip at waist height (4 robots unobstructed above!)
+        XrPosef stripPose = CockpitLocalToWorld(0.0f, -0.34f, -1.25f, 0.0f, 22.0f * 0.0174532925f);
+        InitSubCropSurface(outSurfs[0], g_hudChain.sc, g_hudChain.width, g_hudChain.height,
+                           stripPose, 1.45f, 0.02f, 0.60f, 0.98f, 1.00f);
+        return outSurfs[0].valid ? 1 : 0;
     }
 
-    // Bottom grab handle strip: "══ ПЕРЕМЕСТИТЬ ══" / "══ MOVE ══"
-    XrVector3f cUp  = QRot(g_ccConsole.pose.orientation, { 0, 1, 0 });
-    XrVector3f cNrm = QRot(g_ccConsole.pose.orientation, { 0, 0, 1 });
-    float hw = 0.34f, hh = 0.048f;
-    float hDrop = surf.height * 0.5f + hh * 0.55f + 0.010f;
-    XrCompositionLayerQuad hq = { XR_TYPE_COMPOSITION_LAYER_QUAD };
-    hq.layerFlags = XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT;
-    hq.space = xr.localSpace;
-    hq.eyeVisibility = XR_EYE_VISIBILITY_BOTH;
-    hq.pose.position = {
-        g_ccConsole.pose.position.x - cUp.x * hDrop + cNrm.x * 0.01f,
-        g_ccConsole.pose.position.y - cUp.y * hDrop + cNrm.y * 0.01f,
-        g_ccConsole.pose.position.z - cUp.z * hDrop + cNrm.z * 0.01f
-    };
-    hq.pose.orientation = g_ccConsole.pose.orientation;
-    hq.size = { hw, hh };
-
-    XrCompositionLayerQuad dummyRay;
-    bool handleHit = false;
-    int hitHand = g_menuHand.load();
-    BuildPanelLaserRay(headPose, hq, time, dummyRay, true, &handleHit, &hitHand);
-
-    // Handle 6-DoF console grab with Grip
-    if (g_ccConsole.grabHand >= 0) {
-        int gh = g_ccConsole.grabHand;
-        XrPosef gp = {};
-        if (GetFloat(xr.grip[gh]) > 0.45f && xr.gripSpace[gh] && LocateSpace(xr.gripSpace[gh], time, gp)) {
-            g_ccConsole.pose.orientation = QMul(gp.orientation, g_ccConsole.grabRelOri);
-            XrVector3f off = QRot(gp.orientation, g_ccConsole.grabRelPos);
-            g_ccConsole.pose.position = { gp.position.x + off.x, gp.position.y + off.y, gp.position.z + off.z };
-            InitMenuSurface(surf, g_hudChain.sc, g_hudChain.width, g_hudChain.height,
-                            g_ccConsole.pose, consoleW, 0.0f, true);
-        } else {
-            VRHapticEx(gh, 0.18f, 0.02f, 190.0f);
-            g_ccConsole.grabHand = -1;
-            g_ccConsoleGrabbed = false;
-        }
-    } else if (handleHit && GetFloat(xr.grip[hitHand]) > 0.65f) {
-        XrPosef gp = {};
-        if (xr.gripSpace[hitHand] && LocateSpace(xr.gripSpace[hitHand], time, gp)) {
-            g_ccConsole.grabHand = hitHand;
-            g_ccConsoleGrabbed = true;
-            XrQuaternionf invG = QConj(gp.orientation);
-            g_ccConsole.grabRelOri = QMul(invG, g_ccConsole.pose.orientation);
-            XrVector3f dp = { g_ccConsole.pose.position.x - gp.position.x,
-                              g_ccConsole.pose.position.y - gp.position.y,
-                              g_ccConsole.pose.position.z - gp.position.z };
-            g_ccConsole.grabRelPos = QRot(invG, dp);
-            VRHapticEx(hitHand, 0.28f, 0.03f, 220.0f);
-        }
-    }
-
-    static Chain handleChain;
-    static int s_lastHState = -1, s_lastHLang = -1;
-    int hState = (g_ccConsole.grabHand >= 0) ? 2 : (handleHit ? 1 : 0);
-    const UINT W = 340, H = 48;
-    if (!handleChain.sc || s_lastHState != hState || s_lastHLang != g_cfg.english) {
-        s_lastHState = hState; s_lastHLang = g_cfg.english;
-        BITMAPINFO bi = {};
-        bi.bmiHeader = { sizeof(BITMAPINFOHEADER), (LONG)W, -(LONG)H, 1, 32, BI_RGB };
-        void* bits = nullptr;
-        HDC dc = CreateCompatibleDC(nullptr);
-        HBITMAP bmp = CreateDIBSection(dc, &bi, DIB_RGB_COLORS, &bits, nullptr, 0);
-        if (bmp) {
-            HGDIOBJ ob = SelectObject(dc, bmp);
-            memset(bits, 0, (size_t)W * H * 4);
-            HFONT fn = CreateFontW(-20, 0, 0, 0, FW_BOLD, 0, 0, 0, DEFAULT_CHARSET, 0, 0, ANTIALIASED_QUALITY, 0, L"Bahnschrift SemiBold Condensed");
-            HGDIOBJ of = SelectObject(dc, fn);
-            SetBkMode(dc, TRANSPARENT);
-            HBRUSH br = CreateSolidBrush(hState == 2 ? RGB(42, 118, 148) : (hState == 1 ? RGB(20, 68, 92) : RGB(8, 22, 34)));
-            HPEN pn = CreatePen(PS_SOLID, 2, hState >= 1 ? RGB(255, 170, 48) : RGB(40, 190, 240));
-            HGDIOBJ ob2 = SelectObject(dc, br), op2 = SelectObject(dc, pn);
-            RoundRect(dc, 4, 4, W - 4, H - 4, 14, 14);
-            SelectObject(dc, op2); SelectObject(dc, ob2); DeleteObject(br); DeleteObject(pn);
-            SetTextColor(dc, hState >= 1 ? RGB(255, 245, 210) : RGB(170, 230, 250));
-            RECT rc = { 8, 2, (LONG)W - 8, (LONG)H - 2 };
-            DrawTextW(dc, g_cfg.english ? L"=== MOVE CONSOLE (GRIP) ===" : L"=== \u041F\u0415\u0420\u0415\u041C\u0415\u0421\u0422\u0418\u0422\u042C (GRIP) ===", -1, &rc, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-            std::vector<uint32_t> px(W * H, 0);
-            const bool rgba = (xr.format == DXGI_FORMAT_R8G8B8A8_UNORM || xr.format == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB);
-            const uint32_t* src = (const uint32_t*)bits;
-            for (UINT i = 0; i < W * H; ++i) {
-                uint32_t col = src[i] & 0x00FFFFFF;
-                if (!col) continue;
-                uint32_t r = (col >> 16) & 0xFF, g = (col >> 8) & 0xFF, b = col & 0xFF;
-                px[i] = (rgba ? (r | (g << 8) | (b << 16)) : (b | (g << 8) | (r << 16))) | (225u << 24);
-            }
-            SelectObject(dc, of); DeleteObject(fn); SelectObject(dc, ob); DeleteObject(bmp); DeleteDC(dc);
-            UploadRectChain(handleChain, W, H, px);
-        } else {
-            DeleteDC(dc);
-        }
-    }
-    if (handleChain.sc) {
-        hq.subImage.swapchain = handleChain.sc;
-        hq.subImage.imageRect = { { 0, 0 }, { (int32_t)W, (int32_t)H } };
-        outHandle = hq;
-        outHaveHandle = true;
-    }
-    return true;
+    // Class Edit: Symmetric Dual-Wing Teletraan Cockpit (~1.1 m wide open window in center for 3D robot!)
+    const float ang = 28.0f * 0.0174532925f;
+    XrPosef leftPose  = CockpitLocalToWorld(-0.68f, -0.02f, -1.35f,  ang, 0.0f);
+    XrPosef rightPose = CockpitLocalToWorld( 0.68f, -0.02f, -1.35f, -ang, 0.0f);
+    InitSubCropSurface(outSurfs[0], g_hudChain.sc, g_hudChain.width, g_hudChain.height,
+                       leftPose, 0.62f, 0.02f, 0.04f, 0.34f, 0.94f);
+    InitSubCropSurface(outSurfs[1], g_hudChain.sc, g_hudChain.width, g_hudChain.height,
+                       rightPose, 0.72f, 0.58f, 0.03f, 0.98f, 0.94f);
+    return (outSurfs[0].valid && outSurfs[1].valid) ? 2 : 0;
 }
 
-// 5-button VR Action Bar docked directly under the Teletraan console:
-// [FIGURINE/FULL] [FOCUS] [TRANSFORM] [1P TRY-ON] [RESET]
-static int BuildCustomCharToolbar(const XrPosef& head, const MenuSurface& consoleSurf, XrTime time, XrCompositionLayerQuad (&out)[2])
+// Helper: draw a translucent Teletraan-1 glass hexagon + crisp vector icon
+static void DrawTeletraanHexIcon(HDC dc, int cx, int cy, int r, int iconKind, bool isHov, bool isAct, const wchar_t* caption)
 {
-    if (!consoleSurf.valid || SettingsIsOpen() || MovieAnyPlaying()) { g_ccToolbarHover = false; return 0; }
+    POINT hex[6];
+    for (int k = 0; k < 6; ++k) {
+        float a = (60.0f * k - 30.0f) * 0.0174532925f;
+        hex[k].x = cx + (int)roundf(cosf(a) * r);
+        hex[k].y = cy + (int)roundf(sinf(a) * r);
+    }
+    COLORREF fillCol = isHov ? RGB(26, 86, 110) : (isAct ? RGB(22, 68, 86) : RGB(8, 28, 42));
+    COLORREF edgeCol = isHov ? RGB(255, 174, 42) : (isAct ? RGB(255, 196, 80) : RGB(32, 218, 255));
+    COLORREF iconCol = isHov ? RGB(255, 240, 195) : (isAct ? RGB(255, 210, 110) : RGB(180, 244, 255));
+
+    HBRUSH br = CreateSolidBrush(fillCol);
+    HPEN pn = CreatePen(PS_SOLID, isHov ? 4 : 3, edgeCol);
+    HGDIOBJ ob = SelectObject(dc, br), op = SelectObject(dc, pn);
+    Polygon(dc, hex, 6);
+    SelectObject(dc, op); SelectObject(dc, ob); DeleteObject(br); DeleteObject(pn);
+
+    // Vector icon inside hexagon
+    HPEN ipn = CreatePen(PS_SOLID, 3, iconCol);
+    HGDIOBJ oip = SelectObject(dc, ipn);
+    HBRUSH nullBr = (HBRUSH)GetStockObject(NULL_BRUSH);
+    HGDIOBJ oib = SelectObject(dc, nullBr);
+    switch (iconKind) {
+        case 0: // Scale (Figurine <-> Full Size): two vertical bars + diagonal expand arrow
+            Rectangle(dc, cx - 18, cy + 2, cx - 6, cy + 18);
+            Rectangle(dc, cx + 2, cy - 16, cx + 18, cy + 18);
+            MoveToEx(dc, cx - 14, cy - 6, nullptr); LineTo(dc, cx - 4, cy - 16);
+            MoveToEx(dc, cx - 12, cy - 16, nullptr); LineTo(dc, cx - 4, cy - 16); LineTo(dc, cx - 4, cy - 8);
+            break;
+        case 1: // Focus: reticle circle + 4 crosshair ticks
+            Ellipse(dc, cx - 15, cy - 15, cx + 15, cy + 15);
+            MoveToEx(dc, cx - 22, cy, nullptr); LineTo(dc, cx - 10, cy);
+            MoveToEx(dc, cx + 10, cy, nullptr); LineTo(dc, cx + 22, cy);
+            MoveToEx(dc, cx, cy - 22, nullptr); LineTo(dc, cx, cy - 10);
+            MoveToEx(dc, cx, cy + 10, nullptr); LineTo(dc, cx, cy + 22);
+            break;
+        case 2: // Transform: Cybertronian twin shifting chevrons
+            MoveToEx(dc, cx - 18, cy - 6, nullptr); LineTo(dc, cx, cy - 18); LineTo(dc, cx + 18, cy - 6);
+            MoveToEx(dc, cx - 18, cy + 6, nullptr); LineTo(dc, cx, cy + 18); LineTo(dc, cx + 18, cy + 6);
+            MoveToEx(dc, cx - 10, cy, nullptr); LineTo(dc, cx + 10, cy);
+            break;
+        case 3: // 1P Try-On: VR visor helmet silhouette
+            {
+                POINT helm[6] = { {cx - 16, cy - 10}, {cx, cy - 20}, {cx + 16, cy - 10},
+                                  {cx + 14, cy + 14}, {cx, cy + 18}, {cx - 14, cy + 14} };
+                Polygon(dc, helm, 6);
+                Rectangle(dc, cx - 12, cy - 4, cx + 12, cy + 5);
+            }
+            break;
+        case 4: // Reset: circular arrow
+            Arc(dc, cx - 15, cy - 15, cx + 15, cy + 15, cx + 12, cy - 10, cx - 14, cy - 4);
+            MoveToEx(dc, cx - 16, cy - 12, nullptr); LineTo(dc, cx - 14, cy - 2); LineTo(dc, cx - 5, cy - 5);
+            break;
+        case 5: // Back [B]: sleek left return arrow
+            MoveToEx(dc, cx + 16, cy, nullptr); LineTo(dc, cx - 14, cy);
+            MoveToEx(dc, cx - 2, cy - 13, nullptr); LineTo(dc, cx - 15, cy); LineTo(dc, cx - 2, cy + 13);
+            break;
+    }
+    SelectObject(dc, oib); SelectObject(dc, oip); DeleteObject(ipn);
+
+    SetTextColor(dc, isHov ? RGB(255, 224, 130) : (isAct ? RGB(255, 198, 90) : RGB(150, 228, 245)));
+    RECT rc = { cx - 98, cy + r + 4, cx + 98, cy + r + 32 };
+    DrawTextW(dc, caption, -1, &rc, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+}
+
+// 5-Hexagon Teletraan-1 Glass Icon Dock at low waist height (~25 deg upward tilt)
+static int BuildCustomCharToolbar(const XrPosef& head, XrTime time, XrCompositionLayerQuad (&out)[2])
+{
+    if (!g_ccCockpit.placed || SettingsIsOpen() || MovieAnyPlaying()) { g_ccToolbarHover = false; return 0; }
     static Chain tbChain;
-    const UINT W = 1000, H = 96;
+    const UINT W = 1100, H = 160;
     static int s_lastKey = -1, s_prevIdx = -1;
     static bool s_trigWas = false, s_aWas = false;
 
-    const float bw = 0.98f, bh = bw * ((float)H / (float)W);
-    XrVector3f mUp  = QRot(consoleSurf.screenPose.orientation, { 0, 1, 0 });
-    XrVector3f mNrm = QRot(consoleSurf.screenPose.orientation, { 0, 0, 1 });
-    float drop = consoleSurf.height * 0.5f + 0.068f + bh * 0.55f;
+    const float bw = 0.78f, bh = bw * ((float)H / (float)W);
     XrCompositionLayerQuad bar = { XR_TYPE_COMPOSITION_LAYER_QUAD };
     bar.layerFlags = XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT;
     bar.space = xr.localSpace;
     bar.eyeVisibility = XR_EYE_VISIBILITY_BOTH;
-    bar.pose.position = {
-        consoleSurf.screenPose.position.x - mUp.x * drop + mNrm.x * 0.02f,
-        consoleSurf.screenPose.position.y - mUp.y * drop + mNrm.y * 0.02f,
-        consoleSurf.screenPose.position.z - mUp.z * drop + mNrm.z * 0.02f
-    };
-    XrQuaternionf tiltUp = { sinf(0.08f), 0, 0, cosf(0.08f) };
-    bar.pose.orientation = QMul(consoleSurf.screenPose.orientation, tiltUp);
+    bar.pose = CockpitLocalToWorld(0.0f, -0.55f, -1.00f, 0.0f, 25.0f * 0.0174532925f);
     bar.size = { bw, bh };
 
     XrCompositionLayerQuad ray;
@@ -13616,31 +13624,22 @@ static int BuildCustomCharToolbar(const XrPosef& head, const MenuSurface& consol
         if (!bmp) { DeleteDC(dc); return 0; }
         HGDIOBJ ob = SelectObject(dc, bmp);
         memset(bits, 0, (size_t)W * H * 4);
-        HFONT fn = CreateFontW(-28, 0, 0, 0, FW_BOLD, 0, 0, 0, DEFAULT_CHARSET, 0, 0, ANTIALIASED_QUALITY, 0, L"Bahnschrift SemiBold Condensed");
+        HFONT fn = CreateFontW(-22, 0, 0, 0, FW_BOLD, 0, 0, 0, DEFAULT_CHARSET, 0, 0, ANTIALIASED_QUALITY, 0, L"Bahnschrift SemiBold Condensed");
         HGDIOBJ of = SelectObject(dc, fn);
         SetBkMode(dc, TRANSPARENT);
         const wchar_t* labels[5] = {
             g_cfg.english ? (isFig ? L"FULL SIZE" : L"FIGURINE 1M") : (isFig ? L"\u041F\u041E\u041B\u041D\u042B\u0419 \u0420\u041E\u0421\u0422" : L"\u0424\u0418\u0413\u0423\u0420\u041A\u0410 1\u041C"),
-            g_cfg.english ? (isFoc ? L"FOCUS: ON" : L"FOCUS") : (isFoc ? L"\u0424\u041E\u041A\u0423\u0421: \u0412\u041A\u041B" : L"\u0424\u041E\u041A\u0423\u0421"),
-            g_cfg.english ? (isVeh ? L"ROBOT FORM" : L"TRANSFORM") : (isVeh ? L"\u0420\u041E\u0411\u041E\u0422" : L"\u0422\u0420\u0410\u041D\u0421\u0424\u041E\u0420\u041C"),
+            g_cfg.english ? (isFoc ? L"FOCUS ON" : L"FOCUS") : (isFoc ? L"\u0424\u041E\u041A\u0423\u0421" : L"\u0424\u041E\u041A\u0423\u0421"),
+            g_cfg.english ? (isVeh ? L"ROBOT" : L"TRANSFORM") : (isVeh ? L"\u0420\u041E\u0411\u041E\u0422" : L"\u0422\u0420\u0410\u041D\u0421\u0424\u041E\u0420\u041C"),
             g_cfg.english ? L"1P TRY-ON" : L"\u041F\u0420\u0418\u041C\u0415\u0420\u041A\u0410 1P",
             g_cfg.english ? L"RESET" : L"\u0421\u0411\u0420\u041E\u0421"
         };
         const bool activeFlags[5] = { isFig, isFoc, isVeh, false, false };
         for (int i = 0; i < 5; ++i) {
-            int x0 = i * 200 + 6, x1 = (i + 1) * 200 - 6, y0 = 6, y1 = (int)H - 6, c = 14;
-            bool isHov = (hovIdx == i), isAct = activeFlags[i];
-            POINT pts[8] = { {x0 + c, y0}, {x1 - c, y0}, {x1, y0 + c}, {x1, y1 - c},
-                             {x1 - c, y1}, {x0 + c, y1}, {x0, y1 - c}, {x0, y0 + c} };
-            HBRUSH br = CreateSolidBrush(isHov ? RGB(28, 108, 142) : (isAct ? RGB(18, 62, 88) : RGB(10, 24, 38)));
-            HPEN pn = CreatePen(PS_SOLID, isHov ? 4 : 3, isHov ? RGB(255, 178, 56) : (isAct ? RGB(64, 232, 255) : RGB(36, 176, 224)));
-            HGDIOBJ ob2 = SelectObject(dc, br), op2 = SelectObject(dc, pn);
-            Polygon(dc, pts, 8);
-            SelectObject(dc, op2); SelectObject(dc, ob2); DeleteObject(br); DeleteObject(pn);
-            SetTextColor(dc, isHov ? RGB(255, 248, 220) : RGB(205, 244, 255));
-            RECT rc = { x0 + 6, y0 + 2, x1 - 6, y1 - 2 };
-            DrawTextW(dc, labels[i], -1, &rc, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+            int cx = 110 + i * 220;
+            DrawTeletraanHexIcon(dc, cx, 64, 52, i, hovIdx == i, activeFlags[i], labels[i]);
         }
+        GdiFlush();
         std::vector<uint32_t> px(W * H, 0);
         const bool rgba = (xr.format == DXGI_FORMAT_R8G8B8A8_UNORM || xr.format == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB);
         const uint32_t* src = (const uint32_t*)bits;
@@ -13648,7 +13647,9 @@ static int BuildCustomCharToolbar(const XrPosef& head, const MenuSurface& consol
             uint32_t col = src[i] & 0x00FFFFFF;
             if (!col) continue;
             uint32_t r = (col >> 16) & 0xFF, g = (col >> 8) & 0xFF, b = col & 0xFF;
-            px[i] = (rgba ? (r | (g << 8) | (b << 16)) : (b | (g << 8) | (r << 16))) | (235u << 24);
+            uint32_t lum = std::max(r, std::max(g, b));
+            uint32_t a = (lum > 110) ? 235u : 155u;   // airy translucent glass fill, crisp glowing edges & icons
+            px[i] = (rgba ? (r | (g << 8) | (b << 16)) : (b | (g << 8) | (r << 16))) | (a << 24);
         }
         SelectObject(dc, of); DeleteObject(fn); SelectObject(dc, ob); DeleteObject(bmp); DeleteDC(dc);
         if (!UploadRectChain(tbChain, W, H, px)) return 0;
@@ -13660,11 +13661,11 @@ static int BuildCustomCharToolbar(const XrPosef& head, const MenuSurface& consol
     return 1;
 }
 
-// Compact 2-button floating pill bar during 1P Try-On: [TRANSFORM] [BACK (B)]
+// Compact 2-Hexagon Teletraan-1 Glass Icon Dock during 1P Try-On: [TRANSFORM] [BACK (B)]
 static int BuildCustomCharTryOnBar(const XrPosef& head, XrTime time, XrCompositionLayerQuad (&out)[2])
 {
     static Chain tryChain;
-    const UINT W = 480, H = 84;
+    const UINT W = 460, H = 160;
     static int s_lastKey = -1, s_prevIdx = -1;
     static bool s_trigWas = false, s_aWas = false;
 
@@ -13676,11 +13677,11 @@ static int BuildCustomCharTryOnBar(const XrPosef& head, XrTime time, XrCompositi
     bar.layerFlags = XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT;
     bar.space = xr.localSpace;
     bar.eyeVisibility = XR_EYE_VISIBILITY_BOTH;
-    bar.pose.position = { head.position.x + f.x * 0.95f, head.position.y - 0.34f, head.position.z + f.z * 0.95f };
+    bar.pose.position = { head.position.x + f.x * 0.92f, head.position.y - 0.44f, head.position.z + f.z * 0.92f };
     XrQuaternionf qYaw = { 0, sinf(yaw * 0.5f), 0, cosf(yaw * 0.5f) };
-    XrQuaternionf qTilt = { sinf(0.22f), 0, 0, cosf(0.22f) };
+    XrQuaternionf qTilt = { sinf(25.0f * 0.5f * 0.0174532925f), 0, 0, cosf(25.0f * 0.5f * 0.0174532925f) };
     bar.pose.orientation = QMul(qYaw, qTilt);
-    bar.size = { 0.46f, 0.46f * ((float)H / (float)W) };
+    bar.size = { 0.36f, 0.36f * ((float)H / (float)W) };
 
     XrCompositionLayerQuad ray;
     bool rawHit = false;
@@ -13712,27 +13713,14 @@ static int BuildCustomCharTryOnBar(const XrPosef& head, XrTime time, XrCompositi
         if (!bmp) { DeleteDC(dc); return 0; }
         HGDIOBJ ob = SelectObject(dc, bmp);
         memset(bits, 0, (size_t)W * H * 4);
-        HFONT fn = CreateFontW(-26, 0, 0, 0, FW_BOLD, 0, 0, 0, DEFAULT_CHARSET, 0, 0, ANTIALIASED_QUALITY, 0, L"Bahnschrift SemiBold Condensed");
+        HFONT fn = CreateFontW(-22, 0, 0, 0, FW_BOLD, 0, 0, 0, DEFAULT_CHARSET, 0, 0, ANTIALIASED_QUALITY, 0, L"Bahnschrift SemiBold Condensed");
         HGDIOBJ of = SelectObject(dc, fn);
         SetBkMode(dc, TRANSPARENT);
-        const wchar_t* labels[2] = {
-            g_cfg.english ? (isVeh ? L"ROBOT FORM" : L"TRANSFORM") : (isVeh ? L"\u0420\u041E\u0411\u041E\u0422" : L"\u0422\u0420\u0410\u041D\u0421\u0424\u041E\u0420\u041C"),
-            g_cfg.english ? L"BACK [B]" : L"\u041D\u0410\u0417\u0410\u0414 [B]"
-        };
-        for (int i = 0; i < 2; ++i) {
-            int x0 = i * 240 + 6, x1 = (i + 1) * 240 - 6, y0 = 6, y1 = (int)H - 6, c = 14;
-            bool isHov = (hovIdx == i);
-            POINT pts[8] = { {x0 + c, y0}, {x1 - c, y0}, {x1, y0 + c}, {x1, y1 - c},
-                             {x1 - c, y1}, {x0 + c, y1}, {x0, y1 - c}, {x0, y0 + c} };
-            HBRUSH br = CreateSolidBrush(isHov ? RGB(28, 108, 142) : RGB(10, 24, 38));
-            HPEN pn = CreatePen(PS_SOLID, isHov ? 4 : 3, isHov ? RGB(255, 178, 56) : RGB(36, 176, 224));
-            HGDIOBJ ob2 = SelectObject(dc, br), op2 = SelectObject(dc, pn);
-            Polygon(dc, pts, 8);
-            SelectObject(dc, op2); SelectObject(dc, ob2); DeleteObject(br); DeleteObject(pn);
-            SetTextColor(dc, isHov ? RGB(255, 248, 220) : RGB(205, 244, 255));
-            RECT rc = { x0 + 6, y0 + 2, x1 - 6, y1 - 2 };
-            DrawTextW(dc, labels[i], -1, &rc, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-        }
+        DrawTeletraanHexIcon(dc, 120, 64, 52, 2, hovIdx == 0, isVeh,
+            g_cfg.english ? (isVeh ? L"ROBOT" : L"TRANSFORM") : (isVeh ? L"\u0420\u041E\u0411\u041E\u0422" : L"\u0422\u0420\u0410\u041D\u0421\u0424\u041E\u0420\u041C"));
+        DrawTeletraanHexIcon(dc, 340, 64, 52, 5, hovIdx == 1, false,
+            g_cfg.english ? L"BACK [B]" : L"\u041D\u0410\u0417\u0410\u0414 [B]");
+        GdiFlush();
         std::vector<uint32_t> px(W * H, 0);
         const bool rgba = (xr.format == DXGI_FORMAT_R8G8B8A8_UNORM || xr.format == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB);
         const uint32_t* src = (const uint32_t*)bits;
@@ -13740,7 +13728,9 @@ static int BuildCustomCharTryOnBar(const XrPosef& head, XrTime time, XrCompositi
             uint32_t col = src[i] & 0x00FFFFFF;
             if (!col) continue;
             uint32_t r = (col >> 16) & 0xFF, g = (col >> 8) & 0xFF, b = col & 0xFF;
-            px[i] = (rgba ? (r | (g << 8) | (b << 16)) : (b | (g << 8) | (r << 16))) | (235u << 24);
+            uint32_t lum = std::max(r, std::max(g, b));
+            uint32_t a = (lum > 110) ? 235u : 155u;
+            px[i] = (rgba ? (r | (g << 8) | (b << 16)) : (b | (g << 8) | (r << 16))) | (a << 24);
         }
         SelectObject(dc, of); DeleteObject(fn); SelectObject(dc, ob); DeleteObject(bmp); DeleteDC(dc);
         if (!UploadRectChain(tryChain, W, H, px)) return 0;
@@ -14236,16 +14226,21 @@ static void PresentFrame(ID3D11Texture2D* bb)
         const bool mpPauseMenu = !held && !liveFrontEnd && !customChar && UIMenuCapturesInput() && !StoreInUse() && !MovieAnyPlaying();
         if (!held && !mpPauseMenu) g_pausePanel.placed = false;
         if (!liveFrontEnd) g_mainPanel.placed = false;
-        if (!customChar) { g_ccConsole.placed = false; g_ccConsoleGrabbed = false; g_ccToolbarHover = false; }
+        if (!customChar) { g_ccCockpit.placed = false; g_ccConsoleGrabbed = false; g_ccToolbarHover = false; }
 
         MenuSurface menuSurf;
+        MenuSurface ccWings[2];
+        int ccWingCount = 0;
         XrCompositionLayerCylinderKHR menuCyl = { XR_TYPE_COMPOSITION_LAYER_CYLINDER_KHR };
         XrCompositionLayerQuad menuQuad = { XR_TYPE_COMPOSITION_LAYER_QUAD };
-        XrCompositionLayerQuad ccHandle = { XR_TYPE_COMPOSITION_LAYER_QUAD };
-        bool haveCcHandle = false;
+        XrCompositionLayerQuad ccWingQuads[2] = { { XR_TYPE_COMPOSITION_LAYER_QUAD }, { XR_TYPE_COMPOSITION_LAYER_QUAD } };
         bool isStore = false, isMenuScreen = false;
-        if (customChar && !customChar1P && BuildCustomCharConsole(head, fs.predictedDisplayTime, menuSurf, ccHandle, haveCcHandle)) {
-            isMenuScreen = true;
+        if (customChar && !customChar1P) {
+            ccWingCount = BuildCustomCharCockpit(head, ccWings);
+            if (ccWingCount > 0) {
+                menuSurf = ccWings[0];
+                isMenuScreen = true;
+            }
         } else if (held && BuildStoreScreen(menuSurf)) {
             isStore = true;
             isMenuScreen = true;
@@ -14257,13 +14252,19 @@ static void PresentFrame(ID3D11Texture2D* bb)
         }
         bool haveHud = false;
         XrCompositionLayerQuad hud;
-        if (isMenuScreen) {
+        if (customChar && !customChar1P && ccWingCount > 0) {
+            for (int wi = 0; wi < ccWingCount; ++wi) {
+                XrCompositionLayerCylinderKHR dummyCyl = { XR_TYPE_COMPOSITION_LAYER_CYLINDER_KHR };
+                if (const XrCompositionLayerBaseHeader* hdr = BuildMenuSurfaceLayer(ccWings[wi], dummyCyl, ccWingQuads[wi])) {
+                    pushLayer(hdr);
+                    haveHud = true;
+                }
+            }
+        } else if (isMenuScreen) {
             if (const XrCompositionLayerBaseHeader* hdr = BuildMenuSurfaceLayer(menuSurf, menuCyl, menuQuad)) {
                 pushLayer(hdr);
                 haveHud = true;
             }
-            if (customChar && !customChar1P && haveCcHandle)
-                pushLayer((const XrCompositionLayerBaseHeader*)&ccHandle);
         } else if (!customChar1P) {
             haveHud = BuildHud(head, hud);
             if (haveHud) pushLayer((const XrCompositionLayerBaseHeader*)&hud);
@@ -14275,8 +14276,8 @@ static void PresentFrame(ID3D11Texture2D* bb)
             for (int i = 0, k = BuildCustomCharTryOnBar(head, fs.predictedDisplayTime, menuVrBtn); i < k; ++i)
                 pushLayer((const XrCompositionLayerBaseHeader*)&menuVrBtn[i]);
             g_menuVrBtnHover = g_ccToolbarHover.load();
-        } else if (customChar && isMenuScreen) {
-            for (int i = 0, k = BuildCustomCharToolbar(head, menuSurf, fs.predictedDisplayTime, menuVrBtn); i < k; ++i)
+        } else if (customChar && ccWingCount > 0) {
+            for (int i = 0, k = BuildCustomCharToolbar(head, fs.predictedDisplayTime, menuVrBtn); i < k; ++i)
                 pushLayer((const XrCompositionLayerBaseHeader*)&menuVrBtn[i]);
             g_menuVrBtnHover = g_ccToolbarHover.load();
         } else if (((held || mpPauseMenu) && !isStore && !MovieAnyPlaying() && isMenuScreen) || (liveFrontEnd && isMenuScreen)) {
@@ -14287,8 +14288,19 @@ static void PresentFrame(ID3D11Texture2D* bb)
         }
         XrCompositionLayerQuad menuPtr[2];
         if (showMenuControls) {
-            bool suppressPtr = SettingsIsOpen() || g_menuVrBtnHover.load() || g_ccConsoleGrabbed.load();
-            for (int i = 0, k = BuildMenuPointerLayers(head, menuSurf, fs.predictedDisplayTime, suppressPtr, menuPtr); i < k; ++i)
+            bool suppressPtr = SettingsIsOpen() || g_menuVrBtnHover.load();
+            const MenuSurface* ptrSurf = &menuSurf;
+            if (customChar && ccWingCount == 2 && !suppressPtr) {
+                // Pick whichever wing (Left or Right) the active laser ray hits!
+                XrPosef aimP = {};
+                float uT = 0, vT = 0, dT = 0;
+                XrVector3f hpT = {}; XrQuaternionf hoT = {};
+                int ah = g_menuHand.load();
+                if (xr.aimSpace[ah] && LocateSpace(xr.aimSpace[ah], fs.predictedDisplayTime, aimP)) {
+                    if (IntersectMenuSurface(ccWings[1], aimP, uT, vT, hpT, hoT, dT)) ptrSurf = &ccWings[1];
+                }
+            }
+            for (int i = 0, k = BuildMenuPointerLayers(head, *ptrSurf, fs.predictedDisplayTime, suppressPtr, menuPtr); i < k; ++i)
                 pushLayer((const XrCompositionLayerBaseHeader*)&menuPtr[i]);
         } else {
             g_menuRayOnPanel = false;
