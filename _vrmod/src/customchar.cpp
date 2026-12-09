@@ -48,9 +48,12 @@ std::atomic<uintptr_t> g_activeMeshComp{ 0 };
 std::atomic<bool>      g_consoleResetReq{ false };
 std::atomic<bool>      g_transformReq{ false };
 
-// Turntable rotation state (radians, written by VR gestures / stick, applied on game thread)
+// Turntable rotation & vertical elevation state (written by VR gestures / stick, applied on game thread)
 std::atomic<float>     g_userYawRad{ 0.0f };
 std::atomic<float>     g_userYawVel{ 0.0f };   // rad/s inertia
+std::atomic<float>     g_userHeightM{ 0.0f };  // vertical camera elevation offset in metres (right stick Y)
+std::atomic<float>     g_anchorL[3] = { 0.0f, 0.0f, -3.25f };
+float                  g_smoothHeightM = 0.0f;
 float                  g_detentAccumRad = 0.0f;
 
 // Gesture tracking (render thread)
@@ -271,6 +274,8 @@ void ResetAllState()
     g_worldScale.store(kFullSizeWorldScale, std::memory_order_relaxed);
     g_userYawRad.store(0.0f, std::memory_order_relaxed);
     g_userYawVel.store(0.0f, std::memory_order_relaxed);
+    g_userHeightM.store(0.0f, std::memory_order_relaxed);
+    g_smoothHeightM = 0.0f;
     g_autoTurnYawRad = 0.0f;
     g_detentAccumRad = 0.0f;
     g_rotHand = -1;
@@ -368,6 +373,23 @@ void CustomCharAddStickYaw(float rightStickX, float dt)
     float delta = rightStickX * 2.1f * dt;
     float cur = g_userYawRad.load(std::memory_order_relaxed);
     g_userYawRad.store(WrapRad(cur + delta), std::memory_order_relaxed);
+}
+
+void CustomCharAddStickHeight(float rightStickY, float dt)
+{
+    if (fabsf(rightStickY) < 0.15f || dt <= 0.0f || dt > 0.2f) return;
+    float cur = g_userHeightM.load(std::memory_order_relaxed);
+    float next = ClampF(cur + rightStickY * 1.85f * dt, -1.20f, 2.60f);
+    g_userHeightM.store(next, std::memory_order_relaxed);
+}
+
+bool CustomCharGetAnchorLocal(float outLocal[3])
+{
+    if (!CustomCharIsActive() || !outLocal) return false;
+    outLocal[0] = g_anchorL[0].load(std::memory_order_relaxed);
+    outLocal[1] = g_anchorL[1].load(std::memory_order_relaxed);
+    outLocal[2] = g_anchorL[2].load(std::memory_order_relaxed);
+    return true;
 }
 
 void CustomCharUpdateGestures(float dt, const float headPos[3], const float headQuat[4],
@@ -649,19 +671,24 @@ bool CustomCharUpdateCamera(const float rawPos[3], int rawPitch, int rawYaw, int
     if (focus && !isOverview) distM *= 0.58f;
     float distUU = distM * ws;
 
-    // Eye height: at full size (~3.8m), stand on hangar floor (~1.6m above feet);
-    // at figurine scale (~1m) or focus mode, center comfortably at chest/target height
+    // Eye height: at full size (~3.8m), comfortable chest/upper-torso level (~1.95m above feet) + right-stick vertical offset
     float floorZ = g_smoothCenter[2] - 165.0f;
-    float fullEyeZ = floorZ + 1.55f * ws;
+    float fullEyeZ = floorZ + 1.95f * ws;
     float figEyeZ  = g_smoothFocusZ + 10.0f;
     float blend = focus ? 1.0f : ClampF((1.0f - curScale) / 0.70f, 0.0f, 1.0f);
-    float eyeZ = fullEyeZ + (figEyeZ - fullEyeZ) * blend;
+    float tgtH = g_userHeightM.load(std::memory_order_relaxed);
+    g_smoothHeightM += (tgtH - g_smoothHeightM) * (1.0f - expf(-dt * 10.0f));
+    float eyeZ = fullEyeZ + (figEyeZ - fullEyeZ) * blend + g_smoothHeightM * ws;
 
     outBase[0] = g_smoothCenter[0] + distUU;
     outBase[1] = g_smoothCenter[1];
     outBase[2] = eyeZ;
     outBodyYaw = 32768.0f;  // face -X (toward the robot on the podium)
     outWorldScale = ws;
+    // Store character's torso anchor in OpenXR localSpace so fixed-size UI stays anchored to the robot
+    g_anchorL[0].store(-(pawnLoc[1] - g_smoothCenter[1]) / std::max(ws, 1.0f), std::memory_order_relaxed);
+    g_anchorL[1].store((g_smoothCenter[2] - eyeZ) / std::max(ws, 1.0f), std::memory_order_relaxed);
+    g_anchorL[2].store(-distM, std::memory_order_relaxed);
     return true;
 }
 

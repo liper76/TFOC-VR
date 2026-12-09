@@ -34,8 +34,11 @@ void CustomCharUpdateGestures(float dt, const float headPos[3], const float head
                               const float gripPos[2][3], const bool gripValid[2],
                               const float gripVal[2], bool consoleGrabbed, bool onConsoleRay);
 
-// Optional right-stick horizontal rotation blended cleanly into the turntable.
+// Optional right-stick horizontal rotation & vertical camera elevation.
 void CustomCharAddStickYaw(float rightStickX, float dt);
+void CustomCharAddStickHeight(float rightStickY, float dt);
+// Focused character's torso anchor in OpenXR localSpace (fixed-size UI follows character's direction & height).
+bool CustomCharGetAnchorLocal(float outLocal[3]);
 
 // Toolbar actions (safe to call from VR render thread or debug command).
 void CustomCharToggleFigurine();

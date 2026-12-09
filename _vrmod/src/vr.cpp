@@ -3485,6 +3485,10 @@ static void UpdateInput()
             extern std::atomic<bool> g_ccConsoleGrabbed;
             CustomCharUpdateGestures(ccDt, hp, hq, gp, gValid, gv, g_ccConsoleGrabbed.load(), g_menuRayOnPanel.load());
             CustomCharAddStickYaw(rs.x, ccDt);
+            if (!g_menuRayOnPanel.load()) {
+                CustomCharAddStickHeight(rs.y, ccDt);
+                p.sThumbRY = 0;
+            }
         }
         if (lClick) p.wButtons |= XINPUT_GAMEPAD_LEFT_THUMB;
         static int s_cutXformPulse = 0;
@@ -13605,13 +13609,30 @@ static int BuildCustomCharCockpit(const XrPosef& headPose, MenuSurface (&outSurf
 {
     if (!g_hudHasImage) return 0;
     const bool recenter = CustomCharConsumeConsoleReset() || g_menuRecenterReq.exchange(false);
+    // Anchor cockpit to the focused character's direction & vertical height while keeping a FIXED readable distance & panel size!
+    float pawnL[3] = { 0.0f, 0.0f, -3.25f };
+    const bool hasAnchor = CustomCharGetAnchorLocal(pawnL);
+    float dx = hasAnchor ? (pawnL[0] - headPose.position.x) : 0.0f;
+    float dz = hasAnchor ? (pawnL[2] - headPose.position.z) : -3.25f;
+    float hLen = sqrtf(dx * dx + dz * dz);
+    float targetYaw = (hLen > 0.15f) ? atan2f(-dx, -dz) : 0.0f;
+    float targetY = hasAnchor
+        ? std::max(headPose.position.y - 0.55f, std::min(headPose.position.y + 0.45f, pawnL[1]))
+        : headPose.position.y;
+    XrVector3f targetOrigin = { headPose.position.x, targetY, headPose.position.z };
     if (!g_ccCockpit.placed || recenter) {
-        XrVector3f f = QRot(headPose.orientation, { 0, 0, -1 });
-        float fl = sqrtf(f.x * f.x + f.z * f.z);
-        f = fl > 1e-3f ? XrVector3f{ f.x / fl, 0, f.z / fl } : XrVector3f{ 0, 0, -1 };
-        g_ccCockpit.origin = headPose.position;
-        g_ccCockpit.yaw = atan2f(-f.x, -f.z);
+        g_ccCockpit.origin = targetOrigin;
+        g_ccCockpit.yaw = targetYaw;
         g_ccCockpit.placed = true;
+    } else {
+        const float a = 0.22f;
+        g_ccCockpit.origin.x += (targetOrigin.x - g_ccCockpit.origin.x) * a;
+        g_ccCockpit.origin.y += (targetOrigin.y - g_ccCockpit.origin.y) * a;
+        g_ccCockpit.origin.z += (targetOrigin.z - g_ccCockpit.origin.z) * a;
+        float dyaw = targetYaw - g_ccCockpit.yaw;
+        while (dyaw > 3.14159265f) dyaw -= 6.2831853f;
+        while (dyaw < -3.14159265f) dyaw += 6.2831853f;
+        g_ccCockpit.yaw += dyaw * a;
     }
 
     if (CustomCharIsOverview()) {
