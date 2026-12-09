@@ -897,11 +897,15 @@ class AssetConverter:
                                 tref = struct.unpack_from(en + 'i', sraw, 0)[0]
                         if tref > 0 and self.src.export_class_name(self.src.exports[tref - 1]) == 'Texture2D':
                             tname = self.src.names[self.src.exports[tref - 1].object_name[0]][0]
-                            low = (pname + ' ' + tname).lower()
-                            if any(k in low for k in ('norm', 'nrm', 'bump', 'spec', 'detail', 'reflect', 'noise')):
-                                prio = 1
-                            elif 'mask' in low:
-                                prio = 3
+                            p_low = pname.lower()
+                            t_low = tname.lower()
+                            if p_low in ('detailnormalmap', 'normalmap', 'masksmap', 'reflection_map', 'reflectioncubemap', 'refractioncubemap'):
+                                continue
+                            if t_low.endswith(('_norm', '_nrm')) or 'cubemap' in t_low:
+                                continue
+                            low = (p_low + ' ' + t_low)
+                            if 'mask' in low:
+                                prio = 2
                             elif any(k in low for k in ('diff', 'clr', 'color', 'albedo', 'base', 'sky', 'sign', 'emis')):
                                 prio = 10
                             else:
@@ -1527,6 +1531,7 @@ class AssetConverter:
         if srgb:
             buf.extend(write_prop_bool(self.dst, 'SRGB', True))
         buf.extend(write_prop_byte_enum(self.dst, 'LODGroup', 'TEXTUREGROUP_World'))
+        buf.extend(write_prop_bool(self.dst, 'NeverStream', True))
         buf.extend(write_prop_int(self.dst, 'MipTailBaseIdx', len(mips) - 1))
         buf.extend(write_prop_none(self.dst))
         buf.extend(struct.pack('<I', len(mips)))
@@ -1848,6 +1853,81 @@ class AssetConverter:
         self.solid_tex_cache[key] = tex_ref
         return tex_ref
 
+    def _get_dark_metal_fallback(self) -> int:
+        """Return a clean dark brushed-Cybertronian-metal fallback MIC (never a computer monitor or bright grey grid!)."""
+        fb = getattr(self, '_dark_metal_fb_ref', None)
+        if fb is not None:
+            return fb
+        if self.donor_brdf_mic_ref and self.donor_ts_ref:
+            try:
+                tex = self._create_solid_dxt1_texture('DarkMetalFallback', 999991, (0.18, 0.20, 0.23))
+                fb = self._clone_brdf_mic('TWFC_Fallback_DarkMetal', 999991, tex, None)
+                self._dark_metal_fb_ref = fb
+                return fb
+            except Exception:
+                pass
+        self._dark_metal_fb_ref = self.fallback_mat_ref or 0
+        return self._dark_metal_fb_ref
+
+    def _clone_skybox_mat(self, src_name: str, src_ref: int, dst_tex_ref: int) -> int:
+        """Clone the donor's native OPAQUE unlit skybox shader (never BLEND_Additive EnergonSigns_CLR_Mat!)."""
+        # 1. ESC_Gladiator_ART_m: native SkyDome_PARENT_MAT via Spacedome_IaconSunset_MAT_INST
+        sky_mic = self.dst.find_export('Spacedome_IaconSunset_MAT_INST', 'MaterialInstanceConstant')
+        if sky_mic:
+            orig_e = self.dst.exports[sky_mic - 1]
+            p, props = parse_props(self.dst, orig_e.data, 4)
+            tail = orig_e.data[p:]
+            pd = props_to_dict(props)
+            buf = bytearray(orig_e.data[:4])
+            # Rewrite TextureParameterValues['SkyMap'] = dst_tex_ref and ScalarParameterValues['Intensity'/'Contrast']
+            for nm, tn, sn, ai, raw in props:
+                if nm == 'TextureParameterValues' and tn == 'ArrayProperty':
+                    abuf = bytearray(struct.pack('<I', 1))
+                    abuf.extend(write_prop_name(self.dst, 'ParameterName', 'SkyMap'))
+                    abuf.extend(write_prop_obj(self.dst, 'ParameterValue', dst_tex_ref))
+                    abuf.extend(write_prop_none(self.dst))
+                    buf.extend(write_prop_array(self.dst, 'TextureParameterValues', bytes(abuf)))
+                elif nm == 'ScalarParameterValues' and tn == 'ArrayProperty':
+                    abuf = bytearray(struct.pack('<I', 3))
+                    for spn, spv in (('Intensity', 1.35), ('Contrast', 1.15), ('Desaturation', 0.0)):
+                        abuf.extend(write_prop_name(self.dst, 'ParameterName', spn))
+                        abuf.extend(write_prop_float(self.dst, 'ParameterValue', spv))
+                        abuf.extend(write_prop_none(self.dst))
+                    buf.extend(write_prop_array(self.dst, 'ScalarParameterValues', bytes(abuf)))
+                elif nm == 'LightingGuid' and tn == 'StructProperty':
+                    buf.extend(write_prop_struct(self.dst, 'LightingGuid', 'Guid', hashlib.md5(f'TWFC_SKY_{src_ref}'.encode()).digest(), ai))
+                else:
+                    buf.extend(_write_prop_raw(self.dst, nm, tn, sn, ai, raw))
+            buf.extend(write_prop_none(self.dst))
+            buf.extend(tail)
+            return self.dst.add_export(
+                class_index=orig_e.class_index, super_index=0, outer_index=self.twfc_group_ref,
+                obj_name=f'TWFC_SKY_{src_name}_{src_ref}', archetype_index=orig_e.archetype_index,
+                object_flags=orig_e.object_flags, data=bytes(buf),
+            )
+
+        # 2. MP_Launch_ART_m (METROSKY_01_CLR_Mat) or ESC_Iacon_ART_m (RST_BlueSky_SkyMAT): opaque unlit Material
+        for mat_nm, tex_nm in (('METROSKY_01_CLR_Mat', 'METROSKY_01_CLR'), ('RST_BlueSky_SkyMAT', 'ENV_RST_BlueSky_CLR')):
+            mref = self.dst.find_export(mat_nm, 'Material')
+            tref = self.dst.find_export(tex_nm, 'Texture2D')
+            if mref and tref:
+                orig_e = self.dst.exports[mref - 1]
+                data = bytearray(orig_e.data)
+                old_b = struct.pack('<i', tref)
+                new_b = struct.pack('<i', dst_tex_ref)
+                for off in range(0, len(data) - 3, 4):
+                    if data[off:off + 4] == old_b:
+                        data[off:off + 4] = new_b
+                return self.dst.add_export(
+                    class_index=orig_e.class_index, super_index=0, outer_index=self.twfc_group_ref,
+                    obj_name=f'TWFC_SKY_{src_name}_{src_ref}', archetype_index=orig_e.archetype_index,
+                    object_flags=orig_e.object_flags, data=bytes(data),
+                )
+
+        if self.donor_unlit_mic_ref:
+            return self._clone_unlit_mic(src_name, src_ref, dst_tex_ref, emissive_intensity=0.85)
+        return self._get_dark_metal_fallback()
+
     def _find_texset_pair_in_pkg(self, pkg: UPKPackage, stem: str) -> Optional[Tuple[int, int]]:
         """Match a stripped material stem (e.g. 'crater', 'decoplazafloor') to *_Color_NormX / *_Masks_NormY in pkg."""
         if not stem or len(stem) < 4:
@@ -1935,15 +2015,15 @@ class AssetConverter:
         if src_ref in self.mat_cache:
             return self.mat_cache[src_ref]
         if src_ref == 0:
-            return self.fallback_mat_ref or 0
+            return self._get_dark_metal_fallback()
         if src_ref < 0:
             imp_name = self.src.obj_name(src_ref)
             imp_low = imp_name.lower()
             if imp_name == 'DefaultMaterial' or any(
-                k in imp_low for k in ('smoke', 'fog', 'steam', 'spark', 'forcefield', 'hidistort', 'distort', 'refractive_glass', 'blastburn')
+                k in imp_low for k in ('smoke', 'fog', 'steam', 'spark', 'forcefield', 'hidistort', 'distort', 'refractive_glass', 'blastburn', 'stain_', 'stains_', 'decal_crater', 'deathdecal', 'decaldefault', 'metaldecal', 'groundblobs')
             ):
                 self.hidden_mats.add(src_ref)
-                self.mat_cache[src_ref] = self.fallback_mat_ref or 0
+                self.mat_cache[src_ref] = self._get_dark_metal_fallback()
                 return self.mat_cache[src_ref]
             if any(k in imp_low for k in ('lightvolume', 'lightrays', 'glowsphere', 'lightflare')) and self.donor_glow_mic_ref:
                 new_mic = self._clone_fx_mic(imp_name, 1000000 - src_ref, self.donor_glow_mic_ref, None, 0.35)
@@ -1957,7 +2037,7 @@ class AssetConverter:
                 self.stat_mat_ts += 1
                 return ext_mic
             self.stat_mat_fallback += 1
-            self.mat_cache[src_ref] = self.fallback_mat_ref or 0
+            self.mat_cache[src_ref] = self._get_dark_metal_fallback()
             return self.mat_cache[src_ref]
 
         src_name = self.src.names[self.src.exports[src_ref - 1].object_name[0]][0]
@@ -1967,16 +2047,78 @@ class AssetConverter:
         twfc_vecs, twfc_scalars, twfc_parents = self._extract_twfc_mic_params(src_ref)
         parents_low = ' '.join(twfc_parents).lower()
 
-        # Never map broken procedural distortion/modulate/glass-floor cards or DefaultMaterial to opaque/white geometry
+        # Never map broken procedural distortion/modulate/stain/decal cards or DefaultMaterial to opaque/white geometry
         if src_name == 'DefaultMaterial' or bm == 'BLEND_Modulate' or any(
-            k in low for k in (
-                'steam_mat', 'forcefield', 'hidistort',
-                'refractive_glass', 'iac_glass', 'engergonglass', 'energonglass',
-                'energyfence', 'cboard', 'groundblobs',
+            k in low or k in parents_low for k in (
+                'steam_mat', 'forcefield', 'hidistort', 'fully_transparent',
+                'energyfence', 'cboard', 'groundblobs', 'stain_', 'stains_',
+                'deathdecal', 'decaldefault', 'metaldecal', 'decal_crater',
+                'distortion_cloud', 'scorch', 'lensflare',
                 'transparency_mat', 'bcksillouhettesmoke',
             )
         ):
             self.hidden_mats.add(src_ref)
+
+        # Glass / Window / Skylight materials -> subtle translucent cyan-blue additive sheen (never solid opaque grey!)
+        if src_ref not in self.hidden_mats and any(
+            k in low for k in ('wall_glass', 'glassfloor', 'iac_glass', 'glass_mat', 'windowglass', 'refractive_glass', 'podglasslight', 'engergonglass', 'energonglass')
+        ):
+            if self.donor_unlit_mic_ref:
+                glass_tex = self._create_dxt1_tex_from_mip0(f'TWFC_TGlass_{src_ref}', [(115, 184, 255)] * 64, 8, 8)
+                new_mic = self._clone_unlit_mic(src_name, src_ref, glass_tex, emissive_intensity=0.14)
+                self.mat_cache[src_ref] = new_mic
+                self.stat_mat_tpv += 1
+                return new_mic
+            self.hidden_mats.add(src_ref)
+
+        # Special WFC custom shaders: DarkEnergonCrystal, Blackout_MAT, EnergonTank_01_Panning
+        if 'blackout_mat' in low and src_ref not in self.hidden_mats and self.donor_brdf_mic_ref and self.donor_ts_ref:
+            blk_tex = self._create_solid_dxt1_texture(src_name, src_ref, (0.01, 0.01, 0.01))
+            new_mic = self._clone_brdf_mic(src_name, src_ref, blk_tex, None)
+            self.mat_cache[src_ref] = new_mic
+            self.stat_mat_tpv += 1
+            return new_mic
+        if 'energontank_01_panning' in low and src_ref not in self.hidden_mats and self.donor_unlit_mic_ref:
+            red_tex = self._create_dxt1_tex_from_mip0(f'TWFC_TEnergonRed_{src_ref}', [(245, 22, 22)] * 64, 8, 8)
+            new_mic = self._clone_unlit_mic(src_name, src_ref, red_tex, emissive_intensity=1.5)
+            self.mat_cache[src_ref] = new_mic
+            self.stat_mat_tpv += 1
+            return new_mic
+        if ('darkenergoncrystal' in low or 'darkenergoncrystal' in parents_low) and src_ref not in self.hidden_mats and self.donor_unlit_mic_ref:
+            c_src = self._extract_twfc_diffuse_tex(src_ref)
+            c_dst = self.convert_texture2d(c_src) if c_src else None
+            is_dark = 'crystaldark' in low
+            tint_rgb = (0.45, 0.12, 0.65) if is_dark else (0.90, 0.25, 1.0)
+            em_int = 0.85 if is_dark else 1.45
+            if c_dst:
+                # Tint Ice_crystals_CLR with glowing purple-pink Dark Energon!
+                c_exp = self.dst.exports[c_dst - 1]
+                p_c, pr_c = parse_props(self.dst, c_exp.data, 4)
+                pd_c = props_to_dict(pr_c)
+                sx_c = struct.unpack_from('<i', pd_c['SizeX'][3], 0)[0]
+                sy_c = struct.unpack_from('<i', pd_c['SizeY'][3], 0)[0]
+                mc_c = struct.unpack_from('<I', c_exp.data, p_c)[0]
+                if mc_c > 0:
+                    _, _, sz0, _, _ = struct.unpack_from('<IiiiI', c_exp.data, p_c + 4)
+                    raw0 = c_exp.data[p_c + 24:p_c + 24 + sz0]
+                    # Decode DXT1 and tint purple-magenta with bright pink crystal highlights
+                    import numpy as _np
+                    arr = decode_dxt1_np(raw0, sx_c, sy_c)
+                    lum = arr.mean(axis=-1, keepdims=True)
+                    col = _np.empty_like(arr)
+                    col[..., 0] = _np.clip(lum[..., 0] * tint_rgb[0] + (lum[..., 0] ** 2) * 0.45, 0.0, 1.0)
+                    col[..., 1] = _np.clip(lum[..., 0] * tint_rgb[1] + (lum[..., 0] ** 3) * 0.35, 0.0, 1.0)
+                    col[..., 2] = _np.clip(lum[..., 0] * tint_rgb[2] + (lum[..., 0] ** 2) * 0.25, 0.0, 1.0)
+                    tinted_ref = create_dxt1_tex_np(self.dst, self.cls_tex2d, self.twfc_group_ref, f'TWFC_TDE_{src_ref}', col)
+                    new_mic = self._clone_unlit_mic(src_name, src_ref, tinted_ref, emissive_intensity=em_int)
+                    self.mat_cache[src_ref] = new_mic
+                    self.stat_mat_tpv += 1
+                    return new_mic
+            fallback_de = self._create_dxt1_tex_from_mip0(f'TWFC_TDE_{src_ref}', [(int(tint_rgb[0]*255), int(tint_rgb[1]*255), int(tint_rgb[2]*255))] * 64, 8, 8)
+            new_mic = self._clone_unlit_mic(src_name, src_ref, fallback_de, emissive_intensity=em_int)
+            self.mat_cache[src_ref] = new_mic
+            self.stat_mat_tpv += 1
+            return new_mic
 
         # Native TFOC MonitorScreen shader
         if ('monitorscreen' in parents_low or 'monitorscreen' in low) and self.donor_monitor_mic_ref and src_ref not in self.hidden_mats:
@@ -2082,17 +2224,22 @@ class AssetConverter:
                 if solid_rgb is not None:
                     tex_dst_ref = self._create_solid_dxt1_texture(src_name, src_ref, solid_rgb)
         if tex_dst_ref and src_ref not in self.hidden_mats:
-            is_unlit = is_trans or is_emiss_name or is_glow_fx or ('skydome' in parents_low) or any(
-                k in low for k in ('sky', 'spacedome', 'skydome', 'cloud', 'sign', 'logo', 'holo', 'hallogram', 'glow', 'beam', 'screen', 'monitor', 'fence', 'circuit', 'waterfall', 'river')
+            is_sky = ('skydome' in parents_low) or any(
+                k in low for k in ('spacedome', 'skydome', 'iacon_nebula', 'sky_dome', 'starfield')
             )
-            if is_unlit and self.donor_unlit_mic_ref:
+            is_unlit = is_trans or is_emiss_name or is_glow_fx or ('prop_vendingmachine_' in low) or any(
+                k in low for k in ('cloud', 'sign', 'logo', 'holo', 'hallogram', 'glow', 'beam', 'screen', 'monitor', 'fence', 'circuit', 'waterfall', 'river', 'nebulae_')
+            )
+            if is_sky:
+                new_mic = self._clone_skybox_mat(src_name, src_ref, tex_dst_ref)
+            elif is_unlit and self.donor_unlit_mic_ref:
                 tex_dst_ref = self._prepare_unlit_texture(src_ref, src_name, tex_dst_ref)
                 em_int = 0.65 if is_glow_fx else 1.0
                 new_mic = self._clone_unlit_mic(src_name, src_ref, tex_dst_ref, emissive_intensity=em_int)
             elif self.donor_brdf_mic_ref and self.donor_ts_ref:
                 new_mic = self._clone_brdf_mic(src_name, src_ref, tex_dst_ref, None)
             else:
-                new_mic = self.fallback_mat_ref or 0
+                new_mic = self._get_dark_metal_fallback()
             self.mat_cache[src_ref] = new_mic
             self.stat_mat_tpv += 1
             return new_mic
@@ -2100,7 +2247,7 @@ class AssetConverter:
         if is_trans:
             self.hidden_mats.add(src_ref)
         self.stat_mat_fallback += 1
-        self.mat_cache[src_ref] = self.fallback_mat_ref or 0
+        self.mat_cache[src_ref] = self._get_dark_metal_fallback()
         return self.mat_cache[src_ref]
 
     # ------------------------------------------------------------------
@@ -2373,6 +2520,9 @@ class AssetConverter:
         bounds_sub.extend(write_prop_float(self.dst, 'SphereRadius', rad))
         bounds_sub.extend(write_prop_none(self.dst))
         out.extend(write_prop_struct(self.dst, 'Bounds', 'BoxSphereBounds', bytes(bounds_sub)))
+        lm_ci = struct.unpack_from(en + 'i', pd['LightMapCoordinateIndex'][3], 0)[0] if 'LightMapCoordinateIndex' in pd else (1 if num_uvs >= 2 else 0)
+        if 0 <= lm_ci < num_uvs:
+            out.extend(write_prop_int(self.dst, 'LightMapCoordinateIndex', lm_ci))
         out.extend(write_prop_int(self.dst, 'InternalVersion', 19))
         out.extend(write_prop_struct(self.dst, 'LightingGuid', 'Guid', guid))
         out.extend(write_prop_none(self.dst))
@@ -2720,3 +2870,355 @@ class AssetConverter:
             self.fallback_mat_ref or 0,
             box_elems=all_boxes[:256],
         )
+
+
+# ---------------------------------------------------------------------------
+# Vectorized NumPy DXT1 + TWFC -> TFOC Beast Baked FLightMap2D Converter
+# ---------------------------------------------------------------------------
+def decode_dxt1_np(data: bytes, w: int, h: int):
+    """Fast vectorized NumPy DXT1 decoder -> float32 array [h, w, 3] in [0, 1]."""
+    import numpy as np
+    bw = max(1, (w + 3) // 4)
+    bh = max(1, (h + 3) // 4)
+    need = bw * bh * 8
+    if len(data) < need:
+        data = data + b'\x00' * (need - len(data))
+    blk = np.frombuffer(data[:need], dtype='<u2').reshape(bh, bw, 4)
+    c0 = blk[:, :, 0].astype(np.uint32)
+    c1 = blk[:, :, 1].astype(np.uint32)
+    bits = blk[:, :, 2].astype(np.uint32) | (blk[:, :, 3].astype(np.uint32) << 16)
+
+    def _rgb565(c):
+        r = ((c >> 11) & 31).astype(np.float32) * (1.0 / 31.0)
+        g = ((c >> 5) & 63).astype(np.float32) * (1.0 / 63.0)
+        b = (c & 31).astype(np.float32) * (1.0 / 31.0)
+        return np.stack([r, g, b], axis=-1)
+
+    p0 = _rgb565(c0)
+    p1 = _rgb565(c1)
+    gt = (c0 > c1)[..., None]
+    p2 = np.where(gt, (2.0 * p0 + p1) / 3.0, 0.5 * (p0 + p1))
+    p3 = np.where(gt, (p0 + 2.0 * p1) / 3.0, np.zeros_like(p0))
+    pal = np.stack([p0, p1, p2, p3], axis=2)  # [bh, bw, 4, 3]
+
+    # Unpack 16 2-bit indices per block -> [bh, bw, 4, 4]
+    shifts = np.arange(0, 32, 2, dtype=np.uint32).reshape(1, 1, 16)
+    idx = ((bits[:, :, None] >> shifts) & 3).reshape(bh, bw, 16)
+    by_i = np.arange(bh)[:, None, None]
+    bx_i = np.arange(bw)[None, :, None]
+    px = pal[by_i, bx_i, idx].reshape(bh, bw, 4, 4, 3)
+    img = px.transpose(0, 2, 1, 3, 4).reshape(bh * 4, bw * 4, 3)
+    return img[:h, :w, :]
+
+
+def encode_dxt1_np(img) -> bytes:
+    """Fast vectorized NumPy DXT1 encoder from float32 [h, w, 3] in [0, 1]."""
+    import numpy as np
+    h, w, _ = img.shape
+    bw = max(1, (w + 3) // 4)
+    bh = max(1, (h + 3) // 4)
+    ph, pw = bh * 4, bw * 4
+    if ph != h or pw != w:
+        padded = np.zeros((ph, pw, 3), dtype=np.float32)
+        padded[:h, :w] = img
+        if pw > w:
+            padded[:h, w:] = img[:, -1:]
+        if ph > h:
+            padded[h:, :] = padded[h - 1:h, :]
+        img = padded
+
+    blks = np.clip(img, 0.0, 1.0).reshape(bh, 4, bw, 4, 3).transpose(0, 2, 1, 3, 4).reshape(bh, bw, 16, 3)
+    lum = blks[..., 0] * 0.30 + blks[..., 1] * 0.59 + blks[..., 2] * 0.11  # [bh, bw, 16]
+    imax = np.argmax(lum, axis=-1)
+    imin = np.argmin(lum, axis=-1)
+    by_i = np.arange(bh)[:, None]
+    bx_i = np.arange(bw)[None, :]
+    cmax = blks[by_i, bx_i, imax]  # [bh, bw, 3]
+    cmin = blks[by_i, bx_i, imin]
+
+    def _to565(c):
+        r = np.clip(np.round(c[..., 0] * 31.0), 0, 31).astype(np.uint32)
+        g = np.clip(np.round(c[..., 1] * 63.0), 0, 63).astype(np.uint32)
+        b = np.clip(np.round(c[..., 2] * 31.0), 0, 31).astype(np.uint32)
+        return (r << 11) | (g << 5) | b
+
+    c0 = _to565(cmax)
+    c1 = _to565(cmin)
+    lmax = lum[by_i, bx_i, imax]
+    lmin = lum[by_i, bx_i, imin]
+    swap = c0 < c1
+    c0_f = np.where(swap, c1, c0)
+    c1_f = np.where(swap, c0, c1)
+    lmax_f = np.where(swap, lmin, lmax)
+    lmin_f = np.where(swap, lmax, lmin)
+
+    span = lmax_f - lmin_f
+    safe_span = np.where(np.abs(span) > 1e-6, span, 1.0)
+    t = (lum - lmin_f[:, :, None]) / safe_span[:, :, None]  # 0 at c1_f, 1 at c0_f
+    # DXT1 (c0>c1): 0=c0(t=1), 2=2/3c0+1/3c1(t=0.67), 3=1/3c0+2/3c1(t=0.33), 1=c1(t=0)
+    code = np.where(t > 0.833, 0, np.where(t > 0.500, 2, np.where(t > 0.166, 3, 1))).astype(np.uint32)
+    eq = (c0_f == c1_f)[:, :, None]
+    code = np.where(eq, 0, code)
+    shifts = np.arange(0, 32, 2, dtype=np.uint32).reshape(1, 1, 16)
+    bits = np.bitwise_or.reduce(code << shifts, axis=-1)
+
+    out = np.empty((bh, bw, 4), dtype='<u2')
+    out[:, :, 0] = c0_f.astype(np.uint16)
+    out[:, :, 1] = c1_f.astype(np.uint16)
+    out[:, :, 2] = (bits & 0xFFFF).astype(np.uint16)
+    out[:, :, 3] = (bits >> 16).astype(np.uint16)
+    return out.tobytes()
+
+
+def create_dxt1_tex_np(
+    dst_pkg: UPKPackage,
+    cls_ref: int,
+    outer_ref: int,
+    name: str,
+    img_f32,
+    post_mips: bytes = b'',
+    srgb: bool = True,
+) -> int:
+    """Create a TFOC Texture2D or LightMapTexture2D export with full DXT1 mipchain from float32 [h, w, 3]."""
+    import numpy as np
+    h, w, _ = img_f32.shape
+    mips: List[Tuple[int, int, bytes]] = []
+    cur = img_f32.astype(np.float32)
+    ch, cw = h, w
+    while True:
+        mips.append((cw, ch, encode_dxt1_np(cur)))
+        if cw <= 1 and ch <= 1:
+            break
+        nw, nh = max(1, cw // 2), max(1, ch // 2)
+        if ch >= 2 and cw >= 2:
+            cur = 0.25 * (cur[0:nh*2:2, 0:nw*2:2] + cur[1:nh*2:2, 0:nw*2:2] + cur[0:nh*2:2, 1:nw*2:2] + cur[1:nh*2:2, 1:nw*2:2])
+        else:
+            cur = cur[:nh, :nw]
+        cw, ch = nw, nh
+
+    buf = bytearray(struct.pack('<i', 0))
+    buf.extend(write_prop_int(dst_pkg, 'SizeX', w))
+    buf.extend(write_prop_int(dst_pkg, 'SizeY', h))
+    buf.extend(write_prop_byte_enum(dst_pkg, 'Format', 'PF_DXT1'))
+    if not srgb:
+        buf.extend(write_prop_bool(dst_pkg, 'SRGB', False))
+    buf.extend(write_prop_bool(dst_pkg, 'NeverStream', True))
+    buf.extend(write_prop_int(dst_pkg, 'MipTailBaseIdx', len(mips) - 1))
+    buf.extend(write_prop_none(dst_pkg))
+    buf.extend(struct.pack('<I', len(mips)))
+    patches: List[Tuple[int, int]] = []
+    for mx, my, mdata in mips:
+        sz = len(mdata)
+        off_rel = len(buf) + 12
+        dat_rel = len(buf) + 20
+        buf.extend(struct.pack('<IiiiI', 0, sz, sz, 0, 0))
+        buf.extend(mdata)
+        buf.extend(struct.pack('<2I', mx, my))
+        patches.append((off_rel, dat_rel))
+    buf.extend(post_mips)
+    return dst_pkg.add_export(
+        class_index=cls_ref,
+        super_index=0,
+        outer_index=outer_ref,
+        obj_name=name,
+        object_flags=0x0007000000000000,
+        data=bytes(buf),
+        bulk_patch_offsets=patches,
+    )
+
+
+def parse_twfc_smc_lightmap(src_pkg: UPKPackage, smc_ref: int):
+    """Parse TWFC StaticMeshComponent FLightMap2D tail -> (t0, t1, t2, s0, s1, s2, cscale, cbias) or None."""
+    if smc_ref <= 0 or smc_ref > len(src_pkg.exports):
+        return None
+    e = src_pkg.exports[smc_ref - 1]
+    if src_pkg.export_class_name(e) != 'StaticMeshComponent':
+        return None
+    en = '>' if src_pkg.big_endian else '<'
+    try:
+        tp, _ = parse_props(src_pkg, e.data, 8)
+        t = e.data[tp:]
+        if len(t) < 100 or t[0] != 1:
+            return None
+        pos = 1
+        lod_cnt = struct.unpack_from(en + 'I', t, pos)[0]; pos += 4
+        if lod_cnt < 1:
+            return None
+        sm_cnt = struct.unpack_from(en + 'I', t, pos)[0]; pos += 4 + sm_cnt * 4
+        sv_cnt = struct.unpack_from(en + 'I', t, pos)[0]; pos += 4 + sv_cnt * 4
+        lmt = struct.unpack_from(en + 'I', t, pos)[0]; pos += 4
+        if lmt != 2:
+            return None
+        g_cnt = struct.unpack_from(en + 'I', t, pos)[0]; pos += 4 + g_cnt * 16
+        if pos + 80 > len(t):
+            return None
+        t0 = struct.unpack_from(en + 'i', t, pos + 4)[0]
+        s0 = struct.unpack_from(en + '4f', t, pos + 8)
+        t1 = struct.unpack_from(en + 'i', t, pos + 24)[0]
+        s1 = struct.unpack_from(en + '4f', t, pos + 28)
+        t2 = struct.unpack_from(en + 'i', t, pos + 44)[0]
+        s2 = struct.unpack_from(en + '4f', t, pos + 48)
+        cscale = struct.unpack_from(en + '2f', t, pos + 64)
+        cbias = struct.unpack_from(en + '2f', t, pos + 72)
+        if not (0 < t0 <= len(src_pkg.exports) and 0 < t1 <= len(src_pkg.exports) and 0 < t2 <= len(src_pkg.exports)):
+            return None
+        if (src_pkg.export_class_name(src_pkg.exports[t0 - 1]) != 'LightMapTexture2D'
+                or src_pkg.export_class_name(src_pkg.exports[t1 - 1]) != 'LightMapTexture2D'
+                or src_pkg.export_class_name(src_pkg.exports[t2 - 1]) != 'LightMapTexture2D'):
+            return None
+        return (t0, t1, t2, s0, s1, s2, cscale, cbias)
+    except Exception:
+        return None
+
+
+def _decode_twfc_lm_tex(src_pkg: UPKPackage, lm_pkg: Optional[UPKPackage], ref_to_ord: Dict[int, int], lm_ord_refs: List[int], tex_ref: int):
+    """Decode highest available DXT1 mip (256x256 from *_LM.xxx or 128x128 inline from src_pkg) -> float32 [H, W, 3]."""
+    def _read_best_mip(pkg: UPKPackage, ref: int):
+        be = pkg.big_endian
+        en = '>' if be else '<'
+        e = pkg.exports[ref - 1]
+        ep, _ = parse_props(pkg, e.data, 4)
+        mc = struct.unpack_from(en + 'I', e.data, ep)[0]
+        pos = ep + 4
+        for _ in range(mc):
+            if pos + 20 > len(e.data):
+                break
+            bf, ec, sd, of, _ = struct.unpack_from(en + 'IiiiI', e.data, pos); pos += 20
+            raw = None
+            if not (bf & 0x20) and not (bf & 0x01) and sd > 0 and pos + sd <= len(e.data):
+                raw = e.data[pos:pos + sd]
+                pos += sd
+            if pos + 8 > len(e.data):
+                break
+            mx, my = struct.unpack_from(en + '2I', e.data, pos); pos += 8
+            if raw and mx >= 64 and my >= 64:
+                try:
+                    dec = decompress_bulk_data(raw, bf, ec, be)
+                    if dec:
+                        return decode_dxt1_np(dec, mx, my)
+                except Exception:
+                    pass
+        return None
+
+    if lm_pkg is not None and tex_ref in ref_to_ord:
+        ord_i = ref_to_ord[tex_ref]
+        if 0 <= ord_i < len(lm_ord_refs):
+            arr = _read_best_mip(lm_pkg, lm_ord_refs[ord_i])
+            if arr is not None:
+                return arr
+    return _read_best_mip(src_pkg, tex_ref)
+
+
+def convert_twfc_lightmaps_for_pkg(
+    src_pkg: UPKPackage,
+    dst_art: UPKPackage,
+    outer_group_ref: int,
+    art_idx: int = 0,
+) -> Dict[int, Tuple[int, int, Tuple[float, float, float, float], Tuple[float, float], Tuple[float, float]]]:
+    """
+    Convert all TWFC Beast FLightMap2D triplets in src_pkg into native TFOC
+    (NormalizedAverageColor, DirectionalMaxComponent) LightMapTexture2D pairs.
+    Returns map: src_smc_ref -> (dst_norm_avg_ref, dst_dir_max_ref, scale_dir, cscale, cbias).
+    """
+    import numpy as np
+    cls_lm = dst_art.find_import('LightMapTexture2D', 'Class')
+    if cls_lm is None:
+        return {}
+
+    # Load companion *_LM.xxx if present and LightMapTexture2D export counts match
+    src_lm_refs = [i + 1 for i, e in enumerate(src_pkg.exports) if src_pkg.export_class_name(e) == 'LightMapTexture2D']
+    if not src_lm_refs:
+        return {}
+    ref_to_ord = {r: idx for idx, r in enumerate(src_lm_refs)}
+    lm_pkg = None
+    lm_ord_refs: List[int] = []
+    if src_pkg.path:
+        base_no_ext = os.path.splitext(src_pkg.path)[0]
+        lm_cand = base_no_ext + '_LM.xxx'
+        if not os.path.isfile(lm_cand):
+            # Case-insensitive search in same dir
+            d = os.path.dirname(src_pkg.path)
+            want = os.path.basename(lm_cand).lower()
+            for fn in os.listdir(d):
+                if fn.lower() == want:
+                    lm_cand = os.path.join(d, fn)
+                    break
+        if os.path.isfile(lm_cand):
+            try:
+                cand_pkg = UPKPackage.load(lm_cand)
+                cand_refs = [i + 1 for i, e in enumerate(cand_pkg.exports) if cand_pkg.export_class_name(e) == 'LightMapTexture2D']
+                if len(cand_refs) == len(src_lm_refs):
+                    lm_pkg = cand_pkg
+                    lm_ord_refs = cand_refs
+            except Exception:
+                pass
+
+    # Group all lightmapped SMCs by their (t0, t1, t2) triplet
+    triplets: Dict[Tuple[int, int, int], List[Tuple[int, Tuple, Tuple, Tuple, Tuple, Tuple]]] = {}
+    for i, e in enumerate(src_pkg.exports):
+        if src_pkg.export_class_name(e) != 'StaticMeshComponent':
+            continue
+        parsed = parse_twfc_smc_lightmap(src_pkg, i + 1)
+        if parsed is not None:
+            t0, t1, t2, s0, s1, s2, cscale, cbias = parsed
+            triplets.setdefault((t0, t1, t2), []).append((i + 1, s0, s1, s2, cscale, cbias))
+
+    out_map: Dict[int, Tuple[int, int, Tuple[float, float, float, float], Tuple[float, float], Tuple[float, float]]] = {}
+    for trip_idx, ((t0, t1, t2), charts) in enumerate(triplets.items()):
+        a0 = _decode_twfc_lm_tex(src_pkg, lm_pkg, ref_to_ord, lm_ord_refs, t0)
+        a1 = _decode_twfc_lm_tex(src_pkg, lm_pkg, ref_to_ord, lm_ord_refs, t1)
+        a2 = _decode_twfc_lm_tex(src_pkg, lm_pkg, ref_to_ord, lm_ord_refs, t2)
+        if a0 is None or a1 is None or a2 is None:
+            continue
+        # Match shapes if one fell back to 128x128
+        H = min(a0.shape[0], a1.shape[0], a2.shape[0])
+        W = min(a0.shape[1], a1.shape[1], a2.shape[1])
+        def _fit(a):
+            if a.shape[0] == H and a.shape[1] == W:
+                return a
+            sy = a.shape[0] // H
+            sx = a.shape[1] // W
+            return a.reshape(H, sy, W, sx, 3).mean(axis=(1, 3))
+        a0, a1, a2 = _fit(a0), _fit(a1), _fit(a2)
+
+        # Fallback background decomposition (unit scale)
+        avg_bg = (a0 + a1 + a2) / 3.0
+        norm_avg = np.clip(avg_bg / np.maximum(avg_bg.max(axis=-1, keepdims=True), 1e-5), 0.0, 1.0).astype(np.float32)
+        dir_max = np.clip(np.stack([a0.max(axis=-1), a1.max(axis=-1), a2.max(axis=-1)], axis=-1), 0.0, 1.0).astype(np.float32)
+
+        chart_scales: Dict[int, Tuple[float, float, float, float]] = {}
+        for smc_ref, s0, s1, s2, (cu, cv), (bu, bv) in charts:
+            x0 = max(0, int(math.floor(bu * W)))
+            x1 = min(W, max(x0 + 1, int(math.ceil((bu + cu) * W)) + 1))
+            y0 = max(0, int(math.floor(bv * H)))
+            y1 = min(H, max(y0 + 1, int(math.ceil((bv + cv) * H)) + 1))
+            c0 = a0[y0:y1, x0:x1] * np.array(s0[:3], dtype=np.float32)
+            c1 = a1[y0:y1, x0:x1] * np.array(s1[:3], dtype=np.float32)
+            c2 = a2[y0:y1, x0:x1] * np.array(s2[:3], dtype=np.float32)
+            avg = (c0 + c1 + c2) / 3.0
+            norm_avg[y0:y1, x0:x1] = np.clip(avg / np.maximum(avg.max(axis=-1, keepdims=True), 1e-5), 0.0, 1.0)
+            l0 = c0.max(axis=-1)
+            l1 = c1.max(axis=-1)
+            l2 = c2.max(axis=-1)
+            ms0 = max(float(l0.max()), 1e-4)
+            ms1 = max(float(l1.max()), 1e-4)
+            ms2 = max(float(l2.max()), 1e-4)
+            dir_max[y0:y1, x0:x1, 0] = np.clip(l0 / ms0, 0.0, 1.0)
+            dir_max[y0:y1, x0:x1, 1] = np.clip(l1 / ms1, 0.0, 1.0)
+            dir_max[y0:y1, x0:x1, 2] = np.clip(l2 / ms2, 0.0, 1.0)
+            chart_scales[smc_ref] = (ms0, ms1, ms2, 1.0)
+
+        dst_norm_ref = create_dxt1_tex_np(
+            dst_art, cls_lm, outer_group_ref,
+            f'TWFC_LM_NormAvg_{art_idx}_{trip_idx}', norm_avg,
+            post_mips=b'\x00\x00\x00\x00', srgb=True,
+        )
+        dst_dir_ref = create_dxt1_tex_np(
+            dst_art, cls_lm, outer_group_ref,
+            f'TWFC_LM_DirMax_{art_idx}_{trip_idx}', dir_max,
+            post_mips=b'\x00\x00\x00\x00', srgb=True,
+        )
+        for smc_ref, _, _, _, cscale, cbias in charts:
+            out_map[smc_ref] = (dst_norm_ref, dst_dir_ref, chart_scales[smc_ref], cscale, cbias)
+
+    return out_map

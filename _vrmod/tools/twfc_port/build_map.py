@@ -31,7 +31,24 @@ from convert_assets import (
     write_prop_none,
     read_fvec,
     read_frot,
+    convert_twfc_lightmaps_for_pkg,
 )
+
+
+def _write_lighting_channels(
+    pkg: UPKPackage, static: bool, dynamic: bool, bsp: bool
+) -> bytes:
+    """Serialize UE3 FLightingChannelContainer StructProperty."""
+    sbuf = bytearray()
+    sbuf.extend(write_prop_bool(pkg, 'bInitialized', True))
+    if static:
+        sbuf.extend(write_prop_bool(pkg, 'Static', True))
+    if dynamic:
+        sbuf.extend(write_prop_bool(pkg, 'Dynamic', True))
+    if bsp:
+        sbuf.extend(write_prop_bool(pkg, 'BSP', True))
+    sbuf.extend(write_prop_none(pkg))
+    return write_prop_struct(pkg, 'LightingChannels', 'LightingChannelContainer', bytes(sbuf))
 
 
 def _identity_fmatrix() -> bytes:
@@ -97,6 +114,7 @@ def _emit_twfc_smc_from_spd(
     actor_hid: bool = False,
     actor_collide: bool = True,
     actor_block: bool = True,
+    lm_info: Optional[Dict[str, Any]] = None,
 ) -> int:
     """Convert one TWFC StaticMeshComponent property dict into a TFOC StaticMeshComponent export."""
     if 'StaticMesh' not in spd:
@@ -108,8 +126,8 @@ def _emit_twfc_smc_from_spd(
         return 0
     sm_src_name = src_art.obj_name(sm_src_ref) or ''
     sm_low = sm_src_name.lower()
-    # Skip volumetric fog envelopes that render as opaque cards/cylinders
-    if any(k in sm_low for k in ('fogplane', 'fogvolume', 'fogsheet')):
+    # Skip volumetric fog envelopes and invisible Beast area-light emitter quads
+    if any(k in sm_low for k in ('fogplane', 'fogvolume', 'fogsheet', 'squarelightplane')):
         return 0
 
     mrefs = None
@@ -165,6 +183,7 @@ def _emit_twfc_smc_from_spd(
         sm_dst_ref, mrefs, hidden_game=hid,
         collide=collide, block=block, block_zero=bz, block_non_zero=bnz, block_rb=brb,
         scale3d=scale3d, cast_shadow=cast_shadow,
+        lm_info=lm_info,
     )
 
 
@@ -179,6 +198,7 @@ def _inject_standalone_smas(
     arch_smc: int,
     art_idx: int,
     stats: Dict[str, int],
+    lm_map: Optional[Dict[int, Dict[str, Any]]] = None,
 ) -> List[int]:
     """Convert standalone PersistentLevel StaticMeshActors into TFOC SMCA batches."""
     src_pl = next(
@@ -208,7 +228,7 @@ def _inject_standalone_smas(
         a_hid = bool(pd['bHidden'][3]) if 'bHidden' in pd else False
         a_col = bool(pd['bCollideActors'][3]) if 'bCollideActors' in pd else True
         a_blk = bool(pd['bBlockActors'][3]) if 'bBlockActors' in pd else True
-        items.append((spd, _ue3_rot_loc_fmatrix(loc, rot), a_scale, a_s3d, a_hid, a_col, a_blk))
+        items.append((smc_ref, spd, _ue3_rot_loc_fmatrix(loc, rot), a_scale, a_s3d, a_hid, a_col, a_blk))
 
     created: List[int] = []
     batch_sz = 16
@@ -225,12 +245,14 @@ def _inject_standalone_smas(
         )
         dst_smc_refs: List[int] = []
         dst_matrices = bytearray()
-        for spd, mat_bytes, a_scale, a_s3d, a_hid, a_col, a_blk in chunk:
+        for smc_ref, spd, mat_bytes, a_scale, a_s3d, a_hid, a_col, a_blk in chunk:
+            lm_info = lm_map.get(smc_ref) if lm_map else None
             dst_smc_ref = _emit_twfc_smc_from_spd(
                 src_art, conv, dst_art, smca_ref, cls_smc, arch_smc,
                 spd, f'TWFC_SMC_SMA_{art_idx}_{stats["smcs"]}',
                 actor_scale=a_scale, actor_s3d=a_s3d,
                 actor_hid=a_hid, actor_collide=a_col, actor_block=a_blk,
+                lm_info=lm_info,
             )
             if not dst_smc_ref:
                 continue
@@ -238,6 +260,8 @@ def _inject_standalone_smas(
             dst_matrices.extend(mat_bytes)
             stats['smcs'] += 1
             stats['smas'] += 1
+            if lm_info:
+                stats['lm_smcs'] += 1
         if not dst_smc_refs:
             continue
         abuf = bytearray(struct.pack('<i', 0))
@@ -569,6 +593,15 @@ def patch_actor_loc_rot(
     exp.data = bytes(buf)
 
 
+def _desat_bgra(col4: bytes, factor: float = 0.65, scale: float = 1.0) -> bytes:
+    b, g, r = col4[0], col4[1], col4[2]
+    lum = 0.30 * r + 0.59 * g + 0.11 * b
+    nb = min(255, max(0, int((lum * factor + b * (1.0 - factor)) * scale)))
+    ng = min(255, max(0, int((lum * factor + g * (1.0 - factor)) * scale)))
+    nr = min(255, max(0, int((lum * factor + r * (1.0 - factor)) * scale)))
+    return bytes([nb, ng, nr, 255])
+
+
 def _rotator_from_dir_matrix(mat16: Tuple[float, ...]) -> Tuple[int, int, int]:
     """Convert UE3 LightComponent WorldMatrix X-axis (light forward direction) to UE3 Rotator."""
     fx, fy, fz = mat16[0], mat16[1], mat16[2]
@@ -798,29 +831,31 @@ def _port_twfc_lighting(src_pkgs: List[UPKPackage], dst_art: UPKPackage) -> Tupl
                         buf.extend(write_prop_float(dst_art, 'Brightness', cal_br, ai))
                         saw_br = True
                     elif nm == 'LightColor' and tn == 'StructProperty':
-                        buf.extend(write_prop_struct(dst_art, 'LightColor', 'Color', col4, ai))
+                        buf.extend(write_prop_struct(dst_art, 'LightColor', 'Color', _desat_bgra(col4, 0.50, 1.0), ai))
                         saw_col = True
                     elif nm == 'bHasLightEverBeenBuiltIntoLightMap' and tn == 'BoolProperty':
                         buf.extend(write_prop_bool(dst_art, 'bHasLightEverBeenBuiltIntoLightMap', False, ai))
                         saw_hm = True
                     elif nm == 'CastDynamicShadows' and tn == 'BoolProperty':
                         buf.extend(write_prop_bool(dst_art, 'CastDynamicShadows', True, ai))
-                    elif nm == 'LightAffectsClassification':
+                    elif nm in ('LightAffectsClassification', 'LightingChannels'):
                         continue
                     else:
                         buf.extend(_write_prop_passthrough(dst_art, nm, tn, sn, ai, raw))
                 if not saw_br:
                     buf.extend(write_prop_float(dst_art, 'Brightness', cal_br))
                 if not saw_col:
-                    buf.extend(write_prop_struct(dst_art, 'LightColor', 'Color', col4))
+                    buf.extend(write_prop_struct(dst_art, 'LightColor', 'Color', _desat_bgra(col4, 0.50, 1.0)))
                 if not saw_hm:
                     buf.extend(write_prop_bool(dst_art, 'bHasLightEverBeenBuiltIntoLightMap', False))
+                buf.extend(_write_lighting_channels(dst_art, static=False, dynamic=True, bsp=True))
             buf.extend(write_prop_none(dst_art))
             buf.extend(tail)
             e.data = bytes(buf)
 
-    # 2. Patch HeightFog cleanly (ExponentialHeightFog is ~4x thicker than legacy HeightFog; clamp density & opacity so low-Z maps like Streets stay crisp)
-    safe_dens = min(0.000035, max(0.000010, best_fog[0] * 0.25)) if best_fog is not None else 0.00001
+    # 2. Patch HeightFog cleanly (clamp density & opacity so skyboxes shine clearly on District/Horizon/Metropolis/Streets)
+    exp_dens = min(0.000018, max(0.000006, best_fog[0] * 0.20)) if best_fog is not None else 0.000008
+    hf_dens = min(0.0000030, max(0.0000010, best_fog[0] * 0.10)) if best_fog is not None else 0.0000020
     for e in dst_art.exports:
         cn = dst_art.export_class_name(e)
         if cn in ('ExponentialHeightFogComponent', 'HeightFogComponent'):
@@ -829,22 +864,28 @@ def _port_twfc_lighting(src_pkgs: List[UPKPackage], dst_art: UPKPackage) -> Tupl
             tail = e.data[tp:]
             buf = bytearray(e.data[:st])
             saw_maxop = False
+            saw_sd = False
+            use_dens = exp_dens if cn == 'ExponentialHeightFogComponent' else hf_dens
             for nm, tn, sn, ai, raw in props:
                 if nm in ('FogDensity', 'Density') and tn == 'FloatProperty':
-                    buf.extend(write_prop_float(dst_art, nm, safe_dens, ai))
+                    buf.extend(write_prop_float(dst_art, nm, use_dens, ai))
                 elif nm == 'FogMaxOpacity' and tn == 'FloatProperty':
-                    buf.extend(write_prop_float(dst_art, nm, 0.45, ai))
+                    buf.extend(write_prop_float(dst_art, nm, 0.30, ai))
                     saw_maxop = True
                 elif best_fog is not None and nm in ('FogHeight', 'Height') and tn == 'FloatProperty':
                     buf.extend(write_prop_float(dst_art, nm, best_fog[1], ai))
                 elif best_fog is not None and nm in ('OppositeLightColor', 'LightInscatteringColor', 'LightColor') and tn == 'StructProperty':
                     buf.extend(write_prop_struct(dst_art, nm, 'Color', best_fog[2], ai))
-                elif best_fog is not None and nm == 'StartDistance' and tn == 'FloatProperty':
-                    buf.extend(write_prop_float(dst_art, nm, best_fog[3], ai))
+                elif nm == 'StartDistance' and tn == 'FloatProperty':
+                    sd_val = max(3500.0, best_fog[3]) if (best_fog is not None and cn == 'HeightFogComponent') else (best_fog[3] if best_fog is not None else 3500.0)
+                    buf.extend(write_prop_float(dst_art, nm, sd_val, ai))
+                    saw_sd = True
                 else:
                     buf.extend(_write_prop_passthrough(dst_art, nm, tn, sn, ai, raw))
             if cn == 'ExponentialHeightFogComponent' and not saw_maxop:
-                buf.extend(write_prop_float(dst_art, 'FogMaxOpacity', 0.45))
+                buf.extend(write_prop_float(dst_art, 'FogMaxOpacity', 0.30))
+            if cn == 'HeightFogComponent' and not saw_sd:
+                buf.extend(write_prop_float(dst_art, 'StartDistance', 3500.0))
             buf.extend(write_prop_none(dst_art))
             buf.extend(tail)
             e.data = bytes(buf)
@@ -908,14 +949,6 @@ def _port_twfc_lighting(src_pkgs: List[UPKPackage], dst_art: UPKPackage) -> Tupl
         lc_mats.extend(mat_bytes)
 
     # Calibrate SkyLight with 65% desaturation + Beast GI bounce approximation
-    def _desat_bgra(col4: bytes, factor: float = 0.65, scale: float = 1.0) -> bytes:
-        b, g, r = col4[0], col4[1], col4[2]
-        lum = 0.30 * r + 0.59 * g + 0.11 * b
-        nb = min(255, max(0, int((lum * factor + b * (1.0 - factor)) * scale)))
-        ng = min(255, max(0, int((lum * factor + g * (1.0 - factor)) * scale)))
-        nr = min(255, max(0, int((lum * factor + r * (1.0 - factor)) * scale)))
-        return bytes([nb, ng, nr, 255])
-
     if best_sky is not None:
         sky_br = max(0.32, min(best_sky[0] * 2.2, 0.52))
         sky_col = _desat_bgra(best_sky[1], 0.65, 1.0)
@@ -989,6 +1022,7 @@ def _port_twfc_lighting(src_pkgs: List[UPKPackage], dst_art: UPKPackage) -> Tupl
             sc_buf.extend(write_prop_float(dst_art, 'LowerBrightness', sky_lbr))
             sc_buf.extend(write_prop_struct(dst_art, 'LowerColor', 'Color', sky_lcol))
             sc_buf.extend(write_prop_bool(dst_art, 'bEnabled', True))
+            sc_buf.extend(_write_lighting_channels(dst_art, static=False, dynamic=True, bsp=True))
             sc_buf.extend(write_prop_none(dst_art))
             sc_buf.extend(b'\x00' * 8)
             sc_ref = dst_art.add_export(
@@ -1038,6 +1072,7 @@ def _port_twfc_lighting(src_pkgs: List[UPKPackage], dst_art: UPKPackage) -> Tupl
                 pc_buf.extend(write_prop_bool(dst_art, 'CastDynamicShadows', False))
                 pc_buf.extend(write_prop_bool(dst_art, 'bHasLightEverBeenBuiltIntoLightMap', False))
                 pc_buf.extend(write_prop_bool(dst_art, 'bForceDynamicLight', True))
+                pc_buf.extend(_write_lighting_channels(dst_art, static=False, dynamic=True, bsp=True))
                 pc_buf.extend(write_prop_none(dst_art))
                 pc_buf.extend(b'\x00' * 8)
                 pc_ref = dst_art.add_export(
@@ -1117,6 +1152,7 @@ def _emit_tfoc_smc(
     block_rb: bool = True,
     scale3d: Optional[Tuple[float, float, float]] = None,
     cast_shadow: bool = True,
+    lm_info: Optional[Dict[str, Any]] = None,
 ) -> int:
     cbuf = bytearray(struct.pack('<2i', 0, 0))
     cbuf.extend(write_prop_obj(dst_art, 'StaticMesh', sm_dst_ref))
@@ -1126,9 +1162,15 @@ def _emit_tfoc_smc(
     if scale3d is not None and (abs(scale3d[0] - 1.0) > 1e-4 or abs(scale3d[1] - 1.0) > 1e-4 or abs(scale3d[2] - 1.0) > 1e-4):
         cbuf.extend(write_prop_struct(dst_art, 'Scale3D', 'Vector', struct.pack('<3f', *scale3d)))
     cbuf.extend(write_prop_bool(dst_art, 'bAcceptsLights', True))
-    cbuf.extend(write_prop_bool(dst_art, 'bAcceptsDynamicLights', True))
-    cbuf.extend(write_prop_bool(dst_art, 'bForceDirectLightMap', False))
-    cbuf.extend(write_prop_bool(dst_art, 'bUsePrecomputedShadows', False))
+    if lm_info is not None:
+        cbuf.extend(write_prop_bool(dst_art, 'bAcceptsDynamicLights', True))
+        cbuf.extend(write_prop_bool(dst_art, 'bForceDirectLightMap', True))
+        cbuf.extend(_write_lighting_channels(dst_art, static=True, dynamic=False, bsp=False))
+    else:
+        cbuf.extend(write_prop_bool(dst_art, 'bAcceptsDynamicLights', True))
+        cbuf.extend(write_prop_bool(dst_art, 'bForceDirectLightMap', False))
+        cbuf.extend(write_prop_bool(dst_art, 'bUsePrecomputedShadows', False))
+        cbuf.extend(_write_lighting_channels(dst_art, static=False, dynamic=True, bsp=True))
     if not cast_shadow:
         cbuf.extend(write_prop_bool(dst_art, 'CastShadow', False))
     # Only emit explicit False overrides; default StaticMeshComponent0 has full collision enabled!
@@ -1145,7 +1187,18 @@ def _emit_tfoc_smc(
     if hidden_game:
         cbuf.extend(write_prop_bool(dst_art, 'HiddenGame', True))
     cbuf.extend(write_prop_none(dst_art))
-    cbuf.extend(struct.pack('<BI', 1, 0) + b'\x00' * 16)
+    if lm_info is not None:
+        # Native TFOC UE3 Ver 846 FStaticMeshComponentLODInfo + FLightMap2D (170 bytes)
+        norm_avg_ref, dir_max_ref, scale_dm, cs, cb = lm_info
+        cbuf.extend(struct.pack('<B5I', 1, 1, 0, 0, 2, 0))
+        cbuf.extend(struct.pack('<i', 0))
+        cbuf.extend(struct.pack('<i8f', norm_avg_ref, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0))
+        cbuf.extend(struct.pack('<i8f', dir_max_ref, scale_dm[0], scale_dm[1], scale_dm[2], scale_dm[3], 1.0, 1.0, 1.0, 1.0))
+        cbuf.extend(struct.pack('<i', 0) + b'\x00' * 32)
+        cbuf.extend(struct.pack('<4f', cs[0], cs[1], cb[0], cb[1]))
+        cbuf.extend(struct.pack('<IB', 0, 0) + b'\x00' * 16)
+    else:
+        cbuf.extend(struct.pack('<BI', 1, 0) + b'\x00' * 16)
 
     return dst_art.add_export(
         class_index=cls_smc,
@@ -1210,6 +1263,22 @@ def inject_twfc_art(
             continue
         if cn in DROP_ART_CLASSES:
             continue
+        if cn == 'StaticMeshActor':
+            # Completely DROP giant donor skyboxes (rad up to 1.69M uu — moving by -500k still leaves them wrapping the map!)
+            try:
+                _, ap = parse_props(dst_art, dst_art.exports[aref - 1].data, find_props_start(dst_art, dst_art.exports[aref - 1].data))
+                apd = props_to_dict(ap)
+                if 'StaticMeshComponent' in apd:
+                    sr = struct.unpack_from('<i', apd['StaticMeshComponent'][3], 0)[0]
+                    if sr > 0:
+                        _, sp = parse_props(dst_art, dst_art.exports[sr - 1].data, 8)
+                        spd = props_to_dict(sp)
+                        if 'StaticMesh' in spd:
+                            sm_nm = (dst_art.obj_name(struct.unpack_from('<i', spd['StaticMesh'][3], 0)[0]) or '').lower()
+                            if any(k in sm_nm for k in ('skydome', 'spacedome', 'sky_', 'metrosky')):
+                                continue
+            except Exception:
+                pass
         if cn in HIDE_ART_CLASSES:
             patch_actor_loc_rot(dst_art, aref, (0.0, 0.0, -500000.0), hidden=True)
         new_actors.append(aref)
@@ -1226,7 +1295,7 @@ def inject_twfc_art(
             arch_smc = e.archetype_index
 
     stats = {
-        'smcas': 0, 'smcs': 0, 'smas': 0, 'bsp_meshes': 0, 'blk_meshes': 0,
+        'smcas': 0, 'smcs': 0, 'smas': 0, 'lm_smcs': 0, 'bsp_meshes': 0, 'blk_meshes': 0,
         'tex_ext': 0, 'tex_inl': 0, 'mat_ts': 0, 'mat_tpv': 0, 'mat_fb': 0,
         'bs_conv': 0, 'bs_gen': 0, 'lights': num_lights, 'twfc_pp': twfc_pp,
     }
@@ -1235,6 +1304,7 @@ def inject_twfc_art(
     for art_idx, src_art in enumerate(src_pkgs):
         conv = AssetConverter(src_art, dst_art, tfc, max_tex_dim=max_tex_dim)
         last_conv = conv
+        lm_map = convert_twfc_lightmaps_for_pkg(src_art, dst_art, pl_ref, art_idx)
         be = src_art.big_endian
         en = '>' if be else '<'
 
@@ -1271,14 +1341,18 @@ def inject_twfc_art(
                 smc_exp = src_art.exports[smc_ref - 1]
                 _, sprops = parse_props(src_art, smc_exp.data, 8)
                 spd = props_to_dict(sprops)
+                lm_info = lm_map.get(smc_ref)
                 dst_smc_ref = _emit_twfc_smc_from_spd(
                     src_art, conv, dst_art, smca_ref, cls_smc, arch_smc,
                     spd, f'TWFC_SMC_{art_idx}_{stats["smcs"]}',
+                    lm_info=lm_info,
                 )
                 if not dst_smc_ref:
                     continue
                 dst_smc_refs.append(dst_smc_ref)
                 stats['smcs'] += 1
+                if lm_info:
+                    stats['lm_smcs'] += 1
 
                 mat_off = p + k * 64
                 if be:
@@ -1302,6 +1376,7 @@ def inject_twfc_art(
         new_actors.extend(_inject_standalone_smas(
             src_art, conv, dst_art, pl_ref,
             cls_smca, arch_smca, cls_smc, arch_smc, art_idx, stats,
+            lm_map=lm_map,
         ))
         # 1c. Intact meshes of TnStaticDestructibleActors -> SMCA batches
         new_actors.extend(_inject_destructible_actors(
@@ -1359,6 +1434,7 @@ def inject_twfc_art(
     if src_base is not None:
         base_conv = AssetConverter(src_base, dst_art, tfc, max_tex_dim=max_tex_dim)
         b_idx = len(src_pkgs)
+        base_lm_map = convert_twfc_lightmaps_for_pkg(src_base, dst_art, pl_ref, b_idx)
         be_b = src_base.big_endian
         en_b = '>' if be_b else '<'
         for e in src_base.exports:
@@ -1386,13 +1462,17 @@ def inject_twfc_art(
                 smc_exp = src_base.exports[smc_ref - 1]
                 _, sprops = parse_props(src_base, smc_exp.data, 8)
                 spd = props_to_dict(sprops)
+                lm_info = base_lm_map.get(smc_ref)
                 dst_smc_ref = _emit_twfc_smc_from_spd(
                     src_base, base_conv, dst_art, smca_ref, cls_smc, arch_smc,
                     spd, f'TWFC_SMC_BASE_{stats["smcs"]}',
+                    lm_info=lm_info,
                 )
                 if not dst_smc_ref:
                     continue
                 dst_smc_refs.append(dst_smc_ref)
+                if lm_info:
+                    stats['lm_smcs'] += 1
                 stats['smcs'] += 1
                 mat_off = p + k * 64
                 if be_b:
@@ -1447,6 +1527,37 @@ def inject_twfc_art(
             dst_art.exports[b_smca - 1].data = bytes(abuf)
             new_actors.append(b_smca)
             stats['blk_meshes'] += 1
+
+    # 5. If this map has NO TWFC SkyDome/SpaceDome mesh (e.g. MP_TWFC_Gorge), emit a dark atmospheric dome
+    # so looking up through canyon cracks never exposes the uninitialized VR clear-buffer rainbow!
+    has_twfc_sky = any(
+        dst_art.export_class_name(ex) == 'StaticMesh'
+        and (dst_art.obj_name(idx + 1) or '').startswith('TWFC_SM_')
+        and any(k in (dst_art.obj_name(idx + 1) or '').lower() for k in ('skydome', 'spacedome', 'sky_dome'))
+        for idx, ex in enumerate(dst_art.exports)
+    )
+    if not has_twfc_sky and last_conv is not None:
+        donor_dome = dst_art.find_export('skydome_metro_STAT', 'StaticMesh') or dst_art.find_export('RST_SkydomeTransportLevel_STAT', 'StaticMesh')
+        if donor_dome:
+            dark_sky_tex = last_conv._create_dxt1_tex_from_mip0('TWFC_DarkSky_Fallback', [(15, 18, 26)] * 64, 8, 8)
+            dark_sky_mat = last_conv._clone_skybox_mat('DarkSkyFallback', 999992, dark_sky_tex)
+            sky_smca = dst_art.add_export(
+                class_index=cls_smca, super_index=0, outer_index=pl_ref,
+                obj_name='TWFC_FallbackSky_SMCA', archetype_index=arch_smca,
+                object_flags=0x0007000100000000, data=b'',
+            )
+            sky_smc = _emit_tfoc_smc(
+                dst_art, sky_smca, cls_smc, arch_smc, 'TWFC_FallbackSky_SMC',
+                donor_dome, mat_override_refs=[dark_sky_mat, dark_sky_mat],
+                collide=False, block=False, block_zero=False, block_non_zero=False, block_rb=False,
+                scale3d=(15.0, 15.0, 15.0), cast_shadow=False,
+            )
+            abuf = bytearray(struct.pack('<i', 0))
+            abuf.extend(write_prop_array(dst_art, 'StaticMeshComponents', struct.pack('<Ii', 1, sky_smc)))
+            abuf.extend(write_prop_none(dst_art))
+            abuf.extend(_identity_fmatrix())
+            dst_art.exports[sky_smca - 1].data = bytes(abuf)
+            new_actors.append(sky_smca)
 
     new_actors.extend(extra_light_actors)
     patch_level_actors(dst_art, pl_ref, new_actors)
