@@ -257,7 +257,6 @@ static uint64_t HashPawnParts(uintptr_t pawn)
 
 // Smoothed hangar camera state (game thread)
 bool      g_wasActive = false;
-std::atomic<int> g_visPawns{ 0 };
 uintptr_t g_lastPawn = 0;
 uint64_t  g_lastPartsHash = 0;
 DWORD     g_lastPartHapticAt = 0;
@@ -292,8 +291,7 @@ void ResetAllState()
 }  // namespace
 
 bool CustomCharIsActive()           { return g_active.load(std::memory_order_acquire); }
-bool CustomCharIsOverview()         { return g_active.load(std::memory_order_acquire) && (g_visPawns.load(std::memory_order_acquire) >= 2 || !g_uiEditMode.load(std::memory_order_acquire)); }
-int  CustomCharVisiblePawns()       { return g_visPawns.load(std::memory_order_acquire); }
+bool CustomCharIsOverview()         { return g_active.load(std::memory_order_acquire) && !g_uiEditMode.load(std::memory_order_acquire); }
 bool CustomCharIsTryOn1P()          { return g_active.load(std::memory_order_acquire) && g_tryOn1P.load(std::memory_order_acquire); }
 bool CustomCharIsFocusOn()          { return g_focusOn.load(std::memory_order_relaxed); }
 bool CustomCharIsFigurine()         { return g_targetScaleFactor.load(std::memory_order_relaxed) < 0.55f; }
@@ -546,7 +544,6 @@ bool CustomCharUpdateCamera(const float rawPos[3], int rawPitch, int rawYaw, int
     int visCount = 0;
     float bestDist = 9999.0f;
     uintptr_t pawn = FindActiveCustomPawn(rawPos, rawYaw, rawPitch, pawnLoc, pawnRot, visCount, groupCenter, bestDist);
-    g_visPawns.store(visCount, std::memory_order_release);
     if (!pawn) {
         deactivate("all customization pawns hidden");
         return false;
@@ -555,7 +552,7 @@ bool CustomCharUpdateCamera(const float rawPos[3], int rawPitch, int rawYaw, int
         deactivate("native camera left customization podium");
         return false;
     }
-    const bool isOverview = (visCount >= 2) || !g_uiEditMode.load(std::memory_order_acquire);
+    const bool isOverview = !g_uiEditMode.load(std::memory_order_acquire);
     g_isOverview.store(isOverview, std::memory_order_release);
 
     const DWORD now = GetTickCount();

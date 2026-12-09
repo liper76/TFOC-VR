@@ -2342,7 +2342,7 @@ static void UpdatePlayerProjectileRoll(uintptr_t pawn)
     }
     if (!s_projCls || oInst < 0 || oRot < 0) return;
 
-    if (now < s_scanUntil && now - s_lastScanAt >= 20u) {
+    if (now < s_scanUntil) {
         s_lastScanAt = now;
         char wname[96] = {};
         WeaponsInHandName(wname, sizeof wname);

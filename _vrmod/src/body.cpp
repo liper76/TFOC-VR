@@ -839,6 +839,11 @@ static OrigSockEntry g_origSocks[64] = {};
 static int g_origSockN = 0;
 static uintptr_t g_patchedSockWep = 0;
 static int g_sockLocOffCached = -1, g_sockRotOffCached = -1;
+static uintptr_t g_syncWep = 0;
+static int g_syncGunSide = 1;
+static Vec3 g_syncMuzComp = {};
+static Mat3 g_syncMuzRotComp = { { { 1, 0, 0 }, { 0, 1, 0 }, { 0, 0, 1 } } };
+static bool g_syncValid = false;
 
 static bool ReadOrigSocketPose(uintptr_t sock, int oLoc, int oRot, float outRl[3], int outRr[3])
 {
@@ -2124,9 +2129,33 @@ void PlaceGunPieces(float* a, int elbow, int weapon, float k, bool nativeAnim = 
         s_lastShift = { 0, 0, 0 };
         s_hasLastCorr = false;
     }
-    // Lock immediately to the cached frozen gun shape on frame 0 of weapon switch (even while _IsPlayingAnimation is active!)
-    // so newly switched weapons NEVER spawn floating away from the hand and snap back 1s later!
-    const bool same = (g_poseWeapon != 0 || !nativeAnim) && g_gunShapeN && g_gunShapeN == g_gunPieceN &&
+    // Restore smooth Cybertronian arm-to-gun transform animation during `nativeAnim`:
+    // map each live morphing _Cloud bone through A.elbow into the VR weapon's fixed forearm-to-weapon rest frame
+    // so the weapon unfolds smoothly RIGHT IN THE HAND (zero far-away spawn, zero jarring hard-pop!).
+    if (nativeAnim && g_poseWeapon != 0 && elbow >= 0) {
+        const bool haveRest = (g_gunShapeN == g_gunPieceN && g_gunShapeWeapon == g_poseWeapon && g_gunShapeSide == gunSide);
+        Mat3 liveElbTr = Tr(g_gunPieceElbowRot);
+        for (int j = 0; j < g_gunPieceN; ++j) {
+            const GunPiece& live = g_gunPiece[j];
+            Mat3 rInElb = Mul(liveElbTr, live.rot);
+            Vec3 pInElb = Mul(liveElbTr, Sub(live.pos, g_gunPieceElbowPos));
+            float* b = a + live.bone * 8;
+            if (haveRest) {
+                Mat3 gRot = Mul(g_gunShapeElbowRot, rInElb);
+                Vec3 gPos = Add(g_gunShapeElbowPos, Mul(g_gunShapeElbowRot, pInElb));
+                SetBoneRot(b, Mul(wr, gRot));
+                Vec3 wPos = Add(wp, Scl(Mul(wr, gPos), k));
+                b[4] = wPos.x; b[5] = wPos.y; b[6] = wPos.z;
+            } else {
+                SetBoneRot(b, Mul(er, rInElb));
+                Vec3 ePos = Add(ep, Scl(Mul(er, pInElb), k));
+                b[4] = ePos.x; b[5] = ePos.y; b[6] = ePos.z;
+            }
+            b[7] *= k;
+        }
+        return;
+    }
+    const bool same = !nativeAnim && g_gunShapeN && g_gunShapeN == g_gunPieceN &&
                       g_gunShapeWeapon == g_poseWeapon && g_gunShapeSide == gunSide;
     // When NOT playing an equip/unequip transform and NOT firing/reloading (idle, walking, sprinting, dashing):
     // lock 100% directly to the frozen rigid gun shape -> 0.00 deg tilt during walk/dash!
@@ -3621,13 +3650,16 @@ void ArmsIK(uintptr_t comp, float* a, int n, bool liveDrawRefresh = false)
             if (!putAway && !lensHides) AlignSawbladeChargeFX(weapon, A.elbow, gunRot, gunGrip, wScale, cf);
 
             // Export true asymmetric 3D weapon-model collider bounds (in controller aim frame, uu) matching the actual
-            // Publish exact live 3D world-space muzzle tip of the posed weapon barrel for hitscan & projectile spawn,
-            // AND sync UE3's USkeletalMeshSocket muzzle sockets onto the live barrel tip so tracers/beams/muzzle flashes
-            // never spawn off R_Arm03_Elbow_XB!
+            // Defer SyncWeaponMuzzleSockets until AFTER SizeLimbs(a, n) in RunRobotVRIK so R_Arm03_Elbow_XB's final
+            // post-SizeLimbs scale & position are used! Still publish live 3D world-space muzzle tip here.
             if (s_sockOk && !lensHides && !putAway) {
                 Vec3 muzComp = Add(V3(a + A.weapon * 8 + 4), Mul(BoneRot(a + A.weapon * 8), Scl(s_sockMuzzle, wScale)));
                 Mat3 muzRotComp = Mul(BoneRot(a + A.weapon * 8), Tr(g_weaponMap));
-                SyncWeaponMuzzleSockets(weapon, gunSide, a, n, muzComp, muzRotComp);
+                g_syncWep = weapon;
+                g_syncGunSide = gunSide;
+                g_syncMuzComp = muzComp;
+                g_syncMuzRotComp = muzRotComp;
+                g_syncValid = true;
                 Vec3 muzW = Add(cf.pos, Scl(Mul(cf.rot, muzComp), cf.scale));
                 g_liveMuzzleW[0].store(muzW.x, std::memory_order_relaxed);
                 g_liveMuzzleW[1].store(muzW.y, std::memory_order_relaxed);
@@ -3635,6 +3667,7 @@ void ArmsIK(uintptr_t comp, float* a, int n, bool liveDrawRefresh = false)
                 g_liveMuzzleAt.store(GetTickCount(), std::memory_order_relaxed);
                 g_liveMuzzleOk.store(true, std::memory_order_release);
             } else {
+                g_syncValid = false;
                 if (g_patchedSockWep) RestoreWeaponMuzzleSockets();
                 g_liveMuzzleOk.store(false, std::memory_order_release);
             }
@@ -5201,6 +5234,16 @@ static void ApplyVRBodyFrame(uintptr_t comp, float* a, int n, bool liveDrawRefre
         g_vrBodyYawTick = now;
     }
 
+    // While standing still on foot, keep UE3's Pawn.Rotation.Yaw aligned to headset bodyYaw so
+    // TnLocomotionTurnInPlace never sees a right-hand aim delta, never plays phantom footstep sounds,
+    // and never shuffles feet for non-VR remote observers!
+    if (!liveDrawRefresh && !walking && !climbing && !CameraSceneOn() && !CameraSpecialMove() && !WeaponsMountedTurret(pawn)) {
+        int wantYaw = (int)bodyYaw & 0xFFFF;
+        int curYaw = (int)(ReadU32(pawn + rotOff + 4) & 0xFFFF);
+        if (abs((int)(short)(uint16_t)((wantYaw - curYaw) & 0xFFFF)) > (int)(2.0f * deg)) {
+            __try { *(int*)(pawn + rotOff + 4) = wantYaw; } __except (EXCEPTION_EXECUTE_HANDLER) {}
+        }
+    }
     int pawnYaw = (int)(ReadU32(pawn + rotOff + 4) & 0xFFFF);
     if (!liveDrawRefresh && abs((int)(short)(uint16_t)((pawnYaw - lastPawnYaw) & 0xFFFF)) > (int)(1.5f * deg)) {
         lastPawnYaw = pawnYaw;
@@ -7126,8 +7169,10 @@ static void RunRobotVRIK(uintptr_t comp, float* a, int n, bool liveDrawRefresh)
             BendLeg(a, n, RL, stompTarget, fwd);
         }
     }
+    g_syncValid = false;
     ArmsIK(comp, a, n, liveDrawRefresh);
     SizeLimbs(a, n);
+    if (g_syncValid) SyncWeaponMuzzleSockets(g_syncWep, g_syncGunSide, a, n, g_syncMuzComp, g_syncMuzRotComp);
     ApplyGrimlockSwordPose(a, n, liveDrawRefresh);
     ApplyBruticusFlamethrowerBarrel(a, n, liveDrawRefresh);
     if (!liveDrawRefresh) AlignBruticusFlamethrowerFX(comp, a, n, s_brutFlameNozzleBone);

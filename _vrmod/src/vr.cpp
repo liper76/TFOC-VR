@@ -4963,21 +4963,17 @@ static void AnalyzeCustomCharHud(ID3D11DeviceContext* imm, ID3D11ShaderResourceV
 
     D3D11_MAPPED_SUBRESOURCE m = {};
     if (SUCCEEDED(imm->Map(s_stg, 0, D3D11_MAP_READ, 0, &m))) {
-        // Check Class Edit side-wing regions (y=8..21, left x=2..20 and right x=42..61) — ignores Overview's top title bar (y=3..6)!
-        // Also respect CustomCharVisiblePawns() >= 2 (all 4 class podiums visible => guaranteed Overview!).
-        int wingLit = 0;
-        for (UINT y = 8; y <= 21; ++y) {
+        // Classify Class Edit strictly by the right-hand customization list (x=42..61, y=9..20),
+        // which is empty/dark on Overview and brightly populated in Class Edit!
+        int rightWingLit = 0;
+        for (UINT y = 9; y <= 20; ++y) {
             const uint8_t* row = (const uint8_t*)m.pData + y * m.RowPitch;
-            for (UINT x = 2; x <= 20; ++x) {
-                uint8_t mx = std::max(row[x * 4], std::max(row[x * 4 + 1], row[x * 4 + 2]));
-                if (mx > 28) wingLit++;
-            }
             for (UINT x = 42; x <= 61; ++x) {
                 uint8_t mx = std::max(row[x * 4], std::max(row[x * 4 + 1], row[x * 4 + 2]));
-                if (mx > 28) wingLit++;
+                if (mx > 28) rightWingLit++;
             }
         }
-        bool isEdit = (CustomCharVisiblePawns() <= 1) && (wingLit >= 32);
+        bool isEdit = (rightWingLit >= 24);
         int selIdx = CustomCharSelectedClass();
         float selU0 = 0.04f, selU1 = 0.33f;
         CustomCharGetSelectedPanelUV(selU0, selU1);

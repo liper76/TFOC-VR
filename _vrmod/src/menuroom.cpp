@@ -116,8 +116,8 @@ float4 PS(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target {
 
     float bestT = 1e6;
     float floorY = eyePos.w;
-    // True 6-DoF 3D Cybertronian octagonal podium under the player's feet
-    if (rd.y < -0.001 && ro.y > floorY) {
+    // True 6-DoF 3D Cybertronian octagonal podium under the player's feet (hidden when using authentic UI_CustomCharacter_m rotunda!)
+    if (flags.w > 1.5 && rd.y < -0.001 && ro.y > floorY) {
         float t = (floorY - ro.y) / rd.y;
         if (t > 0.05 && t < 35.0) {
             float3 p = ro + rd * t;

@@ -1231,6 +1231,19 @@ bool AsTraceCall(void* obj, void* func, void* parms, void* result)
     return true;
 }
 
+static void WriteMuzzleRetSafe(void* parms, int retOff, const float muzW[3], int& logged)
+{
+    __try {
+        float* retV = (float*)((uint8_t*)parms + (retOff >= 0 ? retOff : 0));
+        if (logged < 5) {
+            logged++;
+            Log("net: GetMuzzleLocation override (ret+%d): orig=(%.1f %.1f %.1f) -> muz=(%.1f %.1f %.1f)",
+                retOff, retV[0], retV[1], retV[2], muzW[0], muzW[1], muzW[2]);
+        }
+        retV[0] = muzW[0]; retV[1] = muzW[1]; retV[2] = muzW[2];
+    } __except (EXCEPTION_EXECUTE_HANDLER) {}
+}
+
 void __fastcall HookProcessEvent(void* obj, void*, void* func, void* parms, void* result)
 {
     NativeUiPump(obj, func);
@@ -1240,6 +1253,37 @@ void __fastcall HookProcessEvent(void* obj, void*, void* func, void* parms, void
         else if (AsTraceCall(obj, func, parms, result)) return;
     }
     if (NativeUiProcessEvent(obj, func, parms, result)) return;
+    // Fast-path intercept for TnWeapon::GetMuzzleLocation so projectiles/tracers spawn at the exact live 3D VR barrel tip!
+    {
+        static uint32_t s_getMuzFnName = 0;
+        static int s_getMuzRetOff = -2;
+        static int s_getMuzLogged = 0;
+        if (func && parms) {
+            uint32_t fnName = ReadU32((uintptr_t)func + 0x04);
+            if (s_getMuzFnName == 0 && fnName != 0) {
+                char fnStr[64] = {};
+                if (ObjName((uintptr_t)func, fnStr, sizeof fnStr) && !_stricmp(fnStr, "GetMuzzleLocation")) {
+                    s_getMuzFnName = fnName;
+                    s_getMuzRetOff = PropOffset("TransGame.TnWeapon.GetMuzzleLocation.ReturnValue");
+                    if (s_getMuzRetOff < 0) s_getMuzRetOff = 0;
+                }
+            }
+            if (s_getMuzFnName != 0 && fnName == s_getMuzFnName) {
+                g_origProcessEvent(obj, func, parms, result);
+                float muzW[3] = {};
+                if (BodyWeaponMuzzleWorld(muzW)) {
+                    uintptr_t pawn = CameraFirstPersonPawn();
+                    static int oPawnWep = -2;
+                    if (oPawnWep == -2) oPawnWep = PropOffset("Engine.Pawn.weapon");
+                    uintptr_t curWep = (pawn && oPawnWep > 0) ? ReadU32(pawn + oPawnWep) : 0;
+                    if (curWep && ((uintptr_t)obj == curWep || ObjOuter((uintptr_t)obj) == curWep)) {
+                        WriteMuzzleRetSafe(parms, s_getMuzRetOff, muzW, s_getMuzLogged);
+                    }
+                }
+                return;
+            }
+        }
+    }
     if (!g_netTraceActive || GetTickCount() > g_netTraceUntil) {
         g_origProcessEvent(obj, func, parms, result);
         return;

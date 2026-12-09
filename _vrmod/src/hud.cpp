@@ -418,7 +418,6 @@ static void __fastcall HookSetRT(void* self, void* edx, void* rt, void* depth)
     }
     if (!wantHudLayer || !g_dev || !dev || eye < 0) return;
     if (!isSubBind && !isHudBind) return;   // not the HUD's or the subtitles' bind
-    if (isSubBind && g_cfg.stereoPerFrame && eye == 0) return;   // eye 1 renders subtitles; skip redundant eye-0 clear/draw
     Layer& L = isSubBind ? g_layer[2] : g_panel;
     IDirect3DSurface9* cur = nullptr;
     if (FAILED(dev->GetRenderTarget(0, &cur)) || !cur) return;
