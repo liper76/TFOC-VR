@@ -576,6 +576,7 @@ static volatile uintptr_t g_fpPawn;
 // and slide naturally along walls, consoles, doors, and corners instead of retracting straight toward the player's face.
 // Also exports surface normal + press depth (CameraHandWallContact) so body.cpp conforms the palm & splays fingers flat!
 bool WorldWallHit(uintptr_t source, const float a[3], const float b[3], float* t, uintptr_t* actor);   // pull.cpp
+bool PullIsPawnAttachedOrHeld(uintptr_t actor, uintptr_t pawn);   // pull.cpp
 bool BodyIsBruticus();   // body.cpp
 static Vec3 g_wallPush[2];        // how far the hand was moved out of the world (uu, world)
 static int g_wallDbg;             // debug "walldbg 1"
@@ -5430,16 +5431,20 @@ static bool FirstPerson(uintptr_t cam, TPOV* pov, const VREyeView& eye)
             static DWORD s_lastHeadPushAt = 0;
             bool headHit = false;
             // 1) Vertical sweep from pawn center Z to head Z so head never clips low ceilings/beams/overhangs
+            //    Require downward-facing ceiling normal (hn[2] < -0.35f) and skip pawn-attached/held actors (e.g. L08a flashlight)!
             if (fabsf(targetZ - loc[2]) > 4.0f) {
                 float paZ[3] = { loc[0], loc[1], loc[2] };
                 float pbZ[3] = { loc[0], loc[1], targetZ };
                 float hp[3] = {}, hn[3] = {}, ht = 1.0f;
                 uintptr_t ha = 0;
-                if (WorldWallSweep(pawn, paZ, pbZ, headSkin * 0.75f, hp, hn, &ht, &ha) && ht < 0.99f && !IsMovablePropActor(ha)) {
+                if (WorldWallSweep(pawn, paZ, pbZ, headSkin * 0.75f, hp, hn, &ht, &ha) && ht < 0.99f &&
+                    !IsMovablePropActor(ha) && !PullIsPawnAttachedOrHeld(ha, pawn) && hn[2] < -0.35f) {
                     headHit = true;
                     float dz = targetZ - loc[2];
                     float safe = fmaxf(ht - 2.0f / fabsf(dz), 0.0f);
-                    targetZ = loc[2] + dz * safe;
+                    float clampedZ = loc[2] + dz * safe;
+                    float minFloorZ = loc[2] + 0.35f * (base.z - loc[2]);
+                    targetZ = (targetZ > loc[2]) ? fmaxf(clampedZ, minFloorZ) : clampedZ;
                 }
             }
             // 2) Horizontal sweep from guaranteed wall-free pawn XY center to head XY with full headSkin
@@ -5450,7 +5455,8 @@ static bool FirstPerson(uintptr_t cam, TPOV* pov, const VREyeView& eye)
                 float pb[3] = { targetX, targetY, targetZ };
                 float hp[3] = {}, hn[3] = {}, ht = 1.0f;
                 uintptr_t ha = 0;
-                if (WorldWallSweep(pawn, pa, pb, headSkin, hp, hn, &ht, &ha) && ht < 0.99f && !IsMovablePropActor(ha)) {
+                if (WorldWallSweep(pawn, pa, pb, headSkin, hp, hn, &ht, &ha) && ht < 0.99f &&
+                    !IsMovablePropActor(ha) && !PullIsPawnAttachedOrHeld(ha, pawn)) {
                     headHit = true;
                     float safe = fmaxf(ht - 2.0f / span, 0.0f);
                     targetX = loc[0] + dx * safe;
@@ -5468,7 +5474,8 @@ static bool FirstPerson(uintptr_t cam, TPOV* pov, const VREyeView& eye)
                     float pb[3] = { targetX + kDirs[d][0] * probeLen, targetY + kDirs[d][1] * probeLen, targetZ + kDirs[d][2] * probeLen };
                     float hp[3] = {}, hn[3] = {}, ht = 1.0f;
                     uintptr_t ha = 0;
-                    if (WorldWallSweep(pawn, pa, pb, probeR, hp, hn, &ht, &ha) && ht > 0.005f && ht < 1.0f && !IsMovablePropActor(ha)) {
+                    if (WorldWallSweep(pawn, pa, pb, probeR, hp, hn, &ht, &ha) && ht > 0.005f && ht < 1.0f &&
+                        !IsMovablePropActor(ha) && !PullIsPawnAttachedOrHeld(ha, pawn)) {
                         float dist = ht * probeLen + probeR;
                         float pen = headSkin - dist;
                         if (pen > 0.5f && pen < headSkin) {
@@ -7680,20 +7687,23 @@ static bool TryLiveFrontEndHangar(void* self, uintptr_t cam, TPOV* pov)
 {
     static bool s_tried = false, s_failed = false, s_found = false;
     static int s_lastMapMode = 0, s_retries = 0;
+    static uintptr_t s_lastCam = 0;
     static DWORD s_lobbySince = 0, s_streamAt = 0, s_scanAt = 0, s_movieEndAt = 0;
     static float s_hangarPos[3] = { 260.0f, 0.0f, 300.0f };
 
     // Live 3D UI_CustomCharacter_m rotunda hangar on BOTH Main Menu (UI_FrontEnd_m) AND MP/Escalation lobbies (UI_Lobby_m / UI_Lobby_ESC_m).
-    // Falls back seamlessly to the D3D11 VR room (ark_hangar.jpg = UI_CustomCharacter_m 360 rotunda) if streaming is unavailable.
+    // MP/Escalation lobbies ALWAYS keep the real UE3 3D hangar active in VR regardless of MenuRoomMode;
+    // MenuRoomMode only selects D3D11 vs Hybrid UE3 for the Main Menu (UI_FrontEnd_m).
     const int mapMode = g_isLobbyOrCustomMap ? 2 : (g_isFrontEndMap ? 1 : 0);
-    if (mapMode == 0 || g_cfg.menuRoomMode != 1 || MovieAnyPlaying() || g_panoCap.active) {
-        if (mapMode == 0) { s_tried = false; s_failed = false; s_found = false; s_lobbySince = 0; s_lastMapMode = 0; s_retries = 0; s_movieEndAt = 0; }
+    if (mapMode == 0 || !g_cfg.vrEnabled || !g_cfg.vrMode || (mapMode == 1 && g_cfg.menuRoomMode != 1) || MovieAnyPlaying() || g_panoCap.active) {
+        if (mapMode == 0) { s_tried = false; s_failed = false; s_found = false; s_lobbySince = 0; s_lastMapMode = 0; s_lastCam = 0; s_retries = 0; s_movieEndAt = 0; }
         else if (MovieAnyPlaying()) { s_movieEndAt = GetTickCount(); }
         g_liveHangarActive = false;
         return false;
     }
-    if (mapMode != s_lastMapMode) {
+    if (mapMode != s_lastMapMode || cam != s_lastCam) {
         s_lastMapMode = mapMode;
+        s_lastCam = cam;
         s_tried = false; s_failed = false; s_found = false; s_lobbySince = 0; s_streamAt = 0; s_scanAt = 0; s_retries = 0;
     }
     DWORD now = GetTickCount();

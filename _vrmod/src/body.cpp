@@ -2690,6 +2690,48 @@ static bool ExecutionAnimActiveImpl(uintptr_t pawn)
                     if (!FNameStr(ReadU32(ch + s_seqNameOff), seqNm, sizeof seqNm) || !seqNm[0]) continue;
                     bool match = ContainsCI(seqNm, "Execution") || ContainsCI(seqNm, "Assassinate") ||
                                  ContainsCI(seqNm, "Finisher") || ContainsCI(seqNm, "Grapple_Exec");
+                    if (!match && !LeverInteractionActive() && _stricmp(seqNm, "None") != 0) {
+                        const bool isExcluded = ContainsCI(seqNm, "Idle") || ContainsCI(seqNm, "Walk") ||
+                                                ContainsCI(seqNm, "Jog") || ContainsCI(seqNm, "Run") ||
+                                                ContainsCI(seqNm, "Equip") || ContainsCI(seqNm, "Unequip") ||
+                                                ContainsCI(seqNm, "Reload") || ContainsCI(seqNm, "Fire") ||
+                                                ContainsCI(seqNm, "Shoot") || ContainsCI(seqNm, "HitReaction") ||
+                                                ContainsCI(seqNm, "Flinch") || ContainsCI(seqNm, "Shield") ||
+                                                ContainsCI(seqNm, "Block") || ContainsCI(seqNm, "Melee") ||
+                                                ContainsCI(seqNm, "Attack") || ContainsCI(seqNm, "Swing") ||
+                                                ContainsCI(seqNm, "Combo") || ContainsCI(seqNm, "Jump") ||
+                                                ContainsCI(seqNm, "Land") || ContainsCI(seqNm, "Fall") ||
+                                                ContainsCI(seqNm, "Transform") || ContainsCI(seqNm, "Dash") ||
+                                                ContainsCI(seqNm, "Stomp") || ContainsCI(seqNm, "Slam");
+                        if (!isExcluded) {
+                            char slNm[64] = "";
+                            ObjName(sl, slNm, sizeof slNm);
+                            const bool isFullBodySlot = ContainsCI(slNm, "FullBody");
+                            if (isFullBodySlot ||
+                                ContainsCI(seqNm, "Door") || ContainsCI(seqNm, "Gate") || ContainsCI(seqNm, "Pry") ||
+                                ContainsCI(seqNm, "Interact") || ContainsCI(seqNm, "ForceOpen") ||
+                                ContainsCI(seqNm, "Open_") || ContainsCI(seqNm, "_Open") ||
+                                ContainsCI(seqNm, "Push_") || ContainsCI(seqNm, "_Push") ||
+                                ContainsCI(seqNm, "Pull_") || ContainsCI(seqNm, "_Pull") ||
+                                ContainsCI(seqNm, "Lift") || ContainsCI(seqNm, "Console") ||
+                                ContainsCI(seqNm, "Switch") || ContainsCI(seqNm, "Hack") ||
+                                ContainsCI(seqNm, "Tear") || ContainsCI(seqNm, "Rip")) {
+                                match = true;
+                            }
+                        }
+                        if (g_isGrimlock) {
+                            static char s_seenGrimSeqs[12][64] = {};
+                            static int s_seenGrimN = 0;
+                            bool alreadySeen = false;
+                            for (int gi = 0; gi < s_seenGrimN; ++gi) {
+                                if (!_stricmp(s_seenGrimSeqs[gi], seqNm)) { alreadySeen = true; break; }
+                            }
+                            if (!alreadySeen) {
+                                if (s_seenGrimN < 12) strcpy_s(s_seenGrimSeqs[s_seenGrimN++], seqNm);
+                                Log("body: Grimlock custom slot anim playing: %s (match=%d)", seqNm, match ? 1 : 0);
+                            }
+                        }
+                    }
                     if (!match && g_isBruticus && _stricmp(seqNm, "None") != 0) {
                         static char s_seenBrutSeqs[12][64] = {};
                         static int s_seenBrutN = 0;

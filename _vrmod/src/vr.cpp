@@ -1325,11 +1325,13 @@ static void StickToShorts(XrVector2f s, SHORT& outX, SHORT& outY, bool antiDeadz
     float t = std::min((r - dz) / (outer - dz), 1.0f);
     float ux = s.x / r, uy = s.y / r;
     if (antiDeadzone) {
-        // Compensate TFOC's per-axis XInput deadzone (~0.24) per active axis so diagonals (forward+right)
-        // never lose their secondary axis or bend toward cardinal directions.
-        const float ax = fabsf(ux) * t, ay = fabsf(uy) * t;
-        const float ox = (ax > 0.02f) ? ((ux < 0.0f ? -1.0f : 1.0f) * (0.24f + 0.76f * ax)) : 0.0f;
-        const float oy = (ay > 0.02f) ? ((uy < 0.0f ? -1.0f : 1.0f) * (0.24f + 0.76f * ay)) : 0.0f;
+        // C1-continuous radial + smooth diagonal anti-deadzone for TFOC's 0.25 radial deadzone:
+        // zero axis-crossing discontinuity and full diagonal speed on circular VR thumbsticks.
+        const float rad = 0.26f + 0.74f * t;
+        const float maxAxis = fmaxf(fabsf(ux), fabsf(uy));
+        const float diagBoost = (maxAxis > 1e-4f) ? (1.0f + 0.25f * fminf(fabsf(ux), fabsf(uy)) / maxAxis) : 1.0f;
+        const float ox = std::min(std::max(ux * rad * diagBoost, -1.0f), 1.0f);
+        const float oy = std::min(std::max(uy * rad * diagBoost, -1.0f), 1.0f);
         outX = (SHORT)std::min(std::max((int)lroundf(ox * 32767.0f), -32767), 32767);
         outY = (SHORT)std::min(std::max((int)lroundf(oy * 32767.0f), -32767), 32767);
         return;
@@ -4443,7 +4445,7 @@ static void UpdateInput()
             if (canAutoSprint) {
                 const float mag = sqrtf(ls.x * ls.x + ls.y * ls.y);
                 const bool fwdPush = (ls.y > 0.30f && mag > 0.45f);
-                const float fwdFrac = fwdPush ? std::max(0.0f, std::min(1.0f, (ls.y - 0.20f) / 0.65f)) : 0.0f;
+                const float fwdFrac = fwdPush ? std::max(0.0f, std::min(1.0f, (ls.y - 0.20f) / 0.45f)) : 0.0f;
                 const float rate = fwdFrac > s_sprintVal ? (dtS / 0.14f) : (dtS / 0.08f);
                 if (s_sprintVal < fwdFrac) s_sprintVal = std::min(fwdFrac, s_sprintVal + rate);
                 else s_sprintVal = std::max(fwdFrac, s_sprintVal - rate);

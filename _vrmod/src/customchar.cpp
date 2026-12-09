@@ -524,14 +524,10 @@ bool CustomCharUpdateCamera(const float rawPos[3], int rawPitch, int rawYaw, int
 
     const bool forced = g_forceMovie.load(std::memory_order_relaxed);
     const bool movieOn = g_movieActive.load(std::memory_order_acquire);
-    const bool otherMenu = g_otherMenuOpen.load(std::memory_order_acquire);
-    if (otherMenu && !movieOn && !forced) {
-        deactivate("other menu active (e.g. MPLobby_GFX)");
-        return false;
-    }
 
     // Throttle actor scan to 120 ms when inactive so lobby screen has zero overhead;
     // the exact millisecond TFOC Kismet fires UNHIDE_PreviewAll / UNHIDE_Preview*, pawn != 0 -> instant 0 ms activation!
+    // Scan BEFORE checking otherMenu because MPLobby_GFX remains open with bCaptureInput=1 while inside Character Creator!
     static DWORD s_idleScanAt = 0;
     const DWORD scanNow = GetTickCount();
     if (!g_wasActive && !forced && (scanNow - s_idleScanAt < 120)) {

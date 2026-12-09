@@ -905,6 +905,17 @@ static void EnsureLeverExtended(Lever& lever, const Bar& bar, const float pawnPo
         s_clearedTouchAt = 0;
         return;
     }
+    static uintptr_t s_rearmedActor = 0;
+    static bool s_rearmDone = false;
+    static float s_barAtRearm[3] = {};
+    if (!lever.actor || lever.actor != s_rearmedActor) {
+        if (!lever.actor || s_rearmedActor != lever.actor) {
+            s_rearmedActor = 0;
+            s_rearmDone = false;
+            s_clearedTouchAt = 0;
+        }
+    }
+    if (s_rearmDone && s_rearmedActor == lever.actor) return;
     if (LeverDone(lever.actor) || LeverDisabled(lever.actor)) return;
     if (s_lastEngagedAt && (now - s_lastEngagedAt) < 180u) return;
 
@@ -912,11 +923,23 @@ static void EnsureLeverExtended(Lever& lever, const Bar& bar, const float pawnPo
     BarAt(bar, 0.0f, 0.0f, restBar);
     float rx = bar.bar[0] - restBar[0], ry = bar.bar[1] - restBar[1], rz = bar.bar[2] - restBar[2];
     if (rx * rx + ry * ry + rz * rz <= 25.0f * 25.0f) {
+        s_rearmedActor = lever.actor;
+        s_rearmDone = true;
         s_clearedTouchAt = 0;
         return; // already visibly extended
     }
 
-    if (s_lastRetryAt && (now - s_lastRetryAt) < 500u) return;
+    // If we already re-armed HandleTouching once on this approach, check whether the bar moved (natively extended!).
+    if (s_rearmedActor == lever.actor && s_clearedTouchAt) {
+        float mx = bar.bar[0] - s_barAtRearm[0], my = bar.bar[1] - s_barAtRearm[1], mz = bar.bar[2] - s_barAtRearm[2];
+        if (mx * mx + my * my + mz * mz >= 6.0f * 6.0f) {
+            s_rearmDone = true;
+            return; // handle moved/extended natively -> never re-arm again on this approach!
+        }
+        if ((now - s_clearedTouchAt) < 400u) return;
+    } else if (s_lastRetryAt && (now - s_lastRetryAt) < 500u) {
+        return;
+    }
     s_lastRetryAt = now;
 
     static int oInterActs = -2, oSeqActs = -1, oHadTouch = -1, oTouchDist = -1;
@@ -974,7 +997,7 @@ static void EnsureLeverExtended(Lever& lever, const Bar& bar, const float pawnPo
             pushArr(act, oSeqActs);
             continue;
         }
-        if (Named(cls, "TnInteractActionHandleTouching") && oHadTouch >= 0 && mHadTouch) {
+        if (s_rearmedActor != lever.actor && Named(cls, "TnInteractActionHandleTouching") && oHadTouch >= 0 && mHadTouch) {
             uint32_t w = ReadU32(act + oHadTouch);
             if (w & mHadTouch) {
                 uint32_t nw = w & ~mHadTouch;
@@ -993,13 +1016,15 @@ static void EnsureLeverExtended(Lever& lever, const Bar& bar, const float pawnPo
         }
     }
     if (clearedAny) {
-        if (!s_clearedTouchAt) s_clearedTouchAt = now;
+        s_rearmedActor = lever.actor;
+        s_clearedTouchAt = now;
+        s_barAtRearm[0] = bar.bar[0]; s_barAtRearm[1] = bar.bar[1]; s_barAtRearm[2] = bar.bar[2];
         Log("lever: re-armed HandleTouching on %08X (handle retracted %.0f uu) so console extends natively",
             (unsigned)lever.actor, sqrtf(rx * rx + ry * ry + rz * rz));
         return;
     }
-    // Secondary fallback: if still retracted >= 350 ms after clearing HadTouchingUser, play the Touch extend anim directly
-    if (touchAnimAct && lever.component && (!s_clearedTouchAt || (now - s_clearedTouchAt) >= 350u)) {
+    // Secondary fallback: if still retracted >= 400 ms after clearing HadTouchingUser, play the Touch extend anim directly ONCE
+    if (touchAnimAct && lever.component && (!s_clearedTouchAt || (now - s_clearedTouchAt) >= 400u)) {
         uint32_t animFn = ReadU32(touchAnimAct + oAnimName);
         uint32_t slotFn = (oSlotName >= 0) ? ReadU32(touchAnimAct + oSlotName) : 0;
         float rate = 1.0f, blend = 0.15f;
@@ -1011,6 +1036,10 @@ static void EnsureLeverExtended(Lever& lever, const Bar& bar, const float pawnPo
             EnginePlaySlotAnim(slot, animFn, rate > 0.05f ? rate : 1.0f, blend >= 0.0f ? blend : 0.15f, 0.0f, loop, true, true);
             Log("lever: played Touch extend anim on %08X slot %08X", (unsigned)lever.actor, (unsigned)slot);
         }
+        s_rearmedActor = lever.actor;
+        s_rearmDone = true;
+    } else if (s_rearmedActor == lever.actor && s_clearedTouchAt && (now - s_clearedTouchAt) >= 400u) {
+        s_rearmDone = true;
     }
 }
 
