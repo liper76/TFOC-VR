@@ -2295,7 +2295,7 @@ struct ManagedWeaponFxEntry {
     int origRot[3];
     bool isMuzzle;
 };
-static ManagedWeaponFxEntry g_managedFx[32] = {};
+static ManagedWeaponFxEntry g_managedFx[128] = {};
 static int g_managedFxN = 0;
 
 // Universal post-SizeLimbs weapon FX attachment sync:
@@ -2308,6 +2308,12 @@ static void SyncWeaponAttachedFX(uintptr_t comp, uintptr_t weapon, int gunSide, 
                                  const Vec3& muzComp, const Mat3& muzRotComp)
 {
     if (!weapon || !IsLiveObject(weapon) || g_isBruticus || !a || n <= 0) return;
+    static uintptr_t s_lastFxComp = 0, s_lastFxWep = 0;
+    if (comp != s_lastFxComp || weapon != s_lastFxWep) {
+        s_lastFxComp = comp;
+        s_lastFxWep = weapon;
+        g_managedFxN = 0;
+    }
     const int side = (gunSide == 0) ? 0 : 1;
     const int elbowBone = g_arm[side].elbow;
     const int wpnBone = g_arm[side].weapon;
@@ -2360,6 +2366,23 @@ static void SyncWeaponAttachedFX(uintptr_t comp, uintptr_t weapon, int gunSide, 
             char bn[64] = "";
             if (!FNameStr(ReadU32(entry + 0x04), bn, sizeof bn) || _stricmp(bn, elbowName) != 0) continue;
 
+            uintptr_t tmpl = ReadU32(psc + s_tmplOff);
+            char tn[96] = "";
+            if (tmpl && IsLiveObject(tmpl)) ObjName(tmpl, tn, sizeof tn);
+            // NEVER modify Beam, Tracer, Laser, Lightning, Shell, Reload, Steam, or Impact PSCs!
+            // Energy beam weapons (e.g. TnWeaponChainBeam TechvoltEmitter_MuzzleFlashAndTracer_FX) rely on
+            // UE3's native world-space beam source/target + SyncWeaponMuzzleSockets.
+            if (!tn[0] ||
+                ContainsCI(tn, "Tracer") || ContainsCI(tn, "Beam") || ContainsCI(tn, "Laser") ||
+                ContainsCI(tn, "Lightning") || ContainsCI(tn, "Shell") || ContainsCI(tn, "Casing") ||
+                ContainsCI(tn, "Reload") || ContainsCI(tn, "Steam") || ContainsCI(tn, "Hit") ||
+                ContainsCI(tn, "Impact") || ContainsCI(tn, "Explosion")) {
+                continue;
+            }
+            bool isMuz = ContainsCI(tn, "Muzzle") || ContainsCI(tn, "Flash");
+            bool isGlow = ContainsCI(tn, "Idle") || ContainsCI(tn, "Charge") || ContainsCI(tn, "Glow");
+            if (!isMuz && !isGlow) continue;
+
             uintptr_t pCls = ObjClass(psc);
             uint32_t pN04 = ReadU32(psc + 0x04), pIdx18 = ReadU32(psc + 0x18);
             ManagedWeaponFxEntry* ce = nullptr;
@@ -2374,20 +2397,27 @@ static void SyncWeaponAttachedFX(uintptr_t comp, uintptr_t weapon, int gunSide, 
                 float origLoc[3] = {};
                 int origRot[3] = {};
                 if (!ReadMem(entry + 0x0C, origLoc, sizeof origLoc) || !ReadMem(entry + 0x18, origRot, sizeof origRot)) continue;
-                uintptr_t tmpl = ReadU32(psc + s_tmplOff);
-                char tn[96] = "";
-                if (tmpl && IsLiveObject(tmpl)) ObjName(tmpl, tn, sizeof tn);
-                bool isMuz = (ContainsCI(tn, "Muzzle") || ContainsCI(tn, "Flash")) &&
-                             !ContainsCI(tn, "Tracer") && !ContainsCI(tn, "Hit") && !ContainsCI(tn, "Impact") && !ContainsCI(tn, "Explosion");
-                int slot = (g_managedFxN < 32) ? g_managedFxN++ : (g_managedFxN - 1);
-                ce = &g_managedFx[slot];
+                // Prune dead entries before allocating; NEVER overwrite a live entry (which would compound origLoc!)
+                if (g_managedFxN >= 128) {
+                    int wr = 0;
+                    for (int k = 0; k < g_managedFxN; ++k) {
+                        if (g_managedFx[k].psc && IsLiveObject(g_managedFx[k].psc) &&
+                            g_managedFx[k].smc && IsLiveObject(g_managedFx[k].smc)) {
+                            if (wr != k) g_managedFx[wr] = g_managedFx[k];
+                            wr++;
+                        }
+                    }
+                    g_managedFxN = wr;
+                }
+                if (g_managedFxN >= 128) continue;
+                ce = &g_managedFx[g_managedFxN++];
                 *ce = {};
                 ce->smc = smc; ce->psc = psc; ce->cls = pCls; ce->name04 = pN04; ce->idx18 = pIdx18;
                 memcpy(ce->origLoc, origLoc, sizeof origLoc);
                 memcpy(ce->origRot, origRot, sizeof origRot);
                 ce->isMuzzle = isMuz;
                 Log("body: weapon FX attachment %08X (%s on %s, %s) synced to VR barrel",
-                    (unsigned)psc, tn[0] ? tn : "?", bn, isMuz ? "muzzle" : "weapon-part");
+                    (unsigned)psc, tn, bn, isMuz ? "muzzle" : "weapon-part");
             }
 
             // Clear AbsoluteTranslation/Rotation so UE3's own UpdateChildComponents drives this PSC cleanly from Attachments[]
@@ -6081,9 +6111,7 @@ static void CacheGiantKickNotifies(uintptr_t comp)
                 if (g_isGrimlock && !s_grimEquipFName && !_stricmp(sn, "ADD_Melee_Equip")) s_grimEquipFName = fnVal;
                 const bool isSpwSeq = g_isBruticus && !_stricmp(sn, "Melee_SPW");
                 const bool isMeleeSeq = ContainsCI(sn, "Melee") || ContainsCI(sn, "Stomp") || ContainsCI(sn, "Kick") || ContainsCI(sn, "Slam");
-                const bool isWalkLocomotion = g_isBruticus && !isMeleeSeq && !ContainsCI(sn, "Jump") && !ContainsCI(sn, "Land") &&
-                    (!_strnicmp(sn, "Nav_", 4) || ContainsCI(sn, "Walk") || ContainsCI(sn, "Jog") ||
-                     ContainsCI(sn, "Idle") || ContainsCI(sn, "Stumble"));
+                const bool isWalkLocomotion = g_isBruticus && !isMeleeSeq;
                 if (notifiesOff > 0 && notifyStructSz >= 12 && notifyStructSz <= 64) {
                     uintptr_t nData = ReadU32(seq + notifiesOff);
                     uint32_t nNum = ReadU32(seq + notifiesOff + 4);
@@ -6106,7 +6134,8 @@ static void CacheGiantKickNotifies(uintptr_t comp)
                             Log("body: Bruticus Melee_SPW (%s/%s) notify[%u]: t=%.3f cls=%s sock=%s comment=%s",
                                 tag, an, ni, nfTime, nfCls[0] ? nfCls : "-", sockN[0] ? sockN : "-", cn[0] ? cn : "-");
                         }
-                        if ((isWalkLocomotion || isSpwSeq) && isSweep && notifyObjOff >= 0) {
+                        const bool isLocDamage = isSweep || (isWalkLocomotion && ContainsCI(nfCls, "HurtRadius"));
+                        if ((isWalkLocomotion && isLocDamage && notifyObjOff >= 0) || (isSpwSeq && isSweep && notifyObjOff >= 0)) {
                             if (ni + 1 < nNum) {
                                 memmove((void*)elem, (const void*)(elem + notifyStructSz), (size_t)(nNum - ni - 1) * notifyStructSz);
                             }

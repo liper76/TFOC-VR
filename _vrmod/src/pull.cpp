@@ -4159,14 +4159,14 @@ static void ComputeThrowVel(int h, const Vec3f& offW, Vec3f& outLin, Vec3f& outA
                 const Vec3f handW = { hp[0] + offW.x, hp[1] + offW.y, hp[2] + offW.z };
                 const float gazePitch = atan2f(headFwd.z, hXY);
                 const float throwPitch = atan2f(dir.z, dXY);
-                const float cos32 = cosf(32.0f * D2R);
-                float bestCosOf[2] = { cos32, cos32 };          // [0] enemies, [1] destructibles/objectives
+                const float cos26 = cosf(26.0f * D2R);
+                float bestCosOf[2] = { cos26, cos26 };          // [0] enemies, [1] destructibles/objectives
                 const BrutTarget* bestOf[2] = { nullptr, nullptr };
                 int seen = 0, badArc = 0, offLine = 0, blocked = 0, pastHand = 0;
                 char eDbg[400] = "";
                 size_t eDbgLen = 0;
                 int eDbgN = 0;
-                const float vReach = fminf(1.55f * outSpd, maxSpd), vReach2 = vReach * vReach;
+                const float vReach = fminf(1.35f * outSpd, maxSpd), vReach2 = vReach * vReach;
                 for (int i = 0; i < g_brutNearN; ++i) {
                     const BrutTarget& bt = g_brutNear[i];
                     if ((bt.kind != kBrutEnemy && bt.kind != kBrutDestruct) || bt.isRagdoll || !Alive(bt.actor)) continue;
@@ -4188,14 +4188,14 @@ static void ComputeThrowVel(int h, const Vec3f& offW, Vec3f& outLin, Vec3f& outA
                         if (w > 0) { eDbgLen += (size_t)w; eDbgN++; }
                     };
                     if (tH < 1.2f * ws || tH * tH + toT.z * toT.z > 45.0f * 45.0f * ws * ws) { note("range"); continue; }
-                    if (cGaze < cosf(24.0f * D2R)) { note("gaze"); continue; }
-                    if (fabsf(gazePitch - tPitch) > 42.0f * D2R) { note("gaze pitch"); continue; }
+                    if (cGaze < cosf(20.0f * D2R)) { note("gaze"); continue; }
+                    if (fabsf(gazePitch - tPitch) > 38.0f * D2R) { note("gaze pitch"); continue; }
                     seen++;
                     if (rel < -25.0f * D2R || rel > 65.0f * D2R) { badArc++; note("arc"); continue; }
                     if (vReach2 * vReach2 - gravUU * (gravUU * tH * tH + 2.0f * toT.z * vReach2) < 0.0f) {
                         badArc++; note("out of reach"); continue;
                     }
-                    if (cH <= cos32) { offLine++; note("heading"); continue; }
+                    if (cH <= cos26) { offLine++; note("heading"); continue; }
                     const int k = bt.kind == kBrutEnemy ? 0 : 1;
                     if (cH <= bestCosOf[k]) { note("another is nearer the heading"); continue; }
                     bool clear = LineClear(pawn, handW, bt.bOrig, bt.actor);
@@ -4222,12 +4222,12 @@ static void ComputeThrowVel(int h, const Vec3f& offW, Vec3f& outLin, Vec3f& outA
                     const float tH = sqrtf(toT.x * toT.x + toT.y * toT.y);
                     const float g = gravUU;
                     const float spd0 = outSpd;
-                    // heading: 85% toward target center
-                    float hx = (dir.x / dXY) * 0.15f + (toT.x / tH) * 0.85f;
-                    float hy = (dir.y / dXY) * 0.15f + (toT.y / tH) * 0.85f;
+                    // heading: subtle 48% toward target center
+                    float hx = (dir.x / dXY) * 0.52f + (toT.x / tH) * 0.48f;
+                    float hy = (dir.y / dXY) * 0.52f + (toT.y / tH) * 0.48f;
                     const float hl = sqrtf(hx * hx + hy * hy);
                     if (hl > 1e-4f) { hx /= hl; hy /= hl; } else { hx = toT.x / tH; hy = toT.y / tH; }
-                    // elevation: 85% toward the ballistic arc that lands directly on the target
+                    // elevation: subtle 48% toward the ballistic arc that lands on the target
                     float e = throwPitch, eArc = throwPitch;
                     float V2 = outSpd * outSpd;
                     float disc = V2 * V2 - g * (g * tH * tH + 2.0f * toT.z * V2);
@@ -4240,14 +4240,14 @@ static void ComputeThrowVel(int h, const Vec3f& offW, Vec3f& outLin, Vec3f& outA
                         const float sq = sqrtf(disc);
                         const float eLo = atanf((V2 - sq) / (g * tH)), eHi = atanf((V2 + sq) / (g * tH));
                         eArc = fabsf(eLo - throwPitch) <= fabsf(eHi - throwPitch) ? eLo : eHi;
-                        e = throwPitch + 0.85f * (eArc - throwPitch);
+                        e = throwPitch + 0.48f * (eArc - throwPitch);
                     }
-                    // speed: 85% toward exact landing speed along that elevation
+                    // speed: 55% toward exact landing speed along that elevation
                     const float ce = cosf(e), se = sinf(e);
                     const float den = 2.0f * ce * ce * (tH * (se / fmaxf(ce, 1e-3f)) - toT.z);
                     const float need = den > 1e-3f ? sqrtf(g * tH * tH / den) : 0.0f;
-                    if (need > 0.40f * outSpd && need < 1.85f * outSpd)
-                        outSpd = fminf(outSpd + 0.85f * (need - outSpd), maxSpd);
+                    if (need > 0.55f * outSpd && need < 1.60f * outSpd)
+                        outSpd = fminf(outSpd + 0.55f * (need - outSpd), maxSpd);
                     dir = { hx * ce, hy * ce, se };
                     Log("pull: throw assist -> %s %08X %.1f ws out, %.1f ws up: heading %.1f deg off, elevation %.1f -> %.1f "
                         "deg (its arc %s%.1f), speed %.0f -> %.0f uu/s (lands at %.0f; g %.0f; %d in view, %d traced past the hand)",
@@ -4265,7 +4265,7 @@ static void ComputeThrowVel(int h, const Vec3f& offW, Vec3f& outLin, Vec3f& outA
 
     float pVelXY[2] = {};
     CameraPawnHorizVel(pVelXY);
-    const float carry = assistLocked ? 0.15f : 0.35f;
+    const float carry = assistLocked ? 0.25f : 0.35f;
     outLin = {
         dir.x * outSpd + pVelXY[0] * carry,
         dir.y * outSpd + pVelXY[1] * carry,
@@ -5478,6 +5478,9 @@ static void BruticusAndKickUpdate(uintptr_t pawn, float dt)
                         if (hit && !isGiant && (hkCheck == kBrutDestruct || hkCheck == kBrutChunk) && effSpdM < 1.75f) {
                             hit = false;
                         }
+                        if (hit && isBrut && hkCheck == kBrutDestruct && !gripped && effSpdM < 2.65f) {
+                            hit = false;
+                        }
                         if (hit && gripped && effSpdM < 3.8f) {
                             hit = false;
                         }
@@ -5489,6 +5492,7 @@ static void BruticusAndKickUpdate(uintptr_t pawn, float dt)
                         float intoDot = toL > 1.0f ? ((vDir.x * toT.x + vDir.y * toT.y + vDir.z * toT.z) / toL) : 1.0f;
                         int hkDot = BrutKindOf(hitActor);
                         float minDot = grimShield ? 0.18f
+                                     : isBrut ? 0.45f
                                      : (stdMelee && (hkDot == kBrutDestruct || hkDot == kBrutChunk)) ? 0.15f
                                      : stdMelee ? 0.22f
                                      : 0.40f;
@@ -7731,7 +7735,7 @@ bool ActorMoveChecked(uintptr_t a, const float p[3]) { return MoveActor(a, { p[0
 // imparts realistic momentum via EngineRBSetLinearVelocity so loose props roll/scatter cleanly out of the robot's legs.
 void PullBodyShoveProps(uintptr_t pawn, const float pawnLoc[3], const float pawnVel[3], float radiusUU, float massScale)
 {
-    if (!pawn || !g_cfg.physLocomotion || !g_cfg.physPushback || !g_brutNearN || EngineIsNetworkClient(pawn)) return;
+    if (!pawn || BodyIsBruticus() || !g_cfg.physLocomotion || !g_cfg.physPushback || !g_brutNearN || EngineIsNetworkClient(pawn)) return;
     const float hSpd = sqrtf(pawnVel[0] * pawnVel[0] + pawnVel[1] * pawnVel[1]);
     if (hSpd < 75.0f) return;
     static DWORD s_shoveAt = 0;
