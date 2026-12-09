@@ -72,11 +72,11 @@ float4 PS(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target {
     float4 s = src.Sample(smp, uv);
     float3 c = s.rgb;
     float a = 1;
-    // Subtle lateral dim for unselected neighboring robots on Class Overview (crisp, no blur)
+    // Noticeable ~55% lateral shadow dimming for unselected neighboring robots on Class Overview (crisp, no blur)
     if (latBlur > 0.5 && hud < 0.5) {
         float ex = abs(uv.x - 0.5);
-        float dAmt = smoothstep(0.18, 0.36, ex);
-        c *= lerp(1.0, 0.62, dAmt);
+        float dAmt = smoothstep(0.14, 0.32, ex);
+        c *= lerp(1.06, 0.45, dAmt);
     }
     // the HUD layer: drawn onto transparent black with SRCALPHA/INVSRCALPHA, so rgb is premultiplied and alpha ends
     // up as a*a; additive elements may leave alpha at 0, so their brightness counts as coverage
@@ -13641,23 +13641,24 @@ static int BuildCustomCharOverviewUI(const XrPosef& head, XrTime time, XrComposi
 
     const UINT CW = 680, CH = 430;
     const UINT AS = 180;
-    const float tiltRad = 18.0f * 0.0174532925f;
+    const float tiltRad = 22.0f * 0.0174532925f;
 
     XrCompositionLayerQuad card = { XR_TYPE_COMPOSITION_LAYER_QUAD };
     card.layerFlags = XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT;
     card.space = xr.localSpace;
     card.eyeVisibility = XR_EYE_VISIBILITY_BOTH;
-    card.pose = CockpitLocalToWorld(0.0f, -0.34f, -1.12f, 0.0f, tiltRad);
-    card.size = { 0.82f, 0.82f * ((float)CH / (float)CW) };
+    card.pose = CockpitLocalToWorld(0.0f, -0.44f, -1.10f, 0.0f, tiltRad);
+    card.size = { 0.72f, 0.72f * ((float)CH / (float)CW) };
 
     XrCompositionLayerQuad arrQuads[2] = { { XR_TYPE_COMPOSITION_LAYER_QUAD }, { XR_TYPE_COMPOSITION_LAYER_QUAD } };
-    const float xs[2] = { -0.54f, 0.54f };
+    const float xs[2] = { -0.52f, 0.52f };
+    const float yaws[2] = { 12.0f * 0.0174532925f, -12.0f * 0.0174532925f };
     for (int i = 0; i < 2; ++i) {
         arrQuads[i].layerFlags = XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT;
         arrQuads[i].space = xr.localSpace;
         arrQuads[i].eyeVisibility = XR_EYE_VISIBILITY_BOTH;
-        arrQuads[i].pose = CockpitLocalToWorld(xs[i], -0.34f, -1.10f, 0.0f, tiltRad);
-        arrQuads[i].size = { 0.16f, 0.16f };
+        arrQuads[i].pose = CockpitLocalToWorld(xs[i], 0.02f, -1.16f, yaws[i], 0.0f);
+        arrQuads[i].size = { 0.21f, 0.21f };
     }
 
     // Unified raycast across Card buttons (1..5) and Left/Right arrows (6..7)

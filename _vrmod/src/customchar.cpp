@@ -38,15 +38,16 @@ std::atomic<int>       g_selClassIdx{ 0 };
 std::atomic<float>     g_selU0{ 0.04f };
 std::atomic<float>     g_selU1{ 0.33f };
 std::atomic<int>       g_navDirReq{ 0 };
+std::atomic<DWORD>     g_navLockUntilMs{ 0 };
 std::atomic<int>       g_slotOpenReq{ -1 };
 std::atomic<bool>      g_factionReq{ false };
 std::atomic<bool>      g_backReq{ false };
 std::atomic<bool>      g_tryOn1P{ false };
 std::atomic<bool>      g_focusOn{ false };
 std::atomic<bool>      g_inVehicle{ false };
-std::atomic<float>     g_worldScale{ kFullSizeWorldScale };
-std::atomic<float>     g_targetScaleFactor{ 1.0f };
-std::atomic<float>     g_curScaleFactor{ 1.0f };
+std::atomic<float>     g_worldScale{ kFullSizeWorldScale / kFigurineScaleFactor };
+std::atomic<float>     g_targetScaleFactor{ kFigurineScaleFactor };
+std::atomic<float>     g_curScaleFactor{ kFigurineScaleFactor };
 std::atomic<uintptr_t> g_activePawn{ 0 };
 std::atomic<uintptr_t> g_activeMeshComp{ 0 };
 std::atomic<bool>      g_consoleResetReq{ false };
@@ -268,20 +269,28 @@ float     g_smoothCenter[3] = {};
 bool      g_centerInit = false;
 float     g_smoothMidZ = 0.0f;
 float     g_smoothFocusZ = 0.0f;
+bool      g_glideActive = false;
+float     g_glideT = 1.0f;
+float     g_glideFromCenter[3] = {};
+float     g_glideFromMidZ = 0.0f;
+float     g_glideSwivelSign = 0.0f;
 DWORD     g_lastTickMs = 0;
 
 void ResetAllState()
 {
     g_tryOn1P.store(false, std::memory_order_relaxed);
     g_focusOn.store(false, std::memory_order_relaxed);
-    g_targetScaleFactor.store(1.0f, std::memory_order_relaxed);
-    g_curScaleFactor.store(1.0f, std::memory_order_relaxed);
-    g_worldScale.store(kFullSizeWorldScale, std::memory_order_relaxed);
+    g_targetScaleFactor.store(kFigurineScaleFactor, std::memory_order_relaxed);
+    g_curScaleFactor.store(kFigurineScaleFactor, std::memory_order_relaxed);
+    g_worldScale.store(kFullSizeWorldScale / kFigurineScaleFactor, std::memory_order_relaxed);
     g_userYawRad.store(0.0f, std::memory_order_relaxed);
     g_userYawVel.store(0.0f, std::memory_order_relaxed);
     g_userHeightM.store(0.0f, std::memory_order_relaxed);
     g_smoothHeightM = 0.0f;
     g_autoTurnYawRad = 0.0f;
+    g_glideActive = false;
+    g_glideT = 1.0f;
+    g_glideSwivelSign = 0.0f;
     g_detentAccumRad = 0.0f;
     g_rotHand = -1;
     g_pinchActive = false;
@@ -304,7 +313,9 @@ void CustomCharSetUiLayout(bool isEditMode, int selClassIdx, float selU0, float 
 {
     g_uiEditMode.store(isEditMode, std::memory_order_release);
     if (!isEditMode) {
-        g_selClassIdx.store(std::min(std::max(selClassIdx, 0), 3), std::memory_order_relaxed);
+        if (GetTickCount() >= g_navLockUntilMs.load(std::memory_order_relaxed)) {
+            g_selClassIdx.store(std::min(std::max(selClassIdx, 0), 3), std::memory_order_relaxed);
+        }
         g_selU0.store(ClampF(selU0, 0.02f, 0.80f), std::memory_order_relaxed);
         g_selU1.store(ClampF(selU1, 0.20f, 0.98f), std::memory_order_relaxed);
     }
@@ -316,7 +327,16 @@ void CustomCharGetSelectedPanelUV(float& u0, float& u1)
     u1 = g_selU1.load(std::memory_order_relaxed);
     if (u1 - u0 < 0.16f) { u0 = 0.04f; u1 = 0.33f; }
 }
-void CustomCharQueueNavDir(int dir)      { g_navDirReq.store(dir, std::memory_order_release); }
+void CustomCharQueueNavDir(int dir)
+{
+    g_navDirReq.store(dir, std::memory_order_release);
+    if (dir != 0) {
+        int cur = g_selClassIdx.load(std::memory_order_relaxed);
+        int next = (cur + (dir < 0 ? -1 : 1) + 4) % 4;
+        g_selClassIdx.store(next, std::memory_order_relaxed);
+        g_navLockUntilMs.store(GetTickCount() + 260u, std::memory_order_relaxed);
+    }
+}
 int  CustomCharTakeNavDir()              { return g_navDirReq.exchange(0, std::memory_order_acq_rel); }
 void CustomCharQueueSlotOpen(int slot)   { g_slotOpenReq.store(slot, std::memory_order_release); }
 int  CustomCharTakeSlotOpen()            { return g_slotOpenReq.exchange(-1, std::memory_order_acq_rel); }
@@ -513,6 +533,8 @@ bool CustomCharUpdateCamera(const float rawPos[3], int rawPitch, int rawYaw, int
             g_activeMeshComp.store(0, std::memory_order_release);
             g_lastPawn = 0;
             g_centerInit = false;
+            g_glideActive = false;
+            g_glideT = 1.0f;
         }
     };
 
@@ -570,8 +592,16 @@ bool CustomCharUpdateCamera(const float rawPos[3], int rawPitch, int rawYaw, int
     if (meshComp && !IsLiveObject(meshComp)) meshComp = 0;
     g_activeMeshComp.store(meshComp, std::memory_order_release);
 
-    // Track active pawn changes (class switch) -> reset user turntable yaw to 0 deg cleanly
+    // Track active pawn changes (class switch) -> launch crisp 0.35 s ease-out camera glide + reset turntable yaw
     if (pawn != g_lastPawn) {
+        if (g_centerInit && g_lastPawn != 0) {
+            memcpy(g_glideFromCenter, g_smoothCenter, 12);
+            g_glideFromMidZ = g_smoothMidZ;
+            float dy = pawnLoc[1] - g_smoothCenter[1];
+            g_glideSwivelSign = (dy > 1.0f) ? 1.0f : (dy < -1.0f) ? -1.0f : 0.0f;
+            g_glideT = 0.0f;
+            g_glideActive = true;
+        }
         g_lastPawn = pawn;
         g_basePawnYaw = pawnRot[1];
         g_userYawRad.store(0.0f, std::memory_order_relaxed);
@@ -624,16 +654,27 @@ bool CustomCharUpdateCamera(const float rawPos[3], int rawPitch, int rawYaw, int
         rawMidZ = feetZ + 0.52f * ClampF(headPos[2] - feetZ, 120.0f, 450.0f);
     }
 
-    // Smooth podium center: always center directly on the focused/selected character!
+    // Smooth podium center: 0.35 s cubic ease-out camera glide on class switch, crisp follow otherwise
+    float glideSwivelRad = 0.0f;
     if (!g_centerInit) {
         memcpy(g_smoothCenter, pawnLoc, 12);
         g_smoothMidZ = rawMidZ;
         g_smoothFocusZ = rawMidZ;
         g_centerInit = true;
+        g_glideActive = false;
+        g_glideT = 1.0f;
+    } else if (g_glideActive) {
+        g_glideT = fminf(g_glideT + dt / 0.35f, 1.0f);
+        float u = 1.0f - g_glideT;
+        float ease = 1.0f - u * u * u;
+        for (int i = 0; i < 3; ++i) g_smoothCenter[i] = g_glideFromCenter[i] + (pawnLoc[i] - g_glideFromCenter[i]) * ease;
+        g_smoothMidZ = g_glideFromMidZ + (rawMidZ - g_glideFromMidZ) * ease;
+        glideSwivelRad = sinf(g_glideT * kPi) * g_glideSwivelSign * (7.5f * kDegToRad);
+        if (g_glideT >= 1.0f) g_glideActive = false;
     } else {
-        float k = 1.0f - expf(-dt * 6.5f);
+        float k = 1.0f - expf(-dt * 9.0f);
         for (int i = 0; i < 3; ++i) g_smoothCenter[i] += (pawnLoc[i] - g_smoothCenter[i]) * k;
-        g_smoothMidZ += (rawMidZ - g_smoothMidZ) * (1.0f - expf(-dt * 7.0f));
+        g_smoothMidZ += (rawMidZ - g_smoothMidZ) * (1.0f - expf(-dt * 9.0f));
     }
 
     // Smooth scale factor interpolation
@@ -688,9 +729,10 @@ bool CustomCharUpdateCamera(const float rawPos[3], int rawPitch, int rawYaw, int
     }
     g_smoothFocusZ += (targetZ - g_smoothFocusZ) * (1.0f - expf(-dt * 7.0f));
 
-    // Orbit camera around g_smoothCenter: Figurine at 1.45 m stays cleanly behind the -1.22 m wings & framed head-to-toe!
+    // Orbit camera around g_smoothCenter: continuous distance scaling from 1.55 m (~1m miniature) to 3.25 m (1:1 full size)
     const bool focus = g_focusOn.load(std::memory_order_relaxed);
-    float distM = (curScale < 0.5f) ? 1.45f : 3.25f;
+    float scaleT = ClampF((curScale - kFigurineScaleFactor) / (1.0f - kFigurineScaleFactor), 0.0f, 1.0f);
+    float distM = 1.55f + (3.25f - 1.55f) * scaleT;
     if (focus && !isOverview) distM *= 0.62f;
     float distUU = distM * ws;
 
@@ -699,7 +741,7 @@ bool CustomCharUpdateCamera(const float rawPos[3], int rawPitch, int rawYaw, int
     float baseEyeZ = focus ? g_smoothFocusZ : g_smoothMidZ;
     float eyeZ = baseEyeZ + g_smoothHeightM * ws;
 
-    float orbitAng = WrapRad(g_autoTurnYawRad - g_userYawRad.load(std::memory_order_relaxed));
+    float orbitAng = WrapRad(g_autoTurnYawRad + glideSwivelRad - g_userYawRad.load(std::memory_order_relaxed));
     outBase[0] = g_smoothCenter[0] + distUU * cosf(orbitAng);
     outBase[1] = g_smoothCenter[1] + distUU * sinf(orbitAng);
     outBase[2] = eyeZ;
