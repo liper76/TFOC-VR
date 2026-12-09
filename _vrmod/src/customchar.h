@@ -15,6 +15,7 @@ bool      CustomCharTryOnInVehicle();
 
 // Pixel-exact UI mode & selected class panel bounds fed from vr.cpp CopyHud
 void      CustomCharSetUiLayout(bool isEditMode, int selClassIdx, float selU0, float selU1);
+int       CustomCharVisiblePawns();
 int       CustomCharSelectedClass();
 void      CustomCharGetSelectedPanelUV(float& u0, float& u1);
 void      CustomCharQueueNavDir(int dir);   // -1 = Left, +1 = Right

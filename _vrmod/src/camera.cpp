@@ -7422,153 +7422,42 @@ static void UpdateTightWallCollision(uintptr_t pawn)
         return;
     }
 
-    // ---- C) Boneworks / Bonelab Physical Jump Inertia, Charge-Jump Spring & Weighty Landing Knee-Spring ----
-    if (onGround) {
-        g_pl.jumpMomentumActive = false;
-        if (g_pl.crouchFrac01 >= g_pl.peakCrouchRecent) {
-            g_pl.peakCrouchRecent = g_pl.crouchFrac01;
-            g_pl.peakCrouchAt = now;
-        } else if (now - g_pl.peakCrouchAt > 520) {
-            g_pl.peakCrouchRecent = g_pl.crouchFrac01;
-            g_pl.peakCrouchAt = now;
-        }
-    }
-    // Takeoff transition: preserve horizontal launch inertia, add sprint-jump forward carry & crouch/IRL spring boost!
-    if (g_pl.prevPhys == 1 && inAir && !climbing && velF[2] > 100.0f && g_cfg.physWeight > 0.05f) {
-        float launchVX = velF[0], launchVY = velF[1], launchVZ = velF[2];
-        const float sp01 = g_cfg.bonelabSprint ? VRBonelabSprint01() : 0.0f;
-        // Carry crisp +16% forward sprint momentum into jump arc (just like Boneworks running leap!)
-        if (sp01 > 0.25f) {
-            float carry = 1.0f + 0.16f * sp01;
-            launchVX *= carry;
-            launchVY *= carry;
-        }
-        // Combine crouch depth + real IRL upward jump spring velocity
-        float irlSpring = fmaxf(g_pl.physHeadVelZ - 0.50f, 0.0f) * 0.45f;
-        float charge = fminf(g_pl.peakCrouchRecent + irlSpring, 1.0f);
-        if (charge >= 0.15f) {
-            float maxVZ = g_pl.origJumpZ > 150.0f ? (g_pl.origJumpZ * 1.38f) : (velF[2] * 1.36f);
-            float addVZ = (135.0f + 225.0f * charge) * fminf(g_cfg.physWeight, 1.3f);
-            launchVZ = fminf(velF[2] + addVZ, maxVZ);
-        }
-        g_pl.jumpTakeoffVelXY = { launchVX, launchVY, 0.0f };
-        g_pl.jumpMomentumActive = (sqrtf(launchVX * launchVX + launchVY * launchVY) > 120.0f);
-        if (oVel > 0 && (launchVZ > velF[2] + 5.0f || sp01 > 0.25f)) {
-            writeVec(pawn + oVel, { launchVX, launchVY, launchVZ });
-            if (launchVZ > velF[2] + 5.0f) {
-                Log("physloc: Bonelab charge-jump boost (crouch=%.2f irl=%.2f, velZ %.0f -> %.0f)",
-                    g_pl.peakCrouchRecent, irlSpring, velF[2], launchVZ);
-            }
-            velF[0] = launchVX; velF[1] = launchVY; velF[2] = launchVZ;
-        }
-        // Crisp tactile spring-launch kick on jump takeoff (NEVER wipe g_stickCrouchM!)
-        float jAmp = fminf(0.20f + 0.20f * charge, 0.40f);
-        VRBuzz(0, jAmp, 0.032f);
-        VRBuzz(1, jAmp, 0.032f);
-        g_pl.landVel += 95.0f * fminf(g_cfg.physWeight, 1.2f);   // brief knee-spring launch impulse feel
-        g_pl.peakCrouchRecent = 0.0f;
-    }
-
-    // Mid-air Boneworks momentum conservation: keep horizontal launch inertia when stick is neutral instead of
-    // UE3's instant arcade air-braking, while yielding immediately to Double-Jump, Dash, Hover, or wall collisions!
-    if (inAir && !climbing && g_pl.jumpMomentumActive && !dashActive && oVel > 0 && g_cfg.physWeight > 0.05f) {
-        // Yield immediately on Double-Jump (sudden upward Z velocity impulse in mid-air) or Hover
-        if (velF[2] > g_pl.prevVelZ + 220.0f) {
-            g_pl.jumpMomentumActive = false;
-        } else {
-            float lsX = 0.0f, lsY = 0.0f;
-            VRGetLeftStick(lsX, lsY);
-            float lsMag = sqrtf(lsX * lsX + lsY * lsY);
-            float curH = sqrtf(velF[0] * velF[0] + velF[1] * velF[1]);
-            float tkH = sqrtf(g_pl.jumpTakeoffVelXY.x * g_pl.jumpTakeoffVelXY.x + g_pl.jumpTakeoffVelXY.y * g_pl.jumpTakeoffVelXY.y);
-            // If pawn hit a wall in mid-air (horizontal speed dropped drastically), release momentum cleanly
-            if (curH < tkH * 0.25f) {
-                g_pl.jumpMomentumActive = false;
-            } else if (lsMag < 0.25f && curH < tkH * 0.94f) {
-                // Conserve 85% of launch horizontal inertia while coasting in mid-air
-                float blend = fminf(dt * 8.0f, 0.45f);
-                float nvx = velF[0] + (g_pl.jumpTakeoffVelXY.x * 0.88f - velF[0]) * blend;
-                float nvy = velF[1] + (g_pl.jumpTakeoffVelXY.y * 0.88f - velF[1]) * blend;
-                writeVec(pawn + oVel, { nvx, nvy, velF[2] });
-                velF[0] = nvx; velF[1] = nvy;
-            } else if (lsMag >= 0.25f) {
-                // Allow gradual realistic air-steering (update stored momentum slowly toward steered velocity)
-                float steer = fminf(dt * 2.2f, 0.20f);
-                g_pl.jumpTakeoffVelXY.x += (velF[0] - g_pl.jumpTakeoffVelXY.x) * steer;
-                g_pl.jumpTakeoffVelXY.y += (velF[1] - g_pl.jumpTakeoffVelXY.y) * steer;
-            }
-        }
-    }
-    g_pl.prevVelZ = velF[2];
-
+    // ---- C) Native TFOC Jump Physics (zero artificial charge-jump boost, air-momentum lock, or camera land-dip) ----
+    g_pl.jumpMomentumActive = false;
+    g_pl.peakCrouchRecent = 0.0f;
     if (inAir && !climbing) {
         if (-velF[2] > g_pl.peakFallSpeed) g_pl.peakFallSpeed = -velF[2];
     }
-    if (((g_pl.prevPhys == 2 && onGround && g_pl.peakFallSpeed > 210.0f) || g_pl.dbgLandImpulse > 50.0f) && g_cfg.physWeight > 0.05f) {
-        float impSpd = (g_pl.dbgLandImpulse > 50.0f) ? g_pl.dbgLandImpulse : g_pl.peakFallSpeed;
-        g_pl.dbgLandImpulse = 0.0f;
+    if ((g_pl.prevPhys == 2 && onGround && g_pl.peakFallSpeed > 280.0f) && g_cfg.physWeight > 0.05f) {
+        float impSpd = g_pl.peakFallSpeed;
         g_pl.peakFallSpeed = 0.0f;
-        float wEff = fminf(g_cfg.physWeight, 1.5f) * massW;
-        g_pl.landVel += fminf((impSpd - 160.0f) * 0.62f * wEff, 520.0f);
-        float hAmp = fminf(fmaxf(0.20f + (impSpd - 200.0f) / 1100.0f * massW, 0.20f), 0.72f);
-        VRBuzz(0, hAmp, 0.055f);
-        VRBuzz(1, hAmp, 0.055f);
+        float hAmp = fminf(fmaxf(0.14f + (impSpd - 280.0f) / 1400.0f * massW, 0.14f), 0.45f);
+        VRBuzz(0, hAmp, 0.035f);
+        VRBuzz(1, hAmp, 0.035f);
         g_plLastLandTick.store(GetTickCount(), std::memory_order_relaxed);
-        Log("physloc: landing spring impact (fall=%.0f uu/s, massW=%.2f, hAmp=%.2f)", impSpd, massW, hAmp);
     } else if (onGround) {
         g_pl.peakFallSpeed = 0.0f;
     }
-    // Critically-damped landing knee-spring integration (palpable Boneworks knee absorption, zero oscillation nausea)
-    if (g_pl.landDip > 0.05f || fabsf(g_pl.landVel) > 0.5f) {
-        const float k = 135.0f, c = 21.5f;
-        float acc = -k * g_pl.landDip - c * g_pl.landVel;
-        g_pl.landVel += acc * dt;
-        g_pl.landDip += g_pl.landVel * dt;
-        if (g_pl.landDip < 0.0f) { g_pl.landDip = 0.0f; if (g_pl.landVel < 0.0f) g_pl.landVel = 0.0f; }
-        if (g_pl.landDip > 82.0f) { g_pl.landDip = 82.0f; if (g_pl.landVel > 0.0f) g_pl.landVel = 0.0f; }
-    } else {
-        g_pl.landDip = 0.0f;
-        g_pl.landVel = 0.0f;
-    }
-    g_plLandDipUU.store(g_pl.landDip, std::memory_order_relaxed);
+    g_pl.landDip = 0.0f;
+    g_pl.landVel = 0.0f;
+    g_plLandDipUU.store(0.0f, std::memory_order_relaxed);
+    g_pl.prevVelZ = velF[2];
     g_pl.prevPhys = phys;
 
-    // ---- D) Clear Tactical Walk Speed (Brisk Travel vs Slow Aiming/Firing + Brief Slowdown When Hit) ----
+    // ---- D) Original-Game Movement & Automatic Sprint Speed (full walk speed when aiming/firing, sprint speed when moving forward freely) ----
     const float hSpd = sqrtf(velF[0] * velF[0] + velF[1] * velF[1]);
     const bool abilityBurst = dashActive || (g_pl.origGroundSpeed > 100.0f && hSpd > g_pl.origGroundSpeed * 1.48f);
     const bool nativeCrouching = BodyPawnNativeCrouching(pawn);
     if (!climbing && !nativeCrouching && g_pl.origGroundSpeed > 100.0f && oGS > 0) {
         const float liveGS = readF(pawn + oGS, g_pl.origGroundSpeed);
-        // Never slow down movement while aiming (ADS / LT): keep full standing/sprint speed!
+        // Never slow down movement while aiming (ADS / LT): keep full standing speed!
         const bool vanillaSlowActive = !VRIsRightAimingADS() && (liveGS > 50.0f && liveGS < g_pl.origGroundSpeed * 0.94f);
-        const DWORD hitElapsed = now - CameraLastDamageTick();
-        const float hitSlowMul = (hitElapsed < 500u)
-            ? (0.66f + 0.34f * ((float)hitElapsed / 500.0f))
-            : 1.0f;
         const float sp01 = fmaxf(VRBonelabSprint01(), g_pl.dbgSprint01);
-        const float briskMult = g_cfg.bonelabSprint ? (1.0f + (sprintMult - 1.0f) * sp01) : 1.0f;
-        const float speedMul = briskMult * hitSlowMul;
+        const float briskMult = (1.0f + (sprintMult - 1.0f) * sp01);
         if (!abilityBurst && !vanillaSlowActive) {
-            const float targetGS = g_pl.origGroundSpeed * speedMul;
+            const float targetGS = g_pl.origGroundSpeed * briskMult;
             writeF(pawn + oGS, targetGS);
-            float lsX = 0.0f, lsY = 0.0f;
-            VRGetLeftStick(lsX, lsY);
-            const float lsMag = sqrtf(lsX * lsX + lsY * lsY);
-            const bool movingStick = (lsMag > 0.25f) || (g_pl.dbgSprint01 > 0.1f);
-            if (onGround && oVel > 0 && movingStick) {
-                if (hitSlowMul > 0.99f && hSpd > g_pl.origGroundSpeed * 0.55f && hSpd < targetGS - 8.0f) {
-                    float boostSpd = hSpd + (targetGS - hSpd) * fminf(dt / 0.12f, 0.55f);
-                    float sc = boostSpd / hSpd;
-                    writeVec(pawn + oVel, { velF[0] * sc, velF[1] * sc, velF[2] });
-                    velF[0] *= sc; velF[1] *= sc;
-                } else if (hitSlowMul < 0.99f && hSpd > targetGS + 15.0f) {
-                    float dampSpd = hSpd + (targetGS - hSpd) * fminf(dt / 0.10f, 0.55f);
-                    float sc = dampSpd / hSpd;
-                    writeVec(pawn + oVel, { velF[0] * sc, velF[1] * sc, velF[2] });
-                    velF[0] *= sc; velF[1] *= sc;
-                }
-            }
-            if (onGround && hitSlowMul > 0.99f && hSpd > g_pl.origGroundSpeed * 1.06f && now - g_pl.footHapticAt >= 330) {
+            if (onGround && hSpd > g_pl.origGroundSpeed * 1.06f && now - g_pl.footHapticAt >= 330) {
                 g_pl.footHapticAt = now;
                 g_pl.footSide ^= 1;
                 VRBuzz(g_pl.footSide, 0.06f * fminf(massW, 1.25f), 0.015f);
@@ -7790,15 +7679,21 @@ static bool TryLiveCustomCharHangar(void* self, uintptr_t cam, TPOV* pov)
 static bool TryLiveFrontEndHangar(void* self, uintptr_t cam, TPOV* pov)
 {
     static bool s_tried = false, s_failed = false, s_found = false;
+    static int s_lastMapMode = 0;
     static DWORD s_lobbySince = 0, s_streamAt = 0, s_scanAt = 0;
     static float s_hangarPos[3] = { 260.0f, 0.0f, 300.0f };
 
-    // Live 3D UI_CustomCharacter_m rotunda hangar runs natively on UI_Lobby_m / UI_Lobby_ESC_m (MP & Escalation lobbies).
-    // Main Menu (UI_FrontEnd_m) uses the instant D3D11 VR room (ark_hangar.jpg = UI_CustomCharacter_m 360 rotunda).
-    if (!g_isLobbyOrCustomMap || g_cfg.menuRoomMode != 1 || MovieAnyPlaying() || g_panoCap.active) {
-        if (!g_isLobbyOrCustomMap) { s_tried = false; s_failed = false; s_found = false; s_lobbySince = 0; }
+    // Live 3D UI_CustomCharacter_m rotunda hangar on BOTH Main Menu (UI_FrontEnd_m) AND MP/Escalation lobbies (UI_Lobby_m / UI_Lobby_ESC_m).
+    // Falls back seamlessly to the D3D11 VR room (ark_hangar.jpg = UI_CustomCharacter_m 360 rotunda) if streaming is unavailable.
+    const int mapMode = g_isLobbyOrCustomMap ? 2 : (g_isFrontEndMap ? 1 : 0);
+    if (mapMode == 0 || g_cfg.menuRoomMode != 1 || MovieAnyPlaying() || g_panoCap.active) {
+        if (mapMode == 0) { s_tried = false; s_failed = false; s_found = false; s_lobbySince = 0; s_lastMapMode = 0; }
         g_liveHangarActive = false;
         return false;
+    }
+    if (mapMode != s_lastMapMode) {
+        s_lastMapMode = mapMode;
+        s_tried = false; s_failed = false; s_found = false; s_lobbySince = 0; s_streamAt = 0; s_scanAt = 0;
     }
     DWORD now = GetTickCount();
     if (!s_lobbySince) s_lobbySince = now;

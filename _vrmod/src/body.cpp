@@ -828,6 +828,168 @@ static Vec3 g_gunPieceElbowPos = {}, g_gunShapeElbowPos = {};
 static Vec3 g_gunPieceUpInWpn  = {}, g_gunShapeUpInWpn  = {};
 static uint32_t g_gunShapeGen  = 0;
 
+// Pristine backup of USkeletalMeshSocket RelativeLocation / RelativeRotation so dynamic VR muzzle-socket
+// alignment (SyncWeaponMuzzleSockets) never corrupts ResolveWeaponSocketMap and always restores cleanly!
+struct OrigSockEntry {
+    uintptr_t sock;
+    float rl[3];
+    int   rr[3];
+};
+static OrigSockEntry g_origSocks[64] = {};
+static int g_origSockN = 0;
+static uintptr_t g_patchedSockWep = 0;
+static int g_sockLocOffCached = -1, g_sockRotOffCached = -1;
+
+static bool ReadOrigSocketPose(uintptr_t sock, int oLoc, int oRot, float outRl[3], int outRr[3])
+{
+    for (int i = 0; i < g_origSockN; ++i) {
+        if (g_origSocks[i].sock == sock) {
+            memcpy(outRl, g_origSocks[i].rl, 12);
+            memcpy(outRr, g_origSocks[i].rr, 12);
+            return true;
+        }
+    }
+    if (!ReadMem(sock + oLoc, outRl, 12) || !ReadMem(sock + oRot, outRr, 12)) return false;
+    if (g_origSockN < 64) {
+        g_origSocks[g_origSockN].sock = sock;
+        memcpy(g_origSocks[g_origSockN].rl, outRl, 12);
+        memcpy(g_origSocks[g_origSockN].rr, outRr, 12);
+        g_origSockN++;
+    }
+    return true;
+}
+
+static void RestoreWeaponMuzzleSockets()
+{
+    if (g_sockLocOffCached < 0 || g_sockRotOffCached < 0) return;
+    for (int i = 0; i < g_origSockN; ++i) {
+        uintptr_t sock = g_origSocks[i].sock;
+        if (!sock || !IsLiveObject(sock)) continue;
+        __try {
+            memcpy((void*)(sock + g_sockLocOffCached), g_origSocks[i].rl, 12);
+            memcpy((void*)(sock + g_sockRotOffCached), g_origSocks[i].rr, 12);
+        } __except (EXCEPTION_EXECUTE_HANDLER) {}
+    }
+    g_patchedSockWep = 0;
+}
+
+// Dynamically align the active weapon's USkeletalMeshSocket muzzle sockets (often attached to R_Arm03_Elbow_XB!)
+// so UE3's own GetSocketWorldLocationAndRotation (tracers, beams, muzzle flashes, projectiles) spawns at the
+// exact live 3D visual barrel tip & forward axis instead of floating off the elbow/forearm!
+static void SyncWeaponMuzzleSockets(uintptr_t weapon, int gunSide, const float* a, int n,
+                                    const Vec3& muzComp, const Mat3& muzRotComp)
+{
+    static int oMeshes = -2, oAnim = -1, oMeshComp = -1, oSkelMesh = -1, oSockets = -1;
+    static int oSockName = -1, oSockBone = -1, oSockLoc = -1, oSockRot = -1;
+    static int oMuzzleSocks = -1, oFmSocks = -1, fmStructSz = 0;
+    if (oMeshes == -2) {
+        oMeshes = PropOffset("HM_Engine.HmWeapon._WeaponMeshes");
+        oAnim = PropOffset("HM_Engine.HmWeaponMesh.AnimatedMesh");
+        oMeshComp = PropOffset("HM_Engine.HmAnimatedMesh.Mesh");
+        oSkelMesh = PropOffset("Engine.SkeletalMeshComponent.SkeletalMesh");
+        oSockets = PropOffset("Engine.SkeletalMesh.Sockets");
+        oSockName = PropOffset("Engine.SkeletalMeshSocket.SocketName");
+        oSockBone = PropOffset("Engine.SkeletalMeshSocket.BoneName");
+        oSockLoc = PropOffset("Engine.SkeletalMeshSocket.RelativeLocation");
+        oSockRot = PropOffset("Engine.SkeletalMeshSocket.RelativeRotation");
+        oMuzzleSocks = PropOffset("TransGame.TnWeaponMesh.MuzzleSockets");
+        oFmSocks = PropOffset("TransGame.TnWeaponMesh.FireModeMuzzleSockets.Sockets");
+        uintptr_t st = FindObject("TransGame.TnWeaponMesh.FireModeMuzzleSockets");
+        fmStructSz = st ? (int)(ReadU32(st + 0x34) & 0xFFFF) : 0;
+        g_sockLocOffCached = oSockLoc;
+        g_sockRotOffCached = oSockRot;
+    }
+    if (g_patchedSockWep && g_patchedSockWep != weapon) RestoreWeaponMuzzleSockets();
+    if (!weapon || !IsLiveObject(weapon) || !a || n <= 0 ||
+        oMeshes <= 0 || oAnim <= 0 || oMeshComp <= 0 || oSkelMesh <= 0 || oSockets <= 0 ||
+        oSockName < 0 || oSockBone < 0 || oSockLoc < 0 || oSockRot < 0)
+        return;
+
+    uint32_t wmData = ReadU32(weapon + oMeshes), wmNum = ReadU32(weapon + oMeshes + 4);
+    if (wmData < 0x10000 || wmNum == 0 || wmNum > 8) return;
+
+    uintptr_t pickedWm = 0, pickedSkel = 0;
+    for (uint32_t pass = 0; pass < 2 && !pickedSkel; ++pass) {
+        for (uint32_t m = 0; m < wmNum; ++m) {
+            uintptr_t wm = ReadU32(wmData + m * 4);
+            if (!wm || !IsLiveObject(wm)) continue;
+            uintptr_t anim = ReadU32(wm + oAnim);
+            uintptr_t comp = (anim && IsLiveObject(anim)) ? ReadU32(anim + oMeshComp) : 0;
+            uintptr_t skel = (comp && IsLiveObject(comp)) ? ReadU32(comp + oSkelMesh) : 0;
+            if (!skel || !IsLiveObject(skel)) continue;
+            if (pass == 0 && wmNum >= 2) {
+                char sn[96] = {};
+                ObjName(skel, sn, sizeof sn);
+                bool wantsL = (gunSide == 0);
+                bool hasL = strstr(sn, "L_SKEL") != nullptr || strstr(sn, "_L_") != nullptr;
+                bool hasR = strstr(sn, "R_SKEL") != nullptr || strstr(sn, "_R_") != nullptr;
+                if (wantsL && !hasL && hasR) continue;
+                if (!wantsL && !hasR && hasL) continue;
+            }
+            pickedWm = wm;
+            pickedSkel = skel;
+            break;
+        }
+    }
+    if (!pickedSkel) return;
+
+    uint32_t prefNames[8] = {};
+    int prefN = 0;
+    if (pickedWm && oMuzzleSocks > 0 && oFmSocks >= 0 && fmStructSz >= 12 && fmStructSz <= 128) {
+        uint32_t msData = ReadU32(pickedWm + oMuzzleSocks), msNum = ReadU32(pickedWm + oMuzzleSocks + 4);
+        if (msData >= 0x10000 && msNum > 0 && msNum <= 8) {
+            uint32_t fnData = ReadU32(msData + oFmSocks), fnNum = ReadU32(msData + oFmSocks + 4);
+            for (uint32_t k = 0; fnData >= 0x10000 && k < fnNum && prefN < 8; ++k) {
+                uint32_t fn = ReadU32(fnData + k * 8);
+                if (fn) prefNames[prefN++] = fn;
+            }
+        }
+    }
+
+    uint32_t sData = ReadU32(pickedSkel + oSockets), sNum = ReadU32(pickedSkel + oSockets + 4);
+    if (sData < 0x10000 || sNum == 0 || sNum > 64) return;
+
+    for (uint32_t i = 0; i < sNum; ++i) {
+        uintptr_t sock = ReadU32(sData + i * 4);
+        if (!sock || !IsLiveObject(sock)) continue;
+        uint32_t sFn = ReadU32(sock + oSockName);
+        char sName[64] = {};
+        if (!FNameStr(sFn, sName, sizeof sName)) continue;
+        bool isMuz = false;
+        for (int k = 0; k < prefN; ++k) if (prefNames[k] == sFn) { isMuz = true; break; }
+        if (!isMuz && MuzzleSocketRank(sName) >= 3) isMuz = true;
+        if (!isMuz) continue;
+
+        float origRl[3] = {};
+        int origRr[3] = {};
+        if (!ReadOrigSocketPose(sock, oSockLoc, oSockRot, origRl, origRr)) continue;
+
+        uint32_t bFn = ReadU32(sock + oSockBone);
+        char bName[64] = {};
+        if (!FNameStr(bFn, bName, sizeof bName)) continue;
+        int mb = -1;
+        for (int bi = 0; bi < g_sk.n && bi < n; ++bi) {
+            if (!_stricmp(g_sk.name[bi], bName)) { mb = bi; break; }
+        }
+        if (mb < 0) continue;
+
+        const float* bb = a + mb * 8;
+        Mat3 bRot = QuatToMat(bb[0], bb[1], bb[2], bb[3]);
+        Vec3 bPos = V3(bb + 4);
+        float bScale = (bb[7] > 0.05f && bb[7] < 10.0f) ? bb[7] : 1.0f;
+        Vec3 relLoc = Scl(Mul(Tr(bRot), Sub(muzComp, bPos)), 1.0f / bScale);
+        Mat3 relRot = Mul(Tr(bRot), muzRotComp);
+        int rr[3] = {};
+        MatToRotator(relRot, rr[0], rr[1], rr[2]);
+        float rl[3] = { relLoc.x, relLoc.y, relLoc.z };
+        __try {
+            memcpy((void*)(sock + oSockLoc), rl, 12);
+            memcpy((void*)(sock + oSockRot), rr, 12);
+            g_patchedSockWep = weapon;
+        } __except (EXCEPTION_EXECUTE_HANDLER) {}
+    }
+}
+
 // Auto-align held weapon barrel & muzzle tip from native TnWeaponMesh.MuzzleSockets / USkeletalMesh.Sockets
 // strictly in g_gunShape's frozen W_freeze frame (so W_freeze cancels out identically in PlaceGunPieces).
 // Returns true and outputs g_weaponMap (= Tr(barrelInWpn)) and muzzle position in weapon-bone local space.
@@ -947,7 +1109,7 @@ static bool ResolveWeaponSocketMap(uintptr_t weapon, int gunSide, int wpnBone, i
             }
             float rl[3] = {};
             int rr[3] = {};
-            if (!ReadMem(sock + oSockLoc, rl, sizeof rl) || !ReadMem(sock + oSockRot, rr, sizeof rr)) continue;
+            if (!ReadOrigSocketPose(sock, oSockLoc, oSockRot, rl, rr)) continue;
 
             Mat3 mbInWpnRot = { { { 1, 0, 0 }, { 0, 1, 0 }, { 0, 0, 1 } } };
             Vec3 mbInWpnPos = {};
@@ -1850,9 +2012,9 @@ static void FreezeGunShape(bool fine, uint32_t weapon, int side, bool moving,
     g_gunShapeHeld = (g_gunShapePrevN == g_gunPieceN && worst < 2.0f && !moving) ? g_gunShapeHeld + 1 : 0;
     memcpy(g_gunShapePrev, g_gunPiece, sizeof(GunPiece) * g_gunPieceN);
     g_gunShapePrevN = g_gunPieceN;
-    bool still = g_gunShapeHeld >= 3;
-    bool late = age > 450 && !g_gunShapeN;
-    bool ageOk = animPlayed || (age >= 250);
+    bool still = g_gunShapeHeld >= 2;
+    bool late = age > 220 && !g_gunShapeN;
+    bool ageOk = animPlayed || (age >= 80);
     if (!ageOk || (!still && !late)) return;
     memcpy(g_gunShape, g_gunPiece, sizeof(GunPiece) * g_gunPieceN);
     g_gunShapeN = g_gunPieceN;
@@ -1962,7 +2124,9 @@ void PlaceGunPieces(float* a, int elbow, int weapon, float k, bool nativeAnim = 
         s_lastShift = { 0, 0, 0 };
         s_hasLastCorr = false;
     }
-    const bool same = !nativeAnim && g_gunShapeN && g_gunShapeN == g_gunPieceN &&
+    // Lock immediately to the cached frozen gun shape on frame 0 of weapon switch (even while _IsPlayingAnimation is active!)
+    // so newly switched weapons NEVER spawn floating away from the hand and snap back 1s later!
+    const bool same = (g_poseWeapon != 0 || !nativeAnim) && g_gunShapeN && g_gunShapeN == g_gunPieceN &&
                       g_gunShapeWeapon == g_poseWeapon && g_gunShapeSide == gunSide;
     // When NOT playing an equip/unequip transform and NOT firing/reloading (idle, walking, sprinting, dashing):
     // lock 100% directly to the frozen rigid gun shape -> 0.00 deg tilt during walk/dash!
@@ -3053,7 +3217,7 @@ void ArmsIK(uintptr_t comp, float* a, int n, bool liveDrawRefresh = false)
             if (hasFrozen && (!s_sockFrozen || s_sockGen != g_gunShapeGen)) {
                 needResolve = true;
                 resolveFrozen = true;
-            } else if (!hasFrozen && !s_sockOk && g_gunPieceN >= 8 && Len(g_gunPieceElbowPos) > 40.0f) {
+            } else if (!hasFrozen && !s_sockOk && !nativeAnimNow && g_gunPieceN >= 8 && Len(g_gunPieceElbowPos) > 40.0f) {
                 needResolve = true;
                 resolveFrozen = false;
             }
@@ -3457,9 +3621,13 @@ void ArmsIK(uintptr_t comp, float* a, int n, bool liveDrawRefresh = false)
             if (!putAway && !lensHides) AlignSawbladeChargeFX(weapon, A.elbow, gunRot, gunGrip, wScale, cf);
 
             // Export true asymmetric 3D weapon-model collider bounds (in controller aim frame, uu) matching the actual
-            // Publish exact live 3D world-space muzzle tip of the posed weapon barrel for hitscan & projectile spawn
+            // Publish exact live 3D world-space muzzle tip of the posed weapon barrel for hitscan & projectile spawn,
+            // AND sync UE3's USkeletalMeshSocket muzzle sockets onto the live barrel tip so tracers/beams/muzzle flashes
+            // never spawn off R_Arm03_Elbow_XB!
             if (s_sockOk && !lensHides && !putAway) {
                 Vec3 muzComp = Add(V3(a + A.weapon * 8 + 4), Mul(BoneRot(a + A.weapon * 8), Scl(s_sockMuzzle, wScale)));
+                Mat3 muzRotComp = Mul(BoneRot(a + A.weapon * 8), Tr(g_weaponMap));
+                SyncWeaponMuzzleSockets(weapon, gunSide, a, n, muzComp, muzRotComp);
                 Vec3 muzW = Add(cf.pos, Scl(Mul(cf.rot, muzComp), cf.scale));
                 g_liveMuzzleW[0].store(muzW.x, std::memory_order_relaxed);
                 g_liveMuzzleW[1].store(muzW.y, std::memory_order_relaxed);
@@ -3467,6 +3635,7 @@ void ArmsIK(uintptr_t comp, float* a, int n, bool liveDrawRefresh = false)
                 g_liveMuzzleAt.store(GetTickCount(), std::memory_order_relaxed);
                 g_liveMuzzleOk.store(true, std::memory_order_release);
             } else {
+                if (g_patchedSockWep) RestoreWeaponMuzzleSockets();
                 g_liveMuzzleOk.store(false, std::memory_order_release);
             }
             // 3D model placement & scale of the held weapon (pistols vs rifles vs heavy guns vs Grimlock's sword).
@@ -4163,7 +4332,7 @@ void Crouch(uintptr_t comp, float* a, int n, bool liveDrawRefresh = false)
     float lsX = 0.0f, lsY = 0.0f;
     VRGetLeftStick(lsX, lsY);
     const bool stickPushed = (lsX * lsX + lsY * lsY) > (0.12f * 0.12f);
-    const bool stickMoving = (stickPushed || hSpd > 35.0f) && !inAir && !climbing;
+    const bool stickMoving = (stickPushed || hSpd > 50.0f) && !inAir && !climbing;
 
     const float cylDelta = CameraCylCenterDeltaUU();
     const float landDip = CameraLandDipUU();
@@ -4308,12 +4477,28 @@ void Crouch(uintptr_t comp, float* a, int n, bool liveDrawRefresh = false)
     float footPitchDeg[2] = { 0.0f, 0.0f };
 
     if (bonelabIK) {
+        // Compute pawnYaw-invariant standing pelvis center directly under the VR head so swinging the right hand
+        // (which turns pawnYaw) moves homeW[s] by 0.00 uu and NEVER triggers sideways stepping or foot rotation!
+        Vec3 standComW = hipMidW;
+        if (wantStand > 0.5f && !climbing) {
+            float ho[3] = {}, ha[3][3] = {}, rYaw = 0.0f, rFwd = 0.0f;
+            if (CameraEyeForward(&rYaw, &rFwd)) {
+                if (g_cfg.bodyFollowHead && CameraHeadPose(ho, ha)) {
+                    standComW.x = locF[0] + ho[0] - rFwd * bodyFwdW.x;
+                    standComW.y = locF[1] + ho[1] - rFwd * bodyFwdW.y;
+                } else {
+                    const float rr = 6.2831853f / 65536.0f;
+                    standComW.x = locF[0] + rFwd * (cosf(rYaw * rr) - bodyFwdW.x);
+                    standComW.y = locF[1] + rFwd * (sinf(rYaw * rr) - bodyFwdW.y);
+                }
+            }
+        }
         Vec3 homeW[2];
         for (int s = 0; s < 2; ++s) {
             float sideSign = (s == 0) ? -1.0f : 1.0f;
             float soleW = g_leg[s].footSoleH * scale;
             // Anchor stance home under standing COM (undo pelvis squat-counterbalance shift so squatting never triggers a backward step)
-            homeW[s] = Add(Add(hipMidW, Scl(bodyFwdW, squatBackC * scale)), Scl(bodyRightW, sideSign * stanceHalfW));
+            homeW[s] = Add(Add(standComW, Scl(bodyFwdW, squatBackC * scale)), Scl(bodyRightW, sideSign * stanceHalfW));
             homeW[s].z = sampleFloor(homeW[s], soleW, footNormalW[s]);
             if (!liveDrawRefresh && (!g_foot[s].valid || Len(Sub(g_foot[s].posW, homeW[s])) > leg * scale * 1.45f)) {
                 g_foot[s].valid = true;
@@ -5082,11 +5267,12 @@ static void ApplyVRBodyFrame(uintptr_t comp, float* a, int n, bool liveDrawRefre
         Mat3 toCanon = Mul(Mul(Tr(cf.rot), RotatorToMat(0, (-relYaw) & 0xFFFF, 0)), cf.rot);
         Mat3 fromCanon = Tr(toCanon);
         const bool nativeKickOn = g_nativeKickActiveUntil && (int)(g_nativeKickActiveUntil - now) > 0;
-        const bool calmStand = !climbing && !walking && !stepping && !nativeKickOn && (now - pawnYawMovedAt > 250);
+        const bool calmStand = !climbing && !walking && !stepping && !nativeKickOn &&
+                               (now - pawnYawMovedAt > 600) && (fabsf(turn) < 20.0f * deg);
         if (!liveDrawRefresh) {
             if (!standPoseOk || calmStand) {
                 for (int i = 0; i < n; ++i) {
-                    if (g_sk.legRoot[i] < 0 && g_sk.group[i] != 2) continue;
+                    if (i != hips && g_sk.legRoot[i] < 0 && g_sk.group[i] != 2) continue;
                     const float* b = a + i * 8;
                     standPos[i] = Mul(toCanon, Sub(V3(b + 4), piv));
                     SetBoneRot(standQuat[i], Mul(toCanon, BoneRot(b)));
@@ -5101,7 +5287,7 @@ static void ApplyVRBodyFrame(uintptr_t comp, float* a, int n, bool liveDrawRefre
         }
         if (standPoseOk && standBlend > 0.001f) {
             for (int i = 0; i < n; ++i) {
-                if (g_sk.legRoot[i] < 0 && g_sk.group[i] != 2) continue;
+                if (i != hips && g_sk.legRoot[i] < 0 && g_sk.group[i] != 2) continue;
                 float* b = a + i * 8;
                 Vec3 wantP = Add(piv, Mul(fromCanon, standPos[i]));
                 Mat3 wantR = Mul(fromCanon, BoneRot(standQuat[i]));
@@ -5142,9 +5328,9 @@ static void ApplyVRBodyFrame(uintptr_t comp, float* a, int n, bool liveDrawRefre
             targetW = { loc[0] + fwd * (cosf(roomYaw * r) - cosf(bodyYaw * r)),
                         loc[1] + fwd * (sinf(roomYaw * r) - sinf(bodyYaw * r)), 0.0f };
         }
-        if (climbing || envGrapple) {
-            // While wall-climbing or grounded grapple-pulling, pin the ACTUAL pelvis bone (piv) directly under the VR head (not cf.pos) so UE3's
-            // PHYS_Flying / AimOffset / tug-of-war pelvis shift can NEVER swing or push the legs ahead of the player!
+        if (climbing || envGrapple || !nativeCrouch) {
+            // Pin the ACTUAL pelvis bone (piv) directly under the VR head so UE3's pawnYaw / AimOffset / stance
+            // offset NEVER orbits hipsW in a circle when swinging the right hand!
             Vec3 hipsW = Add(cf.pos, Scl(Mul(cf.rot, piv), scale));
             slide = { targetW.x - hipsW.x, targetW.y - hipsW.y, 0.0f };
         } else {

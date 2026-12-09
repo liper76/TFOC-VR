@@ -98,8 +98,8 @@ typedef int(__fastcall* LineCheckFn)(void* world, void* edx, void* hit, void* ac
 uintptr_t g_exe;
 struct {
     bool ready, failed;
-    int location, rotation, deleteMe, bHidden, comps, bounds, l2w, hidden, pickupHidden;
-    int pickupMesh, pickupEffect, absT, absR, absS, translation, compRot, compScale, compScale3D, reattach, needsUpdXform;
+    int location, rotation, deleteMe, bHidden, comps, allComps, bounds, l2w, hidden, pickupHidden;
+    int pickupMesh, baseMesh, pickupEffect, absT, absR, absS, translation, compRot, compScale, compScale3D, reattach, needsUpdXform;
     uint32_t deleteMeMask, bHiddenMask, hiddenMask, pickupHiddenMask, absTMask, absRMask, absSMask, reattachMask, needsUpdXformMask;
     int worldLevels = -1, levelActors = -1;   // found at run time
 } g_off;
@@ -133,11 +133,13 @@ bool InitOffsets()
     g_off.deleteMe = PropOffset("Engine.Actor.bDeleteMe", &g_off.deleteMeMask);
     g_off.bHidden = PropOffset("Engine.Actor.bHidden", &g_off.bHiddenMask);
     g_off.comps = PropOffset("Engine.Actor.Components");
+    g_off.allComps = PropOffset("Engine.Actor.AllComponents");
     g_off.bounds = PropOffset("Engine.PrimitiveComponent.Bounds");
     g_off.l2w = PropOffset("Engine.PrimitiveComponent.LocalToWorld");
     g_off.hidden = PropOffset("Engine.PrimitiveComponent.HiddenGame", &g_off.hiddenMask);
     g_off.pickupHidden = PropOffset("Engine.PickupFactory.bPickupHidden", &g_off.pickupHiddenMask);
     g_off.pickupMesh = PropOffset("Engine.PickupFactory.PickupMesh");
+    g_off.baseMesh = PropOffset("Engine.PickupFactory.BaseMesh");
     g_off.pickupEffect = PropOffset("TransGame.TnPickupFactory.PickupEffect");
     g_off.absT = PropOffset("Engine.PrimitiveComponent.AbsoluteTranslation", &g_off.absTMask);
     g_off.absR = PropOffset("Engine.PrimitiveComponent.AbsoluteRotation", &g_off.absRMask);
@@ -1119,11 +1121,32 @@ void StartFlight(int i)
         // For PickupFactory actors with a dedicated PickupMesh (health cubes / ammo crates / weapons on pedestals),
         // detach ONLY PickupMesh via AbsoluteTranslation|Rotation|Scale so the pedestal platform stays 100% anchored at home!
         uintptr_t pm = ReadU32(p.actor + g_off.pickupMesh);
-        uint32_t arr[2] = {}, comps[32] = {};
+        uintptr_t bm = (g_off.baseMesh >= 0) ? ReadU32(p.actor + g_off.baseMesh) : 0;
+        if (bm && (!IsLiveObject(bm) || !ObjClass(bm))) bm = 0;
+        uint32_t comps[64] = {};
         int nc = 0;
-        if (Read(p.actor + g_off.comps, arr, 8) && arr[0] && arr[1] <= 64) {
-            nc = std::min((int)arr[1], 32);
-            if (!Read(arr[0], comps, nc * 4)) nc = 0;
+        auto appendCompsFrom = [&](int off) {
+            if (off < 0) return;
+            uint32_t a2[2] = {};
+            if (Read(p.actor + off, a2, 8) && a2[0] && a2[1] <= 64) {
+                uint32_t tmp[64] = {};
+                int n2 = std::min((int)a2[1], 64);
+                if (Read(a2[0], tmp, n2 * 4)) {
+                    for (int k = 0; k < n2 && nc < 64; ++k) {
+                        if (!tmp[k]) continue;
+                        bool dup = false;
+                        for (int j = 0; j < nc; ++j) if (comps[j] == tmp[k]) { dup = true; break; }
+                        if (!dup) comps[nc++] = tmp[k];
+                    }
+                }
+            }
+        };
+        appendCompsFrom(g_off.comps);
+        appendCompsFrom(g_off.allComps);
+        if (bm) {
+            bool dup = false;
+            for (int j = 0; j < nc; ++j) if (comps[j] == bm) { dup = true; break; }
+            if (!dup && nc < 64) comps[nc++] = (uint32_t)bm;
         }
         auto pmHidden = [&](uintptr_t c) -> bool {
             return g_off.hidden >= 0 && g_off.hiddenMask && (ReadU32(c + g_off.hidden) & g_off.hiddenMask);
@@ -1137,6 +1160,7 @@ void StartFlight(int i)
                 uintptr_t c = comps[k];
                 if (!c || !IsLiveObject(c) || !ClassName(c, mcn, sizeof mcn) || !strstr(mcn, "MeshComponent") || pmHidden(c)) continue;
                 visMeshes++;
+                if (bm && c == bm) continue;
                 float mb[7] = {};
                 if (Read(c + g_off.bounds, mb, sizeof mb) && mb[6] > 1.0f && isfinite(mb[2])) {
                     if (!bestMesh || mb[2] > bestZ) { bestMesh = c; bestZ = mb[2]; }
@@ -1155,10 +1179,11 @@ void StartFlight(int i)
             uintptr_t tmpBase[8] = {};
             int tmpNBase = 0;
             char cn[96] = {};
+            if (bm && bm != pm && !pmHidden(bm)) tmpBase[tmpNBase++] = bm;
             if (g_off.hidden >= 0 && g_off.hiddenMask && nc > 0) {
                 for (int k = 0; k < nc && tmpNBase < 8; k++) {
                     uintptr_t c = comps[k];
-                    if (!c || c == pm || !ClassName(c, cn, sizeof cn) || !strstr(cn, "MeshComponent")) continue;
+                    if (!c || c == pm || c == bm || !ClassName(c, cn, sizeof cn) || !strstr(cn, "MeshComponent")) continue;
                     if (ReadU32(c + g_off.hidden) & g_off.hiddenMask) continue;
                     tmpBase[tmpNBase++] = c;
                 }
