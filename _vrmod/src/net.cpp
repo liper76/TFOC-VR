@@ -1615,6 +1615,29 @@ static std::string GameRulesForModeTag(const char* tag)
     return "";
 }
 
+std::string UrlEncodeName(const std::string& s)
+{
+    std::string out;
+    for (unsigned char c : s) {
+        if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' || c == '-') {
+            out.push_back((char)c);
+        } else if (c == ' ') {
+            out += "%20";
+        } else if (c >= 0x80) {
+            out.push_back((char)c); // pass UTF-8 bytes directly (UE3 FURL accepts non-delimiter bytes)
+        }
+    }
+    return out;
+}
+
+std::string NameUrlOption()
+{
+    std::string n = NetGetPlayerName();
+    if (n.empty()) return {};
+    std::string enc = UrlEncodeName(n);
+    return enc.empty() ? std::string() : ("?Name=" + enc);
+}
+
 std::string BuildTravelUrl(int modeIdx, int mapIdx)
 {
     int m = std::max(0, std::min(modeIdx, kModeCount - 1));
@@ -1623,13 +1646,14 @@ std::string BuildTravelUrl(int modeIdx, int mapIdx)
     int mi = std::max(0, std::min(mapIdx, cnt - 1));
     const NetHostOptions o = HostOptions();
     const std::string gameRules = GameRulesForModeTag(kModes[m].tag);
+    const std::string nameOpt = NameUrlOption();
     char buf[1024];
     if (!strcmp(kModes[m].tag, "BRUT")) {
         std::string grOpt = gameRules.empty() ? std::string() : ("?GameRules=" + gameRules);
         const int limitSec = o.timeLimit > 0 ? std::max(60, std::min(14400, o.timeLimit * 60)) : 360;
         const int pts = o.pointsToWin > 0 ? o.pointsToWin : 999;
-        _snprintf_s(buf, _TRUNCATE, "%s?Game=TransContent.TnVersusGame?GameModeTag=TDM?GameTeamStatus=3?MaxPlayers=%d%s?TimeLimit=%d?PointsToWin=%d%s?listen",
-                    maps[mi].pkg, kModes[m].maxPlayers, grOpt.c_str(), limitSec, pts, o.bossSelection ? "?BossRot=1" : "");
+        _snprintf_s(buf, _TRUNCATE, "%s?Game=TransContent.TnVersusGame?GameModeTag=TDM?GameTeamStatus=3?MaxPlayers=%d%s?TimeLimit=%d?PointsToWin=%d%s%s?listen",
+                    maps[mi].pkg, kModes[m].maxPlayers, grOpt.c_str(), limitSec, pts, o.bossSelection ? "?BossRot=1" : "", nameOpt.c_str());
     } else {
         // TFOC InitGame/GetMapURL passes GameRules + TimeLimit in seconds (PC-TransGame.ini TimeLimits=600,900,1200)
         std::string rules;
@@ -1638,10 +1662,10 @@ std::string BuildTravelUrl(int modeIdx, int mapIdx)
             if (o.timeLimit > 0) rules += "?TimeLimit=" + std::to_string(o.timeLimit * 60);
             if (o.pointsToWin > 0) rules += "?PointsToWin=" + std::to_string(o.pointsToWin);
         }
-        _snprintf_s(buf, _TRUNCATE, "%s?Game=%s?GameModeTag=%s?GameTeamStatus=%d?MaxPlayers=%d%s%s%s",
+        _snprintf_s(buf, _TRUNCATE, "%s?Game=%s?GameModeTag=%s?GameTeamStatus=%d?MaxPlayers=%d%s%s%s%s",
                     maps[mi].pkg, kModes[m].gameClass, kModes[m].tag, kModes[m].teamStatus,
                     EffectiveMaxPlayers(m, o), rules.c_str(), TeamUrlOption(kModes[m].tag).c_str(),
-                    kModes[m].listen ? "?listen" : "");
+                    nameOpt.c_str(), kModes[m].listen ? "?listen" : "");
     }
     return buf;
 }
@@ -1825,7 +1849,8 @@ void PumpHostBeacon()
     EnsureHostBeaconSocket(active);
     if (!active || g_beaconSock == INVALID_SOCKET) return;
 
-    std::string hostName = SanitizeQuotes(steamName, 40);
+    std::string hostName = SanitizeQuotes(NetGetPlayerName(), 40);
+    if (hostName.empty()) hostName = SanitizeQuotes(steamName, 40);
     if (hostName.empty()) {
         char comp[64] = {};
         DWORD clen = sizeof(comp);
@@ -5568,4 +5593,62 @@ void NetTuneEngineRates(bool includeCdos)
             oldDrvTick, newDrvTick, oldMaxRate, newMaxRate, oldInetRate, newInetRate,
             clampVal, dynBwVal, cliTicksVal, g_netTickGatePatched ? 1 : 0, connsTuned, pawnsTuned);
     }
+}
+
+std::string NetGetPlayerName()
+{
+    if (g_cfg.playerNameCustom && g_cfg.playerName[0]) return g_cfg.playerName;
+    std::string sn;
+    {
+        std::lock_guard<std::mutex> lk(g_mu);
+        sn = g_ui.steamName;
+    }
+    if (!sn.empty()) return sn;
+    if (g_cfg.playerName[0]) return g_cfg.playerName;
+    return {};
+}
+
+bool NetNeedsNicknamePrompt()
+{
+    std::string sn;
+    {
+        std::lock_guard<std::mutex> lk(g_mu);
+        sn = g_ui.steamName;
+    }
+    if (!sn.empty()) return false;
+    return g_cfg.playerName[0] == '\0';
+}
+
+void NetSetPlayerName(const std::string& utf8Name, bool customOverride)
+{
+    std::string clean;
+    for (unsigned char c : utf8Name) {
+        if (c < 32 || c == '?' || c == '#' || c == '"' || c == '\r' || c == '\n') continue;
+        clean.push_back((char)c);
+        if (clean.size() >= 48) break;
+    }
+    while (!clean.empty() && clean.front() == ' ') clean.erase(clean.begin());
+    while (!clean.empty() && clean.back() == ' ') clean.pop_back();
+    if (clean.empty()) return;
+
+    strncpy_s(g_cfg.playerName, clean.c_str(), _TRUNCATE);
+    g_cfg.playerNameCustom = customOverride ? 1 : 0;
+
+    int wn = MultiByteToWideChar(CP_UTF8, 0, clean.c_str(), -1, nullptr, 0);
+    if (wn > 0) {
+        std::wstring w((size_t)wn, L'\0');
+        MultiByteToWideChar(CP_UTF8, 0, clean.c_str(), -1, &w[0], wn);
+        ConfigWriteKey(L"Network", L"PlayerName", w.c_str());
+    }
+    ConfigWriteKey(L"Network", L"PlayerNameCustom", customOverride ? L"1" : L"0");
+
+    // Apply immediately to live UE3 PlayerReplicationInfo via SetName console command
+    std::string cmd = "SetName " + clean;
+    GfxQueueConsoleCommand(cmd.c_str());
+    Log("net: player nickname set to '%s' (custom=%d)", clean.c_str(), (int)customOverride);
+}
+
+void NetOnChatSubmitted(const std::string& utf8Text, bool teamOnly)
+{
+    Log("chat: local submit (team=%d): %s", (int)teamOnly, utf8Text.c_str());
 }

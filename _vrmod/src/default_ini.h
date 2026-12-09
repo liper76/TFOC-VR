@@ -413,4 +413,16 @@ static const char kDefaultIni[] =
     "NetQueryPort=27779\n"
     "NetPosePort=27780\n"
     "NetBridgePosePort=27771\n"
-    "NetDirectAddr=127.0.0.1:7777\n";
+    "NetDirectAddr=127.0.0.1:7777\n"
+    "PlayerName=\n"
+    "PlayerNameCustom=0\n"
+    "\n"
+    "[Voice]\n"
+    "Enabled=1\n"
+    "Device=\n"
+    "ProxOpen=1\n"
+    "Volume=100\n"
+    "MicGain=100\n"
+    "Vad=1\n"
+    "RadioFx=1\n"
+    "Muted=0\n";

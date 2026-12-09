@@ -493,7 +493,28 @@ static void LoadConfigInto(Config& cfg)
         if (const std::wstring* v = doc.Get(L"Network", L"NetDirectAddr")) {
             WideCharToMultiByte(CP_UTF8, 0, v->c_str(), -1, cfg.netDirectAddr, sizeof cfg.netDirectAddr, nullptr, nullptr);
         }
+        if (const std::wstring* v = doc.Get(L"Network", L"PlayerName")) {
+            WideCharToMultiByte(CP_UTF8, 0, v->c_str(), -1, cfg.playerName, sizeof cfg.playerName, nullptr, nullptr);
+        }
+        cfg.playerNameCustom = (int)IniFloat(ini, L"Network", L"PlayerNameCustom", (float)kDef.playerNameCustom);
     }
+    cfg.voiceEnabled = (int)IniFloat(ini, L"Voice", L"Enabled", (float)kDef.voiceEnabled);
+    if (const std::wstring* v = doc.Get(L"Voice", L"Device")) {
+        WideCharToMultiByte(CP_UTF8, 0, v->c_str(), -1, cfg.voiceDevice, sizeof cfg.voiceDevice, nullptr, nullptr);
+    }
+    cfg.voiceProxOpen = (int)IniFloat(ini, L"Voice", L"ProxOpen", (float)kDef.voiceProxOpen);
+    cfg.voiceVolume = (int)IniFloat(ini, L"Voice", L"Volume", (float)kDef.voiceVolume);
+    cfg.voiceMicGain = (int)IniFloat(ini, L"Voice", L"MicGain", (float)kDef.voiceMicGain);
+    cfg.voiceVad = (int)IniFloat(ini, L"Voice", L"Vad", (float)kDef.voiceVad);
+    cfg.voiceRadioFx = (int)IniFloat(ini, L"Voice", L"RadioFx", (float)kDef.voiceRadioFx);
+    cfg.voiceMuted = (int)IniFloat(ini, L"Voice", L"Muted", (float)kDef.voiceMuted);
+}
+
+void ConfigWriteKey(const wchar_t* sec, const wchar_t* key, const wchar_t* val)
+{
+    std::lock_guard<std::mutex> reloadLk(g_cfgReloadMu);
+    std::wstring ini = ModDir() + L"tfocvr.ini";
+    WritePrivateProfileStringW(sec, key, val, ini.c_str());
 }
 
 void LoadConfig()

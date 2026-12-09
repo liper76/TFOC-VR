@@ -135,6 +135,12 @@ void NetUiStopServer();                       // the host ends the server for ev
 uint64_t NetMigrSuccessor();                  // the host's current successor (0 none: leaving ends the server)
 std::wstring NetMigrNote(bool en = false);    // the migration's status line ("" none)
 
+// Player nickname (Steam persona by default, optional custom override, mandatory prompt if offline & unset)
+std::string NetGetPlayerName();
+bool NetNeedsNicknamePrompt();
+void NetSetPlayerName(const std::string& utf8Name, bool customOverride);
+void NetOnChatSubmitted(const std::string& utf8Text, bool teamOnly);
+
 constexpr uint32_t kVrPoseMagic = 0x50525654u; // 'TVRP'
 enum VrPoseFlags : uint8_t {
     kVrPoseHeadOk     = 1 << 0,

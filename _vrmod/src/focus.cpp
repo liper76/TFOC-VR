@@ -6,6 +6,7 @@
 //   forever, so they are made asynchronous when they come from a thread that does not own the window.
 #include "common.h"
 #include "serverbrowser.h"
+#include "vrkeyboard.h"
 #include "MinHook.h"
 #include <algorithm>
 
@@ -44,7 +45,7 @@ static HWND WINAPI HookGetActiveWindow() { return (g_cfg.alwaysFocused && OwnThr
 static HWND WINAPI HookGetFocus() { return (g_cfg.alwaysFocused && OwnThreadOwnsGame()) ? g_gameWnd : g_origGetFocus(); }
 
 static bool ShouldMuteDesktopMouse() { return g_cfg.vrEnabled && (VRIsRunning() || g_offscreen); }
-static bool OverlayMouseActive() { return !VRIsRunning() && (VRFlatSettingsOpen() || ServerBrowserIsOpen()); }
+static bool OverlayMouseActive() { return !VRIsRunning() && (VRFlatSettingsOpen() || ServerBrowserIsOpen() || VrKeyboardIsOpen()); }
 
 static HWND s_extraSubWnd = nullptr;
 static WNDPROC s_extraOrigProc = nullptr;
@@ -52,6 +53,16 @@ static WNDPROC s_extraOrigProc = nullptr;
 static LRESULT CALLBACK GameWndProc(HWND h, UINT msg, WPARAM w, LPARAM l)
 {
     WNDPROC origProc = (h == s_extraSubWnd && s_extraOrigProc) ? s_extraOrigProc : g_origWndProc;
+    if (VrKeyboardIsOpen()) {
+        if (msg == WM_SETCURSOR) { SetCursor(LoadCursorW(nullptr, IDC_ARROW)); return TRUE; }
+        if (msg == WM_CHAR) { VrKeyboardHandleChar((wchar_t)w); return 0; }
+        if (msg == WM_KEYDOWN) {
+            bool ctrl = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
+            VrKeyboardHandleKeyDown((uint32_t)w, ctrl);
+            return 0;
+        }
+        if (msg == WM_KEYUP || msg == WM_INPUT || (msg >= WM_MOUSEFIRST && msg <= WM_MOUSELAST)) return 0;
+    }
     if (!VRIsRunning() && VRFlatSettingsOpen()) {
         if (msg == WM_SETCURSOR) { SetCursor(nullptr); return TRUE; }
         if (msg == WM_SYSKEYDOWN || msg == WM_SYSKEYUP) return CallWindowProcW(origProc, h, msg, w, l);

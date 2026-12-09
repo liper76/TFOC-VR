@@ -247,10 +247,22 @@ struct Config {
     int   netPosePort = 27780;      // UDP LAN/VPN remote VR IK pose sync port
     int   netBridgePosePort = 27771;// localhost UDP port to steam_bridge VR pose channel 2
     char  netDirectAddr[96] = "127.0.0.1:7777";
+    char  playerName[64] = "";      // custom/offline player nickname (UTF-8)
+    int   playerNameCustom = 0;     // 1 = user explicitly overrode Steam nickname
+    // [Voice] Proximity Voice Chat & Chest Radio PTT
+    int   voiceEnabled = 1;         // 1 = voice chat enabled
+    char  voiceDevice[128] = "";    // WASAPI capture device friendly name ("" = system default)
+    int   voiceProxOpen = 1;        // 1 = proximity open mic (VAD), 0 = radio PTT only
+    int   voiceVolume = 100;        // 0..150 (%)
+    int   voiceMicGain = 100;       // 50..200 (%)
+    int   voiceVad = 1;             // 0 = low, 1 = medium, 2 = high noise gate
+    int   voiceRadioFx = 1;         // 1 = bandpass + squelch click on chest radio
+    int   voiceMuted = 0;           // 1 = mic muted
 };
 extern Config g_cfg;
 void LoadConfig();
 void ConfigReloadIfChanged();   // the ini edited while the game runs (or the character changed): applied live
+void ConfigWriteKey(const wchar_t* sec, const wchar_t* key, const wchar_t* val);
 bool ConfigCharacterKey(const wchar_t* key);   // a [VR] calibration kept per character ([Character.<name>] first)
 std::wstring ConfigCharacterSection();          // L"Character.<name>" the values in use came from ("": no character yet)
 int  BodyCharacterName(char* out, int n);       // body.cpp: the player's character ("Vortex"; "" not known yet), a version that changes with it

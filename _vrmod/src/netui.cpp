@@ -23,6 +23,7 @@
 //   travel <url>               ClientTravel (a full travel: the lobby map gets its own TnPlayerControllerLobby)
 //   call <obj> <func> [args]   a UFunction called on the game thread, outputs logged ("quoted strings" kept whole)
 #include "common.h"
+#include "vrkeyboard.h"
 #include "net.h"
 #include "netui.h"
 #include "serverbrowser.h"
@@ -1089,6 +1090,17 @@ void LobbyWatch()
     }
     if (!_stricmp(sn, "PartyHost") && !g_refreshedInLobby) {
         g_refreshedInLobby = true;
+        static bool s_nickPrompted = false;
+        if (NetNeedsNicknamePrompt() && !s_nickPrompted) {
+            s_nickPrompted = true;
+            VrKeyboardOpenNickname(true);
+        } else {
+            std::string curName = NetGetPlayerName();
+            if (!curName.empty()) {
+                std::string cmd = "SetName " + curName;
+                GfxQueueConsoleCommand(cmd.c_str());
+            }
+        }
         if (NetIsHostingServer() && netMode == 2 && !g_gameView) {
             Log("netui: host returned to post-match Game Lobby -> opening GameView");
             ShowGameView();
@@ -2611,6 +2623,7 @@ std::string PmHostMenu(void* view, const std::string& A, uintptr_t pc)
     PmItem(view, A, st, hi.steamLobby ? NuTr(kTxtPmSteamYesRu, kTxtPmSteamYesEn) : NuTr(kTxtPmSteamNoRu, kTxtPmSteamNoEn));
 
     if (hi.steamLobby) PmItem(view, A, m, NuTr(kTxtPmInviteRu, kTxtPmInviteEn), "invite");
+    PmItem(view, A, m, NetUiUseEnglish() ? L"Change Nickname" : L"\x0421\x043C\x0435\x043D\x0438\x0442\x044C \x043D\x0438\x043A", "nick");
     // a successor named (a player whose game takes servers over): leaving hands the server to it, "stop" ends it
     if (NetMigrSuccessor()) {
         PmItem(view, A, m, NuTr(kTxtPmHandRu, kTxtPmHandEn), "leave");
@@ -2653,6 +2666,7 @@ std::string PmClientMenu(void* view, const std::string& A, uintptr_t pc)
     PmPlayerList(view, A, m, pl);
     const std::string ip = NetConnectedServerIp();
     PmItem(view, A, m, NuTr(kTxtPmAddrRu, kTxtPmAddrEn) + (ip.empty() ? std::wstring(NuTr(kTxtPmViaSteamRu, kTxtPmViaSteamEn)) : W(ip)));
+    PmItem(view, A, m, NetUiUseEnglish() ? L"Change Nickname" : L"\x0421\x043C\x0435\x043D\x0438\x0442\x044C \x043D\x0438\x043A", "nick");
     PmItem(view, A, m, NuTr(kTxtPmLeaveRu, kTxtPmLeaveEn), "leave");
     return root;
 }
@@ -2733,6 +2747,7 @@ bool SrvRun(const std::string& cmd, uintptr_t cur)
             (unsigned)g_kickedFn);
         return true;
     }
+    if (!_stricmp(c, "nick")) { VrKeyboardOpenNickname(false); return true; }
     if (!_stricmp(c, "leave")) { Log("netui: srv: leaving the server"); NetUiLeave(); return true; }
     if (nm != 2) { Log("netui: srv %s: not the host (net mode %d)", cmd.c_str(), nm); return true; }
 

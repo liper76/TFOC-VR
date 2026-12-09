@@ -7,6 +7,7 @@
 // The game's own frame cap stays on - removing it breaks vehicles in this game.
 #include "common.h"
 #include "customchar.h"
+#include "vrkeyboard.h"
 #include "menuroom.h"
 #include "net.h"
 #include "serverbrowser.h"
@@ -3353,7 +3354,7 @@ static void UpdateInput()
     s_yMenuWas = yBtnNow;
     s_bMenuWas = bBtnNow;
     if (SettingsIsOpen()) SettingsUpdate(now);
-    if (SettingsIsOpen()) {
+    if (SettingsIsOpen() || VrKeyboardIsOpen()) {
         g_duelBlocking = false;
         g_in.menuWas = menuBtn;
         g_in.startPulse = 0;
@@ -14344,6 +14345,97 @@ static bool RenderMenuRoomProjection(ID3D11Texture2D* bb, XrTime displayTime, co
     return true;
 }
 
+static Chain g_vrKbChain;
+static bool  g_vrKbUploaded = false;
+static float g_vrKbYaw = 0.0f;
+static bool  g_vrKbYawInit = false;
+
+static bool BuildVrKeyboard(const XrPosef& head, XrTime dispTime, XrCompositionLayerQuad& out)
+{
+    if (!VrKeyboardIsOpen()) { g_vrKbYawInit = false; return false; }
+    int kw = 0, kh = 0;
+    bool dirty = false;
+    const uint32_t* px = VrKeyboardPixels(kw, kh, dirty);
+    if (!px || kw <= 0 || kh <= 0) return false;
+    if (!g_vrKbChain.sc && !CreateChain(g_vrKbChain, (uint32_t)kw, (uint32_t)kh)) return false;
+    if (dirty || !g_vrKbUploaded) {
+        XrSwapchainImageAcquireInfo ai = { XR_TYPE_SWAPCHAIN_IMAGE_ACQUIRE_INFO };
+        XrSwapchainImageWaitInfo wi = { XR_TYPE_SWAPCHAIN_IMAGE_WAIT_INFO };
+        wi.timeout = XR_INFINITE_DURATION;
+        uint32_t idx = 0;
+        if (XR_FAILED(xrAcquireSwapchainImage(g_vrKbChain.sc, &ai, &idx))) return false;
+        xrWaitSwapchainImage(g_vrKbChain.sc, &wi);
+        bool rgba = xr.format == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB || xr.format == DXGI_FORMAT_R8G8B8A8_UNORM;
+        ID3D11DeviceContext* imm = nullptr;
+        xr.device->GetImmediateContext(&imm);
+        if (rgba) {
+            static std::vector<uint32_t> tmp;
+            tmp.resize((size_t)kw * (size_t)kh);
+            for (size_t i = 0; i < tmp.size(); ++i) {
+                uint32_t c = px[i];
+                tmp[i] = (c & 0xFF00FF00u) | ((c & 0xFFu) << 16) | ((c >> 16) & 0xFFu);
+            }
+            imm->UpdateSubresource(g_vrKbChain.images[idx].texture, 0, nullptr, tmp.data(), (UINT)kw * 4u, 0);
+        } else {
+            imm->UpdateSubresource(g_vrKbChain.images[idx].texture, 0, nullptr, px, (UINT)kw * 4u, 0);
+        }
+        imm->Release();
+        XrSwapchainImageReleaseInfo ri = { XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO };
+        xrReleaseSwapchainImage(g_vrKbChain.sc, &ri);
+        g_vrKbUploaded = true;
+    }
+    if (!g_vrKbYawInit) {
+        XrVector3f fwd = QRot(head.orientation, { 0, 0, -1 });
+        g_vrKbYaw = atan2f(-fwd.x, -fwd.z);
+        g_vrKbYawInit = true;
+    }
+    const float w = 1.02f;
+    const float h = w * ((float)kh / (float)kw);
+    const float dist = 1.05f;
+    XrQuaternionf qYaw  = { 0.0f, sinf(g_vrKbYaw * 0.5f), 0.0f, cosf(g_vrKbYaw * 0.5f) };
+    const float tiltRad = 14.0f * (3.14159265f / 180.0f);
+    XrQuaternionf qTilt = { sinf(tiltRad * 0.5f), 0.0f, 0.0f, cosf(tiltRad * 0.5f) };
+    XrQuaternionf ori = QMul(qYaw, qTilt);
+    XrVector3f dir = QRot(qYaw, { 0, 0, -1 });
+    XrVector3f pos = { head.position.x + dir.x * dist, head.position.y - 0.16f, head.position.z + dir.z * dist };
+
+    int hand = g_menuHand;
+    XrPosef aim = {};
+    bool aimOk = LocateSpace(xr.aimSpace[hand], dispTime, aim);
+    if (!aimOk) { hand = 1 - hand; aimOk = LocateSpace(xr.aimSpace[hand], dispTime, aim); }
+    bool hit = false;
+    float u = -1.0f, v = -1.0f;
+    if (aimOk) {
+        XrVector3f rayD = QRot(aim.orientation, { 0, 0, -1 });
+        XrVector3f n = QRot(ori, { 0, 0, 1 });
+        float denom = rayD.x * n.x + rayD.y * n.y + rayD.z * n.z;
+        if (denom < -1e-4f) {
+            XrVector3f d = { pos.x - aim.position.x, pos.y - aim.position.y, pos.z - aim.position.z };
+            float t = (d.x * n.x + d.y * n.y + d.z * n.z) / denom;
+            if (t > 0.05f && t < 5.0f) {
+                XrVector3f hp = { aim.position.x + rayD.x * t - pos.x, aim.position.y + rayD.y * t - pos.y, aim.position.z + rayD.z * t - pos.z };
+                XrVector3f rx = QRot(ori, { 1, 0, 0 });
+                XrVector3f ry = QRot(ori, { 0, 1, 0 });
+                u = (hp.x * rx.x + hp.y * rx.y + hp.z * rx.z) / w + 0.5f;
+                v = 0.5f - (hp.x * ry.x + hp.y * ry.y + hp.z * ry.z) / h;
+                hit = (u >= 0.0f && u <= 1.0f && v >= 0.0f && v <= 1.0f);
+            }
+        }
+    }
+    bool trig = GetFloat(xr.trigger[hand]) > 0.55f;
+    VrKeyboardPointer(u, v, hit, trig);
+
+    out = { XR_TYPE_COMPOSITION_LAYER_QUAD };
+    out.layerFlags = XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT;
+    out.space = xr.localSpace;
+    out.eyeVisibility = XR_EYE_VISIBILITY_BOTH;
+    out.subImage.swapchain = g_vrKbChain.sc;
+    out.subImage.imageRect = { { 0, 0 }, { kw, kh } };
+    out.pose = { ori, pos };
+    out.size = { w, h };
+    return true;
+}
+
 static void PresentFrame(ID3D11Texture2D* bb)
 {
     if (g_cfg.logFps || g_cfg.debugDumps) {
@@ -14499,7 +14591,7 @@ static void PresentFrame(ID3D11Texture2D* bb)
         }
         XrCompositionLayerQuad menuPtr[2];
         if (showMenuControls) {
-            bool suppressPtr = SettingsIsOpen() || g_menuVrBtnHover.load();
+            bool suppressPtr = SettingsIsOpen() || VrKeyboardIsOpen() || g_menuVrBtnHover.load();
             const MenuSurface* ptrSurf = &menuSurf;
             if (customChar && ccWingCount == 2 && !suppressPtr) {
                 // Pick whichever wing (Left or Right) the active laser ray hits!
@@ -14566,6 +14658,13 @@ static void PresentFrame(ID3D11Texture2D* bb)
             if (SettingsIsOpen() && BuildPanelLaserRay(head, settings, fs.predictedDisplayTime, setRay, false))
                 pushLayer((const XrCompositionLayerBaseHeader*)&setRay);
         }
+        XrCompositionLayerQuad vrKb;
+        XrCompositionLayerQuad vrKbRay;
+        if (BuildVrKeyboard(head, fs.predictedDisplayTime, vrKb)) {
+            pushLayer((const XrCompositionLayerBaseHeader*)&vrKb);
+            if (BuildPanelLaserRay(head, vrKb, fs.predictedDisplayTime, vrKbRay, false))
+                pushLayer((const XrCompositionLayerBaseHeader*)&vrKbRay);
+        }
         XrCompositionLayerQuad bossHud;
         if (playMarks && BuildBossHud(head, bossHud)) pushLayer((const XrCompositionLayerBaseHeader*)&bossHud);
         XrCompositionLayerQuad qteHud;
@@ -14619,10 +14718,10 @@ static void PresentFrame(ID3D11Texture2D* bb)
     }
     bool ok = fs.shouldRender && !stereo && CopyToChain(g_theater, bb, nullptr, 0, drawBezel ? bezelRect : nullptr);
 
-    const XrCompositionLayerBaseHeader* layers[10] = {};
+    const XrCompositionLayerBaseHeader* layers[16] = {};
     uint32_t tCount = 0;
     auto pushT = [&](const XrCompositionLayerBaseHeader* hdr) {
-        if (hdr && tCount < 10) layers[tCount++] = hdr;
+        if (hdr && tCount < 16) layers[tCount++] = hdr;
     };
     XrPosef headPose = { { 0, 0, 0, 1 }, { 0, 0, 0 } };
     XrCompositionLayerProjection roomProj = { XR_TYPE_COMPOSITION_LAYER_PROJECTION };
@@ -14649,7 +14748,7 @@ static void PresentFrame(ID3D11Texture2D* bb)
             g_menuVrBtnHover = false;
         }
         if (interactiveMainMenu) {
-            bool suppressPtr = SettingsIsOpen() || g_menuVrBtnHover.load();
+            bool suppressPtr = SettingsIsOpen() || VrKeyboardIsOpen() || g_menuVrBtnHover.load();
             for (int i = 0, k = BuildMenuPointerLayers(headPose, mainSurf, fs.predictedDisplayTime, suppressPtr, menuPtr); i < k; ++i)
                 pushT((const XrCompositionLayerBaseHeader*)&menuPtr[i]);
         } else {
@@ -14665,6 +14764,13 @@ static void PresentFrame(ID3D11Texture2D* bb)
         pushT((const XrCompositionLayerBaseHeader*)&theaterSet);
         if (SettingsIsOpen() && BuildPanelLaserRay(headPose, theaterSet, fs.predictedDisplayTime, theaterRay, false))
             pushT((const XrCompositionLayerBaseHeader*)&theaterRay);
+    }
+    XrCompositionLayerQuad theaterKb = {};
+    XrCompositionLayerQuad theaterKbRay = {};
+    if (BuildVrKeyboard(headPose, fs.predictedDisplayTime, theaterKb)) {
+        pushT((const XrCompositionLayerBaseHeader*)&theaterKb);
+        if (BuildPanelLaserRay(headPose, theaterKb, fs.predictedDisplayTime, theaterKbRay, false))
+            pushT((const XrCompositionLayerBaseHeader*)&theaterKbRay);
     }
     XrFrameEndInfo ei = { XR_TYPE_FRAME_END_INFO };
     ei.displayTime = fs.predictedDisplayTime;
@@ -14824,9 +14930,10 @@ static void FlatOverlayPresent(IDXGISwapChain* sc)
     s_escWas = esc;
 
     const bool sbOpen = ServerBrowserIsOpen() && !inGameplay;
+    const bool kbOpen = VrKeyboardIsOpen();
     bool curValid = false;
     float curSx = 0.0f, curSy = 0.0f, curNormU = -1.0f, curNormV = -1.0f;
-    if ((g_set.open || sbOpen) && sd.OutputWindow) {
+    if ((g_set.open || sbOpen || kbOpen) && sd.OutputWindow) {
         FocusEnsureSubclassHwnd(sd.OutputWindow);
         HWND fg = GetForegroundWindow();
         DWORD fgPid = 0;
@@ -14912,6 +15019,35 @@ static void FlatOverlayPresent(IDXGISwapChain* sc)
         // 1.5) Native-integrated Cybertronian Server Browser overlay (flatscreen PC mode, menus only)
         if (sbOpen) {
             BlitServerBrowserIntoTarget(dev, imm, rtv, bd.Width, bd.Height, nullptr, isLinear);
+        }
+
+        // 1.75) Virtual Keyboard / Nickname Prompt overlay (flatscreen PC mode)
+        if (kbOpen) {
+            static ID3D11Texture2D* fKbTex = nullptr;
+            static ID3D11ShaderResourceView* fKbSrv = nullptr;
+            int kw = 0, kh = 0; bool kDirty = false;
+            const uint32_t* kpx = VrKeyboardPixels(kw, kh, kDirty);
+            if (kpx && kw > 0 && kh > 0) {
+                if (!fKbTex) {
+                    D3D11_TEXTURE2D_DESC td = { (UINT)kw, (UINT)kh, 1, 1, DXGI_FORMAT_B8G8R8A8_UNORM, {1,0}, D3D11_USAGE_DEFAULT, D3D11_BIND_SHADER_RESOURCE, 0, 0 };
+                    if (SUCCEEDED(dev->CreateTexture2D(&td, nullptr, &fKbTex)) && fKbTex) dev->CreateShaderResourceView(fKbTex, nullptr, &fKbSrv);
+                }
+                if (fKbTex && fKbSrv) {
+                    if (kDirty) imm->UpdateSubresource(fKbTex, 0, nullptr, kpx, (UINT)kw * 4u, 0);
+                    float pw = std::min((float)bd.Width * 0.68f, 920.0f);
+                    float ph = pw * ((float)kh / (float)kw);
+                    float px0 = ((float)bd.Width - pw) * 0.5f;
+                    float py0 = ((float)bd.Height - ph) * 0.56f;
+                    if (curValid) {
+                        float mu = (curSx - px0) / pw;
+                        float mv = (curSy - py0) / ph;
+                        bool lmb = (GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0;
+                        VrKeyboardPointer(mu, mv, mu >= 0.0f && mu <= 1.0f && mv >= 0.0f && mv <= 1.0f, lmb);
+                    }
+                    D3D11_VIEWPORT vp = { px0, py0, pw, ph, 0.0f, 1.0f };
+                    fBlit.Draw(dev, imm, fKbSrv, rtv, bd.Width, bd.Height, isLinear, true, &vp, true);
+                }
+            }
         }
 
         // 2) Flatscreen Server Browser / VR Settings overlay (F9)
