@@ -2171,15 +2171,41 @@ void GfxTick()
     if (travelPending || !consoleCmds.empty() || !causeEvents.empty()) {
         uintptr_t pc = CameraPlayerController();
         if (!pc) {
+            // Fast O(1)-style fallback: read LocalPlayer.Actor (Engine.Player.Actor)
+            static int s_actorOff = -2;
+            if (s_actorOff == -2) s_actorOff = PropOffset("Engine.Player.Actor");
+            if (s_actorOff >= 0) {
+                uintptr_t lpCls = FindObject("TransGame.TnLocalPlayer");
+                if (!lpCls) lpCls = FindObject("Engine.LocalPlayer");
+                for (uint32_t i = 0, cnt = ObjCount(); lpCls && i < cnt; i++) {
+                    uintptr_t o = ObjAt(i);
+                    if (!o || !IsA(o, lpCls)) continue;
+                    char nm[64] = "";
+                    if (!ObjName(o, nm, sizeof nm) || !strncmp(nm, "Default__", 9)) continue;
+                    uintptr_t act = ReadU32(o + s_actorOff);
+                    if (act && IsLiveObject(act)) { pc = act; break; }
+                }
+            }
+        }
+        if (!pc) {
             uintptr_t pcCls = FindObject("Engine.PlayerController");
-            for (uint32_t i = 0, cnt = ObjCount(); pcCls && i < cnt; i++) {
+            for (uint32_t i = 0, cnt = ObjCount(); i < cnt; i++) {
                 uintptr_t o = ObjAt(i);
-                if (!o || !IsA(o, pcCls)) continue;
+                if (!o) continue;
+                bool match = pcCls ? IsA(o, pcCls) : false;
+                if (!match) {
+                    char cn[64] = "";
+                    uintptr_t c = ObjClass(o);
+                    if (c && ObjName(c, cn, sizeof cn) && strstr(cn, "PlayerController")) match = true;
+                }
+                if (!match) continue;
                 char nm[64] = "";
                 if (ObjName(o, nm, sizeof nm) && strncmp(nm, "Default__", 9) != 0) { pc = o; break; }
             }
         }
+        static DWORD s_noPcSince = 0;
         if (pc) {
+            s_noPcSince = 0;
             for (const auto& ev : causeEvents) EngineCauseEvent(pc, ev.c_str());
             for (const auto& cc : consoleCmds) EngineConsoleCommand(pc, cc.c_str());
             if (!serverTravelUrl.empty()) EngineServerTravel(pc, serverTravelUrl.c_str(), true);
@@ -2191,11 +2217,22 @@ void GfxTick()
             }
             if (!switchUrl.empty()) EngineSwitchLevel(pc, switchUrl.c_str());
         } else {
-            if (!switchUrl.empty()) Log("gfx: switchlevel \"%s\" failed (no PlayerController)", switchUrl.c_str());
-            if (!travelUrl.empty()) Log("gfx: clienttravel \"%s\" failed (no PlayerController)", travelUrl.c_str());
-            if (!serverTravelUrl.empty()) Log("gfx: servertravel \"%s\" failed (no PlayerController)", serverTravelUrl.c_str());
-            for (const auto& ev : causeEvents) Log("gfx: causeevent \"%s\" failed (no PlayerController)", ev.c_str());
-            for (const auto& cc : consoleCmds) Log("gfx: console \"%s\" failed (no PlayerController)", cc.c_str());
+            DWORD nowT = GetTickCount();
+            if (!s_noPcSince) s_noPcSince = nowT ? nowT : 1;
+            if (travelPending && (nowT - s_noPcSince) < 3000u) {
+                // Re-queue pending travel for up to 3s while level/PC finishes initializing
+                std::lock_guard<std::mutex> g(g_lock);
+                if (!travelUrl.empty() && g_pendingClientTravel.empty()) g_pendingClientTravel = travelUrl;
+                if (!serverTravelUrl.empty() && g_pendingServerTravel.empty()) g_pendingServerTravel = serverTravelUrl;
+                if (!switchUrl.empty() && g_pendingSwitchLevel.empty()) g_pendingSwitchLevel = switchUrl;
+            } else {
+                s_noPcSince = 0;
+                if (!switchUrl.empty()) Log("gfx: switchlevel \"%s\" failed (no PlayerController)", switchUrl.c_str());
+                if (!travelUrl.empty()) Log("gfx: clienttravel \"%s\" failed (no PlayerController)", travelUrl.c_str());
+                if (!serverTravelUrl.empty()) Log("gfx: servertravel \"%s\" failed (no PlayerController)", serverTravelUrl.c_str());
+                for (const auto& ev : causeEvents) Log("gfx: causeevent \"%s\" failed (no PlayerController)", ev.c_str());
+                for (const auto& cc : consoleCmds) Log("gfx: console \"%s\" failed (no PlayerController)", cc.c_str());
+            }
         }
     }
     if (!travelPending) { BossModeTick(); SdkTick(); }

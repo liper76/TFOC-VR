@@ -515,10 +515,14 @@ uintptr_t CameraCurrentActor()
     uintptr_t c = g_curCam;
     return (c && IsLiveObject(c)) ? c : 0;
 }
+static volatile uintptr_t g_menuPC = 0;
+
 uintptr_t CameraPlayerController()
 {
     uintptr_t pc = g_aimPC;
-    return (pc && IsLiveObject(pc)) ? pc : 0;
+    if (pc && IsLiveObject(pc)) return pc;
+    uintptr_t mpc = g_menuPC;
+    return (mpc && IsLiveObject(mpc)) ? mpc : 0;
 }
 // the game's cinematic mode (a Matinee scene: PlayerController.bCinematicMode) - the scenes the game's B
 // (SkipMatinee) skips; not the levers' scripted views
@@ -8032,6 +8036,10 @@ static void __fastcall HookFillCameraCache(void* self, void* edx, TPOV* pov)
         g_fpTick = 0;
         g_aimValid = false;
         g_aimPC = 0;
+        if (g_pad.ready && g_pad.pcOwner >= 0) {
+            uintptr_t mpc = ReadU32(cam + g_pad.pcOwner);
+            if (mpc && IsLiveObject(mpc)) g_menuPC = mpc;
+        }
         g_pairMotionPawn = 0;
         g_singleEye = -1;
         VRSetDrawEye(-1);   // (menus, cutscenes: no eye drawing unless hybrid live hangar is active)

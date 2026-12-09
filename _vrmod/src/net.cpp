@@ -459,6 +459,8 @@ std::string TeamUrlOption(const std::string& modeTag)
 // (lock order g_mu -> g_optMu, never the other way).
 std::mutex g_optMu;
 NetHostOptions g_hostOpt;
+std::mutex g_nameMu;
+std::string g_cachedSteamName;
 int g_hostAccess = 0;            // the running server's (under g_mu)
 volatile int g_hostPlayers = 0;  // the match's players as netui counted them (0: not known)
 
@@ -1520,7 +1522,11 @@ void ApplyStatusResponse(const std::string& resp)
     std::string app = ExtractField(firstLine, "appid");
     if (!app.empty()) g_ui.appId = (uint32_t)atoi(app.c_str());
     std::string name = ExtractField(firstLine, "name");
-    if (!name.empty()) g_ui.steamName = name;
+    if (!name.empty()) {
+        g_ui.steamName = name;
+        std::lock_guard<std::mutex> nlk(g_nameMu);
+        g_cachedSteamName = name;
+    }
     std::string sid = ExtractField(firstLine, "steamid");
     if (!sid.empty()) g_ui.steamId = _strtoui64(sid.c_str(), nullptr, 10);
     std::string role = ExtractField(firstLine, "role");
@@ -3657,12 +3663,12 @@ void NetUiHost()
         std::lock_guard<std::mutex> lk(g_mu);
         mode = std::max(0, std::min(g_ui.selMode, kModeCount - 1));
         map = g_ui.selMap;
-        url = BuildTravelUrl(mode, map);
         g_ui.busy = true;
         g_ui.noteRu = L"\x0417\x0430\x043F\x0443\x0441\x043A \x043A\x0430\x0440\x0442\x044B...";
         g_ui.noteEn = L"Launching map...";
         g_ui.version++;
     }
+    url = BuildTravelUrl(mode, map);
     const ModeDef& md = kModes[mode];
     int cnt = 0;
     const MapDef* maps = MapListForMode(mode, cnt);
@@ -5721,8 +5727,8 @@ std::string NetGetPlayerName()
     if (g_cfg.playerNameCustom && g_cfg.playerName[0]) return g_cfg.playerName;
     std::string sn;
     {
-        std::lock_guard<std::mutex> lk(g_mu);
-        sn = g_ui.steamName;
+        std::lock_guard<std::mutex> lk(g_nameMu);
+        sn = g_cachedSteamName;
     }
     if (!sn.empty()) return sn;
     if (g_cfg.playerName[0]) return g_cfg.playerName;
@@ -5733,8 +5739,8 @@ bool NetNeedsNicknamePrompt()
 {
     std::string sn;
     {
-        std::lock_guard<std::mutex> lk(g_mu);
-        sn = g_ui.steamName;
+        std::lock_guard<std::mutex> lk(g_nameMu);
+        sn = g_cachedSteamName;
     }
     if (!sn.empty()) return false;
     return g_cfg.playerName[0] == '\0';
