@@ -26,6 +26,7 @@
 //                                           (or the one an ability class name finds; "-": its own item's again)
 // The exe is ASLR-relocated: hex addresses are absolute; "exe+<hex>" is accepted too.
 #include "common.h"
+#include "customchar.h"
 #include "sdk_mods.h"
 #include "serverbrowser.h"
 #include <stdio.h>
@@ -1650,6 +1651,8 @@ static void RunLine(const char* line)
         GrepObjects(a, v > 0 ? (int)v : 50);
     } else if (!strncmp(line, "gfx", 3)) {
         GfxQueue(line);
+    } else if (!strncmp(line, "cc ", 3) || !_stricmp(line, "cc")) {
+        CustomCharDebugCmd(line[2] == ' ' ? line + 3 : "");
     } else if (!strncmp(line, "mp ", 3) || !_stricmp(line, "mp")) {
         NetHandleCommand(line + (strlen(line) >= 3 ? 3 : 2));
     } else if (sscanf_s(line, "switchlevel %255s", a, 256u) == 1) {

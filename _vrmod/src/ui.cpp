@@ -6,6 +6,7 @@
 // new round 0.5 s after the last; engine.cpp's object helpers are not for other threads); their flags are read on every
 // call (any thread). (Whole slices of 20000 objects cost ~70 ms each: a 240 ms freeze every 1.5 s.)
 #include "common.h"
+#include "customchar.h"
 #include <unordered_map>
 #include <mutex>
 #include <atomic>
@@ -42,6 +43,12 @@ void RefreshLiveCaptureState()
     bool pruned = false;
     uintptr_t capPtr = 0;
     uint32_t capFlags = 0;
+    bool customCharOpen = false;
+    static int s_movieInfoOff = -2;
+    if (s_movieInfoOff == -2) {
+        s_movieInfoOff = PropOffset("GFxUI.GFxMoviePlayer.MovieInfo");
+        if (s_movieInfoOff <= 0) s_movieInfoOff = 0x90;
+    }
     for (size_t i = 0; i < g_movieEntries.size(); ) {
         const MovieEntry& e = g_movieEntries[i];
         if (!IsLiveObject(e.ptr) || ObjClass(e.ptr) != e.cls) {
@@ -53,9 +60,19 @@ void RefreshLiveCaptureState()
         uint32_t f = ReadU32(e.ptr + flagsOff, &ok);
         if (ok && (f & 0xFFFF0000u) == 0 && (f & 0x401u) == 0x401u) {
             if (!capPtr) { capPtr = e.ptr; capFlags = f; }
+            if (s_movieInfoOff > 0) {
+                uintptr_t mi = ReadU32(e.ptr + s_movieInfoOff);
+                if (mi && IsLiveObject(mi)) {
+                    char mn[128] = "";
+                    if (ObjName(mi, mn, sizeof mn) && (strstr(mn, "CustomCharacter") || strstr(mn, "Customize"))) {
+                        customCharOpen = true;
+                    }
+                }
+            }
         }
         ++i;
     }
+    CustomCharSetMovieActive(customCharOpen);
     if (pruned) {
         std::vector<uintptr_t> live;
         live.reserve(g_movieEntries.size());

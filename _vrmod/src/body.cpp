@@ -1,6 +1,7 @@
 // First-person VR body (TWFC-VR's ik.cpp, ported step by step): the player's skeleton after the engine poses it.
 // Stage 3: research - `skel` logs the pawn's mesh, its pose (SpaceBases) and the skeleton's bones.
 #include "common.h"
+#include "customchar.h"
 #include "vrmath.h"
 #include "net.h"
 #include "bossmode.h"
@@ -8804,6 +8805,58 @@ static void ApplyGrabbedStrugglePose(uintptr_t comp, float* a, int n, const Remo
 void __fastcall HookCompose(void* comp, void* edx, float arg)
 {
     g_origCompose(comp, edx, arg);
+    if (CustomCharIsTryOn1P() && g_off.ready && (uintptr_t)comp == CustomCharTryOnMeshComp()) {
+        float* a = (float*)ReadU32((uintptr_t)comp + g_off.spaceBases);
+        int n = (int)ReadU32((uintptr_t)comp + g_off.spaceBases + 4);
+        uintptr_t sm = ReadU32((uintptr_t)comp + g_off.skelMesh);
+        if (a && n > 0 && n <= kMaxBones && sm) {
+            const RemoteSkel* rsk = ResolveRemoteSkel(sm);
+            if (rsk && rsk->valid && rsk->n == n) {
+                if (!CustomCharTryOnInVehicle()) {
+                    VrNetPosePkt pkt = {};
+                    pkt.standEyeM = g_cfg.playerHeight > 0.5f ? g_cfg.playerHeight : 1.60f;
+                    const float ws = CustomCharWorldScale() > 10.0f ? CustomCharWorldScale() : 160.0f;
+                    float hr[3] = {}, hax[3][3] = {};
+                    if (CameraHeadPose(hr, hax)) {
+                        pkt.flags |= kVrPoseHeadOk;
+                        Mat3 hm = FromCols(V3(hax[0]), V3(hax[1]), V3(hax[2]));
+                        SetBoneRot(pkt.headQ, hm);
+                    } else {
+                        pkt.headQ[3] = 1.0f;
+                    }
+                    const bool swapped = VRHandsSwapped();
+                    for (int s = 0; s < 2; ++s) {
+                        int ctl = swapped ? (1 - s) : s;
+                        float rel[3] = {}, ax[3][3] = {};
+                        if (CameraRawHandPose(ctl, rel, ax)) {
+                            pkt.flags |= (s == 0 ? kVrPoseLeftOk : kVrPoseRightOk);
+                            for (int k = 0; k < 3; ++k) pkt.handFromHeadM[s][k] = (rel[k] - hr[k]) / ws;
+                            Mat3 cm = FromCols(V3(ax[0]), V3(ax[1]), V3(ax[2]));
+                            SetBoneRot(pkt.handQ[s], cm);
+                            float fc[4] = {};
+                            VRFingerCurls(ctl, fc);
+                            for (int f = 0; f < 4; ++f) pkt.fingerCurl[s][f] = (uint8_t)(fminf(fmaxf(fc[f], 0.0f), 1.0f) * 255.0f + 0.5f);
+                        }
+                    }
+                    ApplyRemoteVRIK((uintptr_t)comp, a, n, *rsk, pkt);
+                }
+                // Hide head bone + all descendants so helmet never clips 1P stereo eyes
+                if (rsk->head >= 0 && rsk->head < n) {
+                    Vec3 hp = V3(a + rsk->head * 8 + 4);
+                    for (int i = 0; i < n; ++i) {
+                        bool isHead = (i == rsk->head);
+                        for (int p = rsk->parent[i], d = 0; !isHead && p >= 0 && p < n && d < 32; p = rsk->parent[p], ++d)
+                            if (p == rsk->head) isHead = true;
+                        if (isHead) {
+                            a[i * 8 + 4] = hp.x; a[i * 8 + 5] = hp.y; a[i * 8 + 6] = hp.z;
+                            a[i * 8 + 7] *= 0.0001f;
+                        }
+                    }
+                }
+            }
+        }
+        return;
+    }
     if ((uintptr_t)comp == g_grimShieldComp && g_isGrimlock && !WeaponsTRexForm() && g_dbgVrik3P <= 0 && g_off.ready) {
         g_grimShieldComposeAt = GetTickCount();
         float* sa = (float*)ReadU32((uintptr_t)comp + g_off.spaceBases);
@@ -10838,4 +10891,33 @@ int BodyClassifyBossHitZone(uintptr_t bossPawn, const float hitPos[3], float& ou
     }
     outDist = bestRawDist;
     return bestZone;
+}
+
+bool BodyGetCustomCharHeadWorld(uintptr_t pawn, float outEyePos[3], float outFwd[3], float& outFeetZ)
+{
+    if (!pawn || !IsLiveObject(pawn) || !ResolveOffsets() || g_off.l2w <= 0) return false;
+    uintptr_t comp = ReadU32(pawn + g_off.mesh);
+    if (!comp || !IsLiveObject(comp)) return false;
+    float* a = (float*)ReadU32(comp + g_off.spaceBases);
+    int n = (int)ReadU32(comp + g_off.spaceBases + 4);
+    uintptr_t sm = ReadU32(comp + g_off.skelMesh);
+    if (!a || n <= 0 || n > kMaxBones || !sm) return false;
+    float l2w[16] = {};
+    if (!ReadMem(comp + g_off.l2w, l2w, sizeof l2w)) return false;
+    Vec3 rx = V3(l2w), ry = V3(l2w + 4), rz = V3(l2w + 8), pos = V3(l2w + 12);
+    float sc = Len(rx);
+    if (sc < 1e-4f) return false;
+    Mat3 rot = FromCols(Nrm(rx), Nrm(ry), Nrm(rz));
+    const RemoteSkel* rsk = ResolveRemoteSkel(sm);
+    if (!rsk || !rsk->valid || rsk->head < 0 || rsk->head >= n) return false;
+
+    Vec3 hc = V3(a + rsk->head * 8 + 4);
+    Vec3 hw = Add(pos, Scl(Mul(rot, hc), sc));
+    Vec3 fwd = Nrm(rx);
+    outEyePos[0] = hw.x + fwd.x * 12.0f;
+    outEyePos[1] = hw.y + fwd.y * 12.0f;
+    outEyePos[2] = hw.z + 8.0f;
+    outFwd[0] = fwd.x; outFwd[1] = fwd.y; outFwd[2] = fwd.z;
+    outFeetZ = pos.z;
+    return true;
 }

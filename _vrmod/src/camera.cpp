@@ -15,6 +15,7 @@
 // Hook: exe+0x28CEA0 FillCameraCache(const FTPOV& NewPOV), __thiscall with this = camera + 0x10, ret 4 - called at
 // the end of ACamera::UpdateCamera with the final view, which the engine then renders from (CameraCache.POV).
 #include "common.h"
+#include "customchar.h"
 #include "net.h"
 #include "bossmode.h"
 #include "vrmath.h"
@@ -54,9 +55,13 @@ static PFN_FillCameraCache g_origFill;
 // camera's memory (or be asked about while still being set up), and a verdict cached by address alone kept a level
 // on the theater screen in third person.
 static volatile bool g_isFrontEndMap = false;
+static volatile bool g_isLobbyOrCustomMap = false;
 static volatile bool g_liveHangarActive = false;
+static volatile bool g_customCharStereoActive = false;
 
 bool CameraLiveMenuRoomActive() { return g_liveHangarActive; }
+bool CameraIsLobbyOrCustomMap() { return g_isLobbyOrCustomMap; }
+bool CameraCustomCharStereoActive() { return g_customCharStereoActive; }
 
 static bool IsMenuCamera(uintptr_t cam)
 {
@@ -69,9 +74,8 @@ static bool IsMenuCamera(uintptr_t cam)
     char path[512] = "";
     ObjPath(cam, path, sizeof path);
     g_isFrontEndMap = !_strnicmp(path, "UI_FrontEnd", 11);
-    bool menu = g_isFrontEndMap ||
-                !_strnicmp(path, "UI_Lobby", 8) ||
-                !_strnicmp(path, "UI_CustomCharacter", 18) ||
+    g_isLobbyOrCustomMap = !_strnicmp(path, "UI_Lobby", 8) || !_strnicmp(path, "UI_CustomCharacter", 18);
+    bool menu = g_isFrontEndMap || g_isLobbyOrCustomMap ||
                 !strstr(path, ".PersistentLevel.");
     if (cam != lastCam || menu != lastMenu) Log("camera: %s camera %08X %s", menu ? "menu" : "game", (unsigned)cam, path);
     lastCam = cam;
@@ -1879,20 +1883,20 @@ uintptr_t CameraFirstPersonPawn()
 // - the inverse of the eyes' world = base + body x (XrToUE(local) x scale).
 bool CameraWorldToVR(const float w[3], float local[3])
 {
-    if ((GetTickCount() - g_fpTick >= 250 && !g_held) || g_scene) return false;   // (held: the base as the pause left it)
+    if ((GetTickCount() - g_fpTick >= 250 && !g_held && !g_customCharStereoActive) || g_scene) return false;   // (held: the base as the pause left it)
     Mat3 body = RotatorToMat(0, (int)g_bodyYaw & 0xFFFF, 0);
     Vec3 d = CSub(Vec3{ w[0], w[1], w[2] }, g_base), u;
     u.x = body.m[0][0] * d.x + body.m[1][0] * d.y + body.m[2][0] * d.z;   // (body transposed: world -> body axes)
     u.y = body.m[0][1] * d.x + body.m[1][1] * d.y + body.m[2][1] * d.z;
     u.z = body.m[0][2] * d.x + body.m[1][2] * d.y + body.m[2][2] * d.z;
-    float s = 1.0f / kWorldScale;
+    float s = 1.0f / (g_customCharStereoActive ? CustomCharWorldScale() : kWorldScale);
     local[0] = u.y * s; local[1] = u.z * s; local[2] = -u.x * s;   // (UE x fwd, y right, z up -> OpenXR)
     return true;
 }
 
 bool CameraWorldDirToVR(const float wDir[3], float localDir[3])
 {
-    if ((GetTickCount() - g_fpTick >= 250 && !g_held) || g_scene) return false;
+    if ((GetTickCount() - g_fpTick >= 250 && !g_held && !g_customCharStereoActive) || g_scene) return false;
     Mat3 body = RotatorToMat(0, (int)g_bodyYaw & 0xFFFF, 0);
     Vec3 u;
     u.x = body.m[0][0] * wDir[0] + body.m[1][0] * wDir[1] + body.m[2][0] * wDir[2];
@@ -1909,9 +1913,9 @@ bool CameraWorldDirToVR(const float wDir[3], float localDir[3])
 // with point = false a direction (no base, no scale)
 bool CameraVRToWorld(const float local[3], float w[3], bool point)
 {
-    if ((GetTickCount() - g_fpTick >= 250 && !g_held) || g_scene) return false;
+    if ((GetTickCount() - g_fpTick >= 250 && !g_held && !g_customCharStereoActive) || g_scene) return false;
     Mat3 body = RotatorToMat(0, (int)g_bodyYaw & 0xFFFF, 0);
-    float s = point ? kWorldScale : 1.0f;
+    float s = point ? (g_customCharStereoActive ? CustomCharWorldScale() : kWorldScale) : 1.0f;
     Vec3 u = { -local[2] * s, local[0] * s, local[1] * s };   // (OpenXR -> UE x fwd, y right, z up)
     Vec3 o = point ? g_base : Vec3{ 0, 0, 0 };
     w[0] = o.x + body.m[0][0] * u.x + body.m[0][1] * u.y + body.m[0][2] * u.z;
@@ -7675,6 +7679,54 @@ static bool StepPanoCap(TPOV* pov)
 
 static void HeldPov(const VREyeView& eye, TPOV& pov);
 
+static void HeldPovScaled(const VREyeView& eye, TPOV& pov, float worldScale)
+{
+    Mat3 body = RotatorToMat(0, (int)g_bodyYaw & 0xFFFF, 0);
+    MatToRotator(Mul(body, XrRotToUE(QuatToMat(eye.qx, eye.qy, eye.qz, eye.qw))), pov.pitch, pov.yaw, pov.roll);
+    Vec3 off = XrToUE({ eye.px, eye.py, eye.pz });
+    Vec3 w = Mul(body, Vec3{ off.x * worldScale, off.y * worldScale, off.z * worldScale });
+    pov.x = g_base.x + w.x; pov.y = g_base.y + w.y; pov.z = g_base.z + w.z;
+    pov.fov = eye.renderFovDeg;
+}
+
+bool PullEnsureLevelArrays(uintptr_t anyLevelActor);
+
+static bool TryLiveCustomCharHangar(void* self, uintptr_t cam, TPOV* pov)
+{
+    if (!g_isLobbyOrCustomMap || !g_cfg.vrEnabled || !g_cfg.vrMode || MovieAnyPlaying() || g_panoCap.active || !pov) {
+        g_customCharStereoActive = false;
+        return false;
+    }
+    PullEnsureLevelArrays(cam);
+    float rawPos[3] = { pov->x, pov->y, pov->z };
+    float base[3] = {};
+    float bodyYaw = 0.0f;
+    float ws = 95.0f;
+    if (!CustomCharUpdateCamera(rawPos, pov->pitch, pov->yaw, pov->roll, base, bodyYaw, ws)) {
+        g_customCharStereoActive = false;
+        return false;
+    }
+    if (!g_pairDraw || !GameSingleThreadRender()) { g_customCharStereoActive = false; return false; }
+    VREyeView eye, eye2;
+    if (!VRBeginStereoPair(eye, eye2)) { g_customCharStereoActive = false; return false; }
+    g_base.x = base[0]; g_base.y = base[1]; g_base.z = base[2];
+    g_bodyYaw = bodyYaw;
+    TPOV l = *pov, r = *pov;
+    HeldPovScaled(eye, l, ws);
+    HeldPovScaled(eye2, r, ws);
+    *pov = l;
+    AcquireSRWLockExclusive(&g_povLock);
+    g_headPov = l;
+    ReleaseSRWLockExclusive(&g_povLock);
+    g_pairPov[0] = l;
+    g_pairPov[1] = r;
+    g_pairCam = self;
+    g_pairReady = true;
+    g_customCharStereoActive = true;
+    g_liveHangarActive = false;
+    return true;
+}
+
 static bool TryLiveFrontEndHangar(void* self, uintptr_t cam, TPOV* pov)
 {
     static bool s_tried = false, s_failed = false, s_found = false;
@@ -7973,7 +8025,7 @@ static void __fastcall HookFillCameraCache(void* self, void* edx, TPOV* pov)
         g_pairMotionPawn = 0;
         g_singleEye = -1;
         VRSetDrawEye(-1);   // (menus, cutscenes: no eye drawing unless hybrid live hangar is active)
-        if (!TryLiveFrontEndHangar(self, cam, pov)) {
+        if (!TryLiveCustomCharHangar(self, cam, pov) && !TryLiveFrontEndHangar(self, cam, pov)) {
             g_pairCam = nullptr;
             g_pairReady = false;
         }
@@ -8725,7 +8777,7 @@ static void __fastcall HookViewportDraw(void* viewport, void* edx)
     if (held || !CameraInGameplay()) {
         GfxTick();
     }
-    const bool liveMenu = g_liveHangarActive && g_pairReady && !held;
+    const bool liveMenu = (g_liveHangarActive || g_customCharStereoActive) && g_pairReady && !held;
     if (!held && (!g_pairReady || (!CameraInGameplay() && !liveMenu))) {
         if (g_pairCam) UpdateStereoPostProcess();
         if (CameraInGameplay()) {   // (the frame the robot is drawn with, here too: body.cpp's walking lag)
