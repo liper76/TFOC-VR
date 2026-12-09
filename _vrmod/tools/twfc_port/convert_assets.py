@@ -479,6 +479,7 @@ class AssetConverter:
         self.sm_cache: Dict[int, int] = {}
         self.bs_cache: Dict[int, int] = {}
         self.hidden_mats: set = set()
+        self.hidden_meshes: set = set()
 
         # Stats
         self.stat_tex_ext = 0
@@ -930,6 +931,10 @@ class AssetConverter:
                                 low = tname.lower()
                                 if any(k in low for k in ('norm', 'nrm', 'spec', 'noise')):
                                     prio = 1
+                                elif any(k in low for k in ('nebula', 'iaconsunset', 'iaconsky', 'kaonnebula', 'skymap')):
+                                    prio = 15
+                                elif 'starfield' in low:
+                                    prio = 6
                                 elif any(k in low for k in ('clr', 'diff', 'color', 'emis', 'sky', 'sign')):
                                     prio = 10
                                 elif 'mask' in low:
@@ -948,6 +953,10 @@ class AssetConverter:
                         low = tname.lower()
                         if any(k in low for k in ('norm', 'nrm', 'spec', 'noise')):
                             prio = 1
+                        elif any(k in low for k in ('nebula', 'iaconsunset', 'iaconsky', 'kaonnebula', 'skymap')):
+                            prio = 15
+                        elif 'starfield' in low:
+                            prio = 6
                         elif any(k in low for k in ('clr', 'diff', 'color', 'emis', 'sky', 'sign')):
                             prio = 9
                         elif 'mask' in low:
@@ -2025,6 +2034,14 @@ class AssetConverter:
                 self.hidden_mats.add(src_ref)
                 self.mat_cache[src_ref] = self._get_dark_metal_fallback()
                 return self.mat_cache[src_ref]
+            if 'darkenergoncrystal' in imp_low and self.donor_unlit_mic_ref:
+                is_dark = 'crystaldark' in imp_low
+                rgb = (115, 30, 165) if is_dark else (230, 64, 255)
+                de_tex = self._create_dxt1_tex_from_mip0(f'TWFC_TDE_IMP_{1000000 - src_ref}', [rgb] * 64, 8, 8)
+                new_mic = self._clone_unlit_mic(imp_name, 1000000 - src_ref, de_tex, emissive_intensity=(0.85 if is_dark else 1.45))
+                self.mat_cache[src_ref] = new_mic
+                self.stat_mat_tpv += 1
+                return new_mic
             if any(k in imp_low for k in ('lightvolume', 'lightrays', 'glowsphere', 'lightflare')) and self.donor_glow_mic_ref:
                 new_mic = self._clone_fx_mic(imp_name, 1000000 - src_ref, self.donor_glow_mic_ref, None, 0.35)
                 self.mat_cache[src_ref] = new_mic
@@ -2047,20 +2064,8 @@ class AssetConverter:
         twfc_vecs, twfc_scalars, twfc_parents = self._extract_twfc_mic_params(src_ref)
         parents_low = ' '.join(twfc_parents).lower()
 
-        # Never map broken procedural distortion/modulate/stain/decal cards or DefaultMaterial to opaque/white geometry
-        if src_name == 'DefaultMaterial' or bm == 'BLEND_Modulate' or any(
-            k in low or k in parents_low for k in (
-                'steam_mat', 'forcefield', 'hidistort', 'fully_transparent',
-                'energyfence', 'cboard', 'groundblobs', 'stain_', 'stains_',
-                'deathdecal', 'decaldefault', 'metaldecal', 'decal_crater',
-                'distortion_cloud', 'scorch', 'lensflare',
-                'transparency_mat', 'bcksillouhettesmoke',
-            )
-        ):
-            self.hidden_mats.add(src_ref)
-
-        # Glass / Window / Skylight materials -> subtle translucent cyan-blue additive sheen (never solid opaque grey!)
-        if src_ref not in self.hidden_mats and any(
+        # Glass / Window / Skylight materials -> subtle translucent cyan-blue additive sheen (check BEFORE hidden_mats so IAC_Glass2_* with ENV_ForceField parent is never blacked out!)
+        if any(
             k in low for k in ('wall_glass', 'glassfloor', 'iac_glass', 'glass_mat', 'windowglass', 'refractive_glass', 'podglasslight', 'engergonglass', 'energonglass')
         ):
             if self.donor_unlit_mic_ref:
@@ -2069,6 +2074,18 @@ class AssetConverter:
                 self.mat_cache[src_ref] = new_mic
                 self.stat_mat_tpv += 1
                 return new_mic
+            self.hidden_mats.add(src_ref)
+
+        # Never map broken procedural distortion/modulate/stain/decal cards or DefaultMaterial to opaque/white geometry
+        if src_name == 'DefaultMaterial' or bm == 'BLEND_Modulate' or any(
+            k in low or k in parents_low for k in (
+                'steam_mat', 'forcefield', 'hidistort', 'fully_transparent',
+                'energyfence', 'cboard', 'groundblobs', 'stain_', 'stains_',
+                'deathdecal', 'decaldefault', 'metaldecal', 'decal_crater',
+                'rustpatch', 'distortion_cloud', 'scorch', 'lensflare',
+                'transparency_mat', 'bcksillouhettesmoke',
+            )
+        ):
             self.hidden_mats.add(src_ref)
 
         # Special WFC custom shaders: DarkEnergonCrystal, Blackout_MAT, EnergonTank_01_Panning
@@ -2225,7 +2242,7 @@ class AssetConverter:
                     tex_dst_ref = self._create_solid_dxt1_texture(src_name, src_ref, solid_rgb)
         if tex_dst_ref and src_ref not in self.hidden_mats:
             is_sky = ('skydome' in parents_low) or any(
-                k in low for k in ('spacedome', 'skydome', 'iacon_nebula', 'sky_dome', 'starfield')
+                k in low for k in ('spacedome', 'skydome', 'iacon_nebula', 'sky_dome', 'starfield', 'newsky', 'kon_newsky', 'nebula_d_mat', 'sky_mat')
             )
             is_unlit = is_trans or is_emiss_name or is_glow_fx or ('prop_vendingmachine_' in low) or any(
                 k in low for k in ('cloud', 'sign', 'logo', 'holo', 'hallogram', 'glow', 'beam', 'screen', 'monitor', 'fence', 'circuit', 'waterfall', 'river', 'nebulae_')
@@ -2379,6 +2396,7 @@ class AssetConverter:
         p += 4
         elements = []
         any_col = False
+        src_mat_refs = []
         for _ in range(elem_cnt):
             mat_ref, en_col, old_col, shd, first_idx, num_tris, min_v, max_v, mat_idx, frag_cnt = struct.unpack_from(en + 'i8Ii', d, p)
             p += 40
@@ -2389,8 +2407,11 @@ class AssetConverter:
                 frags.append((bi, np_))
             if en_col or old_col:
                 any_col = True
+            src_mat_refs.append(mat_ref)
             dst_mat = self.convert_material(mat_ref)
             elements.append((dst_mat, en_col, old_col, shd, first_idx, num_tris, min_v, max_v, mat_idx, frags))
+        if src_mat_refs and all(r != 0 and r in self.hidden_mats for r in src_mat_refs):
+            self.hidden_meshes.add(src_ref)
 
         pos_stride, pos_num = struct.unpack_from(en + '2I', d, p)
         p += 8
@@ -3181,10 +3202,15 @@ def convert_twfc_lightmaps_for_pkg(
             return a.reshape(H, sy, W, sx, 3).mean(axis=(1, 3))
         a0, a1, a2 = _fit(a0), _fit(a1), _fit(a2)
 
-        # Fallback background decomposition (unit scale)
-        avg_bg = (a0 + a1 + a2) / 3.0
-        norm_avg = np.clip(avg_bg / np.maximum(avg_bg.max(axis=-1, keepdims=True), 1e-5), 0.0, 1.0).astype(np.float32)
-        dir_max = np.clip(np.stack([a0.max(axis=-1), a1.max(axis=-1), a2.max(axis=-1)], axis=-1), 0.0, 1.0).astype(np.float32)
+        # Decode TWFC sRGB lightmap textures to TRUE LINEAR before multiplying by linear ScaleVectors
+        a0_lin = np.power(np.clip(a0, 0.0, 1.0), 2.2)
+        a1_lin = np.power(np.clip(a1, 0.0, 1.0), 2.2)
+        a2_lin = np.power(np.clip(a2, 0.0, 1.0), 2.2)
+
+        # Fallback background decomposition (unit scale, linear -> sRGB)
+        avg_bg = (a0_lin + a1_lin + a2_lin) / 3.0
+        norm_avg = np.power(np.clip(avg_bg / np.maximum(avg_bg.max(axis=-1, keepdims=True), 1e-5), 0.0, 1.0), 1.0 / 2.2).astype(np.float32)
+        dir_max = np.power(np.clip(np.stack([a0_lin.max(axis=-1), a1_lin.max(axis=-1), a2_lin.max(axis=-1)], axis=-1), 0.0, 1.0), 1.0 / 2.2).astype(np.float32)
 
         chart_scales: Dict[int, Tuple[float, float, float, float]] = {}
         for smc_ref, s0, s1, s2, (cu, cv), (bu, bv) in charts:
@@ -3192,20 +3218,21 @@ def convert_twfc_lightmaps_for_pkg(
             x1 = min(W, max(x0 + 1, int(math.ceil((bu + cu) * W)) + 1))
             y0 = max(0, int(math.floor(bv * H)))
             y1 = min(H, max(y0 + 1, int(math.ceil((bv + cv) * H)) + 1))
-            c0 = a0[y0:y1, x0:x1] * np.array(s0[:3], dtype=np.float32)
-            c1 = a1[y0:y1, x0:x1] * np.array(s1[:3], dtype=np.float32)
-            c2 = a2[y0:y1, x0:x1] * np.array(s2[:3], dtype=np.float32)
+            c0 = a0_lin[y0:y1, x0:x1] * np.array(s0[:3], dtype=np.float32)
+            c1 = a1_lin[y0:y1, x0:x1] * np.array(s1[:3], dtype=np.float32)
+            c2 = a2_lin[y0:y1, x0:x1] * np.array(s2[:3], dtype=np.float32)
             avg = (c0 + c1 + c2) / 3.0
-            norm_avg[y0:y1, x0:x1] = np.clip(avg / np.maximum(avg.max(axis=-1, keepdims=True), 1e-5), 0.0, 1.0)
+            norm_avg[y0:y1, x0:x1] = np.power(np.clip(avg / np.maximum(avg.max(axis=-1, keepdims=True), 1e-5), 0.0, 1.0), 1.0 / 2.2)
             l0 = c0.max(axis=-1)
             l1 = c1.max(axis=-1)
             l2 = c2.max(axis=-1)
-            ms0 = max(float(l0.max()), 1e-4)
-            ms1 = max(float(l1.max()), 1e-4)
-            ms2 = max(float(l2.max()), 1e-4)
-            dir_max[y0:y1, x0:x1, 0] = np.clip(l0 / ms0, 0.0, 1.0)
-            dir_max[y0:y1, x0:x1, 1] = np.clip(l1 / ms1, 0.0, 1.0)
-            dir_max[y0:y1, x0:x1, 2] = np.clip(l2 / ms2, 0.0, 1.0)
+            # Match native TFOC MP_Launch_ART_m where ScaleVectors >= 1.0 (dark alleys stay genuinely dark!)
+            ms0 = max(float(l0.max()), 1.0)
+            ms1 = max(float(l1.max()), 1.0)
+            ms2 = max(float(l2.max()), 1.0)
+            dir_max[y0:y1, x0:x1, 0] = np.power(np.clip(l0 / ms0, 0.0, 1.0), 1.0 / 2.2)
+            dir_max[y0:y1, x0:x1, 1] = np.power(np.clip(l1 / ms1, 0.0, 1.0), 1.0 / 2.2)
+            dir_max[y0:y1, x0:x1, 2] = np.power(np.clip(l2 / ms2, 0.0, 1.0), 1.0 / 2.2)
             chart_scales[smc_ref] = (ms0, ms1, ms2, 1.0)
 
         dst_norm_ref = create_dxt1_tex_np(

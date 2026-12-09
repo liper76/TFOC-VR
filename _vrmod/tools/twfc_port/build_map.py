@@ -127,7 +127,7 @@ def _emit_twfc_smc_from_spd(
     sm_src_name = src_art.obj_name(sm_src_ref) or ''
     sm_low = sm_src_name.lower()
     # Skip volumetric fog envelopes and invisible Beast area-light emitter quads
-    if any(k in sm_low for k in ('fogplane', 'fogvolume', 'fogsheet', 'squarelightplane')):
+    if any(k in sm_low for k in ('fogplane', 'fogvolume', 'fogsheet', 'squarelightplane', 'circularlightplane', 'lightplane')):
         return 0
 
     mrefs = None
@@ -149,6 +149,8 @@ def _emit_twfc_smc_from_spd(
 
     if sm_src_ref > 0:
         sm_dst_ref = conv.convert_static_mesh(sm_src_ref)
+        if not mrefs and sm_src_ref in conv.hidden_meshes:
+            has_hidden_fx_mat = True
     else:
         from convert_assets import root_outer_pkg_name
         sm_dst_ref = conv.convert_external_static_mesh(sm_src_name, root_outer_pkg_name(src_art, sm_src_ref) or '')
@@ -853,9 +855,10 @@ def _port_twfc_lighting(src_pkgs: List[UPKPackage], dst_art: UPKPackage) -> Tupl
             buf.extend(tail)
             e.data = bytes(buf)
 
-    # 2. Patch HeightFog cleanly (clamp density & opacity so skyboxes shine clearly on District/Horizon/Metropolis/Streets)
+    # 2. Patch HeightFog cleanly (disable duplicate HeightFogComponents #2/#3 so brown fog on District never stacks!)
     exp_dens = min(0.000018, max(0.000006, best_fog[0] * 0.20)) if best_fog is not None else 0.000008
-    hf_dens = min(0.0000030, max(0.0000010, best_fog[0] * 0.10)) if best_fog is not None else 0.0000020
+    hf_dens = min(0.0000008, max(0.0000003, best_fog[0] * 0.04)) if best_fog is not None else 0.0000006
+    hf_seen = 0
     for e in dst_art.exports:
         cn = dst_art.export_class_name(e)
         if cn in ('ExponentialHeightFogComponent', 'HeightFogComponent'):
@@ -865,9 +868,16 @@ def _port_twfc_lighting(src_pkgs: List[UPKPackage], dst_art: UPKPackage) -> Tupl
             buf = bytearray(e.data[:st])
             saw_maxop = False
             saw_sd = False
-            use_dens = exp_dens if cn == 'ExponentialHeightFogComponent' else hf_dens
+            saw_en = False
+            disable_dup_hf = (cn == 'HeightFogComponent' and hf_seen > 0)
+            if cn == 'HeightFogComponent':
+                hf_seen += 1
+            use_dens = 0.0 if disable_dup_hf else (exp_dens if cn == 'ExponentialHeightFogComponent' else hf_dens)
             for nm, tn, sn, ai, raw in props:
-                if nm in ('FogDensity', 'Density') and tn == 'FloatProperty':
+                if nm == 'bEnabled' and tn == 'BoolProperty':
+                    buf.extend(write_prop_bool(dst_art, 'bEnabled', not disable_dup_hf, ai))
+                    saw_en = True
+                elif nm in ('FogDensity', 'Density') and tn == 'FloatProperty':
                     buf.extend(write_prop_float(dst_art, nm, use_dens, ai))
                 elif nm == 'FogMaxOpacity' and tn == 'FloatProperty':
                     buf.extend(write_prop_float(dst_art, nm, 0.30, ai))
@@ -877,15 +887,17 @@ def _port_twfc_lighting(src_pkgs: List[UPKPackage], dst_art: UPKPackage) -> Tupl
                 elif best_fog is not None and nm in ('OppositeLightColor', 'LightInscatteringColor', 'LightColor') and tn == 'StructProperty':
                     buf.extend(write_prop_struct(dst_art, nm, 'Color', best_fog[2], ai))
                 elif nm == 'StartDistance' and tn == 'FloatProperty':
-                    sd_val = max(3500.0, best_fog[3]) if (best_fog is not None and cn == 'HeightFogComponent') else (best_fog[3] if best_fog is not None else 3500.0)
+                    sd_val = max(6000.0, best_fog[3]) if (best_fog is not None and cn == 'HeightFogComponent') else (best_fog[3] if best_fog is not None else 6000.0)
                     buf.extend(write_prop_float(dst_art, nm, sd_val, ai))
                     saw_sd = True
                 else:
                     buf.extend(_write_prop_passthrough(dst_art, nm, tn, sn, ai, raw))
+            if disable_dup_hf and not saw_en:
+                buf.extend(write_prop_bool(dst_art, 'bEnabled', False))
             if cn == 'ExponentialHeightFogComponent' and not saw_maxop:
                 buf.extend(write_prop_float(dst_art, 'FogMaxOpacity', 0.30))
             if cn == 'HeightFogComponent' and not saw_sd:
-                buf.extend(write_prop_float(dst_art, 'StartDistance', 3500.0))
+                buf.extend(write_prop_float(dst_art, 'StartDistance', 6000.0))
             buf.extend(write_prop_none(dst_art))
             buf.extend(tail)
             e.data = bytes(buf)
@@ -933,6 +945,7 @@ def _port_twfc_lighting(src_pkgs: List[UPKPackage], dst_art: UPKPackage) -> Tupl
         lbuf.extend(write_prop_bool(dst_art, 'CastDynamicShadows', False))
         lbuf.extend(write_prop_bool(dst_art, 'bHasLightEverBeenBuiltIntoLightMap', False))
         lbuf.extend(write_prop_bool(dst_art, 'bForceDynamicLight', True))
+        lbuf.extend(_write_lighting_channels(dst_art, static=False, dynamic=True, bsp=True))
         lbuf.extend(write_prop_none(dst_art))
         lbuf.extend(b'\x00' * 8)
 
@@ -948,50 +961,28 @@ def _port_twfc_lighting(src_pkgs: List[UPKPackage], dst_art: UPKPackage) -> Tupl
         new_lc_refs.append(lref)
         lc_mats.extend(mat_bytes)
 
-    # Calibrate SkyLight with 65% desaturation + Beast GI bounce approximation
+    # Calibrate SkyLight for Dynamic/BSP fill ONLY (never Static=True! Keep moody low fill so baked shadows stay deep)
     if best_sky is not None:
-        sky_br = max(0.32, min(best_sky[0] * 2.2, 0.52))
+        sky_br = max(0.10, min(best_sky[0] * 0.75, 0.20))
         sky_col = _desat_bgra(best_sky[1], 0.65, 1.0)
-        sky_lbr = sky_br * 0.85
-        sky_lcol = _desat_bgra(best_sky[1], 0.75, 0.80)
+        sky_lbr = sky_br * 0.45
+        sky_lcol = _desat_bgra(best_sky[1], 0.75, 0.70)
     else:
-        sky_br = 0.20
-        sky_lbr = 0.16
+        sky_br = 0.12
+        sky_lbr = 0.05
         base_c = best_fog[2] if best_fog is not None else (twfc_lights[0][3] if twfc_lights else b'\x80\x88\x90\xff')
         sky_col = _desat_bgra(base_c, 0.65, 0.90)
-        sky_lcol = _desat_bgra(base_c, 0.75, 0.70)
+        sky_lcol = _desat_bgra(base_c, 0.75, 0.65)
 
     eng_imp = dst_art.find_import('Engine', 'Package')
     if eng_imp:
-        sky_cls = dst_art.find_import('SkyLightComponent', 'Class')
-        if sky_cls is None:
-            sky_cls = dst_art.add_import('Core', 'Class', eng_imp, 'SkyLightComponent')
+        if dst_art.find_import('SkyLightComponent', 'Class') is None:
+            dst_art.add_import('Core', 'Class', eng_imp, 'SkyLightComponent')
         def_sky = dst_art.find_import('Default__SkyLight', 'SkyLight')
         if def_sky is None:
             def_sky = dst_art.add_import('Engine', 'SkyLight', eng_imp, 'Default__SkyLight')
-        sky_arch = dst_art.find_import('SkyLightComponent0', 'SkyLightComponent')
-        if sky_arch is None and def_sky:
-            sky_arch = dst_art.add_import('Engine', 'SkyLightComponent', def_sky, 'SkyLightComponent0')
-        if sky_cls and sky_arch:
-            sbuf_l = bytearray(struct.pack('<2i', 0, 0))
-            sbuf_l.extend(write_prop_float(dst_art, 'Brightness', sky_br))
-            sbuf_l.extend(write_prop_struct(dst_art, 'LightColor', 'Color', sky_col))
-            sbuf_l.extend(write_prop_float(dst_art, 'LowerBrightness', sky_lbr))
-            sbuf_l.extend(write_prop_struct(dst_art, 'LowerColor', 'Color', sky_lcol))
-            sbuf_l.extend(write_prop_bool(dst_art, 'bEnabled', True))
-            sbuf_l.extend(write_prop_none(dst_art))
-            sbuf_l.extend(b'\x00' * 8)
-            sky_ref = dst_art.add_export(
-                class_index=sky_cls,
-                super_index=0,
-                outer_index=slca_ref,
-                obj_name='TWFC_SkyLight_0',
-                archetype_index=sky_arch,
-                object_flags=0x0007000100000000,
-                data=bytes(sbuf_l),
-            )
-            new_lc_refs.append(sky_ref)
-            lc_mats.extend(struct.pack('<16f', 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0))
+        if dst_art.find_import('SkyLightComponent0', 'SkyLightComponent') is None and def_sky:
+            dst_art.add_import('Engine', 'SkyLightComponent', def_sky, 'SkyLightComponent0')
 
     slca_exp = dst_art.exports[slca_ref - 1]
     sbuf = bytearray(struct.pack('<i', 0))
@@ -1065,7 +1056,7 @@ def _port_twfc_lighting(src_pkgs: List[UPKPackage], dst_art: UPKPackage) -> Tupl
                 pc_buf.extend(write_prop_float(dst_art, 'FalloffExponent', 2.5))
                 pc_buf.extend(write_prop_struct(dst_art, 'CachedParentToWorld', 'Matrix', unit_m))
                 pc_buf.extend(write_prop_struct(dst_art, 'LightGuid', 'Guid', guid))
-                pc_buf.extend(write_prop_float(dst_art, 'Brightness', min(max(br * 0.6, 0.45), 2.6)))
+                pc_buf.extend(write_prop_float(dst_art, 'Brightness', min(max(br * 0.40, 0.30), 1.6)))
                 pc_buf.extend(write_prop_struct(dst_art, 'LightColor', 'Color', col4))
                 pc_buf.extend(write_prop_bool(dst_art, 'CastShadows', False))
                 pc_buf.extend(write_prop_bool(dst_art, 'CastStaticShadows', False))
@@ -1193,7 +1184,8 @@ def _emit_tfoc_smc(
         cbuf.extend(struct.pack('<B5I', 1, 1, 0, 0, 2, 0))
         cbuf.extend(struct.pack('<i', 0))
         cbuf.extend(struct.pack('<i8f', norm_avg_ref, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0))
-        cbuf.extend(struct.pack('<i8f', dir_max_ref, scale_dm[0], scale_dm[1], scale_dm[2], scale_dm[3], 1.0, 1.0, 1.0, 1.0))
+        s0, s1, s2, _ = scale_dm
+        cbuf.extend(struct.pack('<i8f', dir_max_ref, s0, s1, s2, 1.0, max(1.0, s0 * 0.5), max(1.0, s1 * 0.5), max(1.0, s2 * 0.5), 1.0))
         cbuf.extend(struct.pack('<i', 0) + b'\x00' * 32)
         cbuf.extend(struct.pack('<4f', cs[0], cs[1], cb[0], cb[1]))
         cbuf.extend(struct.pack('<IB', 0, 0) + b'\x00' * 16)
