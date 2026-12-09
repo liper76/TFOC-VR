@@ -928,45 +928,16 @@ def _port_twfc_lighting(src_pkgs: List[UPKPackage], dst_art: UPKPackage) -> Tupl
     twfc_lights.sort(key=lambda x: x[1] * x[2], reverse=True)
     twfc_lights = twfc_lights[:220]
 
+    # 3. Clear StaticLightCollectionActor (zero shadowless point lights bleeding through walls — all StaticMeshes & BSP use Beast baked lightmaps!)
     new_lc_refs = []
     lc_mats = bytearray()
-    for idx_l, (mat16, rad, br, col4) in enumerate(twfc_lights):
-        guid = hashlib.md5(f'TWFC_PLC_{idx_l}_{mat16[12]:.1f}_{mat16[13]:.1f}'.encode()).digest()
-        mat_bytes = struct.pack('<16f', *mat16)
-        lbuf = bytearray(struct.pack('<2i', 0, 0))
-        lbuf.extend(write_prop_float(dst_art, 'Radius', rad))
-        lbuf.extend(write_prop_float(dst_art, 'FalloffExponent', 2.2))
-        lbuf.extend(write_prop_struct(dst_art, 'CachedParentToWorld', 'Matrix', mat_bytes))
-        lbuf.extend(write_prop_struct(dst_art, 'LightGuid', 'Guid', guid))
-        lbuf.extend(write_prop_float(dst_art, 'Brightness', min(br * 0.75, 10.0)))
-        lbuf.extend(write_prop_struct(dst_art, 'LightColor', 'Color', col4))
-        lbuf.extend(write_prop_bool(dst_art, 'CastShadows', False))
-        lbuf.extend(write_prop_bool(dst_art, 'CastStaticShadows', False))
-        lbuf.extend(write_prop_bool(dst_art, 'CastDynamicShadows', False))
-        lbuf.extend(write_prop_bool(dst_art, 'bHasLightEverBeenBuiltIntoLightMap', False))
-        lbuf.extend(write_prop_bool(dst_art, 'bForceDynamicLight', True))
-        lbuf.extend(_write_lighting_channels(dst_art, static=False, dynamic=True, bsp=True))
-        lbuf.extend(write_prop_none(dst_art))
-        lbuf.extend(b'\x00' * 8)
 
-        lref = dst_art.add_export(
-            class_index=plc_cls,
-            super_index=0,
-            outer_index=slca_ref,
-            obj_name=f'TWFC_PLC_{idx_l}',
-            archetype_index=plc_arch,
-            object_flags=0x0007000100000000,
-            data=bytes(lbuf),
-        )
-        new_lc_refs.append(lref)
-        lc_mats.extend(mat_bytes)
-
-    # Calibrate SkyLight for Dynamic/BSP fill ONLY (never Static=True! Keep moody low fill so baked shadows stay deep)
+    # Calibrate SkyLight for Dynamic player/weapon fill ONLY (never Static=True!)
     if best_sky is not None:
-        sky_br = max(0.10, min(best_sky[0] * 0.75, 0.20))
+        sky_br = max(0.10, min(best_sky[0] * 0.65, 0.16))
         sky_col = _desat_bgra(best_sky[1], 0.65, 1.0)
-        sky_lbr = sky_br * 0.45
-        sky_lcol = _desat_bgra(best_sky[1], 0.75, 0.70)
+        sky_lbr = sky_br * 0.40
+        sky_lcol = _desat_bgra(best_sky[1], 0.75, 0.65)
     else:
         sky_br = 0.12
         sky_lbr = 0.05
@@ -986,12 +957,11 @@ def _port_twfc_lighting(src_pkgs: List[UPKPackage], dst_art: UPKPackage) -> Tupl
 
     slca_exp = dst_art.exports[slca_ref - 1]
     sbuf = bytearray(struct.pack('<i', 0))
-    sbuf.extend(write_prop_array(dst_art, 'LightComponents', struct.pack(f'<I{len(new_lc_refs)}i', len(new_lc_refs), *new_lc_refs)))
+    sbuf.extend(write_prop_array(dst_art, 'LightComponents', struct.pack('<I', 0)))
     sbuf.extend(write_prop_none(dst_art))
-    sbuf.extend(lc_mats)
     slca_exp.data = bytes(sbuf)
 
-    # 4. Spawn standalone SkyLight + spatially distributed PointLight actors in PersistentLevel
+    # 4. Spawn ONLY standalone SkyLight for dynamic player/weapon fill (zero shadowless point lights!)
     extra_light_actors: List[int] = []
     pl_ref = dst_art.find_export('PersistentLevel', 'Level')
     if pl_ref and eng_imp:
@@ -1013,7 +983,7 @@ def _port_twfc_lighting(src_pkgs: List[UPKPackage], dst_art: UPKPackage) -> Tupl
             sc_buf.extend(write_prop_float(dst_art, 'LowerBrightness', sky_lbr))
             sc_buf.extend(write_prop_struct(dst_art, 'LowerColor', 'Color', sky_lcol))
             sc_buf.extend(write_prop_bool(dst_art, 'bEnabled', True))
-            sc_buf.extend(_write_lighting_channels(dst_art, static=False, dynamic=True, bsp=True))
+            sc_buf.extend(_write_lighting_channels(dst_art, static=False, dynamic=True, bsp=False))
             sc_buf.extend(write_prop_none(dst_art))
             sc_buf.extend(b'\x00' * 8)
             sc_ref = dst_art.add_export(
@@ -1028,57 +998,7 @@ def _port_twfc_lighting(src_pkgs: List[UPKPackage], dst_art: UPKPackage) -> Tupl
             dst_art.exports[sa_ref - 1].data = bytes(sa_buf)
             extra_light_actors.append(sa_ref)
 
-        pl_actor_cls = dst_art.find_import('PointLight', 'Class')
-        if pl_actor_cls is None:
-            pl_actor_cls = dst_art.add_import('Core', 'Class', eng_imp, 'PointLight')
-        def_pl = dst_art.find_import('Default__PointLight', 'PointLight')
-        if def_pl is None:
-            def_pl = dst_art.add_import('Engine', 'PointLight', eng_imp, 'Default__PointLight')
-        if pl_actor_cls and plc_cls and plc_arch and def_pl:
-            chosen_pls = []
-            for item in twfc_lights:
-                lx, ly, lz = item[0][12], item[0][13], item[0][14]
-                if all((lx - c[0][12])**2 + (ly - c[0][13])**2 + (lz - c[0][14])**2 > 650.0**2 for c in chosen_pls):
-                    chosen_pls.append(item)
-                    if len(chosen_pls) >= 64:
-                        break
-            for d_idx, (mat16, rad, br, col4) in enumerate(chosen_pls):
-                lx, ly, lz = mat16[12], mat16[13], mat16[14]
-                pa_ref = dst_art.add_export(
-                    class_index=pl_actor_cls, super_index=0, outer_index=pl_ref,
-                    obj_name=f'TWFC_DynPointLight_{d_idx}', archetype_index=def_pl,
-                    object_flags=0x0007000100000000, data=b'',
-                )
-                unit_m = struct.pack('<16f', 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, lx, ly, lz, 1.0)
-                guid = hashlib.md5(f'TWFC_DPL_{d_idx}_{lx:.1f}_{ly:.1f}'.encode()).digest()
-                pc_buf = bytearray(struct.pack('<2i', 0, 0))
-                pc_buf.extend(write_prop_float(dst_art, 'Radius', min(max(rad * 0.85, 450.0), 3200.0)))
-                pc_buf.extend(write_prop_float(dst_art, 'FalloffExponent', 2.5))
-                pc_buf.extend(write_prop_struct(dst_art, 'CachedParentToWorld', 'Matrix', unit_m))
-                pc_buf.extend(write_prop_struct(dst_art, 'LightGuid', 'Guid', guid))
-                pc_buf.extend(write_prop_float(dst_art, 'Brightness', min(max(br * 0.40, 0.30), 1.6)))
-                pc_buf.extend(write_prop_struct(dst_art, 'LightColor', 'Color', col4))
-                pc_buf.extend(write_prop_bool(dst_art, 'CastShadows', False))
-                pc_buf.extend(write_prop_bool(dst_art, 'CastStaticShadows', False))
-                pc_buf.extend(write_prop_bool(dst_art, 'CastDynamicShadows', False))
-                pc_buf.extend(write_prop_bool(dst_art, 'bHasLightEverBeenBuiltIntoLightMap', False))
-                pc_buf.extend(write_prop_bool(dst_art, 'bForceDynamicLight', True))
-                pc_buf.extend(_write_lighting_channels(dst_art, static=False, dynamic=True, bsp=True))
-                pc_buf.extend(write_prop_none(dst_art))
-                pc_buf.extend(b'\x00' * 8)
-                pc_ref = dst_art.add_export(
-                    class_index=plc_cls, super_index=0, outer_index=pa_ref,
-                    obj_name=f'TWFC_DynPointLightLC_{d_idx}', archetype_index=plc_arch,
-                    object_flags=0x0007000100000000, data=bytes(pc_buf),
-                )
-                pa_buf = bytearray(struct.pack('<i', -1))
-                pa_buf.extend(write_prop_obj(dst_art, 'LightComponent', pc_ref))
-                pa_buf.extend(write_prop_struct(dst_art, 'Location', 'Vector', struct.pack('<3f', lx, ly, lz)))
-                pa_buf.extend(write_prop_none(dst_art))
-                dst_art.exports[pa_ref - 1].data = bytes(pa_buf)
-                extra_light_actors.append(pa_ref)
-
-    return len(new_lc_refs), slca_ref, extra_light_actors, twfc_pp
+    return 0, slca_ref, extra_light_actors, twfc_pp
 
 
 def soften_donor_fog(pkg: UPKPackage) -> None:
@@ -1376,13 +1296,14 @@ def inject_twfc_art(
             cls_smca, arch_smca, cls_smc, arch_smc, art_idx, stats,
         ))
 
-        # 2. BSP UModel floors/walls/ramps -> textured solid StaticMeshes (DefaultMaterial kept hidden with collision)
-        bsp_meshes = conv.convert_bsp_model(f'TWFC_BSP_{art_idx}')
+        # 2. BSP UModel floors/walls/ramps -> textured solid StaticMeshes WITH original WFC Beast baked lightmaps!
+        bsp_lm_map = {-(k + 1): v for k, v in lm_map.items() if k < 0}
+        bsp_meshes = conv.convert_bsp_model(f'TWFC_BSP_{art_idx}', bsp_lm_map=bsp_lm_map)
         # 3. BlockingVolumes in src_art -> hidden solid collision StaticMesh
         blk_art = conv.convert_blocking_volumes(src_art, f'TWFC_BLK_ART_{art_idx}')
         extra_meshes = list(bsp_meshes)
         if blk_art:
-            extra_meshes.append((blk_art, True))
+            extra_meshes.append((blk_art, True, None))
 
         if extra_meshes:
             bsp_smca = dst_art.add_export(
@@ -1396,12 +1317,14 @@ def inject_twfc_art(
             )
             e_refs = []
             e_mats = bytearray()
-            for idx_m, (mref, is_hid) in enumerate(extra_meshes):
+            for idx_m, (mref, is_hid, b_lm) in enumerate(extra_meshes):
                 smc_r = _emit_tfoc_smc(
                     dst_art, bsp_smca, cls_smc, arch_smc,
                     f'TWFC_BSMC_{art_idx}_{idx_m}',
-                    mref, hidden_game=is_hid,
+                    mref, hidden_game=is_hid, lm_info=b_lm,
                 )
+                if b_lm is not None:
+                    stats['lm_smcs'] += 1
                 e_refs.append(smc_r)
                 e_mats.extend(_identity_fmatrix())
             abuf = bytearray(struct.pack('<i', 0))

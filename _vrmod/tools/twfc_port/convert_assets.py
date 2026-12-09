@@ -1150,8 +1150,16 @@ class AssetConverter:
             if src_k in twfc_vecs:
                 merged_vecs[dst_k] = twfc_vecs[src_k]
 
-        # Merge scalars: preserve donor Roughness/BRDF defaults, apply TWFC scalars
+        # Merge scalars: clear donor monitor-screen brighten/cubemap-washout defaults, then apply TWFC scalars
         merged_scalars = dict(donor_scalars)
+        merged_scalars['Diffuse_ReflectionIntensity'] = 0.08
+        merged_scalars['DiffuseIntensity'] = 0.90
+        if 'Clr_S_Darken_Intensity' in merged_scalars:
+            merged_scalars['Clr_S_Darken_Intensity'] = 0.0
+        if 'Clr_S_Brighten_Power' in merged_scalars:
+            merged_scalars['Clr_S_Brighten_Power'] = 1.0
+        if 'Clr_S_Brighten_Shift' in merged_scalars:
+            merged_scalars['Clr_S_Brighten_Shift'] = 0.0
         if is_noemiss:
             merged_scalars['EmissiveIntensity'] = 0.0
         elif 'EmissiveIntensity' in twfc_scalars:
@@ -1162,12 +1170,12 @@ class AssetConverter:
             merged_scalars['EmissiveIntensity'] = 0.0
 
         scalar_clamps = {
-            'DiffuseIntensity': (0.2, 2.5),
+            'DiffuseIntensity': (0.2, 1.05),
             'NormalMapIntensity': (0.1, 3.0),
-            'SpecularIntensity': (0.1, 3.0),
+            'SpecularIntensity': (0.1, 2.5),
             'SpecularPower': (5.0, 500.0),
             'SpecPowerAdd': (0.0, 2.0),
-            'Diffuse_ReflectionIntensity': (0.1, 4.0),
+            'Diffuse_ReflectionIntensity': (0.02, 0.18),
             'DetailUTiling': (0.5, 64.0),
             'DetailVTiling': (0.5, 64.0),
             'DetailNormalMapIntensity': (0.0, 2.0),
@@ -2588,6 +2596,7 @@ class AssetConverter:
         tris: List[Tuple[int, int, int]],
         mat_ref: int,
         box_elems: Optional[List[Tuple[Tuple[float, ...], float, float, float]]] = None,
+        uvs2: Optional[List[Tuple[float, float]]] = None,
     ) -> Optional[int]:
         if not verts or not tris or self.cls_sm is None:
             return None
@@ -2635,6 +2644,8 @@ class AssetConverter:
         bounds_sub.extend(write_prop_float(self.dst, 'SphereRadius', rad))
         bounds_sub.extend(write_prop_none(self.dst))
         out.extend(write_prop_struct(self.dst, 'Bounds', 'BoxSphereBounds', bytes(bounds_sub)))
+        if uvs2 is not None:
+            out.extend(write_prop_int(self.dst, 'LightMapCoordinateIndex', 1))
         out.extend(write_prop_int(self.dst, 'InternalVersion', 19))
         out.extend(write_prop_struct(self.dst, 'LightingGuid', 'Guid', guid))
         out.extend(write_prop_none(self.dst))
@@ -2652,12 +2663,20 @@ class AssetConverter:
         out.extend(struct.pack('<4I', 12, nv, 12, nv))
         for x, y, z in verts:
             out.extend(struct.pack('<3f', x, y, z))
-        out.extend(struct.pack('<6I', 1, 16, nv, 1, 16, nv))
-        for (nx, ny, nz), (u, v) in zip(normals, uvs):
-            up = (1.0, 0.0, 0.0) if abs(nz) > 0.9 else (0.0, 0.0, 1.0)
-            tx = _vec_norm(_vec_cross(up, (nx, ny, nz)))
-            def pn(c): return max(0, min(255, int(c * 127.5 + 127.5)))
-            out.extend(struct.pack('<4B4B2f', pn(tx[0]), pn(tx[1]), pn(tx[2]), 127, pn(nx), pn(ny), pn(nz), 255, u, v))
+        if uvs2 is not None:
+            out.extend(struct.pack('<6I', 2, 24, nv, 1, 24, nv))
+            for (nx, ny, nz), (u, v), (u2, v2) in zip(normals, uvs, uvs2):
+                up = (1.0, 0.0, 0.0) if abs(nz) > 0.9 else (0.0, 0.0, 1.0)
+                tx = _vec_norm(_vec_cross(up, (nx, ny, nz)))
+                def pn(c): return max(0, min(255, int(c * 127.5 + 127.5)))
+                out.extend(struct.pack('<4B4B4f', pn(tx[0]), pn(tx[1]), pn(tx[2]), 127, pn(nx), pn(ny), pn(nz), 255, u, v, u2, v2))
+        else:
+            out.extend(struct.pack('<6I', 1, 16, nv, 1, 16, nv))
+            for (nx, ny, nz), (u, v) in zip(normals, uvs):
+                up = (1.0, 0.0, 0.0) if abs(nz) > 0.9 else (0.0, 0.0, 1.0)
+                tx = _vec_norm(_vec_cross(up, (nx, ny, nz)))
+                def pn(c): return max(0, min(255, int(c * 127.5 + 127.5)))
+                out.extend(struct.pack('<4B4B2f', pn(tx[0]), pn(tx[1]), pn(tx[2]), 127, pn(nx), pn(ny), pn(nz), 255, u, v))
         out.extend(struct.pack('<5I', 0, 0, 4, 0, nv))
         out.extend(struct.pack('<2I', 2, nt * 3))
         for i0, i1, i2 in tris:
@@ -2672,8 +2691,12 @@ class AssetConverter:
     # ------------------------------------------------------------------
     # TWFC BSP UModel -> Textured Solid TFOC StaticMeshes (+ RB_BodySetup!)
     # ------------------------------------------------------------------
-    def convert_bsp_model(self, name_prefix: str = 'TWFC_BSP') -> List[Tuple[int, bool]]:
-        """Parse PersistentLevel.Model BSP geometry and emit textured solid StaticMeshes grouped by (material, hidden)."""
+    def convert_bsp_model(
+        self,
+        name_prefix: str = 'TWFC_BSP',
+        bsp_lm_map: Optional[Dict[int, Tuple[int, int, Tuple[float, float, float, float], Tuple[float, float], Tuple[float, float]]]] = None,
+    ) -> List[Tuple[int, bool, Optional[Tuple[int, int, Tuple[float, float, float, float], Tuple[float, float], Tuple[float, float]]]]]:
+        """Parse PersistentLevel.Model BSP geometry and emit textured solid StaticMeshes grouped by (material, hidden, lightmap)."""
         pl = self.src.find_export('PersistentLevel', 'Level')
         if pl is None:
             return []
@@ -2720,7 +2743,7 @@ class AssetConverter:
         except Exception:
             return []
 
-        by_mat: Dict[Tuple[int, bool], List[Tuple[List[Tuple[float, float, float]], Tuple[float, float, float], List[Tuple[float, float]], Any]]] = {}
+        by_mat: Dict[Tuple[int, bool, Any], List[Tuple[List[Tuple[float, float, float]], Tuple[float, float, float], List[Tuple[float, float]], List[Tuple[float, float]], Any]]] = {}
         for ni in range(ncnt):
             no = nodes_off + ni * 64
             i_vert_pool, i_surf = struct.unpack_from(en + '2i', d, no + 16)
@@ -2734,13 +2757,17 @@ class AssetConverter:
             if poly_flags & 0x04000001:
                 continue
             poly_pts = []
+            poly_uvs2 = []
             valid = True
             for k in range(num_verts):
-                pv = struct.unpack_from(en + 'i', d, verts_off + (i_vert_pool + k) * 24)[0]
+                voff = verts_off + (i_vert_pool + k) * 24
+                pv = struct.unpack_from(en + 'i', d, voff)[0]
                 if pv < 0 or pv >= pcnt:
                     valid = False
                     break
+                su, sv = struct.unpack_from(en + '2f', d, voff + 8)
                 poly_pts.append(points[pv])
+                poly_uvs2.append((su, sv))
             if not valid:
                 continue
 
@@ -2752,18 +2779,19 @@ class AssetConverter:
             dst_mat = self.convert_material(mat_src)
             # Only DefaultMaterial / hidden materials / PF_Invisible are hidden; pf==0x0 with real materials must render!
             is_hid_bsp = (mat_src <= 0) or (mat_src in self.hidden_mats)
-            bkey = (dst_mat, is_hid_bsp)
+            lm_info = bsp_lm_map.get(ni) if (bsp_lm_map and not is_hid_bsp) else None
+            bkey = (dst_mat, is_hid_bsp, lm_info)
             poly_uvs = []
             for pt in poly_pts:
                 rel = _vec_sub(pt, base_pt)
                 poly_uvs.append((_vec_dot(rel, vec_u) / 128.0, _vec_dot(rel, vec_v) / 128.0))
             box = _oriented_slab_box_for_poly(poly_pts, norm, thickness=28.0)
-            by_mat.setdefault(bkey, []).append((poly_pts, norm, poly_uvs, box))
+            by_mat.setdefault(bkey, []).append((poly_pts, norm, poly_uvs, poly_uvs2, box))
 
-        out_meshes: List[Tuple[int, bool]] = []
+        out_meshes: List[Tuple[int, bool, Any]] = []
         chunk_idx = 0
 
-        def _flush_chunk(c_mat: int, c_hid: bool, cv: list, cn: list, cuv: list, ct: list, cb: list) -> None:
+        def _flush_chunk(c_mat: int, c_hid: bool, c_lm: Any, cv: list, cn: list, cuv: list, cuv2: list, ct: list, cb: list) -> None:
             nonlocal chunk_idx
             if not ct:
                 return
@@ -2772,31 +2800,34 @@ class AssetConverter:
                 cv, cn, cuv, ct,
                 c_mat,
                 box_elems=cb,
+                uvs2=(cuv2 if c_lm is not None else None),
             )
             if sm_ref:
-                out_meshes.append((sm_ref, c_hid))
+                out_meshes.append((sm_ref, c_hid, c_lm))
                 chunk_idx += 1
 
-        for (dst_mat, is_hid_bsp), polys in by_mat.items():
+        for (dst_mat, is_hid_bsp, lm_info), polys in by_mat.items():
             c_verts: List[Tuple[float, float, float]] = []
             c_norms: List[Tuple[float, float, float]] = []
             c_uvs: List[Tuple[float, float]] = []
+            c_uvs2: List[Tuple[float, float]] = []
             c_tris: List[Tuple[int, int, int]] = []
             c_boxes = []
-            for poly_pts, norm, poly_uvs, box in polys:
+            for poly_pts, norm, poly_uvs, poly_uvs2, box in polys:
                 if c_tris and (len(c_verts) + len(poly_pts) > 50000 or len(c_boxes) >= 1500):
-                    _flush_chunk(dst_mat, is_hid_bsp, c_verts, c_norms, c_uvs, c_tris, c_boxes)
-                    c_verts, c_norms, c_uvs, c_tris, c_boxes = [], [], [], [], []
+                    _flush_chunk(dst_mat, is_hid_bsp, lm_info, c_verts, c_norms, c_uvs, c_uvs2, c_tris, c_boxes)
+                    c_verts, c_norms, c_uvs, c_uvs2, c_tris, c_boxes = [], [], [], [], [], []
                 base_vi = len(c_verts)
-                for pt, uv in zip(poly_pts, poly_uvs):
+                for pt, uv, uv2 in zip(poly_pts, poly_uvs, poly_uvs2):
                     c_verts.append(pt)
                     c_norms.append(norm)
                     c_uvs.append(uv)
+                    c_uvs2.append(uv2)
                 for k in range(1, len(poly_pts) - 1):
                     c_tris.append((base_vi, base_vi + k, base_vi + k + 1))
                 if box:
                     c_boxes.append(box)
-            _flush_chunk(dst_mat, is_hid_bsp, c_verts, c_norms, c_uvs, c_tris, c_boxes)
+            _flush_chunk(dst_mat, is_hid_bsp, lm_info, c_verts, c_norms, c_uvs, c_uvs2, c_tris, c_boxes)
         return out_meshes
 
     # ------------------------------------------------------------------
@@ -3174,7 +3205,7 @@ def convert_twfc_lightmaps_for_pkg(
             except Exception:
                 pass
 
-    # Group all lightmapped SMCs by their (t0, t1, t2) triplet
+    # Group all lightmapped SMCs AND BSP ModelComponent nodes by their (t0, t1, t2) triplet
     triplets: Dict[Tuple[int, int, int], List[Tuple[int, Tuple, Tuple, Tuple, Tuple, Tuple]]] = {}
     for i, e in enumerate(src_pkg.exports):
         if src_pkg.export_class_name(e) != 'StaticMeshComponent':
@@ -3183,6 +3214,59 @@ def convert_twfc_lightmaps_for_pkg(
         if parsed is not None:
             t0, t1, t2, s0, s1, s2, cscale, cbias = parsed
             triplets.setdefault((t0, t1, t2), []).append((i + 1, s0, s1, s2, cscale, cbias))
+
+    # Also parse ALL ModelComponent BSP FLightMap2D elements (negative key = -(node_idx + 1))
+    be = src_pkg.big_endian
+    en = '>' if be else '<'
+    for i, e in enumerate(src_pkg.exports):
+        if src_pkg.export_class_name(e) != 'ModelComponent':
+            continue
+        try:
+            pos, _ = parse_props(src_pkg, e.data, find_props_start(src_pkg, e.data))
+            d = e.data[pos:]
+            if len(d) < 24:
+                continue
+            _, _mref, ecnt = struct.unpack_from(en + '2iI', d, 0)
+            if ecnt == 0 or ecnt > 200:
+                continue
+            self_b = struct.pack(en + 'i', i + 1)
+            pos_list = []
+            idx_s = 12
+            while True:
+                k = d.find(self_b, idx_s)
+                if k < 0:
+                    break
+                pos_list.append(k)
+                idx_s = k + 4
+            if len(pos_list) != ecnt:
+                continue
+            for k_idx, k in enumerate(pos_list):
+                ncnt = struct.unpack_from(en + 'I', d, k + 8)[0]
+                if ncnt == 0 or ncnt > 5000:
+                    continue
+                nodes = struct.unpack_from(en + f'{ncnt}H', d, k + 12)
+                end_k = pos_list[k_idx + 1] if k_idx + 1 < len(pos_list) else len(d)
+                sub = d[k + 12 + ncnt * 2 : end_k]
+                for o in range(0, len(sub) - 75, 2):
+                    t0 = struct.unpack_from(en + 'i', sub, o)[0]
+                    t1 = struct.unpack_from(en + 'i', sub, o + 20)[0]
+                    t2 = struct.unpack_from(en + 'i', sub, o + 40)[0]
+                    if 0 < t0 <= len(src_pkg.exports) and 0 < t1 <= len(src_pkg.exports) and 0 < t2 <= len(src_pkg.exports):
+                        if (
+                            src_pkg.export_class_name(src_pkg.exports[t0 - 1]) == 'LightMapTexture2D'
+                            and src_pkg.export_class_name(src_pkg.exports[t1 - 1]) == 'LightMapTexture2D'
+                            and src_pkg.export_class_name(src_pkg.exports[t2 - 1]) == 'LightMapTexture2D'
+                        ):
+                            s0 = struct.unpack_from(en + '4f', sub, o + 4)
+                            s1 = struct.unpack_from(en + '4f', sub, o + 24)
+                            s2 = struct.unpack_from(en + '4f', sub, o + 44)
+                            cscale = struct.unpack_from(en + '2f', sub, o + 60)
+                            cbias = struct.unpack_from(en + '2f', sub, o + 68)
+                            for ni in nodes:
+                                triplets.setdefault((t0, t1, t2), []).append((-(ni + 1), s0, s1, s2, cscale, cbias))
+                            break
+        except Exception:
+            pass
 
     out_map: Dict[int, Tuple[int, int, Tuple[float, float, float, float], Tuple[float, float], Tuple[float, float]]] = {}
     for trip_idx, ((t0, t1, t2), charts) in enumerate(triplets.items()):
