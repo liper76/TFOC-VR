@@ -177,18 +177,18 @@ void BindBar(Lever& lever)
     static const int components = PropOffset("Engine.Actor.Components");
     static const int meshOff = PropOffset("Engine.SkeletalMeshComponent.SkeletalMesh");
     if (meshOff < 0) return;
+    uintptr_t table = ReadU32((uintptr_t)GetModuleHandleW(nullptr) + 0x1601A60);
+    if (!table) return;
     for (int i = 0; i < 32; i++) {
         uintptr_t comp = ArrayItem(lever.actor, components, i, 32);
         if (!comp || !Named(ObjClass(comp), "SkeletalMeshComponent")) continue;
         uintptr_t mesh = ReadU32(comp + meshOff);
-        if (!Named(mesh, "AP_InteractLever_SKEL")) continue;
-        // The skeletal reference table and bone record layout are documented in body.cpp.
-        uintptr_t table = ReadU32((uintptr_t)GetModuleHandleW(nullptr) + 0x1601A60);
+        if (!mesh || !IsLiveObject(mesh)) continue;
         unsigned index = ReadU32(mesh + 0x68);
-        if (!table || index > 4096) return;
+        if (index > 4096) continue;
         uintptr_t ref = ReadU32(table + index * 0x20 + 8);
         unsigned count = ReadU32(table + index * 0x20 + 12);
-        if (!ref || count > 400) return;
+        if (!ref || count > 400) continue;
         int hinge = -1, bar = -1;
         for (unsigned k = 0; k < count; k++) {
             char name[64];
@@ -196,11 +196,22 @@ void BindBar(Lever& lever)
             if (!strcmp(name, "C_Robo04_XT")) hinge = (int)k;
             else if (!strcmp(name, "C_Robo05_XT")) bar = (int)k;
         }
-        if (hinge < 0 || bar < 0) return;
+        // Fallback for non-AP_InteractLever_SKEL meshes (e.g. Decepticon levers): match Pivot/Hinge + Handle/Bar/Lever bones
+        if (hinge < 0 || bar < 0) {
+            for (unsigned k = 0; k < count; k++) {
+                char name[64];
+                if (!FNameStr(ReadU32(ref + k * 0x30 + 0x20), name, sizeof name)) continue;
+                if (hinge < 0 && (strstr(name, "Hinge") || strstr(name, "Pivot") || strstr(name, "Base"))) hinge = (int)k;
+                else if (bar < 0 && (strstr(name, "Handle") || strstr(name, "Bar") || strstr(name, "Lever"))) bar = (int)k;
+            }
+        }
+        if (hinge < 0 || bar < 0) continue;
+        char mn[64] = "?";
+        ObjName(mesh, mn, sizeof mn);
         lever.component = comp;
         lever.hinge = hinge;
         lever.bar = bar;
-        Log("lever: the crossbar bound (hinge bone %d, crossbar bone %d)", hinge, bar);
+        Log("lever: the crossbar bound on %s (hinge bone %d, crossbar bone %d)", mn, hinge, bar);
         return;
     }
 }
@@ -653,7 +664,11 @@ static bool IsLeverFast(uintptr_t actor)
     auto it = g_leverClsCache.find(cls);
     if (it != g_leverClsCache.end()) return it->second;
     if (g_leverClsCache.size() > 4096) g_leverClsCache.clear();
-    bool match = Named(cls, "TnInteractLever");
+    static uintptr_t s_leverCls = 0;
+    if (!s_leverCls) s_leverCls = FindObject("TransContent.TnInteractLever");
+    char cn[96] = {};
+    bool match = (s_leverCls && IsA(actor, s_leverCls)) ||
+                 (ObjName(cls, cn, sizeof cn) && strstr(cn, "InteractLever") != nullptr);
     g_leverClsCache[cls] = match;
     return match;
 }

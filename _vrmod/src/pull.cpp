@@ -264,7 +264,7 @@ int KindOfClass(uintptr_t c)
     if (ObjName(c, name, sizeof name)) {
         if (strstr(name, "TnInteractStore")) kind = 8;
         else if (strstr(name, "TnInteractDetpack")) kind = 16;
-        else if (!strcmp(name, "TnInteractLever")) kind = 32;
+        else if (strstr(name, "InteractLever")) kind = 32;
         else if (strstr(name, "TnInteractFuseBox")) kind = 64;
         else if (!strstr(name, "AudioLog") && !strstr(name, "Purchasable")) {
             if (strstr(name, "PickupFactory")) kind = 1;
@@ -698,13 +698,14 @@ void Scan(uintptr_t pawn, bool log)
         budget -= take;
         g_round.actor += take;
         for (uint32_t a : actors) {
-            if (!a || n >= 128) continue;
+            if (!a) continue;
             int kind = KindOf(a);
             if (!kind) continue;
             if (kind & 8) { NoteStore(a); continue; }
             if (kind & 16) { PlantNoteActor(a); continue; }
             if (kind & 32) { LeverNoteActor(a); continue; }
             if (kind & 64) { FuseNoteActor(a); continue; }
+            if (n >= 128) continue;
             if (g_inEscalation.load(std::memory_order_relaxed)) continue;
             bool factory = (kind & 3) == 1;
             if (factory && FactoryEmpty(a) && g_fly.actor != a) continue;   // taken (empty)
