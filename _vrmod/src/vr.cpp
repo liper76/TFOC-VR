@@ -11010,7 +11010,7 @@ static const SettingItem kSettings[] = {
     { 5, nullptr, L"#", L"\x0418\x0437\x043E\x0431\x0440\x0430\x0436\x0435\x043D\x0438\x0435", L"Image", 0, 0, 0, 0 },   // -- Изображение
     { 5, L"VR", L"FovScale", L"\x041F\x043E\x043B\x0435 \x0437\x0440\x0435\x043D\x0438\x044F \x00D7", L"Field of view \x00D7", 1, 0.05f, 0.5f, 1.5f },
     { 5, L"VR", L"RenderScale", L"\x0420\x0430\x0437\x0440\x0435\x0448\x0435\x043D\x0438\x0435 (\x043F\x043E\x0441\x043B\x0435 \x043F\x0435\x0440\x0435\x0437\x0430\x043F\x0443\x0441\x043A\x0430)", L"Resolution (after restart)", 1, 0.05f, 0, 2 },
-    { 5, L"VR", L"NearClip", L"\x0411\x043B\x0438\x0436\x043D\x044F\x044F \x0433\x0440\x0430\x043D\x0438\x0446\x0430 \x0432\x0438\x0434\x0438\x043C\x043E\x0441\x0442\x0438", L"Near clipping distance", 30, 5, 1, 100 },
+    { 5, L"VR", L"NearClip", L"\x0411\x043B\x0438\x0436\x043D\x044F\x044F \x0433\x0440\x0430\x043D\x0438\x0446\x0430 \x0432\x0438\x0434\x0438\x043C\x043E\x0441\x0442\x0438", L"Near clipping distance", 4, 2, 1, 100 },
     { 5, L"VR", L"MotionBlur", L"\x0420\x0430\x0437\x043C\x044B\x0442\x0438\x0435 \x0432 \x0434\x0432\x0438\x0436\x0435\x043D\x0438\x0438 (Motion Blur)", L"Motion Blur (off = sharper VR)", 0, 1, 0, 1 },
     { 5, L"VR", L"DamageVignette", L"\x041F\x043E\x043A\x0440\x0430\x0441\x043D\x0435\x043D\x0438\x0435 \x0432 \x0433\x043B\x0430\x0437\x0430\x0445 (\x0443\x0440\x043E\x043D / HP)", L"Damage vignette in eyes", 1, 1, 0, 1 },
     { 5, nullptr, L"#", L"HUD", L"HUD", 0, 0, 0, 0 },   // -- HUD

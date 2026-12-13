@@ -6132,14 +6132,14 @@ static void VehicleSeatCompose(uintptr_t comp, const float* a, int n)
         if (g_vehRestCache[ci].mesh == g_vsk.mesh && g_vehRestCache[ci].bone == g_seatRest.bone) { vCache = &g_vehRestCache[ci]; break; }
     }
     if (!g_seatRest.rest) {
-        if (isFlying && vCache && vCache->settled) {
+        if (vCache && vCache->settled) {
             g_seatRest.pos = vCache->pos;
             g_seatRest.rot = vCache->rot;
             g_seatRest.rest = true;
             g_seatRest.at = now;
         } else {
             if (!g_seatRest.settleAt) g_seatRest.settleAt = now;
-            const DWORD settleMs = isFlying ? 80u : 400u;
+            const DWORD settleMs = 80u;
             if (now - g_seatRest.settleAt < settleMs) return;
             // Strip terrain slope / mid-dive hull pitch & roll from l2w before capturing bone rest pose,
             // while preserving genuine >65 deg mesh-axis bind orientations or >45 deg skeletal bind orientations.
@@ -6151,16 +6151,16 @@ static void VehicleSeatCompose(uintptr_t comp, const float* a, int n)
             float bRDeg = fabsf((short)(uint16_t)bR * degPerUU);
             bool boneAxis = !isSwoop && (bPDeg > 45.0f || bRDeg > 45.0f);
             g_seatRest.rot = (boneAxis || still) ? boneOnly : RotatorToMat(0, bY, 0);
-            // For flying jets entering mid-pitch/mid-bank, un-rotate hull pitch/roll out of pr so the rest offset is level!
+            // Un-rotate hull pitch/roll out of pr so entering a vehicle on a slope or mid-dive still gets a level rest offset.
             Vec3 prInit = pr;
-            if (isFlying && (l2wPDeg > 2.0f || l2wRDeg > 2.0f) && l2wPDeg <= 65.0f && l2wRDeg <= 65.0f) {
+            if ((l2wPDeg > 2.0f || l2wRDeg > 2.0f) && l2wPDeg <= 65.0f && l2wRDeg <= 65.0f) {
                 Mat3 hullTilt = Mul(l2wInYaw, Tr(l2wLevel));
                 prInit = Mul(Tr(hullTilt), pr);
             }
             g_seatRest.pos = prInit;
             g_seatRest.rest = true;
             g_seatRest.at = now;
-            if (isFlying && !vCache) {
+            if (!vCache) {
                 int slot = (g_vehRestCacheN < 8) ? g_vehRestCacheN++ : 7;
                 vCache = &g_vehRestCache[slot];
                 *vCache = { g_vsk.mesh, g_seatRest.bone, g_seatRest.pos, g_seatRest.rot, false, 0 };
@@ -6173,7 +6173,7 @@ static void VehicleSeatCompose(uintptr_t comp, const float* a, int n)
                 sy.x, sy.y, sy.z, ey.x, ey.y, ey.z);
         }
     } else if ((still && level && l2wPDeg < 4.0f && l2wRDeg < 4.0f) ||
-               (isFlying && vCache && !vCache->settled && l2wPDeg < 3.0f && l2wRDeg < 3.0f && bonePitchDeg < 3.0f && boneRollDeg < 3.0f)) {
+               (vCache && !vCache->settled && l2wPDeg < 3.0f && l2wRDeg < 3.0f && bonePitchDeg < 3.0f && boneRollDeg < 3.0f)) {
         DWORD dtMs = now - g_seatRest.at;
         float dt = dtMs * 0.001f;
         float k = 1.0f - expf(-(dt < 0.1f ? dt : 0.1f) / 0.5f);
@@ -6181,13 +6181,13 @@ static void VehicleSeatCompose(uintptr_t comp, const float* a, int n)
         Mat3 bl;
         for (int r = 0; r < 3; r++) for (int c = 0; c < 3; c++) bl.m[r][c] = g_seatRest.rot.m[r][c] + (rr.m[r][c] - g_seatRest.rot.m[r][c]) * k;
         g_seatRest.rot = Orthonormal(bl);
-        if (isFlying && vCache) {
+        if (vCache) {
             vCache->pos = g_seatRest.pos;
             vCache->rot = g_seatRest.rot;
             vCache->levelMs += (dtMs < 100u ? dtMs : 100u);
             if (vCache->levelMs >= 500u) {
                 vCache->settled = true;
-                Log("body: flying vehicle seat rest locked permanently for mesh %08X (pos %.0f %.0f %.0f)",
+                Log("body: vehicle seat rest locked permanently for mesh %08X (pos %.0f %.0f %.0f)",
                     (unsigned)g_vsk.mesh, vCache->pos.x, vCache->pos.y, vCache->pos.z);
             }
         }

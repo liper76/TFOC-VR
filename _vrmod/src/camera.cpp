@@ -2171,9 +2171,12 @@ static int __fastcall HookLineCheck(void* world, void* edx, uint8_t* hit, void* 
         fromPawn = sqrtf(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]);
         for (int k = 0; k < 3; k++) l[k] = end[k] - start[k];
         len = sqrtf(l[0] * l[0] + l[1] * l[1] + l[2] * l[2]);
-        Vec3 ad = RotatorToMat(g_aimPov.pitch, g_aimPov.yaw, 0).col(0);
+        const TPOV& refPov = (fresh && g_vehicleShotValid && !onTurret) ? g_vehicleShot : g_aimPov;
+        Vec3 steerDir = RotatorToMat(g_aimPov.pitch, g_aimPov.yaw, 0).col(0);
+        float alongSteer = len > 0.0f ? (l[0] * steerDir.x + l[1] * steerDir.y + l[2] * steerDir.z) / len : 0.0f;
+        Vec3 ad = RotatorToMat(refPov.pitch, refPov.yaw, 0).col(0);
         along = len > 0.0f ? (l[0] * ad.x + l[1] * ad.y + l[2] * ad.z) / len : 0.0f;
-        float o[3] = { start[0] - g_aimPov.x, start[1] - g_aimPov.y, start[2] - g_aimPov.z };
+        float o[3] = { start[0] - refPov.x, start[1] - refPov.y, start[2] - refPov.z };
         float t = o[0] * ad.x + o[1] * ad.y + o[2] * ad.z;
         float q[3] = { o[0] - ad.x * t, o[1] - ad.y * t, o[2] - ad.z * t };
         bool offRay = q[0] * q[0] + q[1] * q[1] + q[2] * q[2] > 25.0f || t < -1.0f;
@@ -2190,7 +2193,7 @@ static int __fastcall HookLineCheck(void* world, void* edx, uint8_t* hit, void* 
             const float minLen = (BodyIsBruticus() || WeaponsTRexForm()) ? 600.0f : isWepTrace ? 180.0f : 5000.0f;
             const float minAlong = isWepTrace ? 0.85f : 0.995f;
             bool aimed = on && fresh && len > minLen && along > minAlong && fromPawn < maxFromPawn;
-            if (fresh && g_vehicleShotValid && flags == 0x228bf && len > minLen && fromPawn < maxFromPawn && along > 0.995f) {
+            if (fresh && g_vehicleShotValid && flags == 0x228bf && len > minLen && fromPawn < maxFromPawn && alongSteer > 0.995f) {
                 Vec3 shot = RotatorToMat(g_vehicleShot.pitch, g_vehicleShot.yaw, 0).col(0);
                 s2[0] = g_vehicleShot.x; s2[1] = g_vehicleShot.y; s2[2] = g_vehicleShot.z;
                 e2[0] = s2[0] + shot.x * len; e2[1] = s2[1] + shot.y * len; e2[2] = s2[2] + shot.z * len;
@@ -2199,10 +2202,10 @@ static int __fastcall HookLineCheck(void* world, void* edx, uint8_t* hit, void* 
             }
             // the game's own start a step ahead along the ray stays - unless a wall is in that step (the barrel at a
             // wall: the trace jumped past it and the shot went through)
-            float ao[3] = { g_aimPov.x, g_aimPov.y, g_aimPov.z }, wt;
+            float ao[3] = { refPov.x, refPov.y, refPov.z }, wt;
             if (aimed && !offRay && !fromCurWep && t > 1.0f && WorldWallHit(pawn, ao, start, &wt)) offRay = true;
             if (aimed && offRay) {
-                s2[0] = g_aimPov.x; s2[1] = g_aimPov.y; s2[2] = g_aimPov.z;
+                s2[0] = refPov.x; s2[1] = refPov.y; s2[2] = refPov.z;
                 if (along > 0.99f) {
                     for (int k = 0; k < 3; k++) e2[k] = s2[k] + l[k];
                 } else {
@@ -5184,7 +5187,7 @@ static bool FirstPerson(uintptr_t cam, TPOV* pov, const VREyeView& eye)
             float sh[3];
             bool have = seatOn && BodyVehicleSeatShift(sh);
             if (have) g_seatShiftLast = Vec3{ sh[0], sh[1], sh[2] };
-            const float shiftTau = (have && flying) ? 0.05f : 0.25f;
+            const float shiftTau = have ? 0.04f : 0.25f;
             g_seatShiftW += ((have ? 1.0f : 0.0f) - g_seatShiftW) * (1.0f - expf(-pdt / shiftTau));
             if (g_seatShiftW < 0.002f) g_seatShiftW = 0.0f;
             if (g_seatShiftW > 0.998f) g_seatShiftW = 1.0f;
@@ -6178,15 +6181,45 @@ static bool FirstPerson(uintptr_t cam, TPOV* pov, const VREyeView& eye)
                         float outMag = 0.25f * ramp + 0.75f * powf(aw, 0.75f);
                         stick = (smoothW > 0.0f ? 1.0f : -1.0f) * fminf(outMag, 1.0f);
                     }
+                    static int velOffB = -2, curFormOffB = -2, carSimOffB = -2, allWOff = -2, anyWOff = -2;
+                    static uint32_t allWMask = 0, anyWMask = 0;
+                    if (velOffB == -2) {
+                        velOffB = PropOffset("Engine.Actor.Velocity");
+                        curFormOffB = PropOffset("TransGame.TnPawn._CurrentForm");
+                        carSimOffB = PropOffset("TransGame.TnCarForm._CarSimulation");
+                        allWOff = PropOffset("TransGame.TnCarSimulation._AllWheelsOnTheGround", &allWMask);
+                        anyWOff = PropOffset("TransGame.TnCarSimulation._AnyWheelOnTheGround", &anyWMask);
+                    }
+                    int allW = 1, anyW = 1;
+                    uintptr_t formB = (curFormOffB > 0) ? ReadU32(pawn + curFormOffB) : 0;
+                    uintptr_t simB = (formB && carSimOffB > 0) ? ReadU32(formB + carSimOffB) : 0;
+                    if (simB && IsLiveObject(simB)) {
+                        if (allWOff > 0 && allWMask) allW = (ReadU32(simB + allWOff) & allWMask) ? 1 : 0;
+                        if (anyWOff > 0 && anyWMask) anyW = (ReadU32(simB + anyWOff) & anyWMask) ? 1 : 0;
+                    }
+                    float fwdSpd = 0.0f;
+                    if (velOffB > 0) {
+                        int vp = (int)ReadU32(pawn + rotOff), vr = (int)ReadU32(pawn + rotOff + 8);
+                        Vec3 vFwd = RotatorToMat(vp, vyaw, vr).col(0);
+                        float pv[3] = {};
+                        if (ReadVec(pawn + velOffB, pv))
+                            fwdSpd = pv[0] * vFwd.x + pv[1] * vFwd.y + pv[2] * vFwd.z;
+                    }
+                    // TnCarSimulation applies inverted yaw torque whenever !_AllWheelsOnTheGround (bumps/slopes/airborne),
+                    // and ground steering also reverses when moving backwards (fwdSpd < -150 uu/s). Flip stick sign there
+                    // so boost steering always turns toward the left-hand arrow without opposite-sign runaway.
+                    if (boostDrivingNow && (allW == 0 || fwdSpd < -150.0f)) {
+                        stick = -stick;
+                    }
                     g_vehicleSteer = stick;
 
                     static DWORD told = 0;
                     if (boostDrivingNow && GetTickCount() - told > 400u) {
                         told = GetTickCount();
-                        Log("camera: boost - the arrow %.0f deg, the vehicle %.0f deg turning %.0f deg/s (%.0f deg ahead): raw %.0f eff %.0f deg, steer %.2f (w=%.2f)",
+                        Log("camera: boost - arrow %.0f veh %.0f turn %.0f deg/s: raw %.0f eff %.0f steer %.2f (w=%d/%d vFwd=%.0f)",
                             arrowYawRad * 57.29578f, vyawRad * 57.29578f,
-                            rate * 57.29578f, ahead * 57.29578f, rawErr * 57.29578f, effErr * 57.29578f,
-                            (float)g_vehicleSteer, smoothW);
+                            rate * 57.29578f, rawErr * 57.29578f, effErr * 57.29578f, (float)g_vehicleSteer,
+                            allW, anyW, fwdSpd);
                     }
                 }
             } else g_vehicleSteer = fminf(fmaxf(err * kUURotToRad / (25.0f * 0.0174533f), -1.0f), 1.0f);
@@ -9548,7 +9581,7 @@ static float g_m32Scale = -0.999f;
 static void UpdateNearClip()
 {
     float n = g_cfg.nearClip > 0.0f ? g_cfg.nearClip : 100.0f;
-    if (BodyIsBruticus() && n < 55.0f) n = 55.0f;
+    if (BodyIsBruticus() && n < 12.0f) n = 12.0f;
     // Gentle NearClip clearance in Mode 1 (1P Limbs): keeps stray neck/collar edges out of the lenses while keeping arms & legs crisp!
     if (g_cfg.transformMode == 1 && !g_scene && !g_vvChaseNow) {
         const float xEnv = WeaponsTransformEnvelope();

@@ -165,7 +165,7 @@ struct Config {
     int   foregripSet = 0;               // 0 = taken from the gun's model
     float abilityYield = 0.0f;     // seconds the arms play the animation after an ability button (0 = never)
     float noNearFade = 600.0f;      // first person: robots closer than this (Unreal units) are not faded out (0 = game fades)
-    float nearClip = 30.0f;         // near clipping plane (Unreal units; game uses 100 = 0.5 m at VR scale)
+    float nearClip = 4.0f;          // near clipping plane (Unreal units; game uses 100 = 0.5 m at VR scale)
     int   showBody = 1;             // first person: 0 = arms only, 1 = arms + legs (torso hidden), 2 = whole body
     float limbThickness = 0.65f;     // first person: upper arms drawn thinner (1 = original), on top of armSize
     int   armJoin = 2;               // thinner arms: 2 = full length, each piece drawn in towards the arm's line; 1 = the arm
@@ -196,7 +196,7 @@ struct Config {
     float chaseHeight = 358.5327f;     // chase camera: height above the vehicle origin
     float vehicleWorldScale = 140.0f; // vehicle form: Unreal units per metre (0 = WorldScale); smaller = the drive feels faster
     float vehicleHeadLeash = 0.15f; // vehicle form: the head may lean this far (m) from the seat; walking in the room drags the seat along
-    int vehicleSeatOnMesh = 1;      // vehicle form: the seat rides on the vehicle's body (its tilt): 0 off, 1 flying forms, 2 all
+    int vehicleSeatOnMesh = 2;      // vehicle form: the seat rides on the vehicle's body (its tilt): 0 off, 1 flying forms, 2 all
     int menuInWorld = 1;            // a menu pausing the game (the store, the pause menu): the frozen world in stereo, the menu on the panel
     int storeScreen = 1;            // ... and the store's menu on the Teletraan's console (StoreScreenAt), not before the eyes
     float storeScreenAt[4] = { 30.0f, 0.0f, -25.0f, 1.4f };   // its place: UU before the console's surface, UU right, UU up from the eyes; its width (m)
