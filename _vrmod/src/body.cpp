@@ -1026,6 +1026,7 @@ static void SyncWeaponMuzzleSockets(uintptr_t weapon, int gunSide, const float* 
 // and the skeleton's static BindPose (zero runtime world-Z roll contamination from cutscenes or prone animations).
 static Mat3 CanonicalRightWeaponMap();
 static Mat3 MirrorGunMap(const Mat3& m);
+static void BindPose(int b, Mat3& r, Vec3& p);
 
 static bool ResolveWeaponSocketMap(uintptr_t weapon, int gunSide, const Arm& arm, const float* a,
                                    Mat3& outElbMap, Vec3& outMuzzleInElb,
@@ -1131,11 +1132,13 @@ static bool ResolveWeaponSocketMap(uintptr_t weapon, int gunSide, const Arm& arm
     uint32_t sData = ReadU32(pickedSkel + oSockets), sNum = ReadU32(pickedSkel + oSockets + 4);
     if (sData < 0x10000 || sNum == 0 || sNum > 64) return false;
 
-    const float* eb = a + elbowBone * 8;
-    Mat3 elbRot = QuatToMat(eb[0], eb[1], eb[2], eb[3]);
-    Vec3 elbPos = V3(eb + 4);
+    // ALWAYS use static BindPose for reference skeleton transformations (NEVER live SpaceBases `a`,
+    // which holds mid-swap / lowered-arm animation poses and twists the left hand by ~90 deg!).
+    Mat3 elbBind = { { { 1, 0, 0 }, { 0, 1, 0 }, { 0, 0, 1 } } };
+    Vec3 elbBindPos = {};
+    BindPose(elbowBone, elbBind, elbBindPos);
 
-    Vec3 sumPos = {}, sumFwd = {};
+    Vec3 sumPos = {}, sumFwd = {}, sumUp = {};
     Vec3 refFwd = {};
     bool hasRefFwd = false;
     int bestRank = 0, usedN = 0;
@@ -1153,7 +1156,7 @@ static bool ResolveWeaponSocketMap(uintptr_t weapon, int gunSide, const Arm& arm
                 for (int k = 0; k < prefN; ++k) if (prefNames[k] == sFn) { match = true; break; }
             } else if (mode == 1) {
                 int r = MuzzleSocketRank(sName);
-                if (r > bestRank) { bestRank = r; sumPos = sumFwd = {}; hasRefFwd = false; usedN = 0; match = true; }
+                if (r > bestRank) { bestRank = r; sumPos = sumFwd = sumUp = {}; hasRefFwd = false; usedN = 0; match = true; }
                 else if (r > 0 && r == bestRank) match = true;
             }
             if (!match) continue;
@@ -1192,15 +1195,18 @@ static bool ResolveWeaponSocketMap(uintptr_t weapon, int gunSide, const Arm& arm
                     }
                 }
                 if (!foundPiece && mb >= 0 && mb < g_sk.n) {
-                    const float* mbb = a + mb * 8;
-                    mbInElbRot = Mul(Tr(elbRot), QuatToMat(mbb[0], mbb[1], mbb[2], mbb[3]));
-                    mbInElbPos = Mul(Tr(elbRot), Sub(V3(mbb + 4), elbPos));
+                    Mat3 mbBind = {};
+                    Vec3 mbBindPos = {};
+                    BindPose(mb, mbBind, mbBindPos);
+                    mbInElbRot = Mul(Tr(elbBind), mbBind);
+                    mbInElbPos = Mul(Tr(elbBind), Sub(mbBindPos, elbBindPos));
                 }
             }
             Mat3 relM = RotatorToMat(rr[0], rr[1], rr[2]);
             Mat3 mRot = Mul(mbInElbRot, relM);
             Vec3 mPos = Add(mbInElbPos, Mul(mbInElbRot, Vec3{ rl[0], rl[1], rl[2] }));
             Vec3 mFwd = { mRot.m[0][0], mRot.m[1][0], mRot.m[2][0] };
+            Vec3 mUp  = { mRot.m[0][2], mRot.m[1][2], mRot.m[2][2] };
             Vec3 rlV  = { rl[0], rl[1], rl[2] };
             if (mb == elbowBone && Len(rlV) > 20.0f &&
                 Dot(Vec3{ relM.m[0][0], relM.m[1][0], relM.m[2][0] }, Nrm(rlV)) < -0.5f) {
@@ -1213,6 +1219,7 @@ static bool ResolveWeaponSocketMap(uintptr_t weapon, int gunSide, const Arm& arm
             }
             sumPos = Add(sumPos, mPos);
             sumFwd = Add(sumFwd, mFwd);
+            sumUp  = Add(sumUp,  mUp);
             if (usedN == 0) {
                 strcpy_s(firstSockName, sName);
                 strcpy_s(firstBoneName, bName);
@@ -1224,7 +1231,7 @@ static bool ResolveWeaponSocketMap(uintptr_t weapon, int gunSide, const Arm& arm
 
     Vec3 mPos = Scl(sumPos, 1.0f / (float)usedN);
     Vec3 fwd = Nrm(sumFwd);
-    // Construct roll-free upright basis strictly from static canonical skeleton bind axes (never runtime world Z!)
+    // Construct roll-free upright basis strictly from static canonical skeleton bind axes (never live SpaceBases!)
     Vec3 canonFwd = {}, canonUp = {};
     if (gunSide == 1 || g_arm[1].elbow < 0 || !g_arm[1].bindWepOk) {
         Mat3 canonWpn = (gunSide == 0) ? MirrorGunMap(CanonicalRightWeaponMap()) : CanonicalRightWeaponMap();
@@ -1232,17 +1239,17 @@ static bool ResolveWeaponSocketMap(uintptr_t weapon, int gunSide, const Arm& arm
         canonFwd = { canonElb.m[0][0], canonElb.m[0][1], canonElb.m[0][2] };
         canonUp  = { canonElb.m[2][0], canonElb.m[2][1], canonElb.m[2][2] };
     } else {
-        // Mirror Right Elbow canonical posture across character Y=0 plane in BindPose Component Space
-        // so L_Arm03_Elbow_XB / L_Weapon_XB local bone axis flips never invert canonFwd or canonUp.
-        const float* ebR = a + g_arm[1].elbow * 8;
-        Mat3 elbBindR = QuatToMat(ebR[0], ebR[1], ebR[2], ebR[3]);
+        // Mirror Right Elbow canonical posture across character Y=0 plane strictly in static BindPose Component Space!
+        Mat3 elbBindR = {};
+        Vec3 elbBindRPos = {};
+        BindPose(g_arm[1].elbow, elbBindR, elbBindRPos);
         Mat3 canonElbR = Mul(CanonicalRightWeaponMap(), Tr(g_arm[1].wFromE));
         Vec3 rFwdComp = Mul(elbBindR, Vec3{ canonElbR.m[0][0], canonElbR.m[0][1], canonElbR.m[0][2] });
         Vec3 rUpComp  = Mul(elbBindR, Vec3{ canonElbR.m[2][0], canonElbR.m[2][1], canonElbR.m[2][2] });
         Vec3 lFwdComp = { rFwdComp.x, -rFwdComp.y, rFwdComp.z };
         Vec3 lUpComp  = { rUpComp.x,  -rUpComp.y,  rUpComp.z };
-        canonFwd = Nrm(Mul(Tr(elbRot), lFwdComp));
-        canonUp  = Nrm(Mul(Tr(elbRot), lUpComp));
+        canonFwd = Nrm(Mul(Tr(elbBind), lFwdComp));
+        canonUp  = Nrm(Mul(Tr(elbBind), lUpComp));
     }
     float canonDot = Dot(fwd, canonFwd);
     if (canonDot < 0.45f) {
@@ -1259,7 +1266,17 @@ static bool ResolveWeaponSocketMap(uintptr_t weapon, int gunSide, const Arm& arm
         }
         return false;
     }
-    Vec3 right = Nrm(Cross(canonUp, fwd));
+    Vec3 upRef = canonUp;
+    float sockUpDot = 0.0f;
+    if (Len(sumUp) > 1e-4f) {
+        Vec3 mUpN = Nrm(sumUp);
+        sockUpDot = Dot(mUpN, canonUp);
+        if (fabsf(sockUpDot) > 0.65f) {
+            // Exact model-authored upright axis (mirrored on left-hand -Z sockets) when consistent with top of gun!
+            upRef = (sockUpDot >= 0.0f) ? mUpN : Scl(mUpN, -1.0f);
+        }
+    }
+    Vec3 right = Nrm(Cross(upRef, fwd));
     Vec3 up = Nrm(Cross(fwd, right));
     outElbMap = Tr(FromCols(fwd, right, up));
     outMuzzleInElb = mPos;
@@ -1272,8 +1289,8 @@ static bool ResolveWeaponSocketMap(uintptr_t weapon, int gunSide, const Arm& arm
         s_lastLoggedSide = gunSide;
         char wn[64] = "?";
         ObjName(ObjClass(weapon), wn, sizeof wn);
-        Log("body: auto-aligned %s (%c, elbow-frame) from socket %s (bone=%s, n=%d, muzElb=(%.1f %.1f %.1f) uu, canonDot=%.2f)",
-            wn, gunSide ? 'R' : 'L', firstSockName, firstBoneName, usedN, mPos.x, mPos.y, mPos.z, canonDot);
+        Log("body: auto-aligned %s (%c, BindPose elbow) from socket %s (bone=%s, n=%d, muzElb=(%.1f %.1f %.1f) uu, canonDot=%.2f, sockUpDot=%.2f, usedSockUp=%d)",
+            wn, gunSide ? 'R' : 'L', firstSockName, firstBoneName, usedN, mPos.x, mPos.y, mPos.z, canonDot, sockUpDot, fabsf(sockUpDot) > 0.65f ? 1 : 0);
     }
     return true;
 }
@@ -3315,10 +3332,10 @@ void ArmsIK(uintptr_t comp, float* a, int n, bool liveDrawRefresh = false)
                 s_sockDone = (g_gunPieceN > 0) || s_sockOk;
                 if (!s_sockOk) {
                     if (gunSide == 0 && g_arm[1].elbow >= 0 && g_arm[1].bindWepOk) {
-                        const float* ebL = a + G.elbow * 8;
-                        const float* ebR = a + g_arm[1].elbow * 8;
-                        Mat3 elbBindL = QuatToMat(ebL[0], ebL[1], ebL[2], ebL[3]);
-                        Mat3 elbBindR = QuatToMat(ebR[0], ebR[1], ebR[2], ebR[3]);
+                        Mat3 elbBindL = {}, elbBindR = {};
+                        Vec3 elbBindLPos = {}, elbBindRPos = {};
+                        BindPose(G.elbow, elbBindL, elbBindLPos);
+                        BindPose(g_arm[1].elbow, elbBindR, elbBindRPos);
                         Mat3 canonElbR = Mul(CanonicalRightWeaponMap(), Tr(g_arm[1].wFromE));
                         Vec3 rFwdComp = Mul(elbBindR, Vec3{ canonElbR.m[0][0], canonElbR.m[0][1], canonElbR.m[0][2] });
                         Vec3 rUpComp  = Mul(elbBindR, Vec3{ canonElbR.m[2][0], canonElbR.m[2][1], canonElbR.m[2][2] });
@@ -4429,12 +4446,16 @@ void Crouch(uintptr_t comp, float* a, int n, bool liveDrawRefresh = false)
             return;
 
     uintptr_t pawn = CameraFirstPersonPawn();
-    if (!pawn || CameraSceneOn() || BodyExecutionAnimActive(pawn) ||
+    if (!pawn || CameraSceneOn() || CameraPawnIsProne() || BodyExecutionAnimActive(pawn) ||
         (CameraSpecialMove() && !CameraGrappleAirborne() && !LeverInteractionActive()) ||
         WeaponsMountedTurret(pawn) || WeaponsVehicleForm() || WeaponsTRexForm()) {
         if (!liveDrawRefresh) {
             g_foot[0].valid = g_foot[1].valid = false;
             g_ikLastT.QuadPart = 0;
+            if (CameraPawnIsProne()) {
+                g_ikStandW = 0.0f;
+                g_ikAirW = 0.0f;
+            }
         }
         return;
     }
@@ -7171,7 +7192,9 @@ static void UpdateBossHitCapsules(
 
 static void RunRobotVRIK(uintptr_t comp, float* a, int n, bool liveDrawRefresh)
 {
-    const float bw = WeaponsBodyWeight() * CameraCutsceneGlideBodyWeight();
+    const float armSceneW = CameraSceneArmBlend();
+    const float armBlendS = armSceneW * armSceneW * (3.0f - 2.0f * armSceneW);
+    const float bw = WeaponsBodyWeight() * CameraCutsceneGlideBodyWeight() * armBlendS;
     const float xEnv = WeaponsTransformEnvelope();
     const bool vrik3p = g_dbgVrik3P > 0;
     if (!vrik3p) {
@@ -7226,12 +7249,13 @@ static void RunRobotVRIK(uintptr_t comp, float* a, int n, bool liveDrawRefresh)
             SetEmptyHandWeaponHidden(0, false);
             UpdateBruticusShield(ObjOuter(comp), false);
         }
-        if (!vrik3p && (WeaponsTransforming() || xEnv > 0.01f)) {
-            if (g_cfg.transformMode == 1) {
+        if (!vrik3p && (CameraSceneOn() || WeaponsTransforming() || xEnv > 0.01f)) {
+            if (g_cfg.transformMode == 1 && !CameraSceneOn()) {
                 FindArms(g_sk.mesh);
                 HideRobotTorsoKeepLimbs(a, n);
             } else {
                 int showT = g_cfg.showBody;
+                if (showT == 2 && CameraSceneOn() && g_cfg.cutsceneHideChest) showT = 1;
                 for (int i = 0; i < n; i++) {
                     int r = g_sk.hideRoot[i];
                     if (r >= 0) {

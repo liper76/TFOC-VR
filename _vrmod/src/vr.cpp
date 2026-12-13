@@ -25,6 +25,7 @@
 #include <vector>
 #include <atomic>
 #include <deque>
+#include <exception>
 #include <mutex>
 #include <algorithm>
 #include <math.h>
@@ -15161,6 +15162,28 @@ static PFN_Present g_origPresent;
 static PFN_Present1 g_origPresent1;
 static std::atomic<long> g_frames;
 
+static void RunVRFrameGuarded(IDXGISwapChain* sc)
+{
+    try {
+        VRFrame(sc);
+        if (!xr.running) FlatOverlayPresent(sc);
+    } catch (const std::exception& e) {
+        static DWORD s_lastCppErrAt = 0;
+        DWORD now = GetTickCount();
+        if (now - s_lastCppErrAt > 1500) {
+            s_lastCppErrAt = now;
+            Log("vr: recovered C++ exception in VRFrame: %s", e.what() ? e.what() : "(unknown)");
+        }
+    } catch (...) {
+        static DWORD s_lastUnkErrAt = 0;
+        DWORD now = GetTickCount();
+        if (now - s_lastUnkErrAt > 1500) {
+            s_lastUnkErrAt = now;
+            Log("vr: recovered unknown C++ exception in VRFrame");
+        }
+    }
+}
+
 static void OnPresent(IDXGISwapChain* sc, UINT flags)
 {
     if (flags & DXGI_PRESENT_TEST) return;
@@ -15196,8 +15219,7 @@ static void OnPresent(IDXGISwapChain* sc, UINT flags)
     }
     static void* s_faultAt;
     __try {
-        VRFrame(sc);
-        if (!xr.running) FlatOverlayPresent(sc);
+        RunVRFrameGuarded(sc);
     } __except (s_faultAt = (GetExceptionInformation())->ExceptionRecord->ExceptionAddress, EXCEPTION_EXECUTE_HANDLER) {
         HMODULE self = nullptr;
         GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, (LPCWSTR)&OnPresent, &self);

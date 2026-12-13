@@ -548,6 +548,8 @@ uint32_t g_gfxFrameSeq = 1;
 uint32_t g_gfxLastOrderSeq = 0;
 uint32_t g_gfxDrawOrder = 0;
 std::atomic<uint32_t> g_modalDrawnSeq{ 0 };
+std::atomic<uint32_t> g_customCharDrawnSeq{ 0 };
+std::atomic<void*> g_customCharView{ nullptr };
 std::atomic<bool> g_menuPtrActive{ false };
 std::atomic<bool> g_gfxMenuHover{ false };
 bool g_loggedCursorHide = false;
@@ -563,7 +565,10 @@ uint8_t ClassifyDrawnView(void* view, uint8_t* outMenuTag = nullptr)
         if (ViewOf(m) != view) continue;
         uintptr_t info = ReadU32(m + kPlayerInfo);
         if (info && IsLiveObject(info) && ObjName(info, n, sizeof n)) {
-            if (outMenuTag && (strstr(n, "MessagePrompt") || strstr(n, "TextPrompt"))) *outMenuTag = 3;
+            if (outMenuTag) {
+                if (strstr(n, "MessagePrompt") || strstr(n, "TextPrompt")) *outMenuTag = 3;
+                else if (strstr(n, "CustomTransformers") || strstr(n, "CustomChar")) *outMenuTag = 1;
+            }
             if (strstr(n, "Cursor") || !_stricmp(n, "NewCursor")) return kViewCursor;
             if (strstr(n, "Saving") || strstr(n, "Loading") || strstr(n, "LoadScreen") ||
                 strstr(n, "MovieLoader") || strstr(n, "Fade") || strstr(n, "Notifies") ||
@@ -604,7 +609,8 @@ DrawnEntry& NoteDrawn(void* view)
         g_drawn[slot].classifiedAt = now;
     } else {
         const bool gapRestart = (now - g_drawn[slot].at > 200u);
-        const bool recheckInteractive = (g_drawn[slot].kind == kViewInteractive && now - g_drawn[slot].classifiedAt > 250u);
+        const DWORD recheckInt = (g_drawn[slot].menuTag == 0) ? 60u : 250u;
+        const bool recheckInteractive = (g_drawn[slot].kind == kViewInteractive && now - g_drawn[slot].classifiedAt > recheckInt);
         if (gapRestart || recheckInteractive) {
             g_drawn[slot].kind = ClassifyDrawnView(view, &g_drawn[slot].menuTag);
             g_drawn[slot].classifiedAt = now;
@@ -613,6 +619,10 @@ DrawnEntry& NoteDrawn(void* view)
         }
     }
     if (g_drawn[slot].menuTag == 3) g_modalDrawnSeq.store(g_gfxFrameSeq, std::memory_order_relaxed);
+    if (g_drawn[slot].menuTag == 1) {
+        g_customCharDrawnSeq.store(g_gfxFrameSeq, std::memory_order_relaxed);
+        g_customCharView.store(view, std::memory_order_release);
+    }
     g_drawn[slot].at = now;
     g_drawn[slot].frameSeq = g_gfxFrameSeq;
     g_drawn[slot].drawOrder = order;
@@ -817,6 +827,19 @@ bool GfxIsModalPromptDrawn()
     return s != 0 && (g_gfxFrameSeq - s) <= 2u;
 }
 
+bool GfxIsCustomCharMovieDrawn()
+{
+    uint32_t s = g_customCharDrawnSeq.load(std::memory_order_relaxed);
+    if (s != 0 && (g_gfxFrameSeq - s) <= 4u && IsViewRecentlyDrawn(g_customCharView.load(std::memory_order_relaxed), 400))
+        return true;
+    return false;
+}
+
+void* GfxCustomCharView()
+{
+    return GfxIsCustomCharMovieDrawn() ? g_customCharView.load(std::memory_order_relaxed) : nullptr;
+}
+
 bool GfxAutoConfirmModalActive()
 {
     return GfxIsModalPromptDrawn() && CameraIsL01BridgeLookAround();
@@ -833,6 +856,27 @@ bool GfxMovieNumber(void* view, const char* path, double& outVal)
     GFxValue v = {};
     bool ok = CallGet(view, path, &v) && (v.type & 0xF) == 3;
     if (ok) outVal = v.n;
+    Release(v);
+    return ok;
+}
+
+bool GfxMovieBool(void* view, const char* path, bool& outVal)
+{
+    if (!view || !path || !path[0]) return false;
+    GFxValue v = {};
+    if (!CallGet(view, path, &v)) {
+        Release(v);
+        return false;
+    }
+    const unsigned t = v.type & 0xFu;
+    bool ok = false;
+    if (t == 2) {
+        outVal = (v.b != 0);
+        ok = true;
+    } else if (t == 3) {
+        outVal = (v.n != 0.0);
+        ok = true;
+    }
     Release(v);
     return ok;
 }

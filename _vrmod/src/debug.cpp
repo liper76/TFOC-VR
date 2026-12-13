@@ -1655,6 +1655,32 @@ static void RunLine(const char* line)
         GrepObjects(a, v > 0 ? (int)v : 50);
     } else if (!strncmp(line, "gfx", 3)) {
         GfxQueue(line);
+    } else if (!_stricmp(line, "ui")) {
+        int flOff = PropOffset("GFxUI.GFxMoviePlayer.bMovieIsOpen");
+        int miOff = PropOffset("GFxUI.GFxMoviePlayer.MovieInfo");
+        if (miOff <= 0) miOff = 0x90;
+        uintptr_t base = FindObject("GFxUI.GFxMoviePlayer", FindObject("Class"));
+        auto tracked = UIMoviePlayers();
+        Log("uidump: flOff=+%X miOff=+%X tracked=%u gfxDrawn=%d gfxView=%p",
+            flOff, miOff, (unsigned)tracked.size(), GfxIsCustomCharMovieDrawn() ? 1 : 0, GfxCustomCharView());
+        for (uint32_t i = 0, n = ObjCount(); base && i < n; i++) {
+            uintptr_t o = ObjAt(i);
+            if (!o || !IsA(o, base)) continue;
+            char nm[96] = "", cn[64] = "", mn[96] = "", path[256] = "";
+            if (ObjName(o, nm, sizeof nm) && !strncmp(nm, "Default__", 9)) continue;
+            ObjName(ObjClass(o), cn, sizeof cn);
+            ObjPath(o, path, sizeof path);
+            if (strstr(path, "Default__")) continue;
+            uint32_t f = (flOff > 0) ? ReadU32(o + flOff) : 0;
+            uintptr_t mi = ReadU32(o + miOff);
+            if (mi && IsLiveObject(mi)) ObjName(mi, mn, sizeof mn);
+            uintptr_t mv = ReadU32(o + 0x30);
+            uintptr_t vw = mv ? ReadU32(mv + 0x34) : 0;
+            bool inTrk = false;
+            for (uintptr_t t : tracked) if (t == o) { inTrk = true; break; }
+            Log("uidump: %08X cls=%s trk=%d flags=%08X movie=%s view=%08X path=%s",
+                (unsigned)o, cn, inTrk ? 1 : 0, f, mn[0] ? mn : "-", (unsigned)vw, path);
+        }
     } else if (!strncmp(line, "vrkb ", 5) || !_stricmp(line, "vrkb") ||
                !strncmp(line, "voice ", 6) || !_stricmp(line, "voice") ||
                !strncmp(line, "chat ", 5) || !strncmp(line, "xp ", 3) || !_stricmp(line, "xp")) {

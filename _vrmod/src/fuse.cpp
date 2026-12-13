@@ -5,9 +5,12 @@
 // haptics as the player physically slides the fuse into the socket.
 #include "common.h"
 #include "vrmath.h"
+#include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstring>
 #include <mutex>
+#include <vector>
 
 namespace {
 std::mutex fuseMutex;
@@ -15,7 +18,7 @@ uintptr_t fuseSite;
 Vec3 socketAt, outside;         // VR local space (m)
 Vec3 socketWorld, outsideWorld; // World space (uu)
 DWORD siteSeen;
-int holding = -1;
+std::atomic<int> holding{ -1 };
 Vec3 pickedAt;
 DWORD insertedAt;
 DWORD lastBuzzAt;
@@ -47,8 +50,9 @@ struct FuseHold {
 
 struct FuseOffsets {
     bool init;
-    int candidate, rot, hotspot, desired, desiredRot, attached, users, conds;
-    int disabled, condDis, hiddenGame, absT, absR, absS, translation, compRot, scale, l2w, reattach;
+    int candidate, rot, hotspot, desired, desiredRot, baseMesh, attached, comps, users, conds;
+    int disabled, condDis, hiddenGame, absT, absR, absS, translation, compRot, scale, l2w, bounds, reattach;
+    int skelMesh, spaceBases, sockets, sockName, sockBone, sockLoc, sockRot;
     uint32_t disabledMask, condDisMask, hiddenMask, absTMask, absRMask, absSMask, reattachMask;
 } g_off;
 
@@ -61,7 +65,9 @@ void InitOffsets()
     g_off.hotspot = PropOffset("TransGame.TnInteractBase.HotSpotLocationOffset");
     g_off.desired = PropOffset("TransGame.TnInteractBase.DesiredLocationOffset");
     g_off.desiredRot = PropOffset("TransGame.TnInteractBase.DesiredRotationOffset");
+    g_off.baseMesh = PropOffset("TransGame.TnInteractBase.BaseMesh");
     g_off.attached = PropOffset("TransGame.TnInteractBase.AttachedMeshes");
+    g_off.comps = PropOffset("Engine.Actor.Components");
     g_off.users = PropOffset("TransGame.TnInteractBase.Users");
     g_off.conds = PropOffset("TransGame.TnInteractBase.UseConditions");
     g_off.disabled = PropOffset("TransGame.TnInteractBase._Disabled", &g_off.disabledMask);
@@ -74,7 +80,15 @@ void InitOffsets()
     g_off.compRot = PropOffset("Engine.PrimitiveComponent.Rotation");
     g_off.scale = PropOffset("Engine.PrimitiveComponent.Scale");
     g_off.l2w = PropOffset("Engine.PrimitiveComponent.LocalToWorld");
+    g_off.bounds = PropOffset("Engine.PrimitiveComponent.Bounds");
     g_off.reattach = PropOffset("Engine.ActorComponent.bNeedsReattach", &g_off.reattachMask);
+    g_off.skelMesh = PropOffset("Engine.SkeletalMeshComponent.SkeletalMesh");
+    g_off.spaceBases = PropOffset("Engine.SkeletalMeshComponent.SpaceBases");
+    g_off.sockets = PropOffset("Engine.SkeletalMesh.Sockets");
+    g_off.sockName = PropOffset("Engine.SkeletalMeshSocket.SocketName");
+    g_off.sockBone = PropOffset("Engine.SkeletalMeshSocket.BoneName");
+    g_off.sockLoc = PropOffset("Engine.SkeletalMeshSocket.RelativeLocation");
+    g_off.sockRot = PropOffset("Engine.SkeletalMeshSocket.RelativeRotation");
 }
 
 bool ReadField(uintptr_t address, void* out, size_t size)
@@ -146,6 +160,306 @@ uintptr_t FindFuseMeshComponent(uintptr_t actor)
         }
     }
     return 0;
+}
+
+bool ComputeCompWorldPoint(uintptr_t comp, float outPos[3], float outBnd[3], bool* outHidden = nullptr)
+{
+    if (outHidden) *outHidden = false;
+    if (!comp || !IsObjValid(comp)) return false;
+    if (outHidden && g_off.hiddenGame >= 0 && g_off.hiddenMask)
+        *outHidden = (ReadU32(comp + g_off.hiddenGame) & g_off.hiddenMask) != 0;
+    bool ok = false;
+    if (g_off.l2w >= 0) {
+        float l2w[16] = {};
+        if (ReadField(comp + g_off.l2w, l2w, sizeof l2w) &&
+            isfinite(l2w[12]) && isfinite(l2w[13]) && isfinite(l2w[14])) {
+            outPos[0] = l2w[12]; outPos[1] = l2w[13]; outPos[2] = l2w[14];
+            ok = true;
+        }
+    }
+    if (g_off.bounds >= 0) {
+        float bnd[3] = {};
+        if (ReadField(comp + g_off.bounds, bnd, sizeof bnd) &&
+            isfinite(bnd[0]) && isfinite(bnd[1]) && isfinite(bnd[2])) {
+            outBnd[0] = bnd[0]; outBnd[1] = bnd[1]; outBnd[2] = bnd[2];
+        } else {
+            memcpy(outBnd, outPos, 12);
+        }
+    } else {
+        memcpy(outBnd, outPos, 12);
+    }
+    return ok;
+}
+
+bool EvalSkelSocketWorld(uintptr_t comp, uintptr_t sock, float outPos[3], float outFwd[3] = nullptr)
+{
+    if (!comp || !sock || !IsObjValid(comp) || !IsObjValid(sock) ||
+        g_off.skelMesh < 0 || g_off.spaceBases < 0 || g_off.l2w < 0 || g_off.sockBone < 0 || g_off.sockLoc < 0)
+        return false;
+    uintptr_t skel = ReadU32(comp + g_off.skelMesh);
+    if (!skel || !IsObjValid(skel)) return false;
+    uint32_t bFn = ReadU32(sock + g_off.sockBone);
+    char bName[64] = "";
+    if (!FNameStr(bFn, bName, sizeof bName)) return false;
+    uintptr_t exe = (uintptr_t)GetModuleHandleW(nullptr);
+    int idx = (int)ReadU32(skel + 0x68);
+    uintptr_t table = exe ? ReadU32(exe + 0x1601A60u) : 0;
+    if (idx < 0 || table < 0x10000) return false;
+    uintptr_t bones = ReadU32(table + (uint32_t)idx * 0x20u + 8u);
+    uint32_t refN = ReadU32(table + (uint32_t)idx * 0x20u + 12u);
+    if (bones < 0x10000 || refN == 0 || refN > 512) return false;
+    int boneIdx = -1;
+    for (uint32_t bi = 0; bi < refN; ++bi) {
+        char bn[64] = "";
+        if (FNameStr(ReadU32(bones + bi * 0x30u + 0x20u), bn, sizeof bn) && !_stricmp(bn, bName)) {
+            boneIdx = (int)bi;
+            break;
+        }
+    }
+    if (boneIdx < 0) return false;
+    uintptr_t sbData = ReadU32(comp + g_off.spaceBases);
+    uint32_t sbNum = ReadU32(comp + g_off.spaceBases + 4);
+    if (sbData < 0x10000 || (uint32_t)boneIdx >= sbNum) return false;
+    float bone[8] = {}, rl[3] = {}, l2w[16] = {};
+    int rr[3] = {};
+    if (!ReadField(sbData + (uint32_t)boneIdx * 32u, bone, sizeof bone) ||
+        !ReadField(sock + g_off.sockLoc, rl, sizeof rl) ||
+        !ReadField(comp + g_off.l2w, l2w, sizeof l2w))
+        return false;
+    Mat3 bRot = QuatToMat(bone[0], bone[1], bone[2], bone[3]);
+    float bScale = (bone[7] > 0.05f && bone[7] < 10.0f) ? bone[7] : 1.0f;
+    Vec3 compP = {
+        bone[4] + (bRot.m[0][0] * rl[0] + bRot.m[0][1] * rl[1] + bRot.m[0][2] * rl[2]) * bScale,
+        bone[5] + (bRot.m[1][0] * rl[0] + bRot.m[1][1] * rl[1] + bRot.m[1][2] * rl[2]) * bScale,
+        bone[6] + (bRot.m[2][0] * rl[0] + bRot.m[2][1] * rl[1] + bRot.m[2][2] * rl[2]) * bScale
+    };
+    outPos[0] = l2w[12] + l2w[0] * compP.x + l2w[4] * compP.y + l2w[8] * compP.z;
+    outPos[1] = l2w[13] + l2w[1] * compP.x + l2w[5] * compP.y + l2w[9] * compP.z;
+    outPos[2] = l2w[14] + l2w[2] * compP.x + l2w[6] * compP.y + l2w[10] * compP.z;
+    if (outFwd && g_off.sockRot >= 0 && ReadField(sock + g_off.sockRot, rr, sizeof rr)) {
+        Mat3 sRot = RotatorToMat(rr[0], rr[1], rr[2]);
+        Vec3 sfC = {
+            bRot.m[0][0] * sRot.m[0][0] + bRot.m[0][1] * sRot.m[1][0] + bRot.m[0][2] * sRot.m[2][0],
+            bRot.m[1][0] * sRot.m[0][0] + bRot.m[1][1] * sRot.m[1][0] + bRot.m[1][2] * sRot.m[2][0],
+            bRot.m[2][0] * sRot.m[0][0] + bRot.m[2][1] * sRot.m[1][0] + bRot.m[2][2] * sRot.m[2][0]
+        };
+        Vec3 fw = {
+            l2w[0] * sfC.x + l2w[4] * sfC.y + l2w[8] * sfC.z,
+            l2w[1] * sfC.x + l2w[5] * sfC.y + l2w[9] * sfC.z,
+            l2w[2] * sfC.x + l2w[6] * sfC.y + l2w[10] * sfC.z
+        };
+        float fl = sqrtf(fw.x * fw.x + fw.y * fw.y + fw.z * fw.z);
+        if (fl > 1e-4f) { outFwd[0] = fw.x / fl; outFwd[1] = fw.y / fl; outFwd[2] = fw.z / fl; }
+    }
+    return isfinite(outPos[0]) && isfinite(outPos[1]) && isfinite(outPos[2]);
+}
+
+bool DumpCompBonesAndFindFrontSlot(uintptr_t comp, const float origin[3], const Mat3& basis, Vec3& outFrontSlot, bool logNow)
+{
+    if (!comp || g_off.skelMesh < 0 || g_off.spaceBases < 0 || g_off.l2w < 0) return false;
+    uintptr_t skel = ReadU32(comp + g_off.skelMesh);
+    uintptr_t exe = (uintptr_t)GetModuleHandleW(nullptr);
+    if (!skel || !exe) return false;
+    int idx = (int)ReadU32(skel + 0x68);
+    uintptr_t table = ReadU32(exe + 0x1601A60u);
+    if (idx < 0 || table < 0x10000) return false;
+    uintptr_t bones = ReadU32(table + (uint32_t)idx * 0x20u + 8u);
+    uint32_t refN = ReadU32(table + (uint32_t)idx * 0x20u + 12u);
+    uintptr_t sbData = ReadU32(comp + g_off.spaceBases);
+    uint32_t sbNum = ReadU32(comp + g_off.spaceBases + 4);
+    float l2w[16] = {};
+    if (bones < 0x10000 || sbData < 0x10000 || !ReadField(comp + g_off.l2w, l2w, sizeof l2w)) return false;
+
+    const Vec3 fwd = basis.col(0);   // Actor +X outward face
+    uint32_t n = std::min<uint32_t>(refN, std::min<uint32_t>(sbNum, 48u));
+    struct FrontCand { Vec3 pos; float proj; };
+    std::vector<FrontCand> frontBones;
+    float maxProj = -1e9f;
+
+    for (uint32_t bi = 0; bi < n; ++bi) {
+        char bn[64] = "";
+        FNameStr(ReadU32(bones + bi * 0x30u + 0x20u), bn, sizeof bn);
+        float bone[8] = {};
+        if (!ReadField(sbData + bi * 32u, bone, sizeof bone)) continue;
+        float wx = l2w[12] + l2w[0] * bone[4] + l2w[4] * bone[5] + l2w[8] * bone[6];
+        float wy = l2w[13] + l2w[1] * bone[4] + l2w[5] * bone[5] + l2w[9] * bone[6];
+        float wz = l2w[14] + l2w[2] * bone[4] + l2w[6] * bone[5] + l2w[10] * bone[6];
+        if (logNow) Log("fuse:     Bone[%u] '%s' world=(%.1f %.1f %.1f)", bi, bn, wx, wy, wz);
+        // Look for front faceplate bones at chest/receptacle height (60..240 uu above origin.z, centered near console)
+        if (bi >= 2 && wz >= origin[2] + 60.0f && wz <= origin[2] + 240.0f) {
+            float dx = wx - origin[0], dy = wy - origin[1];
+            float proj = dx * fwd.x + dy * fwd.y;
+            float side = fabsf(-dx * fwd.y + dy * fwd.x);
+            if (proj > 40.0f && side < 65.0f) {
+                frontBones.push_back({ { wx, wy, wz }, proj });
+                if (proj > maxProj) maxProj = proj;
+            }
+        }
+    }
+    if (frontBones.empty()) return false;
+    Vec3 sum = {};
+    int cnt = 0;
+    for (const auto& fc : frontBones) {
+        if (fc.proj >= maxProj - 25.0f) {
+            sum.x += fc.pos.x; sum.y += fc.pos.y; sum.z += fc.pos.z;
+            cnt++;
+        }
+    }
+    if (cnt <= 0) return false;
+    outFrontSlot = { sum.x / cnt, sum.y / cnt, sum.z / cnt };
+    return true;
+}
+
+static uintptr_t g_dumpedBox = 0;
+
+bool ResolveRealFuseSlotWorld(uintptr_t actor, const float origin[3], const Mat3& basis, const Vec3& hotspotWorld, Vec3& outSlotWorld)
+{
+    const bool logNow = (actor && actor != g_dumpedBox);
+    if (logNow) {
+        g_dumpedBox = actor;
+        int ar[3] = {};
+        float hs[3] = {}, ds[3] = {};
+        ReadField(actor + g_off.rot, ar, 12);
+        ReadField(actor + g_off.hotspot, hs, 12);
+        ReadField(actor + g_off.desired, ds, 12);
+        Log("fuse: inspect TnInteractFuseBox %08X origin=(%.1f %.1f %.1f) rotY=%.1f hotspotOff=(%.1f %.1f %.1f) desiredOff=(%.1f %.1f %.1f) hotspotW=(%.1f %.1f %.1f)",
+            (unsigned)actor, origin[0], origin[1], origin[2], (float)(short)(uint16_t)ar[1] * 360.0f / 65536.0f,
+            hs[0], hs[1], hs[2], ds[0], ds[1], ds[2], hotspotWorld.x, hotspotWorld.y, hotspotWorld.z);
+    }
+
+    uintptr_t attachedPrefNames[8] = {};
+    char attachedSockStr[8][64] = {};
+    int attachedSockN = 0;
+    Vec3 attachedSlotCand = {};
+    bool haveAttachedCand = false;
+
+    if (g_off.attached >= 0) {
+        bool ok = false;
+        uintptr_t data = ReadU32(actor + g_off.attached, &ok);
+        uint32_t num = ReadU32(actor + g_off.attached + 4);
+        if (ok && data && num > 0 && num <= 16) {
+            for (uint32_t i = 0; i < num; ++i) {
+                uintptr_t c = ReadU32(data + i * 8);
+                uint32_t sFn = ReadU32(data + i * 8 + 4);
+                char sn[64] = "", cn[64] = "";
+                if (sFn) FNameStr(sFn, sn, sizeof sn);
+                if (c && IsObjValid(c)) ObjName(ObjClass(c), cn, sizeof cn);
+                float lp[3] = {}, bp[3] = {};
+                bool hid = false;
+                bool okP = ComputeCompWorldPoint(c, lp, bp, &hid);
+                if (logNow) {
+                    Log("fuse:   AttachedMeshes[%u] comp=%08X (%s) sock='%s' hid=%d l2w=(%.1f %.1f %.1f) bnd=(%.1f %.1f %.1f)",
+                        i, (unsigned)c, cn[0] ? cn : "?", sn[0] ? sn : "-", hid ? 1 : 0,
+                        lp[0], lp[1], lp[2], bp[0], bp[1], bp[2]);
+                }
+                if (sn[0] && _stricmp(sn, "None") != 0 && attachedSockN < 8) {
+                    attachedPrefNames[attachedSockN] = sFn;
+                    strcpy_s(attachedSockStr[attachedSockN], sn);
+                    attachedSockN++;
+                }
+                // Skip component currently overridden in hand by g_mesh
+                if (okP && !(g_mesh.active && g_mesh.comp == c)) {
+                    // Bounds origin of non-first mesh (or socketed mesh) inside the box sits at the physical fuse!
+                    if (i >= 1 || strstr(sn, "Fuse") || strstr(sn, "Slot")) {
+                        attachedSlotCand = { bp[0], bp[1], bp[2] };
+                        haveAttachedCand = true;
+                    }
+                }
+            }
+        }
+    }
+
+    uintptr_t candComps[20] = {};
+    int nComps = 0;
+    auto pushComp = [&](uintptr_t c) {
+        if (!c || !IsObjValid(c) || nComps >= 20) return;
+        for (int k = 0; k < nComps; ++k) if (candComps[k] == c) return;
+        candComps[nComps++] = c;
+    };
+    if (g_off.baseMesh >= 0) pushComp(ReadU32(actor + g_off.baseMesh));
+    if (g_off.comps >= 0) {
+        uintptr_t cd = ReadU32(actor + g_off.comps);
+        uint32_t cn = ReadU32(actor + g_off.comps + 4);
+        for (uint32_t i = 0; cd >= 0x10000 && i < cn && i < 24; ++i) pushComp(ReadU32(cd + i * 4));
+    }
+
+    Vec3 sockCand = {}, frontBoneCand = {};
+    int sockBestScore = -1;
+    bool haveFrontBoneCand = false;
+    for (int ci = 0; ci < nComps; ++ci) {
+        uintptr_t c = candComps[ci];
+        char cn[64] = "";
+        ObjName(ObjClass(c), cn, sizeof cn);
+        float lp[3] = {}, bp[3] = {};
+        bool hid = false;
+        bool okP = ComputeCompWorldPoint(c, lp, bp, &hid);
+        if (logNow && (strstr(cn, "Mesh") || strstr(cn, "Box") || strstr(cn, "Cylinder"))) {
+            Log("fuse:   Comp[%d] %08X (%s) hid=%d l2w=(%.1f %.1f %.1f) bnd=(%.1f %.1f %.1f)",
+                ci, (unsigned)c, cn, hid ? 1 : 0, lp[0], lp[1], lp[2], bp[0], bp[1], bp[2]);
+        }
+        if (g_off.skelMesh >= 0 && g_off.sockets >= 0 && g_off.sockName >= 0 && strstr(cn, "SkeletalMeshComponent")) {
+            uintptr_t sk = ReadU32(c + g_off.skelMesh);
+            if (sk && IsObjValid(sk)) {
+                uintptr_t sd = ReadU32(sk + g_off.sockets);
+                uint32_t sn = ReadU32(sk + g_off.sockets + 4);
+                for (uint32_t si = 0; sd >= 0x10000 && si < sn && si < 48; ++si) {
+                    uintptr_t sock = ReadU32(sd + si * 4);
+                    if (!sock || !IsObjValid(sock)) continue;
+                    char sNm[64] = "", bNm[64] = "";
+                    FNameStr(ReadU32(sock + g_off.sockName), sNm, sizeof sNm);
+                    FNameStr(ReadU32(sock + g_off.sockBone), bNm, sizeof bNm);
+                    float sp[3] = {}, sf[3] = {};
+                    bool okS = EvalSkelSocketWorld(c, sock, sp, sf);
+                    if (logNow) {
+                        Log("fuse:     Socket '%s' (bone '%s') world=(%.1f %.1f %.1f) fwd=(%.2f %.2f %.2f) ok=%d",
+                            sNm, bNm, sp[0], sp[1], sp[2], sf[0], sf[1], sf[2], okS ? 1 : 0);
+                    }
+                    if (!okS) continue;
+                    int score = 0;
+                    for (int ak = 0; ak < attachedSockN; ++ak) {
+                        if (!_stricmp(sNm, attachedSockStr[ak])) score = 100;
+                    }
+                    if (score == 0 && (StrContainsCI(sNm, "fuse") || StrContainsCI(sNm, "slot") ||
+                                       StrContainsCI(sNm, "insert") || StrContainsCI(sNm, "plug") ||
+                                       StrContainsCI(sNm, "attach"))) {
+                        score = 80;
+                    }
+                    if (score > sockBestScore) {
+                        sockBestScore = score;
+                        sockCand = { sp[0], sp[1], sp[2] };
+                    }
+                }
+            }
+            Vec3 fCand = {};
+            if (DumpCompBonesAndFindFrontSlot(c, origin, basis, fCand, logNow) && !haveFrontBoneCand) {
+                frontBoneCand = fCand;
+                haveFrontBoneCand = true;
+            }
+        }
+    }
+
+    auto nearOrigin = [&](Vec3 p) -> bool {
+        float dx = p.x - origin[0], dy = p.y - origin[1], dz = p.z - origin[2];
+        return (dx * dx + dy * dy + dz * dz) < 250.0f * 250.0f;
+    };
+    if (sockBestScore >= 80 && nearOrigin(sockCand)) {
+        outSlotWorld = sockCand;
+        if (logNow) Log("fuse: picked real skeletal slot (%.1f %.1f %.1f, score=%d)", outSlotWorld.x, outSlotWorld.y, outSlotWorld.z, sockBestScore);
+        return true;
+    }
+    if (haveAttachedCand && nearOrigin(attachedSlotCand)) {
+        outSlotWorld = attachedSlotCand;
+        if (logNow) Log("fuse: picked real AttachedMeshes bounds (%.1f %.1f %.1f)", outSlotWorld.x, outSlotWorld.y, outSlotWorld.z);
+        return true;
+    }
+    if (haveFrontBoneCand && nearOrigin(frontBoneCand)) {
+        outSlotWorld = frontBoneCand;
+        if (logNow) Log("fuse: picked real front faceplate receptacle (%.1f %.1f %.1f)", outSlotWorld.x, outSlotWorld.y, outSlotWorld.z);
+        return true;
+    }
+    if (logNow) Log("fuse: fallback to HotSpotLocationOffset (%.1f %.1f %.1f)", hotspotWorld.x, hotspotWorld.y, hotspotWorld.z);
+    outSlotWorld = hotspotWorld;
+    return false;
 }
 
 void RestoreFuseMesh()
@@ -294,7 +608,7 @@ void SetSite(uintptr_t actor, Vec3 socket = {}, Vec3 normal = {}, Vec3 sockW = {
     std::lock_guard<std::mutex> lock(fuseMutex);
     const DWORD now = GetTickCount();
     if (actor != fuseSite || now - siteSeen >= 250) {
-        holding = -1;
+        holding.store(-1, std::memory_order_release);
         insertedAt = 0;
     }
     fuseSite = actor;
@@ -368,7 +682,10 @@ void FuseUpdate(uintptr_t pawn)
     else normal = basis.col(0);
 
     float socket[3], front[3];
-    const float w[3] = {origin[0] + center.x, origin[1] + center.y, origin[2] + center.z};
+    const Vec3 hotspotWorld = { origin[0] + center.x, origin[1] + center.y, origin[2] + center.z };
+    Vec3 realSlotW = hotspotWorld;
+    ResolveRealFuseSlotWorld(actor, origin, basis, hotspotWorld, realSlotW);
+    const float w[3] = { realSlotW.x, realSlotW.y, realSlotW.z };
     const float f[3] = {w[0] + normal.x, w[1] + normal.y, w[2] + normal.z};
     if (!CameraWorldToVR(w, socket) || !CameraWorldToVR(f, front)) {
         SetSite(0);
@@ -384,16 +701,19 @@ void FuseUpdate(uintptr_t pawn)
             {nLocal.x / localLength, nLocal.y / localLength, nLocal.z / localLength},
             {w[0], w[1], w[2]}, normal);
 
-    int heldNow = -1;
+    int heldNow = holding.load(std::memory_order_acquire);
     bool insertingNow = false;
     {
         std::lock_guard<std::mutex> lock(fuseMutex);
-        heldNow = holding;
         insertingNow = insertedAt && GetTickCount() - insertedAt < 1300;
     }
-    if (heldNow >= 0 || insertingNow) {
+    if (!WeaponsHoldingFuse() && (heldNow >= 0 || insertingNow)) {
         FuseHoldUpdate(actor, pawn);
         UpdateFuseMeshInHand(actor, pawn, heldNow, insertingNow);
+    } else if (WeaponsHoldingFuse() && insertingNow) {
+        // Keep auto-walk neutralized when natively holding TnWeaponFuse and inserting!
+        FuseHoldUpdate(actor, pawn);
+        RestoreFuseMesh();
     } else {
         RestoreFuseMesh();
         if (g_hold.actor) FuseHoldEnd();
@@ -408,8 +728,7 @@ bool FuseNearby()
 
 bool FuseHolding()
 {
-    std::lock_guard<std::mutex> lock(fuseMutex);
-    return holding >= 0;
+    return holding.load(std::memory_order_acquire) >= 0;
 }
 
 bool FuseVisual(int& heldHand, float socket[3])
@@ -417,7 +736,7 @@ bool FuseVisual(int& heldHand, float socket[3])
     std::lock_guard<std::mutex> lock(fuseMutex);
     const DWORD now = GetTickCount();
     if (!fuseSite || now - siteSeen >= 250 || (insertedAt && now - insertedAt < 1200)) return false;
-    heldHand = holding;
+    heldHand = holding.load(std::memory_order_acquire);
     socket[0] = socketAt.x + outside.x * 0.035f;
     socket[1] = socketAt.y + outside.y * 0.035f;
     socket[2] = socketAt.z + outside.z * 0.035f;
@@ -427,12 +746,14 @@ bool FuseVisual(int& heldHand, float socket[3])
 bool FuseInput(bool eligible, const bool fresh[2], const bool down[2], const VRHandPose& head,
                const VRHandPose hands[2], bool& use, int& feedbackHand)
 {
+    // Evaluate outside fuseMutex because WeaponsHoldingFuse() may query FuseHolding()
+    const bool carryingNativeFuse = eligible ? WeaponsHoldingFuse() : false;
     std::lock_guard<std::mutex> lock(fuseMutex);
     const DWORD now = GetTickCount();
     use = false;
     feedbackHand = -1;
     if (!eligible || !head.valid || !fuseSite || now - siteSeen >= 250) {
-        holding = -1;
+        holding.store(-1, std::memory_order_release);
         insertedAt = 0;
         return false;
     }
@@ -440,9 +761,17 @@ bool FuseInput(bool eligible, const bool fresh[2], const bool down[2], const VRH
         use = true;
         return true;
     }
-    const bool carryingNativeFuse = WeaponsHoldingFuse();
-    if (holding >= 0 && (!down[holding] || !hands[holding].valid)) holding = -1;
-    if (holding < 0 && carryingNativeFuse) {
+    int held = holding.load(std::memory_order_acquire);
+    if (held >= 0 && (!down[held] || !hands[held].valid)) {
+        holding.store(-1, std::memory_order_release);
+        held = -1;
+    }
+    if (carryingNativeFuse) {
+        // Native TnWeaponFuse is already carried in player's VR hand: never hijack AttachedMeshes or spawn hip-grab!
+        if (held >= 0) {
+            holding.store(-1, std::memory_order_release);
+            held = -1;
+        }
         // Direct proximity insertion when natively holding TnWeaponFuse (no Grip squeeze or hip-pull required!)
         for (int hand = 1; hand >= 0; --hand) {
             if (!hands[hand].valid) continue;
@@ -459,7 +788,7 @@ bool FuseInput(bool eligible, const bool fresh[2], const bool down[2], const VRH
             if ((depth >= -0.24f && depth <= 0.24f && offAxis2 <= 0.30f * 0.30f) || dist2 <= 0.28f * 0.28f) {
                 feedbackHand = hand;
                 VRBuzz(hand, 0.85f, 0.09f);
-                holding = -1;
+                holding.store(-1, std::memory_order_release);
                 insertedAt = now;
                 use = true;
                 Log("fuse: physically inserted held TnWeaponFuse with %s hand (prox), triggering native Use",
@@ -467,8 +796,9 @@ bool FuseInput(bool eligible, const bool fresh[2], const bool down[2], const VRH
                 return true;
             }
         }
+        return false;
     }
-    if (holding < 0) {
+    if (held < 0) {
         for (int hand = 0; hand < 2; ++hand) {
             if (!fresh[hand] || !hands[hand].valid) continue;
             const Vec3 pos = Point(hands[hand]);
@@ -479,7 +809,7 @@ bool FuseInput(bool eligible, const bool fresh[2], const bool down[2], const VRH
             const bool nearBox = (Dot(fromSocket, outside) >= 0.05f && sockDist2 <= 0.65f * 0.65f);
             if (!atHip && !nearBox) continue;
             if (sockDist2 > 2.2f * 2.2f) continue;
-            holding = hand;
+            holding.store(hand, std::memory_order_release);
             pickedAt = pos;
             feedbackHand = hand;
             Log("fuse: grabbed 3D fuse with %s hand (%s)", hand ? "right" : "left", atHip ? "hip" : "near box");
@@ -488,7 +818,7 @@ bool FuseInput(bool eligible, const bool fresh[2], const bool down[2], const VRH
         return false;
     }
 
-    const Vec3 pos = Point(hands[holding]);
+    const Vec3 pos = Point(hands[held]);
     const Vec3 fromSocket = Delta(pos, socketAt);
     const float depth = Dot(fromSocket, outside);
     const float offAxis2 = fmaxf(Dot(fromSocket, fromSocket) - depth * depth, 0.0f);
@@ -496,13 +826,13 @@ bool FuseInput(bool eligible, const bool fresh[2], const bool down[2], const VRH
     if (depth > 0.08f && depth < 0.42f && offAxis2 < 0.22f * 0.22f && now - lastBuzzAt >= 75) {
         lastBuzzAt = now;
         float prox = 1.0f - (depth - 0.08f) / 0.34f;
-        VRBuzz(holding, 0.14f + prox * 0.35f, 0.025f);
+        VRBuzz(held, 0.14f + prox * 0.35f, 0.025f);
     }
     if (depth >= -0.22f && depth <= 0.20f && offAxis2 <= 0.28f * 0.28f &&
         Dot(Delta(pickedAt, pos), outside) >= 0.14f) {
-        feedbackHand = holding;
-        VRBuzz(holding, 0.85f, 0.09f);
-        holding = -1;
+        feedbackHand = held;
+        VRBuzz(held, 0.85f, 0.09f);
+        holding.store(-1, std::memory_order_release);
         insertedAt = now;
         use = true;
         Log("fuse: physically inserted 3D fuse into socket (no auto-walk), triggering native Use");

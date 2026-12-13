@@ -90,6 +90,10 @@ float g_yawVelDeg = 0.0f;
 int   g_lastDetentStep = 0;
 bool  g_rayOnRightWing = false;
 
+float g_camFocusPos[3] = {};
+bool  g_camFocusValid = false;
+float g_camFrontYawDeg = 0.0f;
+
 uintptr_t g_activeMovie = 0;
 double g_entryFrame = -1.0;
 bool   g_editFrameSeen = false;
@@ -145,22 +149,80 @@ static bool IsCustomCharMovieName(const char* name)
            strstr(name, "CustomChar") != nullptr;
 }
 
+static int CountVisibleCustomizationPawns(int* outTotal = nullptr)
+{
+    static DWORD s_cachedAt = 0;
+    static int s_cachedCount = 0;
+    static int s_cachedTotal = 0;
+    const DWORD now = GetTickCount();
+    if (now - s_cachedAt < 100u) {
+        if (outTotal) *outTotal = s_cachedTotal;
+        return s_cachedCount;
+    }
+    s_cachedAt = now;
+    if (!g_off.ready || g_off.actorHidden <= 0 || !g_off.mHidden) {
+        s_cachedCount = 0;
+        s_cachedTotal = 0;
+        if (outTotal) *outTotal = 0;
+        return 0;
+    }
+    struct Ctx { int hiddenOff; uint32_t hiddenMask; int count; int total; } ctx = { g_off.actorHidden, g_off.mHidden, 0, 0 };
+    ForEachActor([](uintptr_t a, void* p) -> bool {
+        auto& c = *(Ctx*)p;
+        if (!a || !IsLiveObject(a)) return true;
+        char cn[64] = "";
+        uintptr_t cls = ObjClass(a);
+        if (!cls || !ObjName(cls, cn, sizeof cn) || strcmp(cn, "TnCustomizationPawn") != 0) return true;
+        char path[192] = "";
+        if (!ObjPath(a, path, sizeof path) || strstr(path, "Default__")) return true;
+        c.total++;
+        if ((ReadU32(a + c.hiddenOff) & c.hiddenMask) == 0) c.count++;
+        return true;
+    }, &ctx);
+    s_cachedCount = ctx.count;
+    s_cachedTotal = ctx.total;
+    if (outTotal) *outTotal = ctx.total;
+    return s_cachedCount;
+}
+
 static uintptr_t FindOpenCustomCharMovie(void** outView = nullptr)
 {
     if (outView) *outView = nullptr;
     g_off.Init();
     if (!g_off.ready) return 0;
+    uintptr_t mpLobby = 0;
+    void* mpLobbyView = nullptr;
     for (uintptr_t m : UIMoviePlayers()) {
         if (!m || !IsLiveObject(m)) continue;
         uint32_t flags = ReadU32(m + g_off.bMovieIsOpen);
-        if ((flags & 0x401u) != 0x401u) continue;
+        if ((flags & 0x1u) == 0 || (flags & 0xFFFF0000u) != 0) continue;
         uintptr_t info = ReadU32(m + g_off.movieInfo);
         if (!info || !IsLiveObject(info)) continue;
         char n[128] = "";
         if (!ObjName(info, n, sizeof n)) continue;
-        if (!IsCustomCharMovieName(n)) continue;
-        if (outView) *outView = GfxMovieView(m);
-        return m;
+        if (IsCustomCharMovieName(n)) {
+            if (outView) *outView = GfxMovieView(m);
+            return m;
+        }
+        if (!mpLobby && strstr(n, "MPLobby") != nullptr) {
+            mpLobby = m;
+            mpLobbyView = GfxMovieView(m);
+        }
+    }
+    if (GfxIsCustomCharMovieDrawn()) {
+        if (outView) *outView = GfxCustomCharView();
+        return (uintptr_t)1;
+    }
+    if (mpLobby && mpLobbyView) {
+        bool inGame = false, inPlay = false;
+        GfxMovieBool(mpLobbyView, "_root.lobby_mc.menuAnchor_mc.gameMainMenu_mc._visible", inGame);
+        GfxMovieBool(mpLobbyView, "_root.lobby_mc.menuAnchor_mc.menuMultiplayerPlaylists_mc._visible", inPlay);
+        int totPawns = 0;
+        int visPawns = CountVisibleCustomizationPawns(&totPawns);
+        if (!inGame && !inPlay && visPawns >= 2) {
+            if (outView) *outView = mpLobbyView;
+            return mpLobby;
+        }
     }
     return 0;
 }
@@ -238,11 +300,6 @@ static void RestoreAllPawnsLocked()
         if (ReadU32(sp.ptr + 0x04) != sp.name04) continue;
         SetActorHidden(sp.ptr, sp.origHidden);
         if (g_off.actorDrawScale > 0) SafeWriteFloat(sp.ptr + g_off.actorDrawScale, sp.origDrawScale);
-        if (g_off.actorRot > 0) SafeWriteRot(sp.ptr + g_off.actorRot, sp.origRot);
-        if (g_off.actorLoc > 0) {
-            SafeWriteVec3(sp.ptr + g_off.actorLoc, sp.origPos);
-            ActorMoveTo(sp.ptr, sp.origPos);
-        }
     }
     g_pawns.clear();
 }
@@ -253,8 +310,9 @@ static void ScanHangarPawnsLocked(const float camPos[3], int camPitch, int camYa
     if (!g_off.ready) return;
     struct ScanCtx {
         uintptr_t skipPawn;
-        std::vector<SavedPawn> found;
-    } ctx = { CameraFirstPersonPawn(), {} };
+        std::vector<SavedPawn> pawns;
+        std::vector<SavedPawn> skels;
+    } ctx = { CameraFirstPersonPawn(), {}, {} };
 
     ForEachActor([](uintptr_t a, void* raw) -> bool {
         auto& c = *(ScanCtx*)raw;
@@ -264,11 +322,13 @@ static void ScanHangarPawnsLocked(const float camPos[3], int camPitch, int camYa
         if (!isPawn && !isSkel) return true;
         char path[256] = "";
         if (!ObjPath(a, path, sizeof path)) return true;
-        if (!strstr(path, "UI_CustomCharacter_m.")) return true;
+        if (!strstr(path, "UI_CustomCharacter_m.") &&
+            !strstr(path, "UI_Lobby") &&
+            !strstr(path, "UI_FrontEnd")) return true;
+        if (strstr(path, "Pedestal")) return true;
         float pos[3] = {};
         if (!ActorPos(a, pos)) return true;
-        if (pos[0] < -600.0f || pos[0] > 350.0f || pos[2] < 40.0f || pos[2] > 600.0f) return true;
-        if (isSkel && strstr(path, "Pedestal")) return true;
+        if (fabsf(pos[0]) > 2500.0f || fabsf(pos[1]) > 2500.0f || pos[2] < -200.0f || pos[2] > 1200.0f) return true;
 
         SavedPawn sp = {};
         sp.ptr = a;
@@ -284,28 +344,30 @@ static void ScanHangarPawnsLocked(const float camPos[3], int camPitch, int camYa
             sp.origHidden = (ReadU32(a + g_off.actorHidden) & g_off.mHidden) != 0;
         }
         ObjName(a, sp.name, sizeof sp.name);
-        // Only treat visible-at-entry actors as preview slots unless we have fewer than 4
-        c.found.push_back(sp);
+        if (isPawn) c.pawns.push_back(sp);
+        else c.skels.push_back(sp);
         return true;
     }, &ctx);
 
-    if (ctx.found.empty()) return;
-    // Prefer visible TnPawns first, then sort cleanly by Y coordinate for consistent left-to-right slot indexing
-    std::sort(ctx.found.begin(), ctx.found.end(), [](const SavedPawn& a, const SavedPawn& b) {
+    std::vector<SavedPawn>& found = !ctx.pawns.empty() ? ctx.pawns : ctx.skels;
+    if (found.empty()) return;
+    // Prefer visible pawns first, then sort cleanly by Y coordinate for consistent left-to-right slot indexing
+    std::sort(found.begin(), found.end(), [](const SavedPawn& a, const SavedPawn& b) {
         if (a.origHidden != b.origHidden) return !a.origHidden && b.origHidden;
         return a.origPos[1] < b.origPos[1];
     });
-    if (ctx.found.size() > 4) ctx.found.resize(4);
+    if (found.size() > 4) found.resize(4);
 
-    for (size_t i = 0; i < ctx.found.size(); ++i) {
-        DeriveClassLabel(ctx.found[i].name, (int)i, ctx.found[i].label);
-        Log("customchar: slot[%d] ptr=%08X name=%s hid=%d pos=(%.0f,%.0f,%.0f) scale=%.2f",
-            (int)i, (unsigned)ctx.found[i].ptr, ctx.found[i].name,
-            ctx.found[i].origHidden ? 1 : 0,
-            ctx.found[i].origPos[0], ctx.found[i].origPos[1], ctx.found[i].origPos[2],
-            ctx.found[i].origDrawScale);
+    for (size_t i = 0; i < found.size(); ++i) {
+        DeriveClassLabel(found[i].name, (int)i, found[i].label);
+        Log("customchar: slot[%d] ptr=%08X name=%s hid=%d pos=(%.0f,%.0f,%.0f) rotY=%.0f scale=%.2f",
+            (int)i, (unsigned)found[i].ptr, found[i].name,
+            found[i].origHidden ? 1 : 0,
+            found[i].origPos[0], found[i].origPos[1], found[i].origPos[2],
+            (float)(short)(uint16_t)found[i].origRot[1] * 360.0f / 65536.0f,
+            found[i].origDrawScale);
     }
-    g_pawns = std::move(ctx.found);
+    g_pawns = std::move(found);
 
     // Pick initial active slot closest to native camera forward vector
     float yr = (float)(camYaw & 0xFFFF) * (6.2831853f / 65536.0f);
@@ -324,6 +386,9 @@ static void ScanHangarPawnsLocked(const float camPos[3], int camPitch, int camYa
         }
     }
     g_activeSlot = best;
+    memcpy(g_camFocusPos, g_pawns[best].origPos, 12);
+    g_camFrontYawDeg = (float)(short)(uint16_t)g_pawns[best].origRot[1] * (360.0f / 65536.0f);
+    g_camFocusValid = true;
     snprintf(g_classLabel, sizeof g_classLabel, "%s", g_pawns[best].label);
 }
 
@@ -443,6 +508,7 @@ void CustomCharDeactivate(const char* reason)
     g_entryFrame = -1.0;
     g_editFrameSeen = false;
     g_haveRawCam = false;
+    g_camFocusValid = false;
     g_prevGripL = g_prevGripR = false;
     g_pinchActive = false;
     g_pulseQueue.clear();
@@ -458,8 +524,8 @@ void CustomCharTickGame(uintptr_t cam, const float rawCamPos[3], int rawPitch, i
 {
     (void)cam;
     (void)rawRoll;
-    if (!CameraIsLobbyOrCustomMap() || !g_cfg.vrEnabled || !g_cfg.vrMode || MovieAnyPlaying()) {
-        if (g_active.load(std::memory_order_acquire)) CustomCharDeactivate("left lobby/VR off");
+    if (!CameraIsMenuMap() || !g_cfg.vrEnabled || !g_cfg.vrMode || MovieAnyPlaying()) {
+        if (g_active.load(std::memory_order_acquire)) CustomCharDeactivate("left menu/VR off");
         return;
     }
 
@@ -472,7 +538,12 @@ void CustomCharTickGame(uintptr_t cam, const float rawCamPos[3], int rawPitch, i
 
     DWORD now = GetTickCount();
     std::lock_guard<std::mutex> lock(g_ccMtx);
-    if (!g_active.load(std::memory_order_relaxed) || mov != g_activeMovie) {
+    const bool wasActive = g_active.load(std::memory_order_relaxed);
+    const bool upgradedFromSentinel = wasActive && (g_activeMovie == (uintptr_t)1 && mov > (uintptr_t)1);
+    if (upgradedFromSentinel) {
+        g_activeMovie = mov;
+        if (view) g_ccView.store(view, std::memory_order_release);
+    } else if (!wasActive || mov != g_activeMovie) {
         RestoreAllPawnsLocked();
         g_activeMovie = mov;
         g_ccView.store(view, std::memory_order_release);
@@ -489,9 +560,10 @@ void CustomCharTickGame(uintptr_t cam, const float rawCamPos[3], int rawPitch, i
         g_worldScaleUU = kBaseWorldScale;
         g_camHeightOffsetM = 0.0f;
         g_userYawDeg = 0.0f;
-        g_spinRemDeg = 18.0f;
+        g_spinRemDeg = 12.0f;
         g_yawVelDeg = 0.0f;
         g_lastDetentStep = 0;
+        g_camFocusValid = false;
         g_levelLabel[0] = '\0';
         g_factionLabel[0] = '\0';
         memcpy(g_lastRawCamPos, rawCamPos, sizeof g_lastRawCamPos);
@@ -500,7 +572,7 @@ void CustomCharTickGame(uintptr_t cam, const float rawCamPos[3], int rawPitch, i
         ScanHangarPawnsLocked(rawCamPos, rawPitch, rawYaw);
         Log("customchar: ACTIVE (mov=%08X view=%p pawns=%d activeSlot=%d figurine=1)",
             (unsigned)mov, view, (int)g_pawns.size(), g_activeSlot);
-    } else {
+    } else if (view) {
         g_ccView.store(view, std::memory_order_release);
     }
 
@@ -535,38 +607,39 @@ void CustomCharTickGame(uintptr_t cam, const float rawCamPos[3], int rawPitch, i
         g_yawVelDeg = 0.0f;
     }
 
-    const float tFull = Clampf((g_curScale - kFigurineScale) / (1.0f - kFigurineScale), 0.0f, 1.0f);
-    const float distUU = 270.0f + tFull * 220.0f;   // 1.35 m figurine -> 2.45 m 1:1 full size
-    const float zeroVel[3] = { 0.0f, 0.0f, 0.0f };
-
     const bool canDrawScale = (g_off.actorDrawScale > 0);
     g_worldScaleUU = canDrawScale ? kBaseWorldScale : (kBaseWorldScale / Clampf(g_curScale, 0.25f, 1.0f));
 
+    // NEVER write Actor.Rotation or Actor.Location on TnCustomizationPawn (triggers leg/arm turn-in-place anims!).
+    // Keep every robot stationary on its native pedestal while only adjusting DrawScale and smoothly gliding the VR camera!
     for (int i = 0; i < (int)g_pawns.size(); ++i) {
         auto& sp = g_pawns[i];
         if (!sp.ptr || !IsLiveObject(sp.ptr)) continue;
-        if (i != g_activeSlot) {
-            SetActorHidden(sp.ptr, true);
-            continue;
+        SetActorHidden(sp.ptr, (i == g_activeSlot) ? false : sp.origHidden);
+        if (canDrawScale) {
+            float targetDs = (i == g_activeSlot) ? (sp.origDrawScale * g_curScale) : sp.origDrawScale;
+            SafeWriteFloat(sp.ptr + g_off.actorDrawScale, targetDs);
         }
-        SetActorHidden(sp.ptr, false);
+    }
 
-        const float origZ = Clampf(sp.origPos[2], 185.0f, 265.0f);
-        const float pedPos[3] = {
-            260.0f - distUU,
-            0.0f,
-            (1.0f - tFull) * 268.0f + tFull * origZ
+    if (g_activeSlot >= 0 && g_activeSlot < (int)g_pawns.size()) {
+        const auto& sp = g_pawns[g_activeSlot];
+        float wantPos[3] = {
+            sp.origPos[0],
+            sp.origPos[1],
+            sp.origPos[2] + 32.0f * Clampf(g_curScale, 0.2f, 1.0f)
         };
-        SafeWriteVec3(sp.ptr + g_off.actorLoc, pedPos);
-        if (canDrawScale) SafeWriteFloat(sp.ptr + g_off.actorDrawScale, sp.origDrawScale * g_curScale);
-        if (g_off.actorVel > 0) SafeWriteVec3(sp.ptr + g_off.actorVel, zeroVel);
-        if (g_off.pawnAccel > 0) SafeWriteVec3(sp.ptr + g_off.pawnAccel, zeroVel);
-
-        // UE Yaw 0 faces +X directly toward viewer at (260, 0, 300) looking along -X; stationary legs (no locomotion input)
-        int yawUU = lroundf((g_userYawDeg + g_spinRemDeg) * 65536.0f / 360.0f) & 0xFFFF;
-        int rot[3] = { 0, yawUU, 0 };
-        SafeWriteRot(sp.ptr + g_off.actorRot, rot);
-        ActorMoveTo(sp.ptr, pedPos);
+        float frontYaw = (float)(short)(uint16_t)sp.origRot[1] * (360.0f / 65536.0f);
+        if (!g_camFocusValid) {
+            memcpy(g_camFocusPos, wantPos, 12);
+            g_camFrontYawDeg = frontYaw;
+            g_camFocusValid = true;
+        } else {
+            float k = 1.0f - expf(-9.5f * dt);
+            for (int c = 0; c < 3; ++c) g_camFocusPos[c] += (wantPos[c] - g_camFocusPos[c]) * k;
+            float dy = remainderf(frontYaw - g_camFrontYawDeg, 360.0f);
+            g_camFrontYawDeg = remainderf(g_camFrontYawDeg + dy * k, 360.0f);
+        }
     }
 }
 
@@ -576,10 +649,23 @@ bool CustomCharUpdateStereoCamera(const float rawCamPos[3], int rawPitch, int ra
     CustomCharTickGame(0, rawCamPos, rawPitch, rawYaw, rawRoll);
     if (!CustomCharActive()) return false;
     std::lock_guard<std::mutex> lock(g_ccMtx);
-    outBase[0] = 260.0f;
-    outBase[1] = 0.0f;
-    outBase[2] = 300.0f + g_camHeightOffsetM * kBaseWorldScale;
-    outBodyYaw = 32768.0f;
+    if (!g_camFocusValid || g_pawns.empty()) {
+        outBase[0] = rawCamPos[0];
+        outBase[1] = rawCamPos[1];
+        outBase[2] = rawCamPos[2] + g_camHeightOffsetM * kBaseWorldScale;
+        outBodyYaw = (float)(rawYaw & 0xFFFF);
+        outWorldScale = g_worldScaleUU;
+        return true;
+    }
+    const float tFull = Clampf((g_curScale - kFigurineScale) / (1.0f - kFigurineScale), 0.0f, 1.0f);
+    const float distUU = 260.0f + tFull * 220.0f;   // 1.30 m figurine -> 2.40 m 1:1 full size
+    // Camera orbits smoothly around the stationary pawn (frontYaw + orbit), looking inward toward g_camFocusPos
+    const float camPosAngleRad = (g_camFrontYawDeg + g_userYawDeg + g_spinRemDeg) * (3.14159265f / 180.0f);
+    const float lookYawDeg = g_camFrontYawDeg + 180.0f + g_userYawDeg + g_spinRemDeg;
+    outBase[0] = g_camFocusPos[0] + cosf(camPosAngleRad) * distUU;
+    outBase[1] = g_camFocusPos[1] + sinf(camPosAngleRad) * distUU;
+    outBase[2] = g_camFocusPos[2] + g_camHeightOffsetM * kBaseWorldScale;
+    outBodyYaw = fmodf(lookYawDeg * (65536.0f / 360.0f) + 131072.0f, 65536.0f);
     outWorldScale = g_worldScaleUU;
     return true;
 }

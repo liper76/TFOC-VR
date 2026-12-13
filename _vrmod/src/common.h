@@ -673,6 +673,7 @@ bool GfxIsModalPromptDrawn();
 bool GfxAutoConfirmModalActive();
 void* GfxMovieView(uintptr_t player);
 bool GfxMovieNumber(void* view, const char* path, double& outVal);
+bool GfxMovieBool(void* view, const char* path, bool& outVal);
 bool GfxMovieText(void* view, const char* path, char* outBuf, int maxLen);
 bool CameraIsL01BridgeLookAround();
 bool GfxStoreBuyNode();                // gfx.cpp: buys the selected upgrade node if it can be bought (game thread)
@@ -817,10 +818,15 @@ void VRSetPlantBomb(float radius, bool gameMesh);   // vr.cpp: the det-pack's si
 bool CameraHeldPair();                 // camera.cpp: a menu paused the game, its frozen world drawn in stereo ([VR] MenuInWorld)
 void MenuPointer(float uFull, float vFull, bool pressed, float wheelDelta, bool active);
 bool GfxMenuPointerHover();
+bool GfxIsCustomCharMovieDrawn();
+void* GfxCustomCharView();
 void GfxBeginFrame();
 void CameraQueuePanoCap(const char* prefix, bool hasPos, float x, float y, float z, float yawDeg);
 bool CameraLiveMenuRoomActive();
 bool CameraIsLobbyOrCustomMap();
+bool CameraIsMenuMap();
+bool CameraPawnIsProne();
+float CameraSceneArmBlend();
 void VRStartPanoCap(const char* prefix);
 void HudEnsureResetHook(void* dev9);
 bool VRPanoCapHideOverlay();
