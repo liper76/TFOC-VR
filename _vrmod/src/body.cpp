@@ -4192,10 +4192,245 @@ static bool DuelBlockAnimActive(uintptr_t robotComp, bool vrik3p = false)
     return blocking;
 }
 
+// True radial-only anisotropic ArmWidth / UpperArmWidth via GPU skinning (FSkeletalMeshObjectGPUSkin::UpdateDynamicData_RenderThread):
+// UE3 FBoneAtom has only a single scalar scale, so lowering ArmWidth in SizeLimbs opened gaps between forearm/upper-arm parts.
+// Instead, SizeLimbs keeps SpaceBases at uniform 1.00 segment length while HookUpdateDynDataRT applies an exact radial pinch
+// R = w*I + (1-w)*(ax*ax^T), t = o - R*o to each arm segment's FMatrix3x4 BoneMatrices right before GPU upload (zero gaps!).
+static const uint32_t kUpdateDynDataRTRva = 0x410B90;
+typedef void(__fastcall* PFN_UpdateDynDataRT)(void* meshObj, void* edx, void* dynData);
+static PFN_UpdateDynDataRT g_origUpdateDynDataRT = nullptr;
+static bool g_anisoHookOn = false;
+static SRWLOCK g_anisoLock = SRWLOCK_INIT;
+
+struct AnisoSeg {
+    bool on;
+    float R[3][3];
+    float t[3];
+};
+struct AnisoTarget {
+    uintptr_t meshObj;
+    bool isChild;
+    uint32_t mapNum;
+    int16_t parentMap[kMaxBones];
+};
+struct AnisoArmState {
+    bool active;
+    int boneCount;
+    uint8_t boneSeg[kMaxBones]; // 0=none, 1=L upper, 2=L fore, 3=R upper, 4=R fore
+    AnisoSeg seg[5];
+    int targetN;
+    AnisoTarget targets[12];
+};
+static AnisoArmState g_anisoArm = {};
+
+static void ClearAnisoArmState()
+{
+    AcquireSRWLockExclusive(&g_anisoLock);
+    g_anisoArm.active = false;
+    g_anisoArm.targetN = 0;
+    ReleaseSRWLockExclusive(&g_anisoLock);
+}
+
+static AnisoSeg MakeRadialPinchSeg(Vec3 origin, Vec3 axis, float width)
+{
+    AnisoSeg s = {};
+    float w = fminf(fmaxf(width, 0.15f), 1.50f);
+    if (fabsf(w - 1.0f) < 1e-3f) return s;
+    Vec3 ax = Nrm(axis);
+    if (Len(ax) < 0.5f) return s;
+    s.on = true;
+    const float k = 1.0f - w;
+    const float a[3] = { ax.x, ax.y, ax.z };
+    const float o[3] = { origin.x, origin.y, origin.z };
+    for (int r = 0; r < 3; ++r) {
+        for (int c = 0; c < 3; ++c) {
+            s.R[r][c] = (r == c ? w : 0.0f) + k * a[r] * a[c];
+        }
+        s.t[r] = o[r] - (s.R[r][0] * o[0] + s.R[r][1] * o[1] + s.R[r][2] * o[2]);
+    }
+    return s;
+}
+
+static void PatchVfBoneMatricesSafe(uintptr_t vf, const AnisoTarget& tgt, uint16_t* boneMap, int bmNum, const AnisoArmState& snap)
+{
+    if (!vf || vf < 0x10000u) return;
+    float* mats = *(float**)(vf + 0x14C);
+    int matNum = *(int*)(vf + 0x150);
+    if (!mats || (uintptr_t)mats < 0x10000u || matNum <= 0 || matNum > 256) return;
+    int lim = bmNum < matNum ? bmNum : matNum;
+    for (int j = 0; j < lim; ++j) {
+        uint16_t lb = boneMap[j];
+        int rb = tgt.isChild ? ((lb < tgt.mapNum) ? (int)tgt.parentMap[lb] : -1) : (int)lb;
+        if (rb < 0 || rb >= snap.boneCount) continue;
+        uint8_t sg = snap.boneSeg[rb];
+        if (sg < 1 || sg > 4 || !snap.seg[sg].on) continue;
+        const AnisoSeg& seg = snap.seg[sg];
+        float* m = mats + j * 12;
+        float src[12];
+        memcpy(src, m, sizeof src);
+        for (int r = 0; r < 3; ++r) {
+            for (int c = 0; c < 3; ++c) {
+                m[r * 4 + c] = seg.R[r][0] * src[c] + seg.R[r][1] * src[4 + c] + seg.R[r][2] * src[8 + c];
+            }
+            m[r * 4 + 3] = seg.R[r][0] * src[3] + seg.R[r][1] * src[7] + seg.R[r][2] * src[11] + seg.t[r];
+        }
+    }
+}
+
+static int ApplyAnisoToMeshObjSafe(uintptr_t meshObj, void* dynData, const AnisoTarget& tgt, const AnisoArmState& snap)
+{
+    int chunksApplied = 0;
+    __try {
+        uintptr_t skelMesh = *(uintptr_t*)(meshObj + 0x24);
+        int lodIdx = *(int*)((uintptr_t)dynData + 0x10);
+        if (skelMesh < 0x10000u || lodIdx < 0 || lodIdx > 16) return 0;
+        uintptr_t lodModelsData = *(uintptr_t*)(skelMesh + 0x78);
+        int lodModelsNum = *(int*)(skelMesh + 0x7C);
+        if (lodModelsData < 0x10000u || lodIdx >= lodModelsNum) return 0;
+        uintptr_t lodModel = *(uintptr_t*)(lodModelsData + (uint32_t)lodIdx * 4u);
+        uintptr_t lodsData = *(uintptr_t*)(meshObj + 0x34);
+        int lodsNum = *(int*)(meshObj + 0x38);
+        if (lodModel < 0x10000u || lodsData < 0x10000u || lodIdx >= lodsNum) return 0;
+        uintptr_t chunkData = *(uintptr_t*)(lodModel + 0x0C);
+        int chunkNum = *(int*)(lodModel + 0x10);
+        if (chunkData < 0x10000u || chunkNum <= 0 || chunkNum > 32) return 0;
+        uintptr_t lodData = lodsData + (uintptr_t)lodIdx * 0x74u;
+        bool hasMorphs = (*(int*)((uintptr_t)dynData + 0x20) > 0);
+        uintptr_t vfArr = *(uintptr_t*)(lodData + (hasMorphs ? 0x54u : 0x30u));
+        int vfNum = *(int*)(lodData + (hasMorphs ? 0x58u : 0x34u));
+        uintptr_t dvfArr = *(uintptr_t*)(lodData + 0x3Cu);
+        int dvfNum = *(int*)(lodData + 0x40u);
+        for (int c = 0; c < chunkNum; ++c) {
+            uintptr_t chunk = chunkData + (uintptr_t)c * 0x38u;
+            uint16_t* boneMap = *(uint16_t**)(chunk + 0x1Cu);
+            int bmNum = *(int*)(chunk + 0x20u);
+            if (!boneMap || (uintptr_t)boneMap < 0x10000u || bmNum <= 0 || bmNum > 256) continue;
+            if (vfArr >= 0x10000u && c < vfNum) {
+                uintptr_t vf = *(uintptr_t*)(vfArr + (uint32_t)c * 4u);
+                PatchVfBoneMatricesSafe(vf, tgt, boneMap, bmNum, snap);
+                if (dvfArr >= 0x10000u && c < dvfNum) {
+                    uintptr_t dvf = *(uintptr_t*)(dvfArr + (uint32_t)c * 4u);
+                    if (dvf && dvf != vf) PatchVfBoneMatricesSafe(dvf, tgt, boneMap, bmNum, snap);
+                }
+                chunksApplied++;
+            }
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return 0;
+    }
+    return chunksApplied;
+}
+
+static void __fastcall HookUpdateDynDataRT(void* meshObj, void* edx, void* dynData)
+{
+    g_origUpdateDynDataRT(meshObj, edx, dynData);
+    if (!meshObj || !dynData) return;
+    AnisoTarget matched = {};
+    bool found = false;
+    AnisoArmState snap = {};
+    AcquireSRWLockShared(&g_anisoLock);
+    if (g_anisoArm.active) {
+        for (int i = 0; i < g_anisoArm.targetN; ++i) {
+            if (g_anisoArm.targets[i].meshObj == (uintptr_t)meshObj) {
+                matched = g_anisoArm.targets[i];
+                snap.active = true;
+                snap.boneCount = g_anisoArm.boneCount;
+                if (snap.boneCount > 0 && snap.boneCount <= kMaxBones)
+                    memcpy(snap.boneSeg, g_anisoArm.boneSeg, (size_t)snap.boneCount);
+                memcpy(snap.seg, g_anisoArm.seg, sizeof snap.seg);
+                found = true;
+                break;
+            }
+        }
+    }
+    ReleaseSRWLockShared(&g_anisoLock);
+    if (!found) return;
+    int ch = ApplyAnisoToMeshObjSafe((uintptr_t)meshObj, dynData, matched, snap);
+    static bool s_loggedPinch = false;
+    if (ch > 0 && !s_loggedPinch) {
+        s_loggedPinch = true;
+        Log("body: anisotropic ArmWidth GPU skinning active (chunks=%d, bones=%d)", ch, snap.boneCount);
+    }
+}
+
+static void RegisterAnisoChildComp(uintptr_t c, uintptr_t rootComp, AnisoArmState& st)
+{
+    if (!c || c == rootComp || st.targetN >= 12 || !IsLiveObject(c)) return;
+    if (ReadU32(c + 0x298) != rootComp || !(ReadU32(c + 0x1F4) & 0x100u)) return;
+    uintptr_t mObj = ReadU32(c + 0x264);
+    if (mObj < 0x10000u) return;
+    for (int k = 0; k < st.targetN; ++k) if (st.targets[k].meshObj == mObj) return;
+    AnisoTarget& tgt = st.targets[st.targetN++];
+    tgt.meshObj = mObj;
+    tgt.isChild = true;
+    uintptr_t pbmData = ReadU32(c + 0x2A0);
+    uint32_t pbmNum = ReadU32(c + 0x2A4);
+    if (pbmData >= 0x10000u && pbmNum > 0 && pbmNum <= (uint32_t)kMaxBones) {
+        tgt.mapNum = pbmNum;
+        for (uint32_t i = 0; i < pbmNum; ++i) {
+            int pb = (int)ReadU32(pbmData + i * 4u);
+            tgt.parentMap[i] = (pb >= 0 && pb < kMaxBones) ? (int16_t)pb : -1;
+        }
+    } else {
+        tgt.mapNum = 0;
+    }
+}
+
+static void UpdateAnisoTargets(uintptr_t rootComp)
+{
+    if (!g_anisoHookOn || !rootComp || !IsLiveObject(rootComp)) {
+        ClearAnisoArmState();
+        return;
+    }
+    static int oInit = 0, oMeshAtt = -1, oAam = -1, oLAtt = -1, oRAtt = -1, oMeshes = -1;
+    if (!oInit) {
+        oInit = 1;
+        oMeshAtt = PropOffset("TransGame.TnTransformerForm._MeshAttachments");
+        oAam = PropOffset("TransGame.TnRobotForm._ArmAttachmentManager");
+        oLAtt = PropOffset("TransGame.TnArmAttachmentManager._LeftArmAttachments");
+        oRAtt = PropOffset("TransGame.TnArmAttachmentManager._RightArmAttachments");
+        oMeshes = PropOffset("TransGame.TnArmAttachmentManager.TnArmAttachmentContainer.Meshes");
+    }
+    uintptr_t rootMeshObj = ReadU32(rootComp + 0x264);
+    AnisoArmState tmp = {};
+    if (rootMeshObj >= 0x10000u) {
+        tmp.targets[tmp.targetN++] = { rootMeshObj, false, 0, {} };
+    }
+    uintptr_t form = ObjOuter(rootComp);
+    if (form && IsLiveObject(form)) {
+        if (oMeshAtt > 0) {
+            uintptr_t arr = ReadU32(form + oMeshAtt);
+            uint32_t num = ReadU32(form + oMeshAtt + 4);
+            if (arr >= 0x10000u && num > 0 && num <= 64) {
+                for (uint32_t i = 0; i < num; ++i) RegisterAnisoChildComp(ReadU32(arr + i * 4u), rootComp, tmp);
+            }
+        }
+        uintptr_t aam = (oAam > 0) ? ReadU32(form + oAam) : 0;
+        if (aam && IsLiveObject(aam) && oMeshes >= 0) {
+            int sOffs[2] = { oLAtt, oRAtt };
+            for (int so : sOffs) {
+                if (so <= 0) continue;
+                uintptr_t arr = ReadU32(aam + so + oMeshes);
+                uint32_t num = ReadU32(aam + so + oMeshes + 4);
+                if (arr >= 0x10000u && num > 0 && num <= 16) {
+                    for (uint32_t i = 0; i < num; ++i) RegisterAnisoChildComp(ReadU32(arr + i * 4u), rootComp, tmp);
+                }
+            }
+        }
+    }
+    AcquireSRWLockExclusive(&g_anisoLock);
+    g_anisoArm.targetN = tmp.targetN;
+    for (int i = 0; i < tmp.targetN; ++i) g_anisoArm.targets[i] = tmp.targets[i];
+    ReleaseSRWLockExclusive(&g_anisoLock);
+}
+
 void SizeLimbs(float* a, int n)
 {
     if (BodyExecutionAnimActive(CameraFirstPersonPawn()) ||
-        (CameraSpecialMove() && !CameraGrappleActive() && !LeverInteractionActive())) return;
+        (CameraSpecialMove() && !CameraGrappleActive() && !LeverInteractionActive())) {
+        ClearAnisoArmState();
+        return;
+    }
     FindArms(g_sk.mesh);
     FindMainChildren();
     // Resolve DuelBlock/Grimlock ShieldMesh BEFORE PoseArms/SizeLimbs so fallback never double-tilts!
@@ -4206,6 +4441,9 @@ void SizeLimbs(float* a, int n)
     if (show == 2 && g_dbgVrik3P <= 0 && ((g_cfg.cutsceneHideChest && CameraSceneOn()) || duelBlk)) show = 1;
     float arm = fminf(fmaxf(g_cfg.armSize, 0.1f), 2.0f), upper = fminf(fmaxf(g_cfg.limbThickness, 0.1f), 2.0f);
     float hand = fminf(fmaxf(g_cfg.handScale, 0.1f), 2.0f), leg = fminf(fmaxf(g_cfg.legThickness, 0.1f), 2.0f);
+    uint8_t localBoneSeg[kMaxBones] = {};
+    AnisoSeg localSeg[5] = {};
+    bool usedArmFit = false;
     for (int i = 0; i < n; i++) if (g_segRoot[i] == i) g_segMid[i] = SegMid(a, i);
     for (int s = 0; s < 2; s++) {
         const Arm& A = g_arm[s];
@@ -4215,6 +4453,7 @@ void SizeLimbs(float* a, int n)
         const float brutSmooth = g_brutFlameMorph * g_brutFlameMorph * (3.0f - 2.0f * g_brutFlameMorph);
         const float grimSmooth = g_grimSwordMorph * g_grimSwordMorph * (3.0f - 2.0f * g_grimSwordMorph);
         if (g_armFitOn[s] && g_armSolved[s]) {
+            usedArmFit = true;
             const float f = g_armFit[s];
             // The arm sizing of 2026-11-26 23:07 (headset 2026-11-27: the later per-segment-ratio rewrite made almost
             // every character's arms worse): segment length from the solve, width per bone, clamped so plates
@@ -4227,6 +4466,11 @@ void SizeLimbs(float* a, int n)
             float wUpper = uLenS * upperW;
             if (show < 2) wUpper = fminf(wUpper, uLenS * 1.15f);
             Vec3 ax1 = Nrm(Sub(E, S)), ax2 = Nrm(Sub(wrist, E));
+            const float upperPinchW = (show < 2) ? fminf(upperW, 1.15f) : upperW;
+            if (g_anisoHookOn) {
+                localSeg[s * 2 + 1] = MakeRadialPinchSeg(S, ax1, upperPinchW);
+                localSeg[s * 2 + 2] = MakeRadialPinchSeg(E, ax2, baseW);
+            }
             int top = A.clav >= 0 && IsUnder(A.shoulder, A.clav) ? A.clav : A.shoulder;
             for (int i = top; i < n; i++) {
                 if (!IsUnder(i, top) || g_gunBone[i]) continue;
@@ -4276,29 +4520,38 @@ void SizeLimbs(float* a, int n)
                 float segLenS = fore ? fLenS : uLenS;
                 float rawRatio = fore ? baseW : upperW;
                 if (show < 2 && !fore) rawRatio = fminf(rawRatio, 1.15f);
-                float scaleRatio, radRatio;
-                if (i == A.shoulder || i == A.elbow) {
-                    // Core structural bones stay >= 1.00 of the solved segment length so the joints never pull apart
-                    scaleRatio = fminf(fmaxf(rawRatio, 1.00f), 1.15f);
-                    radRatio = scaleRatio;
-                } else if (g_isBruticus) {
-                    // Interlocking combiner hull plates: radial and scale ratios kept close so plates never interpenetrate
-                    scaleRatio = fminf(fmaxf(rawRatio, 0.85f), 1.15f);
-                    radRatio = fmaxf(fminf(fmaxf(rawRatio, 0.82f), 1.15f), scaleRatio * 0.92f);
+                if (g_anisoHookOn) {
+                    // Preserve 100% uniform segment length segLenS in SpaceBases (ZERO gaps between parts!),
+                    // while GPU skinning matrices radially pinch each bone toward its segment axis!
+                    if (i < kMaxBones) localBoneSeg[i] = (uint8_t)(s * 2 + (fore ? 2 : 1));
+                    Vec3 o = fore ? E : S;
+                    float* b = a + i * 8;
+                    Vec3 d = Sub(V3(b + 4), o);
+                    Vec3 p = Add(o, Scl(d, segLenS));
+                    b[4] = p.x; b[5] = p.y; b[6] = p.z;
+                    b[7] *= segLenS;
                 } else {
-                    // Keep longitudinal bone scale >= 0.90 of solved segment length so armor plates never pull apart at joints
-                    scaleRatio = fminf(fmaxf(rawRatio, 0.90f), 1.35f);
-                    radRatio = fmaxf(fminf(fmaxf(rawRatio, 0.72f), 1.35f), scaleRatio * 0.85f);
+                    float scaleRatio, radRatio;
+                    if (i == A.shoulder || i == A.elbow) {
+                        scaleRatio = fminf(fmaxf(rawRatio, 1.00f), 1.15f);
+                        radRatio = scaleRatio;
+                    } else if (g_isBruticus) {
+                        scaleRatio = fminf(fmaxf(rawRatio, 0.85f), 1.15f);
+                        radRatio = fmaxf(fminf(fmaxf(rawRatio, 0.82f), 1.15f), scaleRatio * 0.92f);
+                    } else {
+                        scaleRatio = fminf(fmaxf(rawRatio, 0.90f), 1.35f);
+                        radRatio = fmaxf(fminf(fmaxf(rawRatio, 0.72f), 1.35f), scaleRatio * 0.85f);
+                    }
+                    float radK = segLenS * radRatio;
+                    float scaleK = segLenS * scaleRatio;
+                    Vec3 o = fore ? E : S, ax = fore ? ax2 : ax1;
+                    float* b = a + i * 8;
+                    Vec3 d = Sub(V3(b + 4), o);
+                    float t = Dot(d, ax);
+                    Vec3 p = Add(o, Add(Scl(ax, t * segLenS), Scl(Sub(d, Scl(ax, t)), radK)));
+                    b[4] = p.x; b[5] = p.y; b[6] = p.z;
+                    b[7] *= scaleK;
                 }
-                float radK = segLenS * radRatio;
-                float scaleK = segLenS * scaleRatio;
-                Vec3 o = fore ? E : S, ax = fore ? ax2 : ax1;
-                float* b = a + i * 8;
-                Vec3 d = Sub(V3(b + 4), o);
-                float t = Dot(d, ax);
-                Vec3 p = Add(o, Add(Scl(ax, t * segLenS), Scl(Sub(d, Scl(ax, t)), radK)));
-                b[4] = p.x; b[5] = p.y; b[6] = p.z;
-                b[7] *= scaleK;
             }
             continue;
         }
@@ -4341,6 +4594,20 @@ void SizeLimbs(float* a, int n)
             Vec3 p = Add(o, Add(Scl(ax, t), Scl(Sub(d, Scl(ax, t)), k)));
             b[4] = p.x; b[5] = p.y; b[6] = p.z;
             b[7] *= k;
+        }
+    }
+    if (g_anisoHookOn) {
+        if (usedArmFit) {
+            int bn = (n <= kMaxBones) ? n : kMaxBones;
+            bool anySeg = localSeg[1].on || localSeg[2].on || localSeg[3].on || localSeg[4].on;
+            AcquireSRWLockExclusive(&g_anisoLock);
+            g_anisoArm.boneCount = bn;
+            if (bn > 0) memcpy(g_anisoArm.boneSeg, localBoneSeg, (size_t)bn);
+            memcpy(g_anisoArm.seg, localSeg, sizeof localSeg);
+            g_anisoArm.active = anySeg;
+            ReleaseSRWLockExclusive(&g_anisoLock);
+        } else {
+            ClearAnisoArmState();
         }
     }
     if (show > 0 && fabsf(leg - 1) > 1e-3f) {
@@ -7605,6 +7872,7 @@ static void RunRobotVRIK(uintptr_t comp, float* a, int n, bool liveDrawRefresh)
     if (g_sk.isBruticus) {
         ApplyBruticusArmorPlates(g_robotComp, g_sk.mesh, a, n);
     }
+    UpdateAnisoTargets(comp);
     if (!liveDrawRefresh) PublishLocalVRPoseIfMP(CameraFirstPersonPawn(), false);
 }
 
@@ -9991,6 +10259,7 @@ void __fastcall HookCompose(void* comp, void* edx, float arg)
             if (rsk && rsk->n == n) {
                 VrNetPosePkt simPkt = BuildSimRemotePose(simPawn, NetRemoteIkSimMode());
                 ApplyRemoteVRIK((uintptr_t)comp, a, n, *rsk, simPkt, true);
+                ClearAnisoArmState();
                 return;
             }
         }
@@ -10024,6 +10293,7 @@ void __fastcall HookCompose(void* comp, void* edx, float arg)
             }
         }
         if (g_sk.isBruticus) ApplyBruticusArmorPlates((uintptr_t)comp, mesh, a, n);
+        ClearAnisoArmState();
         return;
     }
     // Keep USkeletalMeshComponent updating every tick even if crouched looking straight up!
@@ -10909,6 +11179,16 @@ static void BodyInstallHooks()
         Log("body: ComposeSpaceBases hooked");
     else
         Log("body: ComposeSpaceBases not found");
+
+    static const uint8_t uSig[12] = { 0x55, 0x8B, 0xEC, 0x83, 0xE4, 0xF0, 0x81, 0xEC, 0x84, 0x00, 0x00, 0x00 };
+    uint8_t* uFn = g_exe + kUpdateDynDataRTRva;
+    if (!memcmp(uFn, uSig, sizeof uSig) &&
+        MH_CreateHook(uFn, (void*)HookUpdateDynDataRT, (void**)&g_origUpdateDynDataRT) == MH_OK && MH_EnableHook(uFn) == MH_OK) {
+        g_anisoHookOn = true;
+        Log("body: anisotropic arm skin hook installed at %p", uFn);
+    } else {
+        Log("body: anisotropic arm skin hook NOT installed (sig mismatch at %p)", uFn);
+    }
 }
 
 void BodyWantPuppet() { g_puppetWantTick = GetTickCount(); }

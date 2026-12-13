@@ -4263,6 +4263,7 @@ static bool FirstPerson(uintptr_t cam, TPOV* pov, const VREyeView& eye)
     const bool pcViewPlay = pawn && !fake && viewTarget == pc && pawnShown;
     static DWORD s_sceneGraceUntil = 0;
     static bool  s_sceneGracePuppet = false;
+    const bool prevScene = g_scene;
     if (pawn && !leverView && !pcViewPlay && !turretMountCam && (fake || ReadU32(cam + g_fp.viewTarget) != pawn)) {
         float dx = pov->x - loc[0], dy = pov->y - loc[1], dz = pov->z - loc[2];
         const float pawnCamDist = sqrtf(dx * dx + dy * dy + dz * dz);
@@ -4427,6 +4428,19 @@ static bool FirstPerson(uintptr_t cam, TPOV* pov, const VREyeView& eye)
     if (rotOff == -2) { rotOff = PropOffset("Engine.Actor.Rotation"); Log("camera: Actor.Rotation +%X", rotOff); }
     bool pawnYawOk = rotOff > 0;
     int pawnYaw = pawnYawOk ? (int)(ReadU32(pawn + rotOff + 4, &pawnYawOk) & 0xFFFF) : 0;
+    const bool justExitedScene = (prevScene && !scene);
+    if (justExitedScene && eye.eye == 0 && pawnYawOk && !WeaponsVehicleForm() && !WeaponsTRexForm() &&
+        g_cutTrack.wasCutscene && g_cutTrack.frames >= 3) {
+        int hpEx = 0, hyEx = 0, hrEx = 0;
+        MatToRotator(XrRotToUE(QuatToMat(eye.qx, eye.qy, eye.qz, eye.qw)), hpEx, hyEx, hrEx);
+        int curViewYaw = ((int)g_bodyYaw + hyEx) & 0xFFFF;
+        float exitErrDeg = remainderf((float)pawnYaw - (float)curViewYaw, 65536.0f) * 360.0f / 65536.0f;
+        if (fabsf(exitErrDeg) > 35.0f) {
+            g_bodyYaw = fmodf((float)((pawnYaw - hyEx) & 0xFFFF) + 65536.0f, 65536.0f);
+            Log("camera: scripted view exit align toward pawn yaw (err %.0f deg -> glide to %.0f deg)",
+                exitErrDeg, (float)(short)(uint16_t)pawnYaw * 360.0f / 65536.0f);
+        }
+    }
     if (!scene && pawnYawOk) {
         float my;
         if (BodyRobotMeshYaw(&my)) {
@@ -4564,9 +4578,9 @@ static bool FirstPerson(uintptr_t cam, TPOV* pov, const VREyeView& eye)
             const float limitDeg = isLookAroundVt ? fminf(baseLimit, 28.0f) : baseLimit;
             if (limitDeg > 0.5f) {
                 DWORD nowC = GetTickCount();
-                const float keepDeg = limitDeg * 0.35f;
-                const bool coolOk = (nowC - s_lastAutoTurnAt >= 750);
-                const DWORD holdReqMs = 240u;
+                const float keepDeg = limitDeg * 0.15f;
+                const bool coolOk = (nowC - s_lastAutoTurnAt >= 180);
+                const DWORD holdReqMs = 80u;
                 float bodyErrDeg = remainderf((float)bodyHeading - (float)s_sceneBodyAnchor, 65536.0f) * 360.0f / 65536.0f;
                 if (fabsf(bodyErrDeg) > limitDeg && coolOk) {
                     if (!s_turnHoldSince) s_turnHoldSince = nowC;
@@ -4575,6 +4589,7 @@ static bool FirstPerson(uintptr_t cam, TPOV* pov, const VREyeView& eye)
                         s_sceneBodyAnchor = (s_sceneBodyAnchor + (int)(minTurnDeg * 65536.0f / 360.0f)) & 0xFFFF;
                         s_turnHoldSince = 0;
                         s_lastAutoTurnAt = nowC;
+                        if (fabsf(minTurnDeg) >= 35.0f) sceneTurn = 0.0f;
                         Log("camera: scene minimal torso turn %.0f deg (err %.0f > %.0f deg)", minTurnDeg, bodyErrDeg, limitDeg);
                     }
                 } else {
@@ -4600,7 +4615,7 @@ static bool FirstPerson(uintptr_t cam, TPOV* pov, const VREyeView& eye)
                 dg((float)s_sceneBodyAnchor), dg((float)bodyHeading), faceOk ? dg(faceYaw) : 0.0f,
                 dg((float)g_sceneYawOff), dg(sceneTurn), dg(target), dg(g_bodyYaw));
         }
-        const float effTurnTime = fminf(fmaxf(g_cfg.cutsceneTurnTime, 0.35f), 0.85f);
+        const float effTurnTime = fminf(fmaxf(g_cfg.cutsceneTurnTime, 0.16f), 0.32f);
         if (effTurnTime <= 0.01f) {
             g_bodyYaw = target;
             g_turnDt = 0.0f;
@@ -4608,7 +4623,8 @@ static bool FirstPerson(uintptr_t cam, TPOV* pov, const VREyeView& eye)
             float diff = (float)(short)(uint16_t)(((int)target - (int)g_bodyYaw) & 0xFFFF);
             float k = 1.0f - expf(-g_turnDt / (effTurnTime / 3.0f));
             float step = diff * k;
-            float maxDegPerS = 80.0f;
+            float diffDeg = fabsf(diff) * 360.0f / 65536.0f;
+            float maxDegPerS = (diffDeg > 45.0f) ? 280.0f : (120.0f + diffDeg * 3.0f);
             float maxStep = maxDegPerS * (65536.0f / 360.0f) * fminf(g_turnDt, 0.1f);
             if (step > maxStep) step = maxStep;
             if (step < -maxStep) step = -maxStep;
@@ -8957,8 +8973,91 @@ static void HeldPov(const VREyeView& eye, TPOV& pov)
 }
 
 volatile long g_viewportDraws;   // the game's frames (one Draw of the viewport per tick): vr.cpp's fps log
+// Eliminate VR stereo smoke shimmering & binocular doubling:
+// 1) GSystemSettings: disable stereo-mismatched AmbientOcclusion & Distortion refraction, drop particle distortion.
+// 2) Align ParticleModuleRequired.ScreenAlignment from PSA_FacingCameraPosition (4) to PSA_Square (0) once per level.
+static void UpdateStereoSystemSettings(bool vrOn)
+{
+    static int s_init = 0;
+    static bool s_aoOk = false, s_distOk = false, s_dropOk = false;
+    static uintptr_t s_aoAddr = 0, s_distAddr = 0, s_dropAddr = 0;
+    static uint32_t s_origAo = 1, s_origDist = 1, s_origDrop = 0;
+    static int s_lastMode = -1;
+    if (!s_init) {
+        s_init = 1;
+        uintptr_t exe = (uintptr_t)GetModuleHandleW(nullptr);
+        if (exe) {
+            s_aoAddr = exe + 0x15F7628u;
+            s_distAddr = exe + 0x15F7644u;
+            s_dropAddr = exe + 0x15F7648u;
+            s_aoOk = (ReadU32(exe + 0x4E8820u) == (uint32_t)s_aoAddr);
+            s_distOk = (ReadU32(exe + 0x250849u) == (uint32_t)s_distAddr);
+            s_dropOk = (ReadU32(exe + 0x26A9E4u) == (uint32_t)s_dropAddr);
+            if (s_aoOk) s_origAo = ReadU32(s_aoAddr);
+            if (s_distOk) s_origDist = ReadU32(s_distAddr);
+            if (s_dropOk) s_origDrop = ReadU32(s_dropAddr);
+        }
+    }
+    const int mode = vrOn ? 1 : 0;
+    if (mode != s_lastMode) {
+        s_lastMode = mode;
+        if (vrOn) {
+            if (s_aoOk) *(volatile uint32_t*)s_aoAddr = 0u;
+            if (s_distOk) *(volatile uint32_t*)s_distAddr = 0u;
+            if (s_dropOk) *(volatile uint32_t*)s_dropAddr = 1u;
+            Log("camera: stereo VR smoke/PP fix applied (AO=0[%d] Distortion=0[%d] DropParticleDistortion=1[%d])",
+                s_aoOk ? 1 : 0, s_distOk ? 1 : 0, s_dropOk ? 1 : 0);
+        } else {
+            if (s_aoOk) *(volatile uint32_t*)s_aoAddr = s_origAo;
+            if (s_distOk) *(volatile uint32_t*)s_distAddr = s_origDist;
+            if (s_dropOk) *(volatile uint32_t*)s_dropAddr = s_origDrop;
+        }
+    } else if (vrOn) {
+        if (s_aoOk && *(volatile uint32_t*)s_aoAddr != 0u) *(volatile uint32_t*)s_aoAddr = 0u;
+        if (s_distOk && *(volatile uint32_t*)s_distAddr != 0u) *(volatile uint32_t*)s_distAddr = 0u;
+        if (s_dropOk && *(volatile uint32_t*)s_dropAddr != 1u) *(volatile uint32_t*)s_dropAddr = 1u;
+    }
+}
+
+static void FixStereoSmokeBillboards()
+{
+    if (!g_cfg.vrEnabled || !VRIsRunning()) return;
+    static int oAlign = -2;
+    static uintptr_t clsReq = 0;
+    static uintptr_t s_lastWorld = 0;
+    static uint32_t s_lastObjCnt = 0;
+    static DWORD s_lastScanAt = 0;
+    uint32_t curCnt = ObjCount();
+    if (curCnt < 5000) return;
+    uintptr_t curWorld = PullWorld();
+    DWORD now = GetTickCount();
+    if (curWorld == s_lastWorld && abs((int)curCnt - (int)s_lastObjCnt) <= 2000) return;
+    if (now - s_lastScanAt < 2000u) return;
+    s_lastScanAt = now;
+    s_lastWorld = curWorld;
+    s_lastObjCnt = curCnt;
+    if (oAlign == -2) {
+        clsReq = FindObject("Engine.ParticleModuleRequired");
+        oAlign = PropOffset("Engine.ParticleModuleRequired.ScreenAlignment");
+    }
+    if (!clsReq || oAlign < 0) return;
+    unsigned changed = 0, hist[8] = {};
+    for (uint32_t i = 0; i < curCnt; ++i) {
+        uintptr_t o = ObjAt(i);
+        if (!o || !IsA(o, clsReq)) continue;
+        uint8_t al = *(volatile uint8_t*)(o + oAlign);
+        if (al < 8) hist[al]++;
+        if (al == 4) {
+            *(volatile uint8_t*)(o + oAlign) = 0; // PSA_FacingCameraPosition -> PSA_Square
+            changed++;
+        }
+    }
+    Log("camera: stereo VR smoke billboards aligned (PSA_FacingCameraPosition -> PSA_Square on %u modules; align hist=%u,%u,%u,%u,%u,%u)",
+        changed, hist[0], hist[1], hist[2], hist[3], hist[4], hist[5]);
+}
+
 // Stereo cleanliness ([VR] MotionBlur=0) & VR Cutscene Close-DOF Elimination:
-// 1) Disables UE3's MotionBlurEffect in LocalPlayer.PlayerPostProcess when MotionBlur=0.
+// 1) Disables UE3's MotionBlurEffect & stereo-mismatched AmbientOcclusionEffect in LocalPlayer.PlayerPostProcess.
 // 2) Eliminates close-range near-field Depth-of-Field blur (DOF_MaxNearBlurAmount / bEnableDOF on LocalPlayer.CurrentPPInfo
 //    and DOFEffect.MaxNearBlurAmount in PlayerPostProcess) so foreground geometry right near the eyes in 1P cutscenes
 //    (such as Megatron's tank hull when firing at Starscream in L05) NEVER turns into uncomfortable close-up VR blur!
@@ -8985,6 +9084,9 @@ static void UpdateStereoPostProcess()
         Log("camera: stereo PP offsets chain+%X curPP+%X dofEn+%X/%X near+%X far+%X kern+%X effNear+%X",
             ppChainOff, curPPOff, dofEnOff, dofEnMask, dofNearOff, dofFarOff, dofKernOff, nearBlurEffOff);
     }
+    const bool vrStereoOn = g_cfg.vrEnabled && VRIsRunning();
+    UpdateStereoSystemSettings(vrStereoOn);
+    FixStereoSmokeBillboards();
     uintptr_t lp = RightEyeLocalPlayer();
     if (!lp) return;
     bool ok = false;
@@ -9025,11 +9127,12 @@ static void UpdateStereoPostProcess()
     uintptr_t chain = ReadU32(lp + ppChainOff, &ok);
     if (!ok || !chain) return;
     const int wantShow = g_cfg.motionBlur ? 1 : 0;
-    if (chain == s_lastChain && wantShow == s_lastCfg) return;
+    const int cfgKey = wantShow | (vrStereoOn ? 2 : 0);
+    if (chain == s_lastChain && cfgKey == s_lastCfg) return;
     uint32_t data = ReadU32(chain + effOff, &ok);
     uint32_t cnt  = ok ? ReadU32(chain + effOff + 4, &ok) : 0;
     if (!ok || !data || cnt > 24) return;
-    int changed = 0, dofClamped = 0;
+    int changed = 0, aoChanged = 0, dofClamped = 0;
     for (uint32_t i = 0; i < cnt; ++i) {
         uintptr_t e = ReadU32(data + i * 4, &ok);
         if (!ok || !e) continue;
@@ -9043,6 +9146,14 @@ static void UpdateStereoPostProcess()
                 *(volatile uint32_t*)(e + showOff) = nv;
                 changed++;
             }
+        } else if (!strcmp(cls, "AmbientOcclusionEffect")) {
+            uint32_t v = ReadU32(e + showOff, &ok);
+            if (!ok) continue;
+            uint32_t nv = vrStereoOn ? (v & ~showMask) : (v | showMask);
+            if (nv != v) {
+                *(volatile uint32_t*)(e + showOff) = nv;
+                aoChanged++;
+            }
         } else if (nearBlurEffOff >= 0 && (strstr(cls, "DOF") || !strcmp(cls, "UberPostProcessEffect"))) {
             uint32_t u = ReadU32(e + nearBlurEffOff, &ok);
             float nb = 0.0f;
@@ -9055,10 +9166,11 @@ static void UpdateStereoPostProcess()
         }
     }
     s_lastChain = chain;
-    s_lastCfg = wantShow;
-    if (changed > 0 || dofClamped > 0)
-        Log("camera: stereo PP: MotionBlurEffect %s (%d), DOFEffect near-blur zeroed (%d)",
-            wantShow ? "ON (game default)" : "OFF (crisp VR stereo)", changed, dofClamped);
+    s_lastCfg = cfgKey;
+    if (changed > 0 || aoChanged > 0 || dofClamped > 0)
+        Log("camera: stereo PP: MotionBlurEffect %s (%d), AmbientOcclusionEffect %s (%d), DOFEffect near-blur zeroed (%d)",
+            wantShow ? "ON (game default)" : "OFF (crisp VR stereo)", changed,
+            vrStereoOn ? "OFF (crisp VR stereo)" : "ON", aoChanged, dofClamped);
 }
 
 static void __fastcall HookViewportDraw(void* viewport, void* edx)
