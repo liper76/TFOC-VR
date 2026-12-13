@@ -350,7 +350,13 @@ void FuseUpdate(uintptr_t pawn)
     int rotation[3];
     Vec3 offset, stand;
     if (!ActorPos(actor, origin) || !ReadField(actor + g_off.rot, rotation, sizeof rotation) ||
-        !ReadField(actor + g_off.hotspot, &offset, sizeof offset) || !ReadField(actor + g_off.desired, &stand, sizeof stand)) {
+        !ReadField(actor + g_off.hotspot, &offset, sizeof offset)) {
+        SetSite(0);
+        return;
+    }
+    if (g_hold.actor == actor) {
+        stand = { g_hold.origLoc[0], g_hold.origLoc[1], g_hold.origLoc[2] };
+    } else if (!ReadField(actor + g_off.desired, &stand, sizeof stand)) {
         SetSite(0);
         return;
     }
@@ -434,7 +440,34 @@ bool FuseInput(bool eligible, const bool fresh[2], const bool down[2], const VRH
         use = true;
         return true;
     }
+    const bool carryingNativeFuse = WeaponsHoldingFuse();
     if (holding >= 0 && (!down[holding] || !hands[holding].valid)) holding = -1;
+    if (holding < 0 && carryingNativeFuse) {
+        // Direct proximity insertion when natively holding TnWeaponFuse (no Grip squeeze or hip-pull required!)
+        for (int hand = 1; hand >= 0; --hand) {
+            if (!hands[hand].valid) continue;
+            const Vec3 pos = Point(hands[hand]);
+            const Vec3 fromSocket = Delta(pos, socketAt);
+            const float dist2 = Dot(fromSocket, fromSocket);
+            const float depth = Dot(fromSocket, outside);
+            const float offAxis2 = fmaxf(dist2 - depth * depth, 0.0f);
+            if (depth > 0.10f && depth < 0.45f && offAxis2 < 0.25f * 0.25f && now - lastBuzzAt >= 75) {
+                lastBuzzAt = now;
+                float prox = 1.0f - (depth - 0.10f) / 0.35f;
+                VRBuzz(hand, 0.14f + prox * 0.32f, 0.025f);
+            }
+            if ((depth >= -0.24f && depth <= 0.24f && offAxis2 <= 0.30f * 0.30f) || dist2 <= 0.28f * 0.28f) {
+                feedbackHand = hand;
+                VRBuzz(hand, 0.85f, 0.09f);
+                holding = -1;
+                insertedAt = now;
+                use = true;
+                Log("fuse: physically inserted held TnWeaponFuse with %s hand (prox), triggering native Use",
+                    hand ? "right" : "left");
+                return true;
+            }
+        }
+    }
     if (holding < 0) {
         for (int hand = 0; hand < 2; ++hand) {
             if (!fresh[hand] || !hands[hand].valid) continue;

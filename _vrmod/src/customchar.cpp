@@ -1,851 +1,868 @@
-// Immersive VR Character Creator Hangar (UI_CustomCharacter_m / CustomCharacter_GFX).
-// Keeps the 3D hangar and TnCustomizationPawn(s) in true alternate-eye stereo while Scaleform UI
-// renders cleanly onto a separate left-angled grabbable Teletraan console (vr.cpp + hud.cpp).
-#include "common.h"
 #include "customchar.h"
-#include <atomic>
-#include <math.h>
-#include <stdio.h>
-#include <stdlib.h>
-#include <string.h>
+#include "common.h"
 #include <algorithm>
+#include <atomic>
+#include <cmath>
+#include <cstdio>
+#include <cstring>
+#include <mutex>
 #include <vector>
-
-bool CameraIsLobbyOrCustomMap();
+#include <Windows.h>
+#include <XInput.h>
 
 namespace {
 
-constexpr float kPi = 3.14159265358979323846f;
-constexpr float kDegToRad = kPi / 180.0f;
-constexpr float kRadToDeg = 180.0f / kPi;
-constexpr float kUURad = 65536.0f / (2.0f * kPi);
+constexpr float kFigurineScale = 0.26f;
+constexpr float kMinScale      = 0.16f;
+constexpr float kMaxScale      = 1.00f;
+constexpr float kBaseWorldScale = 200.0f;
 
-// Scale presets (scaleFactor = perceived size multiplier relative to ~3.8m full-size cybertronian).
-// Full-size: 95 UU/m (~3.8 m tall for a 360 UU robot). Figurine: 360 UU/m (~1.0 m tall).
-constexpr float kFullSizeWorldScale = 95.0f;
-constexpr float kFigurineScaleFactor = 0.265f;  // 95 / 0.265 ~= 358 UU/m -> ~1.0 m figurine
-constexpr float kMinScaleFactor = 0.18f;        // ~0.68 m macro detail figurine
-constexpr float kMaxScaleFactor = 1.35f;        // ~5.1 m giant
+struct SavedPawn {
+    uintptr_t ptr = 0;
+    uint32_t name04 = 0;
+    float origPos[3] = {};
+    int origRot[3] = {};
+    float origDrawScale = 1.0f;
+    bool origHidden = false;
+    char name[64] = {};
+    char label[64] = {};
+};
 
-// Atomic state shared across game thread & VR render thread
-std::atomic<bool>      g_movieActive{ false };
-std::atomic<bool>      g_otherMenuOpen{ false };
-std::atomic<bool>      g_forceMovie{ false };
-std::atomic<bool>      g_active{ false };
-std::atomic<bool>      g_isOverview{ true };
-std::atomic<bool>      g_uiEditMode{ false };
-std::atomic<int>       g_selClassIdx{ 0 };
-std::atomic<float>     g_selU0{ 0.04f };
-std::atomic<float>     g_selU1{ 0.33f };
-std::atomic<int>       g_navDirReq{ 0 };
-std::atomic<DWORD>     g_navLockUntilMs{ 0 };
-std::atomic<int>       g_slotOpenReq{ -1 };
-std::atomic<bool>      g_factionReq{ false };
-std::atomic<bool>      g_backReq{ false };
-std::atomic<bool>      g_tryOn1P{ false };
-std::atomic<bool>      g_focusOn{ false };
-std::atomic<bool>      g_inVehicle{ false };
-std::atomic<float>     g_worldScale{ kFullSizeWorldScale / kFigurineScaleFactor };
-std::atomic<float>     g_targetScaleFactor{ kFigurineScaleFactor };
-std::atomic<float>     g_curScaleFactor{ kFigurineScaleFactor };
-std::atomic<uintptr_t> g_activePawn{ 0 };
-std::atomic<uintptr_t> g_activeMeshComp{ 0 };
-std::atomic<bool>      g_consoleResetReq{ false };
-std::atomic<bool>      g_transformReq{ false };
+struct QueuedPulse {
+    uint16_t mask;
+};
 
-// Turntable rotation & vertical elevation state (written by VR gestures / stick, applied on game thread)
-std::atomic<float>     g_userYawRad{ 0.0f };
-std::atomic<float>     g_userYawVel{ 0.0f };   // rad/s inertia
-std::atomic<float>     g_userHeightM{ 0.0f };  // vertical camera elevation offset in metres (right stick Y)
-std::atomic<float>     g_anchorL[3] = { 0.0f, 0.0f, -3.25f };
-float                  g_smoothHeightM = 0.0f;
-float                  g_detentAccumRad = 0.0f;
+struct HapticReq {
+    int hand;
+    float amp;
+    float sec;
+};
 
-// Gesture tracking (render thread)
-int   g_rotHand = -1;
-float g_rotLastX = 0.0f;
-bool  g_pinchActive = false;
-float g_pinchStartDist = 0.25f;
-float g_pinchStartScale = 1.0f;
-float g_pinchTickAccum = 0.0f;
-
-// Game-thread state
 struct Offsets {
-    bool      ready = false;
-    uintptr_t pawnCls = 0;
-    uintptr_t smcCls = 0;
-    int       locOff = -1;
-    int       rotOff = -1;
-    int       hiddenOff = -1;
-    uint32_t  hiddenMask = 0;
-    int       meshOff = -1;
-    int       compsOff = -1;
-    int       skelMeshOff = -1;
-    int       targetFormOff = 0x9C8;  // TransGame.TnCustomizationPawnBase._CustomizationTargetForm (verified in MockXR)
-};
-Offsets g_off;
-
-bool ResolveOffsets()
-{
-    if (g_off.ready) return true;
-    if (ObjCount() < 1000) return false;
-    g_off.pawnCls = FindObject("TransGame.TnCustomizationPawnBase");
-    if (!g_off.pawnCls) g_off.pawnCls = FindObject("TransContent.TnCustomizationPawn");
-    g_off.smcCls = FindObject("Engine.SkeletalMeshComponent");
-    g_off.locOff = PropOffset("Engine.Actor.Location");
-    g_off.rotOff = PropOffset("Engine.Actor.Rotation");
-    g_off.hiddenOff = PropOffset("Engine.Actor.bHidden", &g_off.hiddenMask);
-    g_off.meshOff = PropOffset("Engine.Pawn.Mesh");
-    g_off.compsOff = PropOffset("Engine.Actor.Components");
-    g_off.skelMeshOff = PropOffset("Engine.SkeletalMeshComponent.SkeletalMesh");
-    int tfOff = PropOffset("TransGame.TnCustomizationPawnBase._CustomizationTargetForm");
-    if (tfOff > 0) g_off.targetFormOff = tfOff;
-    g_off.ready = (g_off.locOff >= 0 && g_off.rotOff >= 0);
-    return g_off.ready;
-}
-
-static inline uint8_t SafeReadU8(uintptr_t addr)
-{
-    uint8_t v = 0;
-    ReadMem(addr, &v, 1);
-    return v;
-}
-static inline void SafeWriteU8(uintptr_t addr, uint8_t v)
-{
-    __try { *(uint8_t*)addr = v; } __except (EXCEPTION_EXECUTE_HANDLER) {}
-}
-static inline void SafeWriteMem(uintptr_t addr, const void* src, size_t n)
-{
-    __try { memcpy((void*)addr, src, n); } __except (EXCEPTION_EXECUTE_HANDLER) {}
-}
-
-static inline float WrapRad(float a)
-{
-    while (a > kPi) a -= 2.0f * kPi;
-    while (a < -kPi) a += 2.0f * kPi;
-    return a;
-}
-
-static inline float ClampF(float v, float lo, float hi)
-{
-    return v < lo ? lo : (v > hi ? hi : v);
-}
-
-static bool IsPawnHidden(uintptr_t pawn)
-{
-    if (g_off.hiddenOff < 0 || !g_off.hiddenMask) return false;
-    uint32_t bits = ReadU32(pawn + g_off.hiddenOff);
-    return (bits & g_off.hiddenMask) != 0;
-}
-
-// Find the active visible TnCustomizationPawn best matching TFOC's native camera gaze.
-struct PawnCandidate {
-    uintptr_t ptr;
-    float loc[3];
-    int   rot[3];
-};
-
-static uintptr_t FindActiveCustomPawn(const float rawPos[3], int rawYaw, int rawPitch,
-                                      float outLoc[3], int outRot[3], int& outVisCount,
-                                      float outGroupCenter[3], float& outBestDist)
-{
-    outVisCount = 0;
-    outBestDist = 9999.0f;
-    outGroupCenter[0] = outGroupCenter[1] = outGroupCenter[2] = 0.0f;
-    if (!ResolveOffsets()) return 0;
-    if (!g_off.pawnCls || !IsLiveObject(g_off.pawnCls)) {
-        g_off.pawnCls = FindObject("TransGame.TnCustomizationPawnBase");
-        if (!g_off.pawnCls) g_off.pawnCls = FindObject("TransContent.TnCustomizationPawn");
-        if (!g_off.pawnCls) return 0;
+    bool ready = false;
+    int movieInfo = -1;
+    int bMovieIsOpen = -1;
+    int actorLoc = -1;
+    int actorRot = -1;
+    int actorDrawScale = -1;
+    int actorHidden = -1;
+    uint32_t mHidden = 0;
+    int actorVel = -1;
+    int pawnAccel = -1;
+    int pawnMesh = -1;
+    uintptr_t clsTnPawn = 0;
+    uintptr_t clsSkelActor = 0;
+    void Init() {
+        if (ready) return;
+        movieInfo = PropOffset("GFxUI.GFxMoviePlayer.MovieInfo");
+        bMovieIsOpen = PropOffset("GFxUI.GFxMoviePlayer.bMovieIsOpen");
+        actorLoc = PropOffset("Engine.Actor.Location");
+        actorRot = PropOffset("Engine.Actor.Rotation");
+        actorDrawScale = PropOffset("Engine.Actor.DrawScale");
+        actorHidden = PropOffset("Engine.Actor.bHidden", &mHidden);
+        actorVel = PropOffset("Engine.Actor.Velocity");
+        pawnAccel = PropOffset("Engine.Pawn.Acceleration");
+        pawnMesh = PropOffset("Engine.Pawn.Mesh");
+        clsTnPawn = FindObject("TransGame.TnPawn");
+        if (!clsTnPawn) clsTnPawn = FindObject("TnPawn", FindObject("Class"));
+        clsSkelActor = FindObject("Engine.SkeletalMeshActor");
+        if (!clsSkelActor) clsSkelActor = FindObject("SkeletalMeshActor", FindObject("Class"));
+        ready = (movieInfo > 0 && bMovieIsOpen > 0 && actorLoc > 0 && actorRot > 0);
     }
+} g_off;
 
+std::mutex g_ccMtx;
+
+std::atomic<bool> g_active{ false };
+std::atomic<int>  g_subMode{ kCCModeOff };
+std::atomic<void*> g_ccView{ nullptr };
+
+std::vector<SavedPawn> g_pawns;
+int   g_activeSlot = 0;
+bool  g_isFigurine = true;
+float g_targetScale = kFigurineScale;
+float g_curScale = kFigurineScale;
+float g_worldScaleUU = kBaseWorldScale;
+float g_camHeightOffsetM = 0.0f;
+float g_userYawDeg = 0.0f;
+float g_spinRemDeg = 0.0f;
+float g_yawVelDeg = 0.0f;
+int   g_lastDetentStep = 0;
+bool  g_rayOnRightWing = false;
+
+uintptr_t g_activeMovie = 0;
+double g_entryFrame = -1.0;
+bool   g_editFrameSeen = false;
+float  g_lastRawCamPos[3] = {};
+int    g_lastRawCamYaw = 0;
+bool   g_haveRawCam = false;
+DWORD  g_activatedAt = 0;
+DWORD  g_lastTickAt = 0;
+DWORD  g_lastScanAt = 0;
+DWORD  g_lastRawSyncAt = 0;
+
+char g_classLabel[96] = "ПЕРСОНАЖ";
+char g_levelLabel[64] = "";
+char g_factionLabel[48] = "";
+
+// Turntable & pinch-zoom tracking (VR thread -> protected by g_ccMtx)
+bool  g_prevGripL = false, g_prevGripR = false;
+float g_prevHandPos[2][3] = {};
+float g_prevPinchDist = 0.0f;
+bool  g_pinchActive = false;
+
+std::vector<QueuedPulse> g_pulseQueue;
+uint16_t g_curPulseMask = 0;
+DWORD    g_curPulseUntil = 0;
+DWORD    g_nextPulseAfter = 0;
+std::vector<HapticReq> g_haptics;
+
+static float Clampf(float v, float lo, float hi) { return v < lo ? lo : (v > hi ? hi : v); }
+
+static void QueueHapticLocked(int hand, float amp, float sec)
+{
+    if (g_haptics.size() < 16) g_haptics.push_back({ hand, amp, sec });
+}
+
+static void QueuePulseLocked(uint16_t mask)
+{
+    if (g_pulseQueue.size() < 12) g_pulseQueue.push_back({ mask });
+}
+
+static void TriggerDetentHapticLocked(int hand)
+{
+    int step = (int)floorf((g_userYawDeg + g_spinRemDeg) / 15.0f);
+    if (step != g_lastDetentStep) {
+        g_lastDetentStep = step;
+        QueueHapticLocked(hand, 0.24f, 0.016f);
+    }
+}
+
+static bool IsCustomCharMovieName(const char* name)
+{
+    if (!name || !name[0]) return false;
+    return strstr(name, "CustomTransformers") != nullptr ||
+           strstr(name, "CustomChar") != nullptr;
+}
+
+static uintptr_t FindOpenCustomCharMovie(void** outView = nullptr)
+{
+    if (outView) *outView = nullptr;
+    g_off.Init();
+    if (!g_off.ready) return 0;
+    for (uintptr_t m : UIMoviePlayers()) {
+        if (!m || !IsLiveObject(m)) continue;
+        uint32_t flags = ReadU32(m + g_off.bMovieIsOpen);
+        if ((flags & 0x401u) != 0x401u) continue;
+        uintptr_t info = ReadU32(m + g_off.movieInfo);
+        if (!info || !IsLiveObject(info)) continue;
+        char n[128] = "";
+        if (!ObjName(info, n, sizeof n)) continue;
+        if (!IsCustomCharMovieName(n)) continue;
+        if (outView) *outView = GfxMovieView(m);
+        return m;
+    }
+    return 0;
+}
+
+static void SafeWriteU32(uintptr_t addr, uint32_t val)
+{
+    __try { *(volatile uint32_t*)addr = val; } __except (EXCEPTION_EXECUTE_HANDLER) {}
+}
+
+static void SafeWriteFloat(uintptr_t addr, float val)
+{
+    __try { *(volatile float*)addr = val; } __except (EXCEPTION_EXECUTE_HANDLER) {}
+}
+
+static void SafeWriteVec3(uintptr_t addr, const float v[3])
+{
+    __try {
+        volatile float* p = (volatile float*)addr;
+        p[0] = v[0]; p[1] = v[1]; p[2] = v[2];
+    } __except (EXCEPTION_EXECUTE_HANDLER) {}
+}
+
+static void SafeWriteRot(uintptr_t addr, const int r[3])
+{
+    __try {
+        volatile int* p = (volatile int*)addr;
+        p[0] = r[0]; p[1] = r[1]; p[2] = r[2];
+    } __except (EXCEPTION_EXECUTE_HANDLER) {}
+}
+
+static void SetActorHidden(uintptr_t a, bool hidden)
+{
+    if (!a || g_off.actorHidden <= 0 || !g_off.mHidden) return;
+    uint32_t cur = ReadU32(a + g_off.actorHidden);
+    uint32_t nxt = hidden ? (cur | g_off.mHidden) : (cur & ~g_off.mHidden);
+    if (nxt != cur) SafeWriteU32(a + g_off.actorHidden, nxt);
+}
+
+static void DeriveClassLabel(const char* actorName, int slotIdx, char out[64])
+{
+    const bool en = (g_cfg.english != 0);
+    if (actorName && actorName[0]) {
+        if (strstr(actorName, "Scout") || strstr(actorName, "Infiltrator") || strstr(actorName, "Bumblebee") || strstr(actorName, "Jazz")) {
+            snprintf(out, 64, en ? "Infiltrator" : "\xD0\xA0\xD0\xB0\xD0\xB7\xD0\xB2\xD0\xB5\xD0\xB4\xD1\x87\xD0\xB8\xD0\xBA");
+            return;
+        }
+        if (strstr(actorName, "Destroyer") || strstr(actorName, "Soldier") || strstr(actorName, "Megatron") || strstr(actorName, "Demolisher")) {
+            snprintf(out, 64, en ? "Destroyer" : "\xD0\xA0\xD0\xB0\xD0\xB7\xD1\x80\xD1\x83\xD1\x88\xD0\xB8\xD1\x82\xD0\xB5\xD0\xBB\xD1\x8C");
+            return;
+        }
+        if (strstr(actorName, "Titan") || strstr(actorName, "Leader") || strstr(actorName, "Optimus") || strstr(actorName, "Grimlock")) {
+            snprintf(out, 64, en ? "Titan" : "\xD0\xA2\xD0\xB8\xD1\x82\xD0\xB0\xD0\xBD");
+            return;
+        }
+        if (strstr(actorName, "Scientist") || strstr(actorName, "Starscream") || strstr(actorName, "Shockwave")) {
+            snprintf(out, 64, en ? "Scientist" : "\xD0\xA3\xD1\x87\xD1\x91\xD0\xBD\xD1\x8B\xD0\xB9");
+            return;
+        }
+    }
+    static const char* const kDefRu[4] = {
+        "\xD0\x9F\xD0\xB5\xD1\x80\xD1\x81\xD0\xBE\xD0\xBD\xD0\xB0\xD0\xB6 1",
+        "\xD0\x9F\xD0\xB5\xD1\x80\xD1\x81\xD0\xBE\xD0\xBD\xD0\xB0\xD0\xB6 2",
+        "\xD0\x9F\xD0\xB5\xD1\x80\xD1\x81\xD0\xBE\xD0\xBD\xD0\xB0\xD0\xB6 3",
+        "\xD0\x9F\xD0\xB5\xD1\x80\xD1\x81\xD0\xBE\xD0\xBD\xD0\xB0\xD0\xB6 4"
+    };
+    static const char* const kDefEn[4] = { "Character 1", "Character 2", "Character 3", "Character 4" };
+    int idx = std::max(0, std::min(3, slotIdx));
+    snprintf(out, 64, "%s", en ? kDefEn[idx] : kDefRu[idx]);
+}
+
+static void RestoreAllPawnsLocked()
+{
+    for (const auto& sp : g_pawns) {
+        if (!sp.ptr || !IsLiveObject(sp.ptr)) continue;
+        if (ReadU32(sp.ptr + 0x04) != sp.name04) continue;
+        SetActorHidden(sp.ptr, sp.origHidden);
+        if (g_off.actorDrawScale > 0) SafeWriteFloat(sp.ptr + g_off.actorDrawScale, sp.origDrawScale);
+        if (g_off.actorRot > 0) SafeWriteRot(sp.ptr + g_off.actorRot, sp.origRot);
+        if (g_off.actorLoc > 0) {
+            SafeWriteVec3(sp.ptr + g_off.actorLoc, sp.origPos);
+            ActorMoveTo(sp.ptr, sp.origPos);
+        }
+    }
+    g_pawns.clear();
+}
+
+static void ScanHangarPawnsLocked(const float camPos[3], int camPitch, int camYaw)
+{
+    g_off.Init();
+    if (!g_off.ready) return;
     struct ScanCtx {
-        uintptr_t cls;
-        std::vector<PawnCandidate> list;
-    } ctx;
-    ctx.cls = g_off.pawnCls;
+        uintptr_t skipPawn;
+        std::vector<SavedPawn> found;
+    } ctx = { CameraFirstPersonPawn(), {} };
 
-    ForEachActor([](uintptr_t a, void* u) -> bool {
-        auto& c = *(ScanCtx*)u;
-        if (!a || !IsLiveObject(a)) return true;
-        if (!IsA(a, c.cls)) return true;
-        if (IsPawnHidden(a)) return true;
-        PawnCandidate pc = {};
-        pc.ptr = a;
-        if (!ReadMem(a + g_off.locOff, pc.loc, 12) || !isfinite(pc.loc[0])) return true;
-        ReadMem(a + g_off.rotOff, pc.rot, 12);
-        c.list.push_back(pc);
+    ForEachActor([](uintptr_t a, void* raw) -> bool {
+        auto& c = *(ScanCtx*)raw;
+        if (!a || a == c.skipPawn || !IsLiveObject(a)) return true;
+        bool isPawn = g_off.clsTnPawn && IsA(a, g_off.clsTnPawn);
+        bool isSkel = !isPawn && g_off.clsSkelActor && IsA(a, g_off.clsSkelActor);
+        if (!isPawn && !isSkel) return true;
+        char path[256] = "";
+        if (!ObjPath(a, path, sizeof path)) return true;
+        if (!strstr(path, "UI_CustomCharacter_m.")) return true;
+        float pos[3] = {};
+        if (!ActorPos(a, pos)) return true;
+        if (pos[0] < -600.0f || pos[0] > 350.0f || pos[2] < 40.0f || pos[2] > 600.0f) return true;
+        if (isSkel && strstr(path, "Pedestal")) return true;
+
+        SavedPawn sp = {};
+        sp.ptr = a;
+        sp.name04 = ReadU32(a + 0x04);
+        memcpy(sp.origPos, pos, sizeof pos);
+        ReadMem(a + g_off.actorRot, sp.origRot, sizeof sp.origRot);
+        if (g_off.actorDrawScale > 0) {
+            ReadMem(a + g_off.actorDrawScale, &sp.origDrawScale, 4);
+            if (!isfinite(sp.origDrawScale) || sp.origDrawScale < 0.05f || sp.origDrawScale > 10.0f)
+                sp.origDrawScale = 1.0f;
+        }
+        if (g_off.actorHidden > 0 && g_off.mHidden) {
+            sp.origHidden = (ReadU32(a + g_off.actorHidden) & g_off.mHidden) != 0;
+        }
+        ObjName(a, sp.name, sizeof sp.name);
+        // Only treat visible-at-entry actors as preview slots unless we have fewer than 4
+        c.found.push_back(sp);
         return true;
     }, &ctx);
 
-    outVisCount = (int)ctx.list.size();
-    if (ctx.list.empty()) return 0;
-
-    // Sort visible pawns left-to-right by Location.Y descending (UE3 left-handed: facing -X -> +Y is left, -Y is right)
-    std::sort(ctx.list.begin(), ctx.list.end(), [](const PawnCandidate& a, const PawnCandidate& b) {
-        return a.loc[1] > b.loc[1];
+    if (ctx.found.empty()) return;
+    // Prefer visible TnPawns first, then sort cleanly by Y coordinate for consistent left-to-right slot indexing
+    std::sort(ctx.found.begin(), ctx.found.end(), [](const SavedPawn& a, const SavedPawn& b) {
+        if (a.origHidden != b.origHidden) return !a.origHidden && b.origHidden;
+        return a.origPos[1] < b.origPos[1];
     });
+    if (ctx.found.size() > 4) ctx.found.resize(4);
 
-    for (const auto& cand : ctx.list) {
-        outGroupCenter[0] += cand.loc[0];
-        outGroupCenter[1] += cand.loc[1];
-        outGroupCenter[2] += cand.loc[2];
+    for (size_t i = 0; i < ctx.found.size(); ++i) {
+        DeriveClassLabel(ctx.found[i].name, (int)i, ctx.found[i].label);
+        Log("customchar: slot[%d] ptr=%08X name=%s hid=%d pos=(%.0f,%.0f,%.0f) scale=%.2f",
+            (int)i, (unsigned)ctx.found[i].ptr, ctx.found[i].name,
+            ctx.found[i].origHidden ? 1 : 0,
+            ctx.found[i].origPos[0], ctx.found[i].origPos[1], ctx.found[i].origPos[2],
+            ctx.found[i].origDrawScale);
     }
-    for (int k = 0; k < 3; ++k) outGroupCenter[k] /= (float)outVisCount;
+    g_pawns = std::move(ctx.found);
 
-    // When multiple pawns are visible (Overview or Edit), lock onto the UI-selected class index,
-    // or in Edit mode / close camera zoom sync to the pawn the native camera moved onto.
-    if (outVisCount >= 2) {
-        const bool editNow = g_uiEditMode.load(std::memory_order_acquire);
-        float yr = (float)(rawYaw & 0xFFFF) * (2.0f * kPi / 65536.0f);
-        float pr = (float)(short)(uint16_t)rawPitch * (2.0f * kPi / 65536.0f);
-        float fx = cosf(pr) * cosf(yr), fy = cosf(pr) * sinf(yr), fz = sinf(pr);
-        float minDist = 1e30f, bestScore = 1e30f;
-        int bestIdx = 0;
-        for (int ci = 0; ci < outVisCount; ++ci) {
-            const PawnCandidate& cand = ctx.list[ci];
-            float dx = cand.loc[0] - rawPos[0], dy = cand.loc[1] - rawPos[1], dz = cand.loc[2] - rawPos[2];
-            float dist = sqrtf(dx * dx + dy * dy + dz * dz);
-            float invD = dist > 1.0f ? (1.0f / dist) : 1.0f;
-            float dot = ClampF((dx * fx + dy * fy + dz * fz) * invD, -1.0f, 1.0f);
-            float score = dist * (1.25f - 0.65f * dot);
-            if (dist < minDist) minDist = dist;
-            if (score < bestScore) { bestScore = score; bestIdx = ci; }
-        }
-        int idx = std::min(std::max(g_selClassIdx.load(std::memory_order_relaxed), 0), outVisCount - 1);
-        if (editNow || minDist < 1050.0f) {
-            idx = bestIdx;
-            g_selClassIdx.store(bestIdx, std::memory_order_relaxed);
-        }
-        const PawnCandidate& sel = ctx.list[idx];
-        float dx = sel.loc[0] - rawPos[0], dy = sel.loc[1] - rawPos[1], dz = sel.loc[2] - rawPos[2];
-        outBestDist = sqrtf(dx * dx + dy * dy + dz * dz);
-        memcpy(outLoc, sel.loc, 12);
-        memcpy(outRot, sel.rot, 12);
-        return sel.ptr;
-    }
-
-    // Camera forward vector in UE3 coords
-    float yr = (float)(rawYaw & 0xFFFF) * (2.0f * kPi / 65536.0f);
-    float pr = (float)(short)(uint16_t)rawPitch * (2.0f * kPi / 65536.0f);
+    // Pick initial active slot closest to native camera forward vector
+    float yr = (float)(camYaw & 0xFFFF) * (6.2831853f / 65536.0f);
+    float pr = (float)(camPitch & 0xFFFF) * (6.2831853f / 65536.0f);
     float fx = cosf(pr) * cosf(yr), fy = cosf(pr) * sinf(yr), fz = sinf(pr);
-
-    float bestScore = 1e30f;
-    float bestDist = 9999.0f;
-    const PawnCandidate* best = &ctx.list[0];
-    for (const auto& cand : ctx.list) {
-        float dx = cand.loc[0] - rawPos[0];
-        float dy = cand.loc[1] - rawPos[1];
-        float dz = cand.loc[2] - rawPos[2];
-        float dist = sqrtf(dx * dx + dy * dy + dz * dz);
-        float invD = dist > 1.0f ? (1.0f / dist) : 1.0f;
-        float dot = (dx * fx + dy * fy + dz * fz) * invD;
-        // Prefer pawn closest to camera center ray and closest in distance
-        float score = dist * (1.25f - 0.65f * ClampF(dot, -1.0f, 1.0f));
-        if (score < bestScore) { bestScore = score; bestDist = dist; best = &cand; }
-    }
-    outBestDist = bestDist;
-    memcpy(outLoc, best->loc, 12);
-    memcpy(outRot, best->rot, 12);
-    return best->ptr;
-}
-
-// Compute a fast structural hash of the pawn's attached mesh/parts to detect armor/part swaps for haptics.
-static uint64_t HashPawnParts(uintptr_t pawn)
-{
-    uint64_t h = 1469598103934665603ULL;
-    auto mix = [&](uint64_t v) { h ^= v; h *= 1099511628211ULL; };
-    if (g_off.meshOff >= 0) {
-        uintptr_t m = ReadU32(pawn + g_off.meshOff);
-        mix(m);
-        if (m && IsLiveObject(m) && g_off.skelMeshOff >= 0) mix(ReadU32(m + g_off.skelMeshOff));
-    }
-    if (g_off.compsOff >= 0) {
-        uint32_t data = ReadU32(pawn + g_off.compsOff);
-        uint32_t num  = ReadU32(pawn + g_off.compsOff + 4);
-        if (data > 0x10000 && num > 0 && num < 128) {
-            mix(num);
-            for (uint32_t i = 0; i < num; ++i) {
-                uintptr_t c = ReadU32(data + i * 4);
-                mix(c);
-                if (c && g_off.smcCls && IsLiveObject(c) && IsA(c, g_off.smcCls) && g_off.skelMeshOff >= 0) {
-                    mix(ReadU32(c + g_off.skelMeshOff));
-                }
-            }
+    int best = 0;
+    float bestDot = -2.0f;
+    for (int i = 0; i < (int)g_pawns.size(); ++i) {
+        float dx = g_pawns[i].origPos[0] - camPos[0];
+        float dy = g_pawns[i].origPos[1] - camPos[1];
+        float dz = g_pawns[i].origPos[2] - camPos[2];
+        float len = sqrtf(dx * dx + dy * dy + dz * dz);
+        if (len > 1.0f) {
+            float d = (dx * fx + dy * fy + dz * fz) / len;
+            if (d > bestDot) { bestDot = d; best = i; }
         }
     }
-    return h;
+    g_activeSlot = best;
+    snprintf(g_classLabel, sizeof g_classLabel, "%s", g_pawns[best].label);
 }
 
-// Smoothed hangar camera state (game thread)
-bool      g_wasActive = false;
-uintptr_t g_lastPawn = 0;
-uint64_t  g_lastPartsHash = 0;
-DWORD     g_lastPartHapticAt = 0;
-uint8_t   g_lastTargetForm = 0xFF;
-DWORD     g_lastTransformHapticAt = 0;
-int       g_basePawnYaw = 0;
-float     g_autoTurnYawRad = 0.0f;
-float     g_smoothCenter[3] = {};
-bool      g_centerInit = false;
-float     g_smoothMidZ = 0.0f;
-float     g_smoothFocusZ = 0.0f;
-bool      g_glideActive = false;
-float     g_glideT = 1.0f;
-float     g_glideFromCenter[3] = {};
-float     g_glideFromMidZ = 0.0f;
-float     g_glideSwivelSign = 0.0f;
-DWORD     g_lastTickMs = 0;
-
-void ResetAllState()
+static void SyncActiveSlotFromNativeCamLocked(const float camPos[3], int camPitch, int camYaw, DWORD now)
 {
-    g_uiEditMode.store(false, std::memory_order_release);
-    g_isOverview.store(true, std::memory_order_release);
-    g_tryOn1P.store(false, std::memory_order_relaxed);
-    g_focusOn.store(false, std::memory_order_relaxed);
-    g_targetScaleFactor.store(kFigurineScaleFactor, std::memory_order_relaxed);
-    g_curScaleFactor.store(kFigurineScaleFactor, std::memory_order_relaxed);
-    g_worldScale.store(kFullSizeWorldScale / kFigurineScaleFactor, std::memory_order_relaxed);
-    g_userYawRad.store(0.0f, std::memory_order_relaxed);
-    g_userYawVel.store(0.0f, std::memory_order_relaxed);
-    g_userHeightM.store(0.0f, std::memory_order_relaxed);
-    g_smoothHeightM = 0.0f;
-    g_autoTurnYawRad = 0.0f;
-    g_glideActive = false;
-    g_glideT = 1.0f;
-    g_glideSwivelSign = 0.0f;
-    g_detentAccumRad = 0.0f;
-    g_rotHand = -1;
-    g_pinchActive = false;
-    g_consoleResetReq.store(true, std::memory_order_release);
+    if (g_pawns.size() <= 1) return;
+    if (now - g_lastRawSyncAt < 350) return;
+    if (g_curPulseMask != 0 || !g_pulseQueue.empty()) return;
+    float dpos = fabsf(camPos[0] - g_lastRawCamPos[0]) + fabsf(camPos[1] - g_lastRawCamPos[1]) + fabsf(camPos[2] - g_lastRawCamPos[2]);
+    int dyaw = abs(((camYaw - g_lastRawCamYaw + 32768) & 0xFFFF) - 32768);
+    if (dpos < 18.0f && dyaw < 1200) return;
+
+    memcpy(g_lastRawCamPos, camPos, sizeof g_lastRawCamPos);
+    g_lastRawCamYaw = camYaw;
+    float yr = (float)(camYaw & 0xFFFF) * (6.2831853f / 65536.0f);
+    float pr = (float)(camPitch & 0xFFFF) * (6.2831853f / 65536.0f);
+    float fx = cosf(pr) * cosf(yr), fy = cosf(pr) * sinf(yr), fz = sinf(pr);
+    int best = -1;
+    float bestDot = 0.82f;
+    for (int i = 0; i < (int)g_pawns.size(); ++i) {
+        float dx = g_pawns[i].origPos[0] - camPos[0];
+        float dy = g_pawns[i].origPos[1] - camPos[1];
+        float dz = g_pawns[i].origPos[2] - camPos[2];
+        float len = sqrtf(dx * dx + dy * dy + dz * dz);
+        if (len > 1.0f) {
+            float d = (dx * fx + dy * fy + dz * fz) / len;
+            if (d > bestDot) { bestDot = d; best = i; }
+        }
+    }
+    if (best >= 0 && best != g_activeSlot) {
+        g_activeSlot = best;
+        g_spinRemDeg = 18.0f;
+        g_lastRawSyncAt = now;
+        snprintf(g_classLabel, sizeof g_classLabel, "%s", g_pawns[best].label);
+        Log("customchar: synced active slot -> %d (%s) from native cam", g_activeSlot, g_classLabel);
+    }
 }
 
 }  // namespace
 
-bool CustomCharIsActive()           { return g_active.load(std::memory_order_acquire); }
-bool CustomCharIsOverview()         { return g_active.load(std::memory_order_acquire) && !g_uiEditMode.load(std::memory_order_acquire); }
-bool CustomCharIsTryOn1P()          { return g_active.load(std::memory_order_acquire) && g_tryOn1P.load(std::memory_order_acquire); }
-bool CustomCharIsFocusOn()          { return g_focusOn.load(std::memory_order_relaxed); }
-bool CustomCharIsFigurine()         { return g_targetScaleFactor.load(std::memory_order_relaxed) < 0.55f; }
-float CustomCharWorldScale()        { return g_worldScale.load(std::memory_order_relaxed); }
-uintptr_t CustomCharTryOnPawn()     { return CustomCharIsTryOn1P() ? g_activePawn.load(std::memory_order_acquire) : 0; }
-uintptr_t CustomCharTryOnMeshComp() { return CustomCharIsTryOn1P() ? g_activeMeshComp.load(std::memory_order_acquire) : 0; }
-bool CustomCharTryOnInVehicle()     { return g_inVehicle.load(std::memory_order_relaxed); }
-
-void CustomCharSetUiLayout(bool isEditMode, int selClassIdx, float selU0, float selU1)
+bool CustomCharActive()
 {
-    g_uiEditMode.store(isEditMode, std::memory_order_release);
-    if (!isEditMode) {
-        if (GetTickCount() >= g_navLockUntilMs.load(std::memory_order_relaxed)) {
-            g_selClassIdx.store(std::min(std::max(selClassIdx, 0), 3), std::memory_order_relaxed);
+    return g_active.load(std::memory_order_acquire);
+}
+
+bool CustomCharIsOverview()
+{
+    return CustomCharActive() && g_subMode.load(std::memory_order_acquire) == kCCModeOverview;
+}
+
+bool CustomCharIsEdit()
+{
+    return CustomCharActive() && g_subMode.load(std::memory_order_acquire) == kCCModeEdit;
+}
+
+bool CustomCharIsModal()
+{
+    return CustomCharActive() && GfxIsModalPromptDrawn();
+}
+
+bool CustomCharViewMatches(void* view)
+{
+    return view && view == g_ccView.load(std::memory_order_acquire);
+}
+
+bool CustomCharSuppressMovie(void* view)
+{
+    if (!CustomCharActive()) return false;
+    if (!CustomCharViewMatches(view)) return false;
+    if (GfxIsModalPromptDrawn()) return false;
+    return g_subMode.load(std::memory_order_acquire) == kCCModeOverview;
+}
+
+void CustomCharInspectFlash(void* view)
+{
+    if (!CustomCharActive() || !CustomCharViewMatches(view)) return;
+    double frame = -1.0;
+    if (GfxMovieNumber(view, "_root._currentframe", frame)) {
+        std::lock_guard<std::mutex> lock(g_ccMtx);
+        if (g_entryFrame < 0.0) {
+            g_entryFrame = frame;
+            Log("customchar: flash entry _currentframe=%.0f", frame);
+        } else if (fabs(frame - g_entryFrame) > 0.2) {
+            if (!g_editFrameSeen) {
+                g_editFrameSeen = true;
+                Log("customchar: flash frame changed %.0f -> %.0f (Edit)", g_entryFrame, frame);
+            }
+            if (g_subMode.load(std::memory_order_relaxed) != kCCModeEdit)
+                g_subMode.store(kCCModeEdit, std::memory_order_release);
+        } else if (g_editFrameSeen && fabs(frame - g_entryFrame) < 0.2) {
+            if (g_subMode.load(std::memory_order_relaxed) != kCCModeOverview)
+                g_subMode.store(kCCModeOverview, std::memory_order_release);
         }
-        g_selU0.store(ClampF(selU0, 0.02f, 0.80f), std::memory_order_relaxed);
-        g_selU1.store(ClampF(selU1, 0.20f, 0.98f), std::memory_order_relaxed);
     }
-}
-int CustomCharSelectedClass() { return g_selClassIdx.load(std::memory_order_relaxed); }
-void CustomCharGetSelectedPanelUV(float& u0, float& u1)
-{
-    u0 = g_selU0.load(std::memory_order_relaxed);
-    u1 = g_selU1.load(std::memory_order_relaxed);
-    if (u1 - u0 < 0.16f) { u0 = 0.04f; u1 = 0.33f; }
-}
-void CustomCharQueueNavDir(int dir)
-{
-    g_navDirReq.store(dir, std::memory_order_release);
-    if (dir != 0) {
-        int cur = g_selClassIdx.load(std::memory_order_relaxed);
-        int next = (cur + (dir < 0 ? -1 : 1) + 4) % 4;
-        g_selClassIdx.store(next, std::memory_order_relaxed);
-        g_navLockUntilMs.store(GetTickCount() + 450u, std::memory_order_relaxed);
+    char txt[96] = "";
+    if (GfxMovieText(view, "_root.className_txt.text", txt, sizeof txt) ||
+        GfxMovieText(view, "_root.m_classText.text", txt, sizeof txt)) {
+        std::lock_guard<std::mutex> lock(g_ccMtx);
+        if (txt[0]) snprintf(g_classLabel, sizeof g_classLabel, "%s", txt);
     }
-}
-int  CustomCharTakeNavDir()              { return g_navDirReq.exchange(0, std::memory_order_acq_rel); }
-void CustomCharQueueSlotOpen(int slot)   { g_slotOpenReq.store(slot, std::memory_order_release); }
-int  CustomCharTakeSlotOpen()            { return g_slotOpenReq.exchange(-1, std::memory_order_acq_rel); }
-void CustomCharQueueFactionToggle()      { g_factionReq.store(true, std::memory_order_release); }
-bool CustomCharTakeFactionToggle()       { return g_factionReq.exchange(false, std::memory_order_acq_rel); }
-void CustomCharQueueBack()               { g_backReq.store(true, std::memory_order_release); }
-bool CustomCharTakeBack()                { return g_backReq.exchange(false, std::memory_order_acq_rel); }
-
-void CustomCharSetMovieActive(bool active)
-{
-    g_movieActive.store(active, std::memory_order_release);
-}
-void CustomCharSetMovieState(bool customCharOpen, bool otherMenuOpen)
-{
-    g_movieActive.store(customCharOpen, std::memory_order_release);
-    g_otherMenuOpen.store(otherMenuOpen, std::memory_order_release);
-}
-
-static void DeactivateInternal(const char* reason)
-{
-    if (g_wasActive || g_active.load(std::memory_order_acquire)) {
-        Log("customchar: deactivated (%s)", reason ? reason : "?");
-        g_wasActive = false;
-        g_active.store(false, std::memory_order_release);
-        g_isOverview.store(false, std::memory_order_release);
-        g_uiEditMode.store(false, std::memory_order_release);
-        g_tryOn1P.store(false, std::memory_order_release);
-        g_activePawn.store(0, std::memory_order_release);
-        g_activeMeshComp.store(0, std::memory_order_release);
-        g_movieActive.store(false, std::memory_order_release);
-        g_navDirReq.store(0, std::memory_order_release);
-        g_slotOpenReq.store(-1, std::memory_order_release);
-        g_factionReq.store(false, std::memory_order_release);
-        g_backReq.store(false, std::memory_order_release);
-        g_lastPawn = 0;
-        g_centerInit = false;
-        g_glideActive = false;
-        g_glideT = 1.0f;
+    char lvl[64] = "";
+    if (GfxMovieText(view, "_root.level_txt.text", lvl, sizeof lvl) ||
+        GfxMovieText(view, "_root.m_levelText.text", lvl, sizeof lvl)) {
+        std::lock_guard<std::mutex> lock(g_ccMtx);
+        if (lvl[0]) snprintf(g_levelLabel, sizeof g_levelLabel, "%s", lvl);
     }
 }
 
 void CustomCharDeactivate(const char* reason)
 {
-    DeactivateInternal(reason);
+    std::lock_guard<std::mutex> lock(g_ccMtx);
+    const bool wasActive = g_active.exchange(false, std::memory_order_release);
+    g_subMode.store(kCCModeOff, std::memory_order_release);
+    g_ccView.store(nullptr, std::memory_order_release);
+    RestoreAllPawnsLocked();
+    g_activeMovie = 0;
+    g_entryFrame = -1.0;
+    g_editFrameSeen = false;
+    g_haveRawCam = false;
+    g_prevGripL = g_prevGripR = false;
+    g_pinchActive = false;
+    g_pulseQueue.clear();
+    g_curPulseMask = 0;
+    g_haptics.clear();
+    g_rayOnRightWing = false;
+    if (wasActive) {
+        Log("customchar: deactivated (%s)", reason ? reason : "unknown");
+    }
 }
 
-bool CustomCharConsumeConsoleReset()
+void CustomCharTickGame(uintptr_t cam, const float rawCamPos[3], int rawPitch, int rawYaw, int rawRoll)
 {
-    return g_consoleResetReq.exchange(false, std::memory_order_acq_rel);
+    (void)cam;
+    (void)rawRoll;
+    if (!CameraIsLobbyOrCustomMap() || !g_cfg.vrEnabled || !g_cfg.vrMode || MovieAnyPlaying()) {
+        if (g_active.load(std::memory_order_acquire)) CustomCharDeactivate("left lobby/VR off");
+        return;
+    }
+
+    void* view = nullptr;
+    uintptr_t mov = FindOpenCustomCharMovie(&view);
+    if (!mov) {
+        if (g_active.load(std::memory_order_acquire)) CustomCharDeactivate("CustomTransformers_GFX closed");
+        return;
+    }
+
+    DWORD now = GetTickCount();
+    std::lock_guard<std::mutex> lock(g_ccMtx);
+    if (!g_active.load(std::memory_order_relaxed) || mov != g_activeMovie) {
+        RestoreAllPawnsLocked();
+        g_activeMovie = mov;
+        g_ccView.store(view, std::memory_order_release);
+        g_active.store(true, std::memory_order_release);
+        g_subMode.store(kCCModeOverview, std::memory_order_release);
+        g_entryFrame = -1.0;
+        g_editFrameSeen = false;
+        g_activatedAt = now;
+        g_lastTickAt = now;
+        g_lastScanAt = 0;
+        g_isFigurine = true;
+        g_targetScale = kFigurineScale;
+        g_curScale = kFigurineScale;
+        g_worldScaleUU = kBaseWorldScale;
+        g_camHeightOffsetM = 0.0f;
+        g_userYawDeg = 0.0f;
+        g_spinRemDeg = 18.0f;
+        g_yawVelDeg = 0.0f;
+        g_lastDetentStep = 0;
+        g_levelLabel[0] = '\0';
+        g_factionLabel[0] = '\0';
+        memcpy(g_lastRawCamPos, rawCamPos, sizeof g_lastRawCamPos);
+        g_lastRawCamYaw = rawYaw;
+        g_haveRawCam = true;
+        ScanHangarPawnsLocked(rawCamPos, rawPitch, rawYaw);
+        Log("customchar: ACTIVE (mov=%08X view=%p pawns=%d activeSlot=%d figurine=1)",
+            (unsigned)mov, view, (int)g_pawns.size(), g_activeSlot);
+    } else {
+        g_ccView.store(view, std::memory_order_release);
+    }
+
+    float dt = (float)(now - g_lastTickAt) * 0.001f;
+    g_lastTickAt = now;
+    dt = Clampf(dt, 0.001f, 0.05f);
+
+    if (g_pawns.empty() && now - g_lastScanAt >= 250) {
+        g_lastScanAt = now;
+        ScanHangarPawnsLocked(rawCamPos, rawPitch, rawYaw);
+    }
+
+    if (g_pawns.empty()) return;
+
+    SyncActiveSlotFromNativeCamLocked(rawCamPos, rawPitch, rawYaw, now);
+
+    // Smooth scale, spin-in, and turntable inertia
+    g_curScale += (g_targetScale - g_curScale) * (1.0f - expf(-12.0f * dt));
+    if (fabsf(g_targetScale - g_curScale) < 0.002f) g_curScale = g_targetScale;
+
+    if (fabsf(g_spinRemDeg) > 0.05f) {
+        g_spinRemDeg *= expf(-9.0f * dt);
+    } else {
+        g_spinRemDeg = 0.0f;
+    }
+
+    if (fabsf(g_yawVelDeg) > 0.4f && !g_prevGripL && !g_prevGripR) {
+        g_userYawDeg += g_yawVelDeg * dt;
+        g_yawVelDeg *= expf(-5.5f * dt);
+        TriggerDetentHapticLocked(1);
+    } else if (!g_prevGripL && !g_prevGripR) {
+        g_yawVelDeg = 0.0f;
+    }
+
+    const float tFull = Clampf((g_curScale - kFigurineScale) / (1.0f - kFigurineScale), 0.0f, 1.0f);
+    const float distUU = 270.0f + tFull * 220.0f;   // 1.35 m figurine -> 2.45 m 1:1 full size
+    const float zeroVel[3] = { 0.0f, 0.0f, 0.0f };
+
+    const bool canDrawScale = (g_off.actorDrawScale > 0);
+    g_worldScaleUU = canDrawScale ? kBaseWorldScale : (kBaseWorldScale / Clampf(g_curScale, 0.25f, 1.0f));
+
+    for (int i = 0; i < (int)g_pawns.size(); ++i) {
+        auto& sp = g_pawns[i];
+        if (!sp.ptr || !IsLiveObject(sp.ptr)) continue;
+        if (i != g_activeSlot) {
+            SetActorHidden(sp.ptr, true);
+            continue;
+        }
+        SetActorHidden(sp.ptr, false);
+
+        const float origZ = Clampf(sp.origPos[2], 185.0f, 265.0f);
+        const float pedPos[3] = {
+            260.0f - distUU,
+            0.0f,
+            (1.0f - tFull) * 268.0f + tFull * origZ
+        };
+        SafeWriteVec3(sp.ptr + g_off.actorLoc, pedPos);
+        if (canDrawScale) SafeWriteFloat(sp.ptr + g_off.actorDrawScale, sp.origDrawScale * g_curScale);
+        if (g_off.actorVel > 0) SafeWriteVec3(sp.ptr + g_off.actorVel, zeroVel);
+        if (g_off.pawnAccel > 0) SafeWriteVec3(sp.ptr + g_off.pawnAccel, zeroVel);
+
+        // UE Yaw 0 faces +X directly toward viewer at (260, 0, 300) looking along -X; stationary legs (no locomotion input)
+        int yawUU = lroundf((g_userYawDeg + g_spinRemDeg) * 65536.0f / 360.0f) & 0xFFFF;
+        int rot[3] = { 0, yawUU, 0 };
+        SafeWriteRot(sp.ptr + g_off.actorRot, rot);
+        ActorMoveTo(sp.ptr, pedPos);
+    }
 }
 
-void CustomCharToggleFigurine()
+bool CustomCharUpdateStereoCamera(const float rawCamPos[3], int rawPitch, int rawYaw, int rawRoll,
+                                  float outBase[3], float& outBodyYaw, float& outWorldScale)
 {
-    bool isFig = g_targetScaleFactor.load(std::memory_order_relaxed) < 0.55f;
-    float next = isFig ? 1.0f : kFigurineScaleFactor;
-    g_targetScaleFactor.store(next, std::memory_order_relaxed);
-    VRHapticEx(0, 0.28f, 0.035f, 220.0f);
-    VRHapticEx(1, 0.28f, 0.035f, 220.0f);
-    Log("customchar: scale preset -> %s (factor=%.2f)", isFig ? "FULL SIZE" : "FIGURINE 1m", next);
+    CustomCharTickGame(0, rawCamPos, rawPitch, rawYaw, rawRoll);
+    if (!CustomCharActive()) return false;
+    std::lock_guard<std::mutex> lock(g_ccMtx);
+    outBase[0] = 260.0f;
+    outBase[1] = 0.0f;
+    outBase[2] = 300.0f + g_camHeightOffsetM * kBaseWorldScale;
+    outBodyYaw = 32768.0f;
+    outWorldScale = g_worldScaleUU;
+    return true;
 }
 
-void CustomCharToggleFocus()
+float CustomCharCameraWorldScale()
 {
-    bool next = !g_focusOn.load(std::memory_order_relaxed);
-    g_focusOn.store(next, std::memory_order_relaxed);
-    VRHapticEx(1, 0.25f, 0.03f, 240.0f);
-    Log("customchar: focus mode -> %s", next ? "ON" : "OFF");
+    std::lock_guard<std::mutex> lock(g_ccMtx);
+    return g_worldScaleUU;
+}
+
+void CustomCharGetVRState(CustomCharVRState& out)
+{
+    std::lock_guard<std::mutex> lock(g_ccMtx);
+    out = {};
+    out.active = g_active.load(std::memory_order_acquire);
+    int m = g_subMode.load(std::memory_order_acquire);
+    out.overview = out.active && (m == kCCModeOverview);
+    out.edit = out.active && (m == kCCModeEdit);
+    out.modal = out.active && GfxIsModalPromptDrawn();
+    out.activeSlot = g_activeSlot;
+    out.slotCount = std::max(1, (int)g_pawns.size());
+    out.isFigurine = g_isFigurine;
+    out.scaleFactor = g_curScale;
+    out.worldScaleUU = g_worldScaleUU;
+    out.camHeightOffsetM = g_camHeightOffsetM;
+    out.yawDeg = g_userYawDeg;
+    out.rayOnRightWing = g_rayOnRightWing;
+    snprintf(out.classLabel, sizeof out.classLabel, "%s", g_classLabel);
+    snprintf(out.levelLabel, sizeof out.levelLabel, "%s", g_levelLabel);
+    snprintf(out.factionLabel, sizeof out.factionLabel, "%s", g_factionLabel);
+    for (int i = 0; i < 4; ++i) {
+        if (i < (int)g_pawns.size()) {
+            snprintf(out.slotLabels[i], sizeof out.slotLabels[i], "%s", g_pawns[i].label);
+        } else {
+            DeriveClassLabel(nullptr, i, out.slotLabels[i]);
+        }
+    }
+}
+
+void CustomCharApplyTurntable(bool gripL, bool gripR, const float posL[3], const float posR[3], float dt)
+{
+    if (!CustomCharActive() || CustomCharIsModal()) {
+        std::lock_guard<std::mutex> lock(g_ccMtx);
+        g_prevGripL = g_prevGripR = g_pinchActive = false;
+        return;
+    }
+    std::lock_guard<std::mutex> lock(g_ccMtx);
+    dt = Clampf(dt, 0.001f, 0.05f);
+
+    if (gripL && gripR) {
+        float dx = posR[0] - posL[0], dy = posR[1] - posL[1], dz = posR[2] - posL[2];
+        float dist = sqrtf(dx * dx + dy * dy + dz * dz);
+        if (g_pinchActive && g_prevPinchDist > 0.08f && dist > 0.08f) {
+            float ratio = dist / g_prevPinchDist;
+            float nextScale = Clampf(g_targetScale * ratio, kMinScale, kMaxScale);
+            if (fabsf(nextScale - g_targetScale) > 0.001f) {
+                bool prevFig = g_isFigurine;
+                g_targetScale = nextScale;
+                g_isFigurine = (g_targetScale < 0.65f);
+                if (g_isFigurine != prevFig) QueueHapticLocked(1, 0.35f, 0.03f);
+            }
+        }
+        g_prevPinchDist = dist;
+        g_pinchActive = true;
+        g_yawVelDeg = 0.0f;
+    } else {
+        g_pinchActive = false;
+        int activeHand = gripR ? 1 : (gripL ? 0 : -1);
+        bool wasGrip = (activeHand == 1) ? g_prevGripR : (activeHand == 0 ? g_prevGripL : false);
+        const float* p = (activeHand >= 0) ? (activeHand == 1 ? posR : posL) : nullptr;
+        if (activeHand >= 0 && wasGrip && p) {
+            float dx = p[0] - g_prevHandPos[activeHand][0];
+            if (fabsf(dx) > 0.0005f) {
+                float dYaw = dx * 280.0f;
+                g_userYawDeg += dYaw;
+                g_yawVelDeg = Clampf(dYaw / dt, -360.0f, 360.0f);
+                TriggerDetentHapticLocked(activeHand);
+            }
+        }
+    }
+
+    g_prevGripL = gripL;
+    g_prevGripR = gripR;
+    if (gripL) memcpy(g_prevHandPos[0], posL, 12);
+    if (gripR) memcpy(g_prevHandPos[1], posR, 12);
+}
+
+void CustomCharAdjustCamera(float stickRx, float stickRy, bool rayOnRightWing, float dt)
+{
+    if (!CustomCharActive() || CustomCharIsModal()) return;
+    std::lock_guard<std::mutex> lock(g_ccMtx);
+    dt = Clampf(dt, 0.001f, 0.05f);
+    if (fabsf(stickRx) > 0.18f) {
+        g_userYawDeg += stickRx * 145.0f * dt;
+        TriggerDetentHapticLocked(1);
+    }
+    if (!rayOnRightWing && fabsf(stickRy) > 0.22f) {
+        g_camHeightOffsetM = Clampf(g_camHeightOffsetM + stickRy * 0.72f * dt, -0.45f, 0.65f);
+    }
+}
+
+void CustomCharSetLaserRightWing(bool onRightWing)
+{
+    std::lock_guard<std::mutex> lock(g_ccMtx);
+    g_rayOnRightWing = onRightWing;
+}
+
+void CustomCharTriggerPrevNext(int dir)
+{
+    if (!CustomCharActive() || dir == 0) return;
+    std::lock_guard<std::mutex> lock(g_ccMtx);
+    int n = std::max(1, (int)g_pawns.size());
+    g_activeSlot = (g_activeSlot + (dir > 0 ? 1 : -1) + n) % n;
+    g_spinRemDeg += (dir > 0 ? 18.0f : -18.0f);
+    snprintf(g_classLabel, sizeof g_classLabel, "%s", g_pawns[g_activeSlot].label);
+    QueuePulseLocked(dir > 0 ? XINPUT_GAMEPAD_DPAD_RIGHT : XINPUT_GAMEPAD_DPAD_LEFT);
+    QueueHapticLocked(1, 0.30f, 0.024f);
+    Log("customchar: switch %s -> slot %d (%s)", dir > 0 ? "NEXT" : "PREV", g_activeSlot, g_classLabel);
+}
+
+void CustomCharSelectSlot(int slot)
+{
+    if (!CustomCharActive() || slot < 0 || slot >= 4) return;
+    std::lock_guard<std::mutex> lock(g_ccMtx);
+    int n = std::max(1, (int)g_pawns.size());
+    if (slot >= n) slot = n - 1;
+    if (slot == g_activeSlot) {
+        QueuePulseLocked(XINPUT_GAMEPAD_A);
+        g_subMode.store(kCCModeEdit, std::memory_order_release);
+        QueueHapticLocked(1, 0.35f, 0.025f);
+        Log("customchar: slot %d clicked again -> entering Edit", slot);
+        return;
+    }
+    int diff = slot - g_activeSlot;
+    int wrapDiff = diff;
+    if (diff > n / 2) wrapDiff = diff - n;
+    if (diff < -n / 2) wrapDiff = diff + n;
+    int steps = abs(wrapDiff);
+    uint16_t mask = (wrapDiff >= 0) ? XINPUT_GAMEPAD_DPAD_RIGHT : XINPUT_GAMEPAD_DPAD_LEFT;
+    for (int i = 0; i < steps; ++i) QueuePulseLocked(mask);
+    g_activeSlot = slot;
+    g_spinRemDeg += (wrapDiff >= 0 ? 18.0f : -18.0f);
+    snprintf(g_classLabel, sizeof g_classLabel, "%s", g_pawns[g_activeSlot].label);
+    QueueHapticLocked(1, 0.30f, 0.024f);
+    Log("customchar: select slot -> %d (%s)", g_activeSlot, g_classLabel);
+}
+
+void CustomCharTriggerEdit()
+{
+    if (!CustomCharActive()) return;
+    std::lock_guard<std::mutex> lock(g_ccMtx);
+    QueuePulseLocked(XINPUT_GAMEPAD_A);
+    g_subMode.store(kCCModeEdit, std::memory_order_release);
+    QueueHapticLocked(1, 0.36f, 0.028f);
+    Log("customchar: Edit triggered");
+}
+
+void CustomCharTriggerBack()
+{
+    if (!CustomCharActive()) return;
+    std::lock_guard<std::mutex> lock(g_ccMtx);
+    QueuePulseLocked(XINPUT_GAMEPAD_B);
+    if (g_subMode.load(std::memory_order_relaxed) == kCCModeEdit) {
+        g_subMode.store(kCCModeOverview, std::memory_order_release);
+    }
+    QueueHapticLocked(1, 0.28f, 0.022f);
+    Log("customchar: Back (B) triggered");
+}
+
+void CustomCharTriggerFaction()
+{
+    if (!CustomCharActive()) return;
+    std::lock_guard<std::mutex> lock(g_ccMtx);
+    QueuePulseLocked(XINPUT_GAMEPAD_Y);
+    g_spinRemDeg += 18.0f;
+    QueueHapticLocked(1, 0.32f, 0.026f);
+    Log("customchar: Faction (Y) triggered");
+}
+
+void CustomCharToggleScale()
+{
+    if (!CustomCharActive()) return;
+    std::lock_guard<std::mutex> lock(g_ccMtx);
+    g_isFigurine = !g_isFigurine;
+    g_targetScale = g_isFigurine ? kFigurineScale : kMaxScale;
+    g_camHeightOffsetM = g_isFigurine ? 0.0f : -0.10f;
+    QueueHapticLocked(1, 0.38f, 0.032f);
+    Log("customchar: scale toggle -> %s (%.2f)", g_isFigurine ? "FIGURINE ~1m" : "FULL 1:1", g_targetScale);
 }
 
 void CustomCharTriggerTransform()
 {
-    g_transformReq.store(true, std::memory_order_release);
-    VRHapticEx(0, 0.65f, 0.28f, 95.0f);
-    VRHapticEx(1, 0.65f, 0.28f, 95.0f);
-    Log("customchar: transform requested");
+    if (!CustomCharActive()) return;
+    std::lock_guard<std::mutex> lock(g_ccMtx);
+    QueuePulseLocked(XINPUT_GAMEPAD_X);
+    // Teletraan transform hum across both controllers
+    QueueHapticLocked(0, 0.42f, 0.22f);
+    QueueHapticLocked(1, 0.42f, 0.22f);
+    Log("customchar: Transform triggered");
 }
 
-void CustomCharToggleTryOn1P()
+void CustomCharNotifyPhysicalA()
 {
-    bool next = !g_tryOn1P.load(std::memory_order_relaxed);
-    g_tryOn1P.store(next, std::memory_order_release);
-    VRHapticEx(0, 0.35f, 0.05f, 180.0f);
-    VRHapticEx(1, 0.35f, 0.05f, 180.0f);
-    Log("customchar: 1P Try-On -> %s", next ? "ON" : "OFF");
-}
-
-void CustomCharResetView()
-{
-    ResetAllState();
-    VRHapticEx(0, 0.30f, 0.04f, 200.0f);
-    VRHapticEx(1, 0.30f, 0.04f, 200.0f);
-    Log("customchar: view & console reset");
-}
-
-void CustomCharAddStickYaw(float rightStickX, float dt)
-{
-    if (fabsf(rightStickX) < 0.15f || dt <= 0.0f || dt > 0.2f) return;
-    float delta = rightStickX * 2.1f * dt;
-    float cur = g_userYawRad.load(std::memory_order_relaxed);
-    g_userYawRad.store(WrapRad(cur + delta), std::memory_order_relaxed);
-}
-
-void CustomCharAddStickHeight(float rightStickY, float dt)
-{
-    if (fabsf(rightStickY) < 0.15f || dt <= 0.0f || dt > 0.2f) return;
-    float cur = g_userHeightM.load(std::memory_order_relaxed);
-    float next = ClampF(cur + rightStickY * 1.85f * dt, -1.20f, 2.60f);
-    g_userHeightM.store(next, std::memory_order_relaxed);
-}
-
-bool CustomCharGetAnchorLocal(float outLocal[3])
-{
-    if (!CustomCharIsActive() || !outLocal) return false;
-    outLocal[0] = g_anchorL[0].load(std::memory_order_relaxed);
-    outLocal[1] = g_anchorL[1].load(std::memory_order_relaxed);
-    outLocal[2] = g_anchorL[2].load(std::memory_order_relaxed);
-    return true;
-}
-
-void CustomCharUpdateGestures(float dt, const float headPos[3], const float headQuat[4],
-                              const float gripPos[2][3], const bool gripValid[2],
-                              const float gripVal[2], bool consoleGrabbed, bool onConsoleRay)
-{
-    if (dt <= 0.0f || dt > 0.25f) return;
-    if (consoleGrabbed) {
-        g_rotHand = -1;
-        g_pinchActive = false;
-        return;
+    if (!CustomCharActive() || CustomCharIsModal()) return;
+    if (g_subMode.load(std::memory_order_relaxed) == kCCModeOverview) {
+        g_subMode.store(kCCModeEdit, std::memory_order_release);
+        Log("customchar: physical A -> Edit");
     }
+}
 
-    const bool g0 = gripValid[0] && gripVal[0] > 0.65f;
-    const bool g1 = gripValid[1] && gripVal[1] > 0.65f;
-
-    // 1. Two-hand Grip pinch-to-zoom (smooth continuous scale between figurine and giant)
-    if (g0 && g1) {
-        g_rotHand = -1;
-        float dx = gripPos[1][0] - gripPos[0][0];
-        float dy = gripPos[1][1] - gripPos[0][1];
-        float dz = gripPos[1][2] - gripPos[0][2];
-        float dist = sqrtf(dx * dx + dy * dy + dz * dz);
-        if (!g_pinchActive) {
-            g_pinchActive = true;
-            g_pinchStartDist = std::max(dist, 0.08f);
-            g_pinchStartScale = g_targetScaleFactor.load(std::memory_order_relaxed);
-            g_pinchTickAccum = g_pinchStartScale;
-        } else if (dist > 0.05f) {
-            float ratio = dist / g_pinchStartDist;
-            float nextScale = ClampF(g_pinchStartScale * ratio, kMinScaleFactor, kMaxScaleFactor);
-            g_targetScaleFactor.store(nextScale, std::memory_order_relaxed);
-            if (fabsf(nextScale - g_pinchTickAccum) >= 0.08f) {
-                g_pinchTickAccum = nextScale;
-                VRHapticEx(0, 0.14f, 0.012f, 260.0f);
-                VRHapticEx(1, 0.14f, 0.012f, 260.0f);
-            }
-        }
-        return;
+void CustomCharNotifyPhysicalB()
+{
+    if (!CustomCharActive() || CustomCharIsModal()) return;
+    if (g_subMode.load(std::memory_order_relaxed) == kCCModeEdit) {
+        g_subMode.store(kCCModeOverview, std::memory_order_release);
+        Log("customchar: physical B -> Overview");
     }
-    g_pinchActive = false;
+}
 
-    // 2. Single-hand open-air Grip turntable rotation with inertia + 15 deg detent haptics
-    int activeH = -1;
-    if (g1 && !onConsoleRay) activeH = 1;
-    else if (g0 && !onConsoleRay) activeH = 0;
+void CustomCharNotifyPhysicalY()
+{
+    if (!CustomCharActive() || CustomCharIsModal()) return;
+    std::lock_guard<std::mutex> lock(g_ccMtx);
+    g_spinRemDeg += 18.0f;
+    QueueHapticLocked(1, 0.28f, 0.022f);
+}
 
-    if (activeH >= 0) {
-        // Project hand position onto head-right axis in OpenXR LOCAL space
-        float qx = headQuat[0], qy = headQuat[1], qz = headQuat[2], qw = headQuat[3];
-        float rx = 1.0f - 2.0f * (qy * qy + qz * qz);
-        float rz = 2.0f * (qx * qz - qy * qw);
-        float rl = sqrtf(rx * rx + rz * rz);
-        if (rl > 1e-3f) { rx /= rl; rz /= rl; } else { rx = 1.0f; rz = 0.0f; }
-        float projX = (gripPos[activeH][0] - headPos[0]) * rx + (gripPos[activeH][2] - headPos[2]) * rz;
-
-        if (g_rotHand != activeH) {
-            g_rotHand = activeH;
-            g_rotLastX = projX;
-            g_userYawVel.store(0.0f, std::memory_order_relaxed);
-        } else {
-            float dX = projX - g_rotLastX;
-            g_rotLastX = projX;
-            // ~5.5 rad per metre of lateral hand sweep feels natural and responsive
-            float dYaw = dX * 5.5f;
-            float cur = g_userYawRad.load(std::memory_order_relaxed);
-            g_userYawRad.store(WrapRad(cur + dYaw), std::memory_order_relaxed);
-            float instVel = ClampF(dYaw / std::max(dt, 0.004f), -8.0f, 8.0f);
-            float prevVel = g_userYawVel.load(std::memory_order_relaxed);
-            g_userYawVel.store(prevVel * 0.5f + instVel * 0.5f, std::memory_order_relaxed);
-
-            g_detentAccumRad += fabsf(dYaw);
-            if (g_detentAccumRad >= 15.0f * kDegToRad) {
-                g_detentAccumRad = fmodf(g_detentAccumRad, 15.0f * kDegToRad);
-                VRHapticEx(activeH, 0.18f, 0.014f, 240.0f);
-            }
+void CustomCharPollGamePad(uint16_t& wButtons)
+{
+    std::lock_guard<std::mutex> lock(g_ccMtx);
+    DWORD now = GetTickCount();
+    if (g_curPulseMask) {
+        if ((int)(g_curPulseUntil - now) > 0) {
+            wButtons |= g_curPulseMask;
+            return;
         }
-    } else {
-        g_rotHand = -1;
-        // Exponential inertia decay on release
-        float vel = g_userYawVel.load(std::memory_order_relaxed);
-        if (fabsf(vel) > 0.02f) {
-            float cur = g_userYawRad.load(std::memory_order_relaxed);
-            float dYaw = vel * dt;
-            g_userYawRad.store(WrapRad(cur + dYaw), std::memory_order_relaxed);
-            vel *= expf(-dt * 4.5f);
-            if (fabsf(vel) < 0.02f) vel = 0.0f;
-            g_userYawVel.store(vel, std::memory_order_relaxed);
+        g_curPulseMask = 0;
+        g_nextPulseAfter = now + 65;
+    }
+    if (!g_pulseQueue.empty() && (int)(now - g_nextPulseAfter) >= 0) {
+        g_curPulseMask = g_pulseQueue.front().mask;
+        g_pulseQueue.erase(g_pulseQueue.begin());
+        g_curPulseUntil = now + 80;
+        wButtons |= g_curPulseMask;
+    }
+}
+
+bool CustomCharTakeHaptic(int hand, float& outAmp, float& outSec)
+{
+    std::lock_guard<std::mutex> lock(g_ccMtx);
+    for (size_t i = 0; i < g_haptics.size(); ++i) {
+        if (g_haptics[i].hand == hand) {
+            outAmp = g_haptics[i].amp;
+            outSec = g_haptics[i].sec;
+            g_haptics.erase(g_haptics.begin() + i);
+            return true;
         }
     }
+    return false;
 }
 
-bool CustomCharUpdateCamera(const float rawPos[3], int rawPitch, int rawYaw, int /*rawRoll*/,
-                            float outBase[3], float& outBodyYaw, float& outWorldScale)
+void CustomCharDebugDump()
 {
-    auto deactivate = [&](const char* reason) {
-        DeactivateInternal(reason);
-    };
+    std::lock_guard<std::mutex> lock(g_ccMtx);
+    Log("customchar: dump active=%d mode=%d pawns=%d slot=%d scale=%.2f (%s) camH=%.2f yaw=%.1f modal=%d view=%p",
+        g_active.load() ? 1 : 0, g_subMode.load(), (int)g_pawns.size(), g_activeSlot,
+        g_curScale, g_isFigurine ? "1m" : "1:1", g_camHeightOffsetM, g_userYawDeg,
+        CustomCharIsModal() ? 1 : 0, g_ccView.load());
+}
 
-    const bool mapOk = CameraIsLobbyOrCustomMap();
-    if (!mapOk) {
-        deactivate("left lobby/custom map");
-        return false;
-    }
-
-    const bool forced = g_forceMovie.load(std::memory_order_relaxed);
-    const bool movieOn = g_movieActive.load(std::memory_order_acquire);
-    if (GfxIsNonCCMenuDrawnWithoutCC() && !forced) {
-        deactivate("CustomTransformers_GFX closed");
-        return false;
-    }
-
-    // Throttle actor scan to 120 ms when inactive so lobby screen has zero overhead;
-    // the exact millisecond TFOC Kismet fires UNHIDE_PreviewAll / UNHIDE_Preview*, pawn != 0 -> instant 0 ms activation!
-    // Scan BEFORE checking otherMenu because MPLobby_GFX remains open with bCaptureInput=1 while inside Character Creator!
-    static DWORD s_idleScanAt = 0;
-    const DWORD scanNow = GetTickCount();
-    if (!g_wasActive && !forced && (scanNow - s_idleScanAt < 120)) {
-        return false;
-    }
-    s_idleScanAt = scanNow;
-
-    float pawnLoc[3] = {}, groupCenter[3] = {};
-    int pawnRot[3] = {};
-    int visCount = 0;
-    float bestDist = 9999.0f;
-    uintptr_t pawn = FindActiveCustomPawn(rawPos, rawYaw, rawPitch, pawnLoc, pawnRot, visCount, groupCenter, bestDist);
-    if (!pawn) {
-        deactivate("all customization pawns hidden");
-        return false;
-    }
-    float gdx = groupCenter[0] - rawPos[0], gdy = groupCenter[1] - rawPos[1], gdz = groupCenter[2] - rawPos[2];
-    float groupDist = sqrtf(gdx * gdx + gdy * gdy + gdz * gdz);
-    if (fminf(bestDist, groupDist) > 3500.0f && !movieOn && !forced) {
-        deactivate("native camera left customization podium");
-        return false;
-    }
-    const bool isOverview = !g_uiEditMode.load(std::memory_order_acquire);
-    g_isOverview.store(isOverview, std::memory_order_release);
-
-    const DWORD now = GetTickCount();
-    float dt = g_lastTickMs ? ClampF((float)(now - g_lastTickMs) * 0.001f, 0.001f, 0.1f) : 0.016f;
-    g_lastTickMs = now;
-
-    if (!g_wasActive) {
-        g_wasActive = true;
-        ResetAllState();
-        g_lastPawn = 0;
-        g_centerInit = false;
-        Log("customchar: ACTIVE (visPawns=%d, pawn=%08X at %.0f %.0f %.0f)",
-            visCount, (unsigned)pawn, pawnLoc[0], pawnLoc[1], pawnLoc[2]);
-    }
-    g_active.store(true, std::memory_order_release);
-    g_activePawn.store(pawn, std::memory_order_release);
-
-    uintptr_t meshComp = (g_off.meshOff >= 0) ? ReadU32(pawn + g_off.meshOff) : 0;
-    if (meshComp && !IsLiveObject(meshComp)) meshComp = 0;
-    g_activeMeshComp.store(meshComp, std::memory_order_release);
-
-    // Track active pawn changes (class switch) -> launch crisp 0.35 s ease-out camera glide + reset turntable yaw
-    if (pawn != g_lastPawn) {
-        if (g_centerInit && g_lastPawn != 0) {
-            memcpy(g_glideFromCenter, g_smoothCenter, 12);
-            g_glideFromMidZ = g_smoothMidZ;
-            float dy = pawnLoc[1] - g_smoothCenter[1];
-            g_glideSwivelSign = (dy > 1.0f) ? 1.0f : (dy < -1.0f) ? -1.0f : 0.0f;
-            g_glideT = 0.0f;
-            g_glideActive = true;
-        }
-        g_lastPawn = pawn;
-        g_basePawnYaw = pawnRot[1];
-        g_userYawRad.store(0.0f, std::memory_order_relaxed);
-        g_userYawVel.store(0.0f, std::memory_order_relaxed);
-        g_autoTurnYawRad = 0.0f;
-        g_lastPartsHash = HashPawnParts(pawn);
-        g_lastTargetForm = SafeReadU8(pawn + g_off.targetFormOff);
-        g_inVehicle.store(g_lastTargetForm == 1, std::memory_order_relaxed);
-    }
-
-    // Handle Transform button request: toggle _CustomizationTargetForm (0/2=Robot, 1=Vehicle)
-    if (g_transformReq.exchange(false, std::memory_order_acq_rel)) {
-        uint8_t curForm = SafeReadU8(pawn + g_off.targetFormOff);
-        uint8_t nextForm = (curForm == 1) ? 0 : 1;
-        SafeWriteU8(pawn + g_off.targetFormOff, nextForm);
-        g_lastTargetForm = nextForm;
-        g_inVehicle.store(nextForm == 1, std::memory_order_relaxed);
-        Log("customchar: toggled _CustomizationTargetForm %u -> %u on pawn %08X",
-            (unsigned)curForm, (unsigned)nextForm, (unsigned)pawn);
-    }
-
-    // Detect external transformation (e.g. user pressed native key/button) -> transformation rumble
-    uint8_t curForm = SafeReadU8(pawn + g_off.targetFormOff);
-    if (curForm != g_lastTargetForm) {
-        g_lastTargetForm = curForm;
-        g_inVehicle.store(curForm == 1, std::memory_order_relaxed);
-        if (now - g_lastTransformHapticAt > 300) {
-            g_lastTransformHapticAt = now;
-            VRHapticEx(0, 0.72f, 0.35f, 90.0f);
-            VRHapticEx(1, 0.72f, 0.35f, 90.0f);
-        }
-    }
-
-    // Detect armor/part/color swap -> crisp metallic lock-in haptic
-    uint64_t curHash = HashPawnParts(pawn);
-    if (curHash != g_lastPartsHash) {
-        g_lastPartsHash = curHash;
-        if (now - g_lastPartHapticAt > 140) {
-            g_lastPartHapticAt = now;
-            VRHapticEx(0, 0.45f, 0.05f, 215.0f);
-            VRHapticEx(1, 0.45f, 0.05f, 215.0f);
-        }
-    }
-
-    // Compute true bone-measured vertical torso midpoint so the robot is dead-center in both Full Size & Figurine 1m
-    float headPos[3] = {}, headFwd[3] = {};
-    float feetZ = pawnLoc[2] - 165.0f;
-    float rawMidZ = pawnLoc[2] + 95.0f;
-    if (BodyGetCustomCharHeadWorld(pawn, headPos, headFwd, feetZ)) {
-        rawMidZ = feetZ + 0.52f * ClampF(headPos[2] - feetZ, 120.0f, 450.0f);
-    }
-
-    // Smooth podium center: 0.35 s cubic ease-out camera glide on class switch, crisp follow otherwise
-    float glideSwivelRad = 0.0f;
-    if (!g_centerInit) {
-        memcpy(g_smoothCenter, pawnLoc, 12);
-        g_smoothMidZ = rawMidZ;
-        g_smoothFocusZ = rawMidZ;
-        g_centerInit = true;
-        g_glideActive = false;
-        g_glideT = 1.0f;
-    } else if (g_glideActive) {
-        g_glideT = fminf(g_glideT + dt / 0.35f, 1.0f);
-        float u = 1.0f - g_glideT;
-        float ease = 1.0f - u * u * u;
-        for (int i = 0; i < 3; ++i) g_smoothCenter[i] = g_glideFromCenter[i] + (pawnLoc[i] - g_glideFromCenter[i]) * ease;
-        g_smoothMidZ = g_glideFromMidZ + (rawMidZ - g_glideFromMidZ) * ease;
-        glideSwivelRad = sinf(g_glideT * kPi) * g_glideSwivelSign * (7.5f * kDegToRad);
-        if (g_glideT >= 1.0f) g_glideActive = false;
-    } else {
-        float k = 1.0f - expf(-dt * 9.0f);
-        for (int i = 0; i < 3; ++i) g_smoothCenter[i] += (pawnLoc[i] - g_smoothCenter[i]) * k;
-        g_smoothMidZ += (rawMidZ - g_smoothMidZ) * (1.0f - expf(-dt * 9.0f));
-    }
-
-    // Smooth scale factor interpolation
-    float tgtScale = g_targetScaleFactor.load(std::memory_order_relaxed);
-    float curScale = g_curScaleFactor.load(std::memory_order_relaxed);
-    curScale += (tgtScale - curScale) * (1.0f - expf(-dt * 9.0f));
-    g_curScaleFactor.store(curScale, std::memory_order_relaxed);
-
-    // ---- Mode A: First-Person Try-On inside the custom robot ----
-    if (g_tryOn1P.load(std::memory_order_acquire)) {
-        float eyePos[3] = { pawnLoc[0], pawnLoc[1], pawnLoc[2] + 130.0f };
-        float fwd[3] = { 1.0f, 0.0f, 0.0f };
-        float feetZ = pawnLoc[2] - 165.0f;
-        BodyGetCustomCharHeadWorld(pawn, eyePos, fwd, feetZ);
-
-        // Floor-matched scale so Scout feels nimble (~3.5m) and Titan feels massive (~5m)
-        float robotEyeH = ClampF(eyePos[2] - feetZ, 120.0f, 450.0f);
-        float userEyeM = g_cfg.playerHeight > 0.5f ? g_cfg.playerHeight : 1.60f;
-        float ws1P = ClampF(robotEyeH / userEyeM, 90.0f, 260.0f);
-        g_worldScale.store(ws1P, std::memory_order_relaxed);
-
-        outBase[0] = eyePos[0];
-        outBase[1] = eyePos[1];
-        outBase[2] = eyePos[2];
-        outBodyYaw = (float)((int)(atan2f(fwd[1], fwd[0]) * kUURad) & 0xFFFF);
-        outWorldScale = ws1P;
+bool CustomCharDebugCommand(const char* cmd)
+{
+    if (!cmd) return false;
+    if (!_stricmp(cmd, "cc") || !_stricmp(cmd, "customchar")) {
+        CustomCharDebugDump();
         return true;
     }
-
-    // ---- Mode B: Hangar Podium Stereo View (Standard-Game Calm Stance + Smooth Camera Orbit) ----
-    // NEVER write to pawn->Rotation (overwriting Actor.Rotation triggers UE3 TnPawn gameplay turn-in-place leg/arm anims!).
-    // Instead, orbit the VR camera smoothly around the stationary robot on its pedestal.
-    float desiredAuto = 0.0f;
-    if (!isOverview) {
-        float dxCam = rawPos[0] - pawnLoc[0];
-        float dyCam = rawPos[1] - pawnLoc[1];
-        if (dxCam * dxCam + dyCam * dyCam > 400.0f) {
-            desiredAuto = atan2f(dyCam, dxCam);
-        }
-    }
-    float diffAuto = WrapRad(desiredAuto - g_autoTurnYawRad);
-    g_autoTurnYawRad = WrapRad(g_autoTurnYawRad + diffAuto * (1.0f - expf(-dt * 3.5f)));
-
-    // WorldScale = 95 UU/m at scaleFactor=1.0 (~3.8 m robot), 358 UU/m at scaleFactor=0.265 (~1.0 m figurine)
-    float ws = ClampF(kFullSizeWorldScale / std::max(curScale, 0.15f), 65.0f, 560.0f);
-    g_worldScale.store(ws, std::memory_order_relaxed);
-
-    // Focus target height (tracks where TFOC's native camera aims vertically when Focus is ON)
-    float targetZ = g_smoothMidZ;
-    if (g_focusOn.load(std::memory_order_relaxed)) {
-        targetZ = ClampF(rawPos[2], g_smoothMidZ - 140.0f, g_smoothMidZ + 140.0f);
-    }
-    g_smoothFocusZ += (targetZ - g_smoothFocusZ) * (1.0f - expf(-dt * 7.0f));
-
-    // Orbit camera around g_smoothCenter: continuous distance scaling from 1.55 m (~1m miniature) to 3.25 m (1:1 full size)
-    const bool focus = g_focusOn.load(std::memory_order_relaxed);
-    float scaleT = ClampF((curScale - kFigurineScaleFactor) / (1.0f - kFigurineScaleFactor), 0.0f, 1.0f);
-    float distM = 1.55f + (3.25f - 1.55f) * scaleT;
-    if (focus && !isOverview) distM *= 0.62f;
-    float distUU = distM * ws;
-
-    float tgtH = g_userHeightM.load(std::memory_order_relaxed);
-    g_smoothHeightM += (tgtH - g_smoothHeightM) * (1.0f - expf(-dt * 10.0f));
-    float baseEyeZ = focus ? g_smoothFocusZ : g_smoothMidZ;
-    float eyeZ = baseEyeZ + g_smoothHeightM * ws;
-
-    float orbitAng = WrapRad(g_autoTurnYawRad + glideSwivelRad - g_userYawRad.load(std::memory_order_relaxed));
-    outBase[0] = g_smoothCenter[0] + distUU * cosf(orbitAng);
-    outBase[1] = g_smoothCenter[1] + distUU * sinf(orbitAng);
-    outBase[2] = eyeZ;
-    outBodyYaw = (float)((32768 + (int)(orbitAng * kUURad)) & 0xFFFF);
-    outWorldScale = ws;
-
-    // Store character's torso anchor in OpenXR localSpace so fixed-size UI stays dead-center on the robot
-    float adx = pawnLoc[0] - g_smoothCenter[0];
-    float ady = pawnLoc[1] - g_smoothCenter[1];
-    g_anchorL[0].store((adx * (-sinf(orbitAng)) + ady * (-cosf(orbitAng))) / std::max(ws, 1.0f), std::memory_order_relaxed);
-    g_anchorL[1].store((g_smoothMidZ - eyeZ) / std::max(ws, 1.0f), std::memory_order_relaxed);
-    g_anchorL[2].store(-distM, std::memory_order_relaxed);
-    return true;
-}
-
-void CustomCharDebugCmd(const char* args)
-{
-    if (!args || !*args || !_stricmp(args, "status")) {
-        Log("customchar: active=%d overview=%d sel=%d uv=[%.2f..%.2f] tryOn1P=%d focus=%d fig=%d veh=%d scale=%.2f ws=%.1f yaw=%.1fdeg pawn=%08X",
-            (int)CustomCharIsActive(), (int)CustomCharIsOverview(), CustomCharSelectedClass(),
-            g_selU0.load(), g_selU1.load(), (int)CustomCharIsTryOn1P(),
-            (int)CustomCharIsFocusOn(), (int)CustomCharIsFigurine(), (int)CustomCharTryOnInVehicle(),
-            g_curScaleFactor.load(), CustomCharWorldScale(), g_userYawRad.load() * kRadToDeg,
-            (unsigned)g_activePawn.load());
-        return;
-    }
-    if (!_stricmp(args, "figurine"))  { CustomCharToggleFigurine(); return; }
-    if (!_stricmp(args, "focus"))     { CustomCharToggleFocus(); return; }
-    if (!_stricmp(args, "transform")) { CustomCharTriggerTransform(); return; }
-    if (!_stricmp(args, "reset"))     { CustomCharResetView(); return; }
-    if (!_strnicmp(args, "tryon", 5)) {
-        const char* p = args + 5;
-        while (*p == ' ') p++;
-        if (*p == '0' || *p == '1') {
-            g_tryOn1P.store(*p == '1', std::memory_order_release);
-            Log("customchar: 1P Try-On forced -> %d", (int)(*p == '1'));
-        } else {
-            CustomCharToggleTryOn1P();
-        }
-        return;
-    }
-    if (!_strnicmp(args, "scale", 5)) {
-        float v = (float)atof(args + 5);
-        if (v >= kMinScaleFactor && v <= kMaxScaleFactor) {
-            g_targetScaleFactor.store(v, std::memory_order_relaxed);
-            Log("customchar: target scale -> %.2f", v);
-        }
-        return;
-    }
-    if (!_strnicmp(args, "yaw", 3)) {
-        float deg = (float)atof(args + 3);
-        g_userYawRad.store(WrapRad(deg * kDegToRad), std::memory_order_relaxed);
-        Log("customchar: user yaw -> %.1f deg", deg);
-        return;
-    }
-    if (!_stricmp(args, "force 1") || !_stricmp(args, "force 0")) {
-        bool on = args[6] == '1';
-        g_forceMovie.store(on, std::memory_order_release);
-        Log("customchar: force movieActive -> %d", (int)on);
-        return;
-    }
-    Log("customchar: usage: cc status|figurine|focus|transform|tryon [0|1]|scale <f>|yaw <deg>|reset|force 0|1");
+    if (!_stricmp(cmd, "cc next")) { CustomCharTriggerPrevNext(+1); return true; }
+    if (!_stricmp(cmd, "cc prev")) { CustomCharTriggerPrevNext(-1); return true; }
+    if (!_stricmp(cmd, "cc scale")) { CustomCharToggleScale(); return true; }
+    if (!_stricmp(cmd, "cc edit")) { CustomCharTriggerEdit(); return true; }
+    if (!_stricmp(cmd, "cc back")) { CustomCharTriggerBack(); return true; }
+    if (!_stricmp(cmd, "cc xform")) { CustomCharTriggerTransform(); return true; }
+    if (!_stricmp(cmd, "cc faction")) { CustomCharTriggerFaction(); return true; }
+    return false;
 }

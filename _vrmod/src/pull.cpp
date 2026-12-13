@@ -458,7 +458,7 @@ int BrutKindOf(uintptr_t actor)
             if (strstr(cn, "Pickup") || strstr(cn, "Purchasable") || strstr(cn, "TnInteract")) k = 0;
             else if (strstr(cn, "Pawn")) k = kBrutEnemy;
             else if (strstr(cn, "DestructibleSpawnedChunk") || strstr(cn, "SpawnedChunk") || strstr(cn, "KActor") ||
-                     strstr(cn, "FracturedStaticMeshPart") ||
+                     strstr(cn, "PhysicsActor") || strstr(cn, "FracturedStaticMeshPart") ||
                      strstr(cn, "TnThrowable") || strstr(cn, "RigidBody") || strstr(cn, "RB_") ||
                      strstr(cn, "Ragdoll") || strstr(cn, "KAsset")) k = kBrutChunk;
             else if (strstr(cn, "DestructibleActor") || strstr(cn, "FracturedStaticMeshActor") ||
@@ -5385,34 +5385,48 @@ static void BruticusAndKickUpdate(uintptr_t pawn, float dt)
                          : grimShield ? 1.70f
                          : 2.10f;
 
-            // (a) Universal gentle hand / physical sword pushing (NO button required, ZERO damage/breakage on light touch!):
-            //     Gently shoves debris chunks, dead corpses, props, AND live enemies when hand or sword blade touches them.
-            if (!handBusyGrab && !handBusyExec && !handBusyShield && !brutFlameRight && (freeHand || swordBlade) &&
-                effSpdM >= (swordBlade ? 0.15f : 0.25f) && effSpdM < minSpd && now - g_brutHands.pushAt[h] >= (swordBlade ? 60u : 75u)) {
-                const float pushPad = isBrut ? (0.16f * ws) : swordBlade ? (0.16f * ws) : (0.10f * ws);
-                const float maxPropR = isBrut ? (1.50f * ws) : swordBlade ? (1.40f * ws) : (0.85f * ws);
+            // (a) Universal continuous hand / held-object / sword physical pushing (NO button required, works at slow
+            //     speeds & static contact overlap, and even while carrying a weapon or fuse in the right hand!):
+            const float pushCoolMs = swordBlade ? 45u : 25u;
+            const float pushMinSpd = swordBlade ? 0.12f : 0.03f;
+            if (!handBusyGrab && !handBusyExec && !handBusyShield && !brutFlameRight &&
+                effSpdM < minSpd && now - g_brutHands.pushAt[h] >= pushCoolMs) {
+                const float pushPad = isBrut ? (0.16f * ws) : swordBlade ? (0.16f * ws) : (0.12f * ws);
+                const float maxPropR = isBrut ? (2.20f * ws) : swordBlade ? (1.80f * ws) : (2.20f * ws);
+                bool pushedAny = false;
                 for (int i = 0; i < g_brutNearN; i++) {
                     const BrutTarget& t = g_brutNear[i];
                     if (t.kind != kBrutChunk && t.kind != kBrutEnemy && !(swordBlade && t.kind == kBrutDestruct)) continue;
                     if (t.kind == kBrutChunk && t.bRad > maxPropR) continue;
-                    if (g_handGrab[1 - h].actor == t.actor || t.actor == g_impale.actor || IsRecentlyThrown(t.actor, 600)) continue;
+                    if (t.kind == kBrutEnemy && (!(freeHand || swordBlade) || effSpdM < 0.20f)) continue;
+                    if (g_handGrab[1 - h].actor == t.actor || t.actor == g_impale.actor || IsRecentlyThrown(t.actor, 250)) continue;
+                    Vec3f liveOrig = t.bOrig;
+                    Vec3f liveLoc = t.loc;
+                    if (t.kind != kBrutDestruct && ActorLocationLive(t.actor, liveLoc)) {
+                        liveOrig = { t.bOrig.x + (liveLoc.x - t.loc.x), t.bOrig.y + (liveLoc.y - t.loc.y), t.bOrig.z + (liveLoc.z - t.loc.z) };
+                    }
+                    float touchDist = 1e9f;
                     bool touched = false;
                     if (swordBlade) {
                         for (int bi = 0; bi < 3 && !touched; ++bi) {
                             Vec3f qSeg = {};
-                            PointSegDist2(t.bOrig, bladePts[bi], bladePts[bi + 1], &qSeg);
-                            if (PointToAABB(qSeg, t.bOrig, t.bExt) <= pushPad ||
-                                PointToAABB(bladePts[bi], t.bOrig, t.bExt) <= pushPad ||
-                                PointToAABB(bladePts[bi + 1], t.bOrig, t.bExt) <= pushPad) touched = true;
+                            PointSegDist2(liveOrig, bladePts[bi], bladePts[bi + 1], &qSeg);
+                            float dSeg = PointToAABB(qSeg, liveOrig, t.bExt);
+                            float d0 = PointToAABB(bladePts[bi], liveOrig, t.bExt);
+                            float d1 = PointToAABB(bladePts[bi + 1], liveOrig, t.bExt);
+                            touchDist = fminf(dSeg, fminf(d0, d1));
+                            if (touchDist <= pushPad) touched = true;
                         }
                     } else {
-                        touched = (PointToAABB(curW, t.bOrig, t.bExt) <= pushPad);
+                        touchDist = PointToAABB(curW, liveOrig, t.bExt);
+                        touched = (touchDist <= pushPad);
                     }
-                    if (!touched || !Alive(t.actor) || IsActorAttachedToPawn(t.actor, pawn) || (isGrim && IsExplosiveGrabCanister(t.actor))) continue;
-                    g_brutHands.pushAt[h] = now;
+                    const bool penetrating = (touchDist <= pushPad * 0.45f);
+                    if (!touched || (!penetrating && effSpdM < pushMinSpd)) continue;
+                    if (!Alive(t.actor) || IsActorAttachedToPawn(t.actor, pawn) || (isGrim && IsExplosiveGrabCanister(t.actor))) continue;
                     const Vec3f& pushSrc = swordBlade ? effVelUU : rv;
                     if (t.kind == kBrutDestruct) {
-                        // Sword tapping solid destructible cover: metallic tactile feedback + slight resistance
+                        g_brutHands.pushAt[h] = now;
                         BodyTriggerSwordHitStop(0.025f, 0.38f);
                         VRHapticEx(h, fminf(0.18f + effSpdM * 0.14f, 0.40f), 0.024f, 235.0f);
                         break;
@@ -5420,6 +5434,15 @@ static void BruticusAndKickUpdate(uintptr_t pawn, float dt)
                     float mult = (t.kind == kBrutEnemy && !t.isRagdoll) ? (isBrut ? 0.65f : swordBlade ? 0.60f : 0.45f)
                                : (isBrut ? 1.05f : swordBlade ? 1.15f : 0.85f);
                     Vec3f pushV = { pushSrc.x * mult, pushSrc.y * mult, fmaxf(pushSrc.z * mult * 0.5f, swordBlade ? 80.0f : 0.0f) };
+                    if (effSpdM < 0.08f && penetrating) {
+                        Vec3f away = { liveOrig.x - curW.x, liveOrig.y - curW.y, 0.0f };
+                        float al = sqrtf(away.x * away.x + away.y * away.y);
+                        if (al > 1e-3f) {
+                            const float nudge = 120.0f;
+                            pushV.x += (away.x / al) * nudge;
+                            pushV.y += (away.y / al) * nudge;
+                        }
+                    }
                     if (uintptr_t rb = FindActorRBComp(t.actor)) {
                         if (t.isRagdoll) EngineRBWakeAll(rb);
                         else EngineRBWake(rb);
@@ -5429,14 +5452,17 @@ static void BruticusAndKickUpdate(uintptr_t pawn, float dt)
                     } else if (t.kind == kBrutChunk || (swordBlade && t.kind == kBrutEnemy && !PawnIsDead(t.actor) && !IsFriendlyPawn(pawn, t.actor))) {
                         LaunchActor(t.actor, pushV);
                     }
+                    pushedAny = true;
                     if (swordBlade) {
                         BodyTriggerSwordHitStop(0.032f, 0.34f);
                         VRHapticEx(h, fminf(0.18f + effSpdM * 0.18f, 0.46f), 0.028f, 205.0f);
-                    } else {
-                        VRBuzz(h, fminf(0.08f + spdM * 0.08f, 0.24f), 0.022f);
+                    } else if (effSpdM >= 0.12f) {
+                        VRBuzz(h, fminf(0.06f + spdM * 0.08f, 0.22f), 0.018f);
                     }
+                }
+                if (pushedAny) {
+                    g_brutHands.pushAt[h] = now;
                     g_brutNearDirty = true;
-                    break;
                 }
             }
 
@@ -7411,7 +7437,7 @@ static void BruticusAndKickUpdate(uintptr_t pawn, float dt)
             if (g_handGrab[oh].actor == t.actor || IsRecentlyThrown(t.actor, 350)) continue;
             if (!isGiant) {
                 if (t.kind == kBrutEnemy && !t.isRagdoll) continue;
-                if (t.kind == kBrutChunk && t.bRad > 0.95f * ws) continue;
+                if (t.kind == kBrutChunk && t.bRad > 2.20f * ws) continue;
                 if (t.kind == kBrutDestruct && t.bRad > 0.70f * ws) continue;
             } else {
                 float maxDestR = isBrut ? fmaxf(1.90f * ws, 1050.0f) : fmaxf(1.90f * ws, 900.0f);
@@ -7916,7 +7942,7 @@ void PullBodyShoveProps(uintptr_t pawn, const float pawnLoc[3], const float pawn
     const DWORD now = GetTickCount();
     if (now - s_shoveAt < 55) return;
     const float ws = CameraWorldScale();
-    const float maxPropR = BodyIsBruticus() ? (1.50f * ws) : (0.75f * ws);
+    const float maxPropR = BodyIsBruticus() ? (1.50f * ws) : (1.25f * ws);
     const float hitR = fmaxf(radiusUU, 24.0f) + 28.0f;
     const float dirX = pawnVel[0] / hSpd, dirY = pawnVel[1] / hSpd;
     bool shoved = false;
@@ -8356,12 +8382,12 @@ bool IsRemotePropCandidate(uintptr_t a, bool physX)
     if (!physX) {
         if (ObjName(a, an, sizeof an) && (strstr(an, "Pickup") || strstr(an, "Dropped"))) return true;
         if (!hasCls) return false;
-        return strstr(cn, "KActor") || strstr(cn, "SpawnedChunk") || strstr(cn, "FracturedStaticMeshPart") ||
+        return strstr(cn, "KActor") || strstr(cn, "PhysicsActor") || strstr(cn, "SpawnedChunk") || strstr(cn, "FracturedStaticMeshPart") ||
                strstr(cn, "TnThrowable") || strstr(cn, "StaticMeshActor") || strstr(cn, "InterpActor") ||
                strstr(cn, "SkeletalMeshActor") || strstr(cn, "Destructible") || strstr(cn, "KAsset");
     }
     if (!hasCls) return false;
-    return strstr(cn, "KActor") || strstr(cn, "SpawnedChunk") || strstr(cn, "FracturedStaticMeshPart") ||
+    return strstr(cn, "KActor") || strstr(cn, "PhysicsActor") || strstr(cn, "SpawnedChunk") || strstr(cn, "FracturedStaticMeshPart") ||
            strstr(cn, "TnThrowable") || strstr(cn, "RigidBody") || strstr(cn, "RB_") || strstr(cn, "KAsset");
 }
 

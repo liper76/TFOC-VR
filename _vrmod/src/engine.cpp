@@ -2721,10 +2721,10 @@ typedef void(__fastcall* UnloadOldWorldFn)(void* self, void* edx, void* a1, void
 static UnloadOldWorldFn g_origUnloadOldWorld = nullptr;
 static void __fastcall HookUnloadOldWorld(void* self, void* edx, void* a1, void* a2, void* a3)
 {
+    CustomCharDeactivate("world unload");
     BossModeOnWorldUnload();
     BodyOnWorldUnload();
     PullOnWorldUnload();
-    CustomCharDeactivate("world unload");
     PruneStaleWorldDelegates();
     {
         AcquireSRWLockExclusive(&g_parentLock);
@@ -5105,11 +5105,14 @@ void EngineDestroyNativeEmitter(uintptr_t& emitterAct, uintptr_t& psc)
 bool EngineInjectStreamingLevel(uintptr_t worldInfo, const wchar_t* levelPkgName)
 {
     if (!worldInfo || !IsObj(worldInfo) || !levelPkgName || !levelPkgName[0] || !g_imgLo) return false;
-    static int oStreamLevels = -2, oPkgName = -1, oTargetState = -1;
+    static int oStreamLevels = -2, oPkgName = -1, oTargetState = -1, oShouldLoad = -1, oShouldVis = -1;
+    static uint32_t mShouldLoad = 0, mShouldVis = 0;
     if (oStreamLevels == -2) {
         oStreamLevels = PropOffset("Engine.WorldInfo.StreamingLevels");
         oPkgName = PropOffset("Engine.LevelStreaming.PackageName");
         oTargetState = PropOffset("Engine.LevelStreaming.LevelTargetState");
+        oShouldLoad = PropOffset("Engine.LevelStreaming.bShouldBeLoaded", &mShouldLoad);
+        oShouldVis = PropOffset("Engine.LevelStreaming.bShouldBeVisible", &mShouldVis);
     }
     if (oStreamLevels <= 0 || oPkgName <= 0) return false;
 
@@ -5175,6 +5178,11 @@ bool EngineInjectStreamingLevel(uintptr_t worldInfo, const wchar_t* levelPkgName
     for (uint32_t i = 0; data && i < num; ++i) {
         uintptr_t ex = U32(data + i * 4);
         if (ex && IsObj(ex) && U32(ex + oPkgName) == pkgFName) {
+            __try {
+                if (oTargetState > 0) *(uint8_t*)(ex + oTargetState) = 2;
+                if (oShouldLoad > 0 && mShouldLoad) *(uint32_t*)(ex + oShouldLoad) |= mShouldLoad;
+                if (oShouldVis > 0 && mShouldVis) *(uint32_t*)(ex + oShouldVis) |= mShouldVis;
+            } __except (EXCEPTION_EXECUTE_HANDLER) {}
             return true;
         }
     }
@@ -5191,6 +5199,8 @@ bool EngineInjectStreamingLevel(uintptr_t worldInfo, const wchar_t* levelPkgName
     __try {
         *(uint32_t*)(ls + oPkgName) = pkgFName;
         if (oTargetState > 0) *(uint8_t*)(ls + oTargetState) = 2;
+        if (oShouldLoad > 0 && mShouldLoad) *(uint32_t*)(ls + oShouldLoad) |= mShouldLoad;
+        if (oShouldVis > 0 && mShouldVis) *(uint32_t*)(ls + oShouldVis) |= mShouldVis;
         if (num >= max) {
             uint32_t newMax = max ? (max * 2u) : 4u;
             uintptr_t vtbl = U32(gMalloc);

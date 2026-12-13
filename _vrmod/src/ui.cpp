@@ -6,7 +6,6 @@
 // new round 0.5 s after the last; engine.cpp's object helpers are not for other threads); their flags are read on every
 // call (any thread). (Whole slices of 20000 objects cost ~70 ms each: a 240 ms freeze every 1.5 s.)
 #include "common.h"
-#include "customchar.h"
 #include <unordered_map>
 #include <mutex>
 #include <atomic>
@@ -44,8 +43,6 @@ void RefreshLiveCaptureState()
     uintptr_t capPtr = 0;
     uint32_t capFlags = 0;
     char capMovieName[128] = "";
-    bool customCharOpen = false;
-    bool otherMenuOpen = false;
     static int s_movieInfoOff = -2;
     if (s_movieInfoOff == -2) {
         s_movieInfoOff = PropOffset("GFxUI.GFxMoviePlayer.MovieInfo");
@@ -64,16 +61,7 @@ void RefreshLiveCaptureState()
             char mn[128] = "";
             if (s_movieInfoOff > 0) {
                 uintptr_t mi = ReadU32(e.ptr + s_movieInfoOff);
-                if (mi && IsLiveObject(mi) && ObjName(mi, mn, sizeof mn)) {
-                    if (strstr(mn, "CustomTransformers") || strstr(mn, "CustomChar")) {
-                        customCharOpen = true;
-                    } else if ((f & 0x400u) && (strstr(mn, "Custom") || strstr(mn, "Customize") || strstr(mn, "Loadout"))) {
-                        customCharOpen = true;
-                    } else if ((f & 0x400u) && (!_stricmp(mn, "MPLobby_GFX") || strstr(mn, "Lobby") ||
-                               strstr(mn, "FrontEnd") || strstr(mn, "MainMenu") || strstr(mn, "Escalation"))) {
-                        otherMenuOpen = true;
-                    }
-                }
+                if (mi && IsLiveObject(mi)) ObjName(mi, mn, sizeof mn);
             }
             if ((f & 0x401u) == 0x401u && !capPtr) {
                 capPtr = e.ptr;
@@ -83,7 +71,6 @@ void RefreshLiveCaptureState()
         }
         ++i;
     }
-    CustomCharSetMovieState(customCharOpen, otherMenuOpen);
     if (pruned) {
         std::vector<uintptr_t> live;
         live.reserve(g_movieEntries.size());

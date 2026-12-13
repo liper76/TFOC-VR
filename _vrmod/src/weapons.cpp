@@ -246,6 +246,9 @@ void WeaponsFakeEquipmentIcon(int slot, const char* name)
     SetEquipmentIcon(slot, tex, name);
 }
 
+static std::atomic<bool> g_holdingFuse{ false };
+bool WeaponsHoldingFuse() { return g_holdingFuse.load(std::memory_order_relaxed) || FuseHolding(); }
+
 namespace {
 
 // What a T.E.C.H. item is, by its ability's class / archetype / name: the drone, a mine, a barrier or shield, a sentry
@@ -446,6 +449,15 @@ void UpdateList(uintptr_t pawn)
         Log("weapons: TnWeapon._WeaponType +%X", weaponTypeOff);
     }
     void* cur = CurrentWeapon(pawn);
+    {
+        bool isFuse = false;
+        if (cur && IsLiveObject((uintptr_t)cur)) {
+            char fCls[128] = "";
+            if (ClassName((uintptr_t)cur, fCls, sizeof fCls) && strstr(fCls, "Fuse")) isFuse = true;
+            else if (weaponTypeOff > 0 && (ReadU32((uintptr_t)cur + weaponTypeOff) & 0xFF) == 5) isFuse = true;
+        }
+        g_holdingFuse.store(isFuse, std::memory_order_relaxed);
+    }
     uintptr_t inv = ReadU32(pawn + g_o.invManager);
     void* live[17] = {};
     int n = 0;
@@ -530,9 +542,10 @@ void UpdateEmptyHand(uintptr_t pawn, bool robot, DWORD now)
     const bool specialChar = BodyIsBruticus() || BodyIsGrimlock() ||
                              strstr(charNm, "Bruticus") || strstr(charNm, "Grimlock") ||
                              strstr(curCls, "Bruticus") || strstr(curCls, "Grimlock");
+    const bool holdingFuseNow = WeaponsHoldingFuse();
     bool wantEmpty = robot && !specialChar && !WeaponsSwordDuel() &&
                      !WeaponsMountedTurret(pawn) && !WeaponsTransforming() && !CameraSceneOn() &&
-                     !CameraGrappleActive() && VRRightEmpty();
+                     !CameraGrappleActive() && !holdingFuseNow && VRRightEmpty();
     if (g_holsterOwned && pawn != g_holsterPawn) {
         g_holsterOwned = false;
         g_holsterWeapon = nullptr;

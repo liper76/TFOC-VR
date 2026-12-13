@@ -10,6 +10,7 @@
 // into the panel layer, the crosshair into a reticle layer of its own (the VR reticle).
 #include "common.h"
 #include "sdk_render.h"
+#include "customchar.h"
 #include <d3d9.h>
 #include <d3d11.h>
 #include "MinHook.h"
@@ -27,7 +28,6 @@ static PFN_CreateTex2D g_oCreateTex2D;
 
 bool UIMenuCapturesInput();
 bool CameraHeldPair();
-bool CustomCharIsActive();
 bool CameraLiveMenuRoomActive();
 
 static ID3D11Device* g_dev;
@@ -399,7 +399,7 @@ static void __fastcall HookSetRT(void* self, void* edx, void* rt, void* depth)
     void* target = rt ? (uint8_t*)rt - 0xC : nullptr;
     const bool isFrameTarget = (!target || target == *(void**)((uint8_t*)self + 0x10));
     if (!isFrameTarget) return;
-    const bool menuNeedsLayer = UIMenuCapturesInput() || CameraHeldPair() || CustomCharIsActive() || CameraLiveMenuRoomActive();
+    const bool menuNeedsLayer = UIMenuCapturesInput() || CameraHeldPair() || CameraLiveMenuRoomActive() || CustomCharActive();
     const bool wantHudLayer = g_cfg.vrHud || menuNeedsLayer;
     bool isHudBind = false, isSubBind = false;
     if ((sdkActive && g_cfg.vrEnabled) || (wantHudLayer && g_dev && dev && eye >= 0)) {

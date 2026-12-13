@@ -6,7 +6,6 @@
 // Frame pacing: while the session runs, Present is called with sync interval 0 and xrWaitFrame paces the game.
 // The game's own frame cap stays on - removing it breaks vehicles in this game.
 #include "common.h"
-#include "customchar.h"
 #include "progression.h"
 #include "vrkeyboard.h"
 #include "voice.h"
@@ -15,6 +14,7 @@
 #include "net.h"
 #include "serverbrowser.h"
 #include "bossmode.h"
+#include "customchar.h"
 #include <d3d11.h>
 #include <dxgi1_2.h>
 #include <d3dcompiler.h>
@@ -51,7 +51,7 @@ cbuffer C : register(b0) {
     float linearize; float hud; float pad0; float scope;
     float4 uvRect;
     float4 bezelRect;
-    float bezelOn; float bezelBg; float latBlur; float _bpad;
+    float bezelOn; float _bpad0; float _bpad1; float _bpad2;
 };
 void VS(uint id : SV_VertexID, out float4 pos : SV_Position, out float2 uv : TEXCOORD0) {
     uv = float2((id << 1) & 2, id & 2);
@@ -72,12 +72,6 @@ float4 PS(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target {
     float4 s = src.Sample(smp, uv);
     float3 c = s.rgb;
     float a = 1;
-    // Noticeable ~55% lateral shadow dimming for unselected neighboring robots on Class Overview (crisp, no blur)
-    if (latBlur > 0.5 && hud < 0.5) {
-        float ex = abs(uv.x - 0.5);
-        float dAmt = smoothstep(0.14, 0.32, ex);
-        c *= lerp(1.06, 0.45, dAmt);
-    }
     // the HUD layer: drawn onto transparent black with SRCALPHA/INVSRCALPHA, so rgb is premultiplied and alpha ends
     // up as a*a; additive elements may leave alpha at 0, so their brightness counts as coverage
     // (hud 2: hud.cpp blends the layers' alpha on its own, so it is the coverage as it is)
@@ -88,38 +82,18 @@ float4 PS(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target {
         float2 bsz = max(bezelRect.zw - bezelRect.xy, float2(0.05, 0.05));
         float2 buv = (uv - bezelRect.xy) / bsz;
         if (buv.x >= 0.0 && buv.x <= 1.0 && buv.y >= 0.0 && buv.y <= 1.0) {
-            if (bezelBg > 0.5) {
-                // 100% transparent air + crisp glowing Teletraan-1 corner L-brackets ONLY (no solid box, no dark fill!)
-                float4 r0 = (bezelBg > 1.5) ? float4(0.02, 0.60, 0.98, 0.99) : float4(0.02, 0.04, 0.34, 0.94);
-                float4 r1 = (bezelBg > 1.5) ? float4(0.0, 0.0, 0.0, 0.0)     : float4(0.58, 0.03, 0.98, 0.94);
-                [unroll] for (int bi = 0; bi < 2; ++bi) {
-                    float4 rr = (bi == 0) ? r0 : r1;
-                    if (rr.z > rr.x && buv.x >= rr.x && buv.x <= rr.z && buv.y >= rr.y && buv.y <= rr.w) {
-                        float dx = min(buv.x - rr.x, rr.z - buv.x);
-                        float dy = min(buv.y - rr.y, rr.w - buv.y) * (bsz.y / bsz.x);
-                        float edge = min(dx, dy);
-                        float along = max(dx, dy);
-                        if (edge < 0.0026 && along < 0.034) {
-                            bool tip = along < 0.009;
-                            c = tip ? float3(1.0, 0.65, 0.16) : float3(0.14, 0.86, 1.0);
-                            a = max(a, tip ? 0.96 : 0.88);
-                        }
-                    }
-                }
-            } else {
-                float dx = min(buv.x, 1.0 - buv.x);
-                float dy = min(buv.y, 1.0 - buv.y) * (bsz.y / bsz.x);
-                float edge = min(dx, dy);
-                float maxCorner = max(dx, dy);
-                if (edge < 0.0022) {
-                    bool isCorner = maxCorner < 0.048;
-                    float3 bcol = isCorner ? float3(1.0, 0.60, 0.14) : float3(0.16, 0.78, 1.0);
-                    c = bcol;
-                    a = 0.94;
-                } else if (edge < 0.0042) {
-                    c = lerp(c, float3(0.02, 0.05, 0.08), 0.75);
-                    a = max(a, 0.72);
-                }
+            float dx = min(buv.x, 1.0 - buv.x);
+            float dy = min(buv.y, 1.0 - buv.y) * (bsz.y / bsz.x);
+            float edge = min(dx, dy);
+            float maxCorner = max(dx, dy);
+            if (edge < 0.0022) {
+                bool isCorner = maxCorner < 0.048;
+                float3 bcol = isCorner ? float3(1.0, 0.60, 0.14) : float3(0.16, 0.78, 1.0);
+                c = bcol;
+                a = 0.94;
+            } else if (edge < 0.0042) {
+                c = lerp(c, float3(0.02, 0.05, 0.08), 0.75);
+                a = max(a, 0.72);
             }
         }
     }
@@ -205,14 +179,14 @@ struct Blitter {
     void Draw(ID3D11Device* /*dev*/, ID3D11DeviceContext* imm, ID3D11ShaderResourceView* srv, ID3D11RenderTargetView* rtv,
               UINT w, UINT h, bool linearize, bool hud = false, const D3D11_VIEWPORT* at = nullptr, bool blendOver = false,
               bool clearFirst = false, ID3D11PixelShader* psOther = nullptr, bool circular = false, const float* scopeRect = nullptr,
-              const float* bezelRect = nullptr, float holoMode = 0.0f, float lateralBlur = 0.0f)
+              const float* bezelRect = nullptr)
     {
         if (!dc || !imm) return;
         float consts[16] = {
             linearize ? 1.0f : 0.0f, hud ? (HudTrueAlpha() ? 2.0f : 1.0f) : 0.0f, circular ? 1.0f : 0.0f, scopeRect ? 1.0f : 0.0f,
             0, 0, 1, 1,
             0, 0, 1, 1,
-            bezelRect ? 1.0f : 0.0f, holoMode, lateralBlur, 0
+            bezelRect ? 1.0f : 0.0f, 0, 0, 0
         };
         if (scopeRect) for (int i = 0; i < 4; i++) consts[4 + i] = scopeRect[i];
         if (bezelRect) for (int i = 0; i < 4; i++) consts[8 + i] = bezelRect[i];
@@ -1000,7 +974,7 @@ static DXGI_FORMAT ReadFormat(DXGI_FORMAT f)
 
 // Copies the game's back buffer into the next image of a swapchain (or, with scopeRect, a part of it into a
 // size x size round lens image).
-static bool CopyToChain(Chain& c, ID3D11Texture2D* bb, const float* scopeRect = nullptr, UINT size = 0, const float* bezelRect = nullptr, float lateralBlur = 0.0f)
+static bool CopyToChain(Chain& c, ID3D11Texture2D* bb, const float* scopeRect = nullptr, UINT size = 0, const float* bezelRect = nullptr)
 {
     D3D11_TEXTURE2D_DESC bd;
     bb->GetDesc(&bd);
@@ -1106,7 +1080,7 @@ static bool CopyToChain(Chain& c, ID3D11Texture2D* bb, const float* scopeRect = 
         }
     }
     if (srv) xr.blit.Draw(xr.device, imm, srv, c.rtvs[idx], c.width, c.height, xr.linearize, false, nullptr, false, false, nullptr,
-                          false, scopeRect, bezelRect, 0.0f, lateralBlur);
+                          false, scopeRect, bezelRect);
     SafeRelease(imm);
     XrSwapchainImageReleaseInfo ri = { XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO };
     xrReleaseSwapchainImage(c.sc, &ri);
@@ -1153,6 +1127,8 @@ static void PollEvents()
         } else if (ev.type == XR_TYPE_EVENT_DATA_REFERENCE_SPACE_CHANGE_PENDING) {
             g_mainPanel.placed = false;
             g_pausePanel.placed = false;
+            extern void ResetCustomCharVRStateRef();
+            ResetCustomCharVRStateRef();
             Log("vr: reference space recentered -> menu reset to calibrated forward");
         }
         ev = { XR_TYPE_EVENT_DATA_BUFFER };
@@ -1593,6 +1569,7 @@ static bool SettingsIsOpen();
 static void SettingsOpen();
 static std::atomic<int> g_menuVrBtnClick{ 0 };   // 0=none, 1=VR Settings, 2=Server Browser
 static std::atomic<bool> g_menuVrBtnHover{ false };
+static std::atomic<bool> g_ccVrBtnHover{ false };
 static void SettingsClose();
 static void SettingsUpdate(DWORD now);
 static void SettingsSetTab(int tab, int netViewOverride = -1);
@@ -1963,12 +1940,19 @@ static void GripFor(float g[7])
 // the front grip (relative to the right grip, aim axes); false: none set (TwoHandReach along the barrel)
 static bool ForegripFor(float f[3])
 {
-    std::lock_guard<std::mutex> lock(g_wgMutex);
-    const float* s = g_calib.active ? (g_calib.foreSet ? g_calib.fore : nullptr)
-                   : g_wg.fore ? g_wg.foregrip : g_cfg.foregripSet ? g_cfg.foregrip : nullptr;
-    if (s) memcpy(f, s, 3 * sizeof(float));
-    if (s && g_handsSwapped) f[0] = -f[0];   // (the gun in the left hand: mirrored)
-    return s != nullptr;
+    bool have = false;
+    {
+        std::lock_guard<std::mutex> lock(g_wgMutex);
+        const float* s = g_calib.active ? (g_calib.foreSet ? g_calib.fore : nullptr)
+                       : g_wg.fore ? g_wg.foregrip : g_cfg.foregripSet ? g_cfg.foregrip : nullptr;
+        if (s) {
+            memcpy(f, s, 3 * sizeof(float));
+            have = true;
+        }
+    }
+    if (!have && !g_calib.active && BodyWeaponAutoForegrip(f)) have = true;
+    if (have && g_handsSwapped) f[0] = -f[0];   // (the gun in the left hand: mirrored)
+    return have;
 }
 
 // a gun in the right hand (robot form) — stay active while folding/unfolding so zero frame-0 grip jump!
@@ -2071,7 +2055,7 @@ static bool AimOffsetFor(float o[3])
 }
 
 // LocateEyes: the gun hand's aim shifted to calibrated bullet origin and turned to where it shoots
-static VRHandPose ShotPose(const VRHandPose& aim)
+static VRHandPose ShotPose(const VRHandPose& aim, const VRHandPose& grip)
 {
     float t[3] = {}, off[3] = {};
     if (!aim.valid || !(g_calib.active || GunInRightHand())) return aim;
@@ -2089,6 +2073,12 @@ static VRHandPose ShotPose(const VRHandPose& aim)
     }
     if (!hasTurn && !hasOff) return aim;
     VRHandPose s = aim;
+    if (autoAligned && grip.valid) {
+        // Auto-aligned muzzle offset is authored relative to the physical grip origin (matching body.cpp gunElbPos)
+        s.px = grip.px;
+        s.py = grip.py;
+        s.pz = grip.pz;
+    }
     if (hasOff) {
         XrQuaternionf aq = { aim.qx, aim.qy, aim.qz, aim.qw };
         XrVector3f right = QRot(aq, { 1, 0, 0 }), up = QRot(aq, { 0, 1, 0 }), fwd = QRot(aq, { 0, 0, -1 });
@@ -3333,11 +3323,10 @@ static void UpdateInput()
     // While it is open the game gets an empty pad so clicks never leak into the Pause/Main menu behind it.
     const bool pauseMenu = (CameraHeldPair() || (CameraInGameplay() && UIMenuCapturesInput())) && !StoreInUse() && !MovieAnyPlaying();
     const bool mainMenu  = (!StereoActive() || CameraLiveMenuRoomActive()) && !CameraInGameplay() && !MovieAnyPlaying();
-    const bool customCharMenu = CustomCharIsActive() && !CameraInGameplay() && !MovieAnyPlaying();
     const bool loadingMenu = !CameraInGameplay() && !MoviePlaying();
     const bool storeMenu = CameraHeldPair() && StoreInUse() && !MovieAnyPlaying();
     const bool gameMenu  = pauseMenu || mainMenu;
-    const bool pointerMenu = gameMenu || storeMenu || customCharMenu;
+    const bool pointerMenu = gameMenu || storeMenu;
     // Dual-hand auto switch on fresh trigger press inside any native menu
     {
         static bool s_trigWas[2] = {};
@@ -3353,6 +3342,7 @@ static void UpdateInput()
     bool menuBtn = GetBool(xr.btn[kMenu]);
     bool yBtnNow = GetBool(xr.btn[kY]);
     bool bBtnNow = GetBool(xr.btn[kB]);
+    const bool ccMode = CustomCharActive();
     static bool s_yMenuWas = false, s_bMenuWas = false;
     bool vrBtnAction = false;
     int vrBtnWhich = g_menuVrBtnClick.exchange(0);
@@ -3361,7 +3351,7 @@ static void UpdateInput()
     long dbgTab = InterlockedExchange(&g_dbgSetTab, -1);
     long dbgSub = InterlockedExchange(&g_dbgSetSubView, -1);
     if (!SettingsIsOpen() &&
-        (((gameMenu || loadingMenu) && (vrBtnAction || (yBtnNow && !s_yMenuWas && !ServerBrowserIsOpen()))) ||
+        (((gameMenu || loadingMenu) && (vrBtnAction || (yBtnNow && !s_yMenuWas && !ServerBrowserIsOpen() && !ccMode))) ||
          ((gameplay || loadingMenu) && menuBtn && GetBool(xr.btn[kA]) && !g_in.menuCombo) ||
          ((gameplay || gameMenu || loadingMenu) && dbgSet == 1))) {
         SettingsOpen();
@@ -3426,7 +3416,8 @@ static void UpdateInput()
     }
     p.bLeftTrigger = (BYTE)(std::min(GetFloat(xr.trigger[0]), 1.0f) * 255.0f);
     p.bRightTrigger = (BYTE)(std::min(GetFloat(xr.trigger[1]), 1.0f) * 255.0f);
-    const bool hoveringVrBtn = (gameMenu || customCharMenu) && g_menuVrBtnHover.load();
+    const bool hoveringVrBtn = (gameMenu && g_menuVrBtnHover.load()) || (ccMode && g_ccVrBtnHover.load());
+    const bool ccActiveInteractive = ccMode && !CustomCharIsModal() && !SettingsIsOpen() && !VrKeyboardIsOpen();
     const bool menuPtrHit = pointerMenu && !SettingsIsOpen() && (g_menuRayOnPanel.load() || hoveringVrBtn);
     const bool wristAimNow = g_wristAimingDock.load(std::memory_order_relaxed) && !pointerMenu && !gameMenu && !SettingsIsOpen();
     if (menuPtrHit) {
@@ -3438,7 +3429,23 @@ static void UpdateInput()
         else p.bLeftTrigger = 0;
     }
     // Right stick Y scrolls native Scaleform menus smoothly while laser points at screen
-    if (pointerMenu && !SettingsIsOpen() && !hoveringVrBtn && g_menuRayOnPanel.load() && fabsf(rs.y) > 0.35f) {
+    static DWORD s_ccTickAt = 0;
+    float ccDt = s_ccTickAt ? std::min(0.05f, std::max(0.001f, (now - s_ccTickAt) * 0.001f)) : 0.016f;
+    s_ccTickAt = now;
+    if (ccActiveInteractive) {
+        CustomCharVRState ccSt = {};
+        CustomCharGetVRState(ccSt);
+        CustomCharAdjustCamera(rs.x, rs.y, ccSt.rayOnRightWing, ccDt);
+        if (ccSt.rayOnRightWing && fabsf(rs.y) > 0.35f) {
+            static DWORD s_ccWheelAt = 0;
+            if (now - s_ccWheelAt >= 90) {
+                s_ccWheelAt = now;
+                g_menuWheelPending = rs.y > 0.0f ? 3.0f : -3.0f;
+            }
+        }
+        p.sThumbRX = 0;
+        p.sThumbRY = 0;
+    } else if (pointerMenu && !SettingsIsOpen() && !hoveringVrBtn && g_menuRayOnPanel.load() && fabsf(rs.y) > 0.35f) {
         static DWORD s_wheelAt = 0;
         if (now - s_wheelAt >= 90) {
             s_wheelAt = now;
@@ -3451,13 +3458,19 @@ static void UpdateInput()
         else g_in.afterMenu = false;
     }
     if (GetBool(xr.btn[kA]) && !g_in.afterMenu && !hoveringVrBtn && !wristAimNow) p.wButtons |= XINPUT_GAMEPAD_A;
+    if (GfxAutoConfirmModalActive()) {
+        static int s_autoPromptTick = 0;
+        if ((s_autoPromptTick & 7) < 4) p.wButtons |= XINPUT_GAMEPAD_A;
+        s_autoPromptTick++;
+        g_in.afterMenu = true;
+    }
     if (GetBool(xr.btn[kX])) p.wButtons |= XINPUT_GAMEPAD_X;
-    bool b = bBtnNow && !(g_in.afterMenu && gameMenu), y = yBtnNow && (!gameMenu || ServerBrowserIsOpen());
+    bool b = bBtnNow && !(g_in.afterMenu && gameMenu), y = yBtnNow && (!gameMenu || ServerBrowserIsOpen() || ccActiveInteractive);
     bool lClick = GetBool(xr.btn[kLClick]), rClick = GetBool(xr.btn[kRClick]);
     // L3 click recenters the world-locked Main/Pause Menu screen in front of the player
     {
         static bool s_lClickMenuWas = false;
-        if ((gameMenu || customCharMenu) && !SettingsIsOpen() && lClick) {
+        if (gameMenu && !SettingsIsOpen() && lClick) {
             if (!s_lClickMenuWas) g_menuRecenterReq = true;
             lClick = false;
         }
@@ -3474,89 +3487,47 @@ static void UpdateInput()
         }
         if (!gL) g_in.menuGripLock[0] = false;
         if (!gR) g_in.menuGripLock[1] = false;
-        static bool s_ccTryOnBWas = false;
-        const bool ccActive = CustomCharIsActive() && !CameraInGameplay();
-        const bool ccTryOn = CustomCharIsTryOn1P() && !CameraInGameplay();
-        if (ccTryOn) {
-            if (b && !s_ccTryOnBWas) {
-                CustomCharToggleTryOn1P();
-            }
-            s_ccTryOnBWas = b;
-            b = false;  // never leak B back to Scaleform when exiting 1P Try-On
-        } else {
-            s_ccTryOnBWas = false;
-        }
         bool menuUp = UIMenuCapturesInput() || StoreInUse() || ServerBrowserIsOpen();
         if (b && (menuUp || !CameraCutsceneSkipBlocked())) p.wButtons |= XINPUT_GAMEPAD_B;
         if (y) p.wButtons |= XINPUT_GAMEPAD_Y;
-        // Only pass grips as LB/RB inside an actual menu (and NOT while in VR Character Customizer, where Grip rotates/zooms the robot!)
-        if (menuUp && !ccActive && gL && !g_in.menuGripLock[0]) p.wButtons |= XINPUT_GAMEPAD_LEFT_SHOULDER;
-        if (menuUp && !ccActive && gR && !g_in.menuGripLock[1]) p.wButtons |= XINPUT_GAMEPAD_RIGHT_SHOULDER;
-        static WORD s_ccSeq[8] = {};
-        static int  s_ccSeqLen = 0, s_ccSeqIdx = 0, s_ccSeqTick = 0;
-        if (ccActive && !ccTryOn) {
-            auto pushSeq = [&](WORD btn) {
-                if (s_ccSeqLen < 8) s_ccSeq[s_ccSeqLen++] = btn;
-            };
-            int reqDir = CustomCharTakeNavDir();
-            if (reqDir != 0) {
-                s_ccSeqLen = s_ccSeqIdx = s_ccSeqTick = 0;
-                pushSeq(reqDir < 0 ? XINPUT_GAMEPAD_DPAD_LEFT : XINPUT_GAMEPAD_DPAD_RIGHT);
+        if (menuUp && !ccActiveInteractive && gL && !g_in.menuGripLock[0]) p.wButtons |= XINPUT_GAMEPAD_LEFT_SHOULDER;
+        if (menuUp && !ccActiveInteractive && gR && !g_in.menuGripLock[1]) p.wButtons |= XINPUT_GAMEPAD_RIGHT_SHOULDER;
+        if (ccActiveInteractive) {
+            XrPosef pL = {}, pR = {};
+            float lp[3] = {}, rp[3] = {};
+            XrTime lt = g_lastDisplayTime.load();
+            bool okL = lt && xr.gripSpace[0] && LocateSpace(xr.gripSpace[0], lt, pL);
+            bool okR = lt && xr.gripSpace[1] && LocateSpace(xr.gripSpace[1], lt, pR);
+            if (okL) { lp[0] = pL.position.x; lp[1] = pL.position.y; lp[2] = pL.position.z; }
+            if (okR) { rp[0] = pR.position.x; rp[1] = pR.position.y; rp[2] = pR.position.z; }
+            CustomCharApplyTurntable(gL && okL && !g_in.menuGripLock[0], gR && okR && !g_in.menuGripLock[1], lp, rp, ccDt);
+            static bool s_ccWasA = false, s_ccWasB = false, s_ccWasY = false;
+            bool aDown = GetBool(xr.btn[kA]) && !hoveringVrBtn && !g_in.afterMenu;
+            if (aDown && !s_ccWasA) CustomCharNotifyPhysicalA();
+            if (b && !s_ccWasB) CustomCharNotifyPhysicalB();
+            if (y && !s_ccWasY) CustomCharNotifyPhysicalY();
+            s_ccWasA = aDown; s_ccWasB = b; s_ccWasY = y;
+            CustomCharPollGamePad(p.wButtons);
+            for (int hh = 0; hh < 2; ++hh) {
+                float hAmp = 0.0f, hSec = 0.0f;
+                if (CustomCharTakeHaptic(hh, hAmp, hSec)) VRHaptic(hh, hAmp, hSec);
             }
-            int reqSlot = CustomCharTakeSlotOpen();
-            if (reqSlot >= 0 && reqSlot <= 2) {
-                s_ccSeqLen = s_ccSeqIdx = s_ccSeqTick = 0;
-                pushSeq(XINPUT_GAMEPAD_DPAD_UP);
-                pushSeq(XINPUT_GAMEPAD_DPAD_UP);
-                for (int si = 0; si < reqSlot; ++si) pushSeq(XINPUT_GAMEPAD_DPAD_DOWN);
-                pushSeq(XINPUT_GAMEPAD_A);
-            }
-            if (CustomCharTakeFactionToggle()) {
-                s_ccSeqLen = s_ccSeqIdx = s_ccSeqTick = 0;
-                pushSeq(XINPUT_GAMEPAD_Y);
-            }
-            if (CustomCharTakeBack()) {
-                s_ccSeqLen = s_ccSeqIdx = s_ccSeqTick = 0;
-                pushSeq(XINPUT_GAMEPAD_B);
-            }
-            if (s_ccSeqIdx < s_ccSeqLen) {
-                if (s_ccSeqTick < 4) p.wButtons |= s_ccSeq[s_ccSeqIdx];
-                if (++s_ccSeqTick >= 7) { s_ccSeqTick = 0; s_ccSeqIdx++; }
-            } else {
-                s_ccSeqLen = s_ccSeqIdx = s_ccSeqTick = 0;
-            }
-            static DWORD s_ccGestMs = 0;
-            float ccDt = s_ccGestMs ? std::min(std::max((float)(now - s_ccGestMs) * 0.001f, 0.001f), 0.1f) : 0.016f;
-            s_ccGestMs = now;
-            XrPosef hPose = { {0,0,0,1}, {0,0,0} }, gPose[2] = {};
-            bool gValid[2] = {};
-            XrTime gt = g_lastDisplayTime.load();
-            if (gt) {
-                LocateSpace(xr.viewSpace, gt, hPose);
-                for (int hi = 0; hi < 2; ++hi) gValid[hi] = xr.gripSpace[hi] && LocateSpace(xr.gripSpace[hi], gt, gPose[hi]);
-            }
-            float hp[3] = { hPose.position.x, hPose.position.y, hPose.position.z };
-            float hq[4] = { hPose.orientation.x, hPose.orientation.y, hPose.orientation.z, hPose.orientation.w };
-            float gp[2][3] = { {gPose[0].position.x, gPose[0].position.y, gPose[0].position.z},
-                               {gPose[1].position.x, gPose[1].position.y, gPose[1].position.z} };
-            float gv[2] = { GetFloat(xr.grip[0]), GetFloat(xr.grip[1]) };
-            extern std::atomic<bool> g_ccConsoleGrabbed;
-            CustomCharUpdateGestures(ccDt, hp, hq, gp, gValid, gv, g_ccConsoleGrabbed.load(), g_menuRayOnPanel.load());
-            CustomCharAddStickYaw(rs.x, ccDt);
-            p.sThumbRX = 0;
-            if (!g_menuRayOnPanel.load()) {
-                CustomCharAddStickHeight(rs.y, ccDt);
-                p.sThumbRY = 0;
-            }
-        } else {
-            s_ccSeqLen = s_ccSeqIdx = s_ccSeqTick = 0;
+        } else if (ccMode) {
+            float z3[3] = {};
+            CustomCharApplyTurntable(false, false, z3, z3, ccDt);
         }
         if (lClick) p.wButtons |= XINPUT_GAMEPAD_LEFT_THUMB;
         static int s_cutXformPulse = 0;
         if (!movie && !menuUp && CameraInCutscene() && TransformGesture(gL && !g_in.menuGripLock[0], gR && !g_in.menuGripLock[1]))
             s_cutXformPulse = 8;
         if (s_cutXformPulse > 0) { p.wButtons |= XINPUT_GAMEPAD_LEFT_THUMB; s_cutXformPulse--; }
-        if (rClick && !ServerBrowserIsOpen()) p.wButtons |= (XINPUT_GAMEPAD_RIGHT_THUMB | XINPUT_GAMEPAD_B);
+        if (!menuUp && (CameraInCutscene() || CameraCinematic()) && (ls.y > 0.65f && ls.y > fabsf(ls.x))) {
+            p.wButtons |= XINPUT_GAMEPAD_LEFT_SHOULDER;
+        }
+        if (rClick && !ServerBrowserIsOpen()) {
+            p.wButtons |= (XINPUT_GAMEPAD_RIGHT_THUMB | XINPUT_GAMEPAD_B);
+            if (!menuUp && (CameraInCutscene() || CameraCinematic())) p.wButtons |= XINPUT_GAMEPAD_LEFT_SHOULDER;
+        }
         if (!movie && !menuUp && CameraCutsceneAllowsQTE()) {
             if (gR && !g_in.menuGripLock[1] && !g_in.grip1Was && now - g_in.meleeAt > 280) {
                 g_in.meleeAt = g_in.punchAt = now;
@@ -4098,8 +4069,9 @@ static void UpdateInput()
             const XrTime t = g_lastDisplayTime.load();
             if (eligible && t) {
                 LocateHandPose(xr.viewSpace, t, head);
+                const bool needFuseHands = WeaponsHoldingFuse() || FuseHolding();
                 for (int hand = 0; hand < 2; ++hand)
-                    if (down[hand]) LocateHandPose(xr.gripSpace[hand], t, hands[hand]);
+                    if (down[hand] || needFuseHands) LocateHandPose(xr.gripSpace[hand], t, hands[hand]);
             }
             bool fuseUse = false;
             int fuseFeedback = -1;
@@ -4298,11 +4270,17 @@ static void UpdateInput()
         static bool s_kickBtnWas;
         static DWORD s_kickDenySndAt;
         const bool stickMovingKick = (ls.x * ls.x + ls.y * ls.y) > (0.25f * 0.25f);
+        if ((CameraInCutscene() || cine) && !menuBtn && !WheelIsOpen() &&
+            !WeaponsMountedTurret(CameraPlayerPawn()) && !WeaponsTurretMounting(CameraPlayerPawn()) &&
+            (ls.y > 0.65f && ls.y > fabsf(ls.x))) {
+            p.wButtons |= XINPUT_GAMEPAD_LEFT_SHOULDER;
+        }
         if (CameraInCutscene() && !menuBtn && CameraCutsceneAllowsQTE()) {
             s_kickBtnWas = false;
             const bool qteSwing = g_cfg.meleeGesture && CutsceneHandSwing();
             const bool qteRGrip = grip1Fresh && !WheelIsOpen() && !leverAhead && !fuseGrip;
             const bool qteR3 = rClick && !g_in.rClickWas;
+            if (rClick) p.wButtons |= XINPUT_GAMEPAD_LEFT_SHOULDER;
             if ((qteR3 || qteRGrip || qteSwing) && now - g_in.meleeAt > 280) {
                 g_in.meleePulse = 10;
                 g_in.bruticusMeleePulse = 10;
@@ -4664,7 +4642,7 @@ static bool LocateEyes(const int* eyes, int count, VREyeView* outs)
     VRHandPose rawAim[2] = { aim[0], aim[1] }, rawGrip[2] = { grip[0], grip[1] };
     GripApply(aim[1], grip[1]);                                // (how the gun sits in the hand; frozen while adjusting)
     GunPoseApply(aim[1], grip[1], grip[0], views[0].pose, li.displayTime);   // (two-handed, smoothed)
-    VRHandPose shot = ShotPose(aim[1]);                        // (where it shoots: the gun's AimTurn)
+    VRHandPose shot = ShotPose(aim[1], grip[1]);               // (where it shoots: muzzle origin + AimTurn)
     // the designator in the hand with its call on (designator.cpp): the game aims along it, from its tip - the marker
     // where it points, the beam out of it
     if (DesignatorOn() && (g_desigHeld ? aim[0].valid : aim[1].valid)) {
@@ -4832,8 +4810,7 @@ static void StorePairEye(ID3D11Texture2D* bb, int eye)
     const EyeFrame& f = g_pairEyes[eye];
     Chain& c = g_eyes[eye];
     g_lastStereoTick = GetTickCount();
-    const float latBlur = (!CameraInGameplay() && !CameraHeldPair() && CustomCharIsActive() && CustomCharIsOverview() && !CustomCharIsTryOn1P()) ? 1.0f : 0.0f;
-    if (!CopyToChain(c, bb, nullptr, 0, nullptr, latBlur)) return;
+    if (!CopyToChain(c, bb, nullptr, 0, nullptr)) return;
     if (eye == 1) UpdateScope(bb, f.pose, f.fov);
     XrCompositionLayerProjectionView& v = g_eyeViews[eye];
     v = { XR_TYPE_COMPOSITION_LAYER_PROJECTION_VIEW };
@@ -4855,8 +4832,7 @@ static void TakeEyeImage(ID3D11Texture2D* bb)
         g_pending.pop_front();
     }
     Chain& c = g_eyes[f.eye];
-    const float latBlur = (!CameraInGameplay() && !CameraHeldPair() && CustomCharIsActive() && CustomCharIsOverview() && !CustomCharIsTryOn1P()) ? 1.0f : 0.0f;
-    if (!CopyToChain(c, bb, nullptr, 0, nullptr, latBlur)) return;
+    if (!CopyToChain(c, bb, nullptr, 0, nullptr)) return;
     if (f.eye == 1) UpdateScope(bb, f.pose, f.fov);
     XrCompositionLayerProjectionView& v = g_eyeViews[f.eye];
     v = { XR_TYPE_COMPOSITION_LAYER_PROJECTION_VIEW };
@@ -4920,77 +4896,6 @@ static XrRect2Di ComputeMenuCrop(UINT w, UINT h, float* outNormRect = nullptr, b
 static void BlitServerBrowserIntoTarget(ID3D11Device* dev, ID3D11DeviceContext* imm, ID3D11RenderTargetView* rtv,
                                         UINT targetW, UINT targetH, const float* cropNorm, bool linearize);
 
-// Fast 64x36 GPU downsample + CPU scan of CustomCharacter_GFX (runs every ~60 ms, <0.03 ms):
-// 1) Detects Overview (top half v=0.08..0.55 empty) vs Class Edit (top half has weapon/armor panels) with 100% accuracy.
-// 2) On Overview, finds the exact [u0, u1] bounds of the ONE expanded selected character panel (v=0.64..0.74) & class index 0..3.
-static void AnalyzeCustomCharHud(ID3D11DeviceContext* imm, ID3D11ShaderResourceView* srv, UINT srcW, UINT srcH)
-{
-    static DWORD s_lastMs = 0;
-    DWORD now = GetTickCount();
-    if (now - s_lastMs < 60) return;
-    s_lastMs = now;
-
-    static ID3D11Texture2D* s_rtTex = nullptr;
-    static ID3D11RenderTargetView* s_rtv = nullptr;
-    static ID3D11Texture2D* s_stg = nullptr;
-    const UINT AW = 64, AH = 36;
-    if (!s_rtTex) {
-        D3D11_TEXTURE2D_DESC td = { AW, AH, 1, 1, DXGI_FORMAT_R8G8B8A8_UNORM, {1, 0}, D3D11_USAGE_DEFAULT, D3D11_BIND_RENDER_TARGET, 0, 0 };
-        if (FAILED(xr.device->CreateTexture2D(&td, nullptr, &s_rtTex)) || !s_rtTex) return;
-        if (FAILED(xr.device->CreateRenderTargetView(s_rtTex, nullptr, &s_rtv)) || !s_rtv) return;
-        td.Usage = D3D11_USAGE_STAGING; td.BindFlags = 0; td.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
-        if (FAILED(xr.device->CreateTexture2D(&td, nullptr, &s_stg)) || !s_stg) return;
-    }
-
-    float cropNorm[4] = {};
-    ComputeMenuCrop(srcW, srcH, cropNorm, false);
-    float vSpan = std::max(cropNorm[3] - cropNorm[1], 0.1f);
-    float fullH = (float)AH / vSpan;
-    float topY  = -cropNorm[1] * fullH;
-    D3D11_VIEWPORT vp = { 0.0f, topY, (float)AW, fullH, 0.0f, 1.0f };
-    xr.blit.Draw(xr.device, imm, srv, s_rtv, AW, AH, false, true, &vp, false, true);
-    imm->CopyResource(s_stg, s_rtTex);
-
-    D3D11_MAPPED_SUBRESOURCE m = {};
-    if (SUCCEEDED(imm->Map(s_stg, 0, D3D11_MAP_READ, 0, &m))) {
-        // Classify Class Edit strictly by the right-hand customization list (x=42..61, y=9..20),
-        // which is empty/dark on Overview and brightly populated in Class Edit!
-        int rightWingLit = 0;
-        for (UINT y = 9; y <= 20; ++y) {
-            const uint8_t* row = (const uint8_t*)m.pData + y * m.RowPitch;
-            for (UINT x = 42; x <= 61; ++x) {
-                uint8_t mx = std::max(row[x * 4], std::max(row[x * 4 + 1], row[x * 4 + 2]));
-                if (mx > 28) rightWingLit++;
-            }
-        }
-        bool isEdit = (rightWingLit >= 24);
-        int selIdx = CustomCharSelectedClass();
-        float selU0 = 0.04f, selU1 = 0.33f;
-        CustomCharGetSelectedPanelUV(selU0, selU1);
-        if (!isEdit) {
-            int minX = (int)AW, maxX = -1;
-            for (UINT y = 23; y <= 26; ++y) {
-                const uint8_t* row = (const uint8_t*)m.pData + y * m.RowPitch;
-                for (UINT x = 2; x < AW - 2; ++x) {
-                    uint8_t mx = std::max(row[x * 4], std::max(row[x * 4 + 1], row[x * 4 + 2]));
-                    if (mx > 25) {
-                        if ((int)x < minX) minX = (int)x;
-                        if ((int)x > maxX) maxX = (int)x;
-                    }
-                }
-            }
-            if (maxX > minX + 4 && (maxX - minX) <= 32) {
-                selU0 = std::max(0.02f, (float)(minX - 1) / (float)AW);
-                selU1 = std::min(0.98f, (float)(maxX + 2) / (float)AW);
-                float midU = 0.5f * (selU0 + selU1);
-                selIdx = std::min(std::max((int)floorf((midU - 0.08f) / 0.20f), 0), 3);
-            }
-        }
-        imm->Unmap(s_stg, 0);
-        CustomCharSetUiLayout(isEdit, selIdx, selU0, selU1);
-    }
-}
-
 static bool CopyHud(ID3D11ShaderResourceView* srv, ID3D11ShaderResourceView* subs)
 {
     ID3D11Resource* r = nullptr;
@@ -5018,18 +4923,15 @@ static bool CopyHud(ID3D11ShaderResourceView* srv, ID3D11ShaderResourceView* sub
     xr.device->GetImmediateContext(&imm);
     if (srv) {
         float bezelRect[4] = {};
-        bool isCC = CustomCharIsActive() && !CameraInGameplay();
-        if (isCC) AnalyzeCustomCharHud(imm, srv, w, h);
-        // Zero black box & zero extra borders in Character Customizer (100% pure transparent native TFOC panels!)
-        bool drawBezel = ((CameraHeldPair() && !StoreInUse()) || CameraLiveMenuRoomActive()) && !isCC && !MovieAnyPlaying();
+        bool drawBezel = ((CameraHeldPair() && !StoreInUse()) || CameraLiveMenuRoomActive()) && !MovieAnyPlaying();
         if (drawBezel) ComputeMenuCrop(w, h, bezelRect, false);
         xr.blit.Draw(xr.device, imm, srv, g_hudChain.rtvs[idx], w, h, xr.linearize, true,
-                     nullptr, false, false, nullptr, false, nullptr, drawBezel ? bezelRect : nullptr, 0.0f);
+                     nullptr, false, false, nullptr, false, nullptr, drawBezel ? bezelRect : nullptr);
         if (ServerBrowserIsOpen() && CameraLiveMenuRoomActive() && !CameraInGameplay() && !MovieAnyPlaying()) {
             BlitServerBrowserIntoTarget(xr.device, imm, g_hudChain.rtvs[idx], w, h, drawBezel ? bezelRect : nullptr, xr.linearize);
         }
     }
-    if (subs && !CustomCharIsActive() && !CameraHeldPair() && !CameraLiveMenuRoomActive() && !UIMenuCapturesInput()) {
+    if (subs && !CameraHeldPair() && !CameraLiveMenuRoomActive() && !UIMenuCapturesInput()) {
         // the viewport may reach past the image: D3D11 clips to it. Anchor: the bottom centre, at the HUD bars' top - the
         // subtitle line (at 0.895 of the height) rises to ~0.86 at x2, between the button hints (0.78) and the bars
         MeasureSubtitles(imm, subs);
@@ -9868,9 +9770,9 @@ static int BuildWristDock(const XrPosef& head, XrTime time, XrCompositionLayerQu
     s_watchMissAt = 0;
     static DWORD s_watchNearSince = 0, s_watchFarSince = 0;
     const DWORD nowH = GetTickCount();
-    if (VRHandsSwapped()) {
+    if (VRHandsSwapped() || WeaponsHoldingFuse()) {
         s_watchNearSince = s_watchFarSince = 0;
-        if (g_wristEmptyRight.exchange(false)) Log("vr: wrist watch holster off (swapped hands)");
+        if (g_wristEmptyRight.exchange(false)) Log("vr: wrist watch holster off (%s)", VRHandsSwapped() ? "swapped hands" : "holding fuse");
     } else if (!g_wristEmptyRight.load()) {
         s_watchFarSince = 0;
         if (handToWatch < 0.19f) {
@@ -10856,7 +10758,7 @@ static bool BuildReticle(XrCompositionLayerQuad& q)
         std::lock_guard<std::mutex> lock(g_turretMutex);
         turret = g_turretSite.on;
     }
-    bool emptyHand = VRRightEmpty() && !turret;
+    bool emptyHand = (VRRightEmpty() || WeaponsHoldingFuse()) && !turret;
     static bool s_emptyHand;
     if (emptyHand != s_emptyHand) {
         s_emptyHand = emptyHand;
@@ -13466,618 +13368,6 @@ static int BuildMenuVRButton(const XrPosef& head, const MenuSurface& menuSurf, X
     return 1;
 }
 
-// ---- Immersive VR Character Creator Hangar: Teletraan-1 Dual-Wing Holographic Cockpit & Hexagonal Icon Docks ----
-std::atomic<bool> g_ccConsoleGrabbed{ false };   // kept false (recenter via L3, no grab bar)
-static std::atomic<bool> g_ccToolbarHover{ false };
-static struct {
-    bool placed = false;
-    XrVector3f origin = { 0, 0, 0 };
-    float yaw = 0.0f;
-} g_ccCockpit;
-
-static void InitSubCropSurface(MenuSurface& surf, XrSwapchain sc, uint32_t texW, uint32_t texH,
-                               const XrPosef& pose, float widthM,
-                               float u0, float v0, float u1, float v1)
-{
-    XrRect2Di baseCrop = ComputeMenuCrop(texW, texH, nullptr, false);
-    int32_t x0 = baseCrop.offset.x + (int32_t)(baseCrop.extent.width * u0);
-    int32_t y0 = baseCrop.offset.y + (int32_t)(baseCrop.extent.height * v0);
-    int32_t cw = std::max(16, (int32_t)(baseCrop.extent.width * (u1 - u0)));
-    int32_t ch = std::max(16, (int32_t)(baseCrop.extent.height * (v1 - v0)));
-    if (x0 + cw > (int32_t)texW) cw = (int32_t)texW - x0;
-    if (y0 + ch > (int32_t)texH) ch = (int32_t)texH - y0;
-
-    surf = {};
-    surf.valid = (sc != XR_NULL_HANDLE && cw > 0 && ch > 0);
-    surf.curved = false;
-    surf.blendAlpha = true;
-    surf.sc = sc;
-    surf.texW = texW;
-    surf.texH = texH;
-    surf.crop = { { x0, y0 }, { cw, ch } };
-    surf.screenPose = pose;
-    surf.layerPose = pose;
-    surf.width = widthM;
-    surf.height = widthM * ((float)ch / (float)cw);
-}
-
-static XrPosef CockpitLocalToWorld(float lx, float ly, float lz, float relYawRad, float tiltXRad)
-{
-    XrQuaternionf qBase = { 0.0f, sinf(g_ccCockpit.yaw * 0.5f), 0.0f, cosf(g_ccCockpit.yaw * 0.5f) };
-    XrVector3f off = QRot(qBase, { lx, ly, lz });
-    XrPosef p = {};
-    p.position = { g_ccCockpit.origin.x + off.x, g_ccCockpit.origin.y + off.y, g_ccCockpit.origin.z + off.z };
-    XrQuaternionf qRelY = { 0.0f, sinf(relYawRad * 0.5f), 0.0f, cosf(relYawRad * 0.5f) };
-    XrQuaternionf qTilt = { sinf(tiltXRad * 0.5f), 0.0f, 0.0f, cosf(tiltXRad * 0.5f) };
-    p.orientation = QMul(QMul(qBase, qRelY), qTilt);
-    return p;
-}
-
-static int BuildCustomCharCockpit(const XrPosef& headPose, MenuSurface (&outSurfs)[2])
-{
-    const bool recenter = CustomCharConsumeConsoleReset() || g_menuRecenterReq.exchange(false);
-    // Anchor cockpit to the focused character's direction & torso height along the eye->robot ray (FIXED readable size!)
-    float pawnL[3] = { 0.0f, 0.0f, -3.25f };
-    const bool hasAnchor = CustomCharGetAnchorLocal(pawnL);
-    float dx = hasAnchor ? (pawnL[0] - headPose.position.x) : 0.0f;
-    float dz = hasAnchor ? (pawnL[2] - headPose.position.z) : -3.25f;
-    float hLen = sqrtf(dx * dx + dz * dz);
-    float targetYaw = (hLen > 0.15f) ? atan2f(-dx, -dz) : 0.0f;
-    float tProj = std::min(1.22f / std::max(hLen, 0.40f), 1.0f);
-    float rawTargetY = headPose.position.y + (pawnL[1] - headPose.position.y) * tProj;
-    float targetY = hasAnchor
-        ? std::max(headPose.position.y - 0.45f, std::min(headPose.position.y + 0.45f, rawTargetY))
-        : headPose.position.y;
-    XrVector3f targetOrigin = { headPose.position.x, targetY, headPose.position.z };
-    if (!g_ccCockpit.placed || recenter) {
-        g_ccCockpit.origin = targetOrigin;
-        g_ccCockpit.yaw = targetYaw;
-        g_ccCockpit.placed = true;
-    } else {
-        const float a = 0.22f;
-        g_ccCockpit.origin.x += (targetOrigin.x - g_ccCockpit.origin.x) * a;
-        g_ccCockpit.origin.y += (targetOrigin.y - g_ccCockpit.origin.y) * a;
-        g_ccCockpit.origin.z += (targetOrigin.z - g_ccCockpit.origin.z) * a;
-        float dyaw = targetYaw - g_ccCockpit.yaw;
-        while (dyaw > 3.14159265f) dyaw -= 6.2831853f;
-        while (dyaw < -3.14159265f) dyaw += 6.2831853f;
-        g_ccCockpit.yaw += dyaw * a;
-    }
-
-    if (GfxIsModalPromptDrawn() && g_hudHasImage) {
-        XrPosef modalPose = CockpitLocalToWorld(0.0f, 0.0f, -1.20f, 0.0f, 0.0f);
-        InitSubCropSurface(outSurfs[0], g_hudChain.sc, g_hudChain.width, g_hudChain.height,
-                           modalPose, 1.32f, 0.02f, 0.03f, 0.98f, 0.96f);
-        return outSurfs[0].valid ? 1 : 0;
-    }
-
-    // Class Overview: DO NOT display TFOC's native Overview Flash panel (our custom VR card replaces it -> zero hover ping-pong!)
-    if (CustomCharIsOverview()) return 0;
-    if (!g_hudHasImage) return 0;
-
-    // Class Edit: Mirror-Symmetric Dual-Wing Native UI (inner edges -0.388 m / +0.390 m around centered robot!)
-    const float ang = 24.0f * 0.0174532925f;
-    XrPosef leftPose  = CockpitLocalToWorld(-0.68f, -0.02f, -1.22f,  ang, 0.0f);
-    XrPosef rightPose = CockpitLocalToWorld( 0.75f,  0.00f, -1.22f, -ang, 0.0f);
-    InitSubCropSurface(outSurfs[0], g_hudChain.sc, g_hudChain.width, g_hudChain.height,
-                       leftPose,  0.66f, 0.00f, 0.03f, 0.35f, 0.96f);
-    InitSubCropSurface(outSurfs[1], g_hudChain.sc, g_hudChain.width, g_hudChain.height,
-                       rightPose, 0.80f, 0.54f, 0.03f, 0.995f, 0.96f);
-    return (outSurfs[0].valid && outSurfs[1].valid) ? 2 : 0;
-}
-
-// Custom Teletraan-1 VR Overview Card (Персонаж 1/2/3 + Сменить фракцию [Y] + Назад [B]) flanked by glowing ◀ / ▶ arrows
-static int BuildCustomCharOverviewUI(const XrPosef& head, XrTime time, XrCompositionLayerQuad (&out)[4])
-{
-    if (!g_ccCockpit.placed || SettingsIsOpen() || MovieAnyPlaying()) { g_ccToolbarHover = false; return 0; }
-    static Chain cardChain, arrChain[2];
-    static int s_lastCardKey = -1;
-    static int s_lastArrHov[2] = { -1, -1 };
-    static int s_prevItem = 0;
-    static bool s_trigWas = false, s_aWas = false;
-
-    const UINT CW = 680, CH = 430;
-    const UINT AS = 180;
-    const float tiltRad = 22.0f * 0.0174532925f;
-
-    XrCompositionLayerQuad card = { XR_TYPE_COMPOSITION_LAYER_QUAD };
-    card.layerFlags = XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT;
-    card.space = xr.localSpace;
-    card.eyeVisibility = XR_EYE_VISIBILITY_BOTH;
-    card.pose = CockpitLocalToWorld(0.0f, -0.44f, -1.10f, 0.0f, tiltRad);
-    card.size = { 0.72f, 0.72f * ((float)CH / (float)CW) };
-
-    XrCompositionLayerQuad arrQuads[2] = { { XR_TYPE_COMPOSITION_LAYER_QUAD }, { XR_TYPE_COMPOSITION_LAYER_QUAD } };
-    const float xs[2] = { -0.52f, 0.52f };
-    const float yaws[2] = { 12.0f * 0.0174532925f, -12.0f * 0.0174532925f };
-    for (int i = 0; i < 2; ++i) {
-        arrQuads[i].layerFlags = XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT;
-        arrQuads[i].space = xr.localSpace;
-        arrQuads[i].eyeVisibility = XR_EYE_VISIBILITY_BOTH;
-        arrQuads[i].pose = CockpitLocalToWorld(xs[i], 0.02f, -1.16f, yaws[i], 0.0f);
-        arrQuads[i].size = { 0.21f, 0.21f };
-    }
-
-    // Unified raycast across Card buttons (1..5) and Left/Right arrows (6..7)
-    XrCompositionLayerQuad hitRay = {};
-    bool haveRay = false;
-    int hovItem = 0; // 1=Slot0, 2=Slot1, 3=Slot2, 4=Faction, 5=Back, 6=LeftArrow, 7=RightArrow
-    int hitHand = g_menuHand.load();
-
-    {
-        XrCompositionLayerQuad rTmp;
-        bool hit = false;
-        float hu = 0.5f, hv = 0.5f;
-        int hTmp = hitHand;
-        bool hr = BuildPanelLaserRay(head, card, time, rTmp, true, &hit, &hTmp, &hu, &hv);
-        if (hit && hu >= 0.0f && hu <= 1.0f && hv >= 0.0f && hv <= 1.0f) {
-            float px = hu * (float)CW, py = hv * (float)CH;
-            if (px >= 34.0f && px <= 646.0f) {
-                if (py >= 96.0f && py <= 164.0f) hovItem = 1;
-                else if (py >= 176.0f && py <= 244.0f) hovItem = 2;
-                else if (py >= 256.0f && py <= 324.0f) hovItem = 3;
-                else if (py >= 344.0f && py <= 404.0f) {
-                    if (px <= 406.0f) hovItem = 4;
-                    else if (px >= 422.0f) hovItem = 5;
-                }
-            }
-            if (hovItem != 0) { hitHand = hTmp; if (hr) { hitRay = rTmp; haveRay = true; } }
-        }
-    }
-    if (hovItem == 0) {
-        for (int i = 0; i < 2; ++i) {
-            XrCompositionLayerQuad rTmp;
-            bool hit = false;
-            int hTmp = hitHand;
-            bool hr = BuildPanelLaserRay(head, arrQuads[i], time, rTmp, true, &hit, &hTmp);
-            if (hit) { hovItem = 6 + i; hitHand = hTmp; if (hr) { hitRay = rTmp; haveRay = true; } break; }
-        }
-    }
-
-    g_ccToolbarHover = (hovItem != 0);
-    if (hovItem != 0 && hovItem != s_prevItem) VRHaptic(hitHand, 0.22f, 0.022f);
-    s_prevItem = hovItem;
-
-    bool trig = GetFloat(xr.trigger[hitHand]) > 0.65f;
-    bool aBtn = GetBool(xr.btn[kA]);
-    if (hovItem != 0 && ((trig && !s_trigWas) || (aBtn && !s_aWas))) {
-        VRHapticEx(hitHand, 0.35f, 0.04f, 220.0f);
-        switch (hovItem) {
-            case 1: CustomCharQueueSlotOpen(0); break;
-            case 2: CustomCharQueueSlotOpen(1); break;
-            case 3: CustomCharQueueSlotOpen(2); break;
-            case 4: CustomCharQueueFactionToggle(); break;
-            case 5: CustomCharQueueBack(); break;
-            case 6: CustomCharQueueNavDir(-1); break;
-            case 7: CustomCharQueueNavDir(+1); break;
-        }
-    }
-    s_trigWas = trig; s_aWas = aBtn;
-
-    const int selClass = std::min(std::max(CustomCharSelectedClass(), 0), 3);
-    static const int kSpecMap[4] = { 0, 1, 3, 2 }; // Podium: Scout, Destroyer, Titan, Scientist -> Progression spec
-    const int classLvl = ProgressionGetLevel(kSpecMap[selClass]);
-    const int cardKey = (hovItem & 7) | (selClass << 4) | (classLvl << 8) | ((int)g_cfg.english << 16);
-    if (!cardChain.sc || s_lastCardKey != cardKey) {
-        s_lastCardKey = cardKey;
-        BITMAPINFO bi = {};
-        bi.bmiHeader = { sizeof(BITMAPINFOHEADER), (LONG)CW, -(LONG)CH, 1, 32, BI_RGB };
-        void* bits = nullptr;
-        HDC dc = CreateCompatibleDC(nullptr);
-        HBITMAP bmp = CreateDIBSection(dc, &bi, DIB_RGB_COLORS, &bits, nullptr, 0);
-        if (bmp) {
-            HGDIOBJ ob = SelectObject(dc, bmp);
-            memset(bits, 0, (size_t)CW * CH * 4);
-            SetBkMode(dc, TRANSPARENT);
-            auto drawChamfer = [&](int x0, int y0, int x1, int y1, int c, COLORREF fill, COLORREF brd, int penW) {
-                POINT pts[8] = { {x0 + c, y0}, {x1 - c, y0}, {x1, y0 + c}, {x1, y1 - c},
-                                 {x1 - c, y1}, {x0 + c, y1}, {x0, y1 - c}, {x0, y0 + c} };
-                HBRUSH br = CreateSolidBrush(fill);
-                HPEN pn = CreatePen(PS_SOLID, penW, brd);
-                HGDIOBJ ob2 = SelectObject(dc, br), op2 = SelectObject(dc, pn);
-                Polygon(dc, pts, 8);
-                SelectObject(dc, op2); SelectObject(dc, ob2); DeleteObject(br); DeleteObject(pn);
-            };
-            // Outer glass panel
-            drawChamfer(4, 4, (int)CW - 4, (int)CH - 4, 22, RGB(8, 24, 38), RGB(36, 214, 255), 3);
-
-            // Header: Class title + Level badge
-            static const wchar_t* kClsRu[4] = {
-                L"\u0420\u0410\u0417\u0412\u0415\u0414\u0427\u0418\u041A",
-                L"\u0420\u0410\u0417\u0420\u0423\u0428\u0418\u0422\u0415\u041B\u042C",
-                L"\u0422\u0418\u0422\u0410\u041D",
-                L"\u0423\u0427\u0401\u041D\u042B\u0419"
-            };
-            static const wchar_t* kClsEn[4] = { L"INFILTRATOR", L"DESTROYER", L"TITAN", L"SCIENTIST" };
-            HFONT fnTitle = CreateFontW(-40, 0, 0, 0, FW_BOLD, 0, 0, 0, DEFAULT_CHARSET, 0, 0, ANTIALIASED_QUALITY, 0, L"Bahnschrift SemiBold Condensed");
-            HGDIOBJ of = SelectObject(dc, fnTitle);
-            SetTextColor(dc, RGB(230, 250, 255));
-            RECT rcTitle = { 36, 16, 480, 76 };
-            DrawTextW(dc, g_cfg.english ? kClsEn[selClass] : kClsRu[selClass], -1, &rcTitle, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-
-            drawChamfer(500, 22, 646, 70, 12, RGB(18, 52, 72), RGB(255, 184, 58), 2);
-            HFONT fnBtn = CreateFontW(-32, 0, 0, 0, FW_BOLD, 0, 0, 0, DEFAULT_CHARSET, 0, 0, ANTIALIASED_QUALITY, 0, L"Bahnschrift SemiBold Condensed");
-            SelectObject(dc, fnBtn);
-            wchar_t lvlBuf[32];
-            swprintf_s(lvlBuf, g_cfg.english ? L"LV. %d" : L"\u0423\u0420. %d", classLvl);
-            SetTextColor(dc, RGB(255, 224, 130));
-            RECT rcLvl = { 500, 22, 646, 70 };
-            DrawTextW(dc, lvlBuf, -1, &rcLvl, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-
-            HPEN divPn = CreatePen(PS_SOLID, 2, RGB(28, 145, 185));
-            HGDIOBJ odp = SelectObject(dc, divPn);
-            MoveToEx(dc, 34, 82, nullptr); LineTo(dc, (int)CW - 34, 82);
-            SelectObject(dc, odp); DeleteObject(divPn);
-
-            // 3 large character slot buttons
-            for (int row = 0; row < 3; ++row) {
-                int y0 = 96 + row * 80, y1 = y0 + 68;
-                bool isHov = (hovItem == row + 1);
-                drawChamfer(34, y0, 646, y1, 14,
-                            isHov ? RGB(34, 98, 132) : RGB(12, 38, 56),
-                            isHov ? RGB(255, 178, 48) : RGB(44, 200, 245),
-                            isHov ? 4 : 3);
-                wchar_t sBuf[48];
-                swprintf_s(sBuf, g_cfg.english ? L"CHARACTER %d" : L"\u041F\u0415\u0420\u0421\u041E\u041D\u0410\u0416 %d", row + 1);
-                SetTextColor(dc, isHov ? RGB(255, 246, 208) : RGB(212, 244, 255));
-                RECT rcRow = { 46, y0, 634, y1 };
-                DrawTextW(dc, sBuf, -1, &rcRow, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-            }
-
-            // Bottom row: Switch Faction [Y] + Back [B]
-            HFONT fnSm = CreateFontW(-28, 0, 0, 0, FW_BOLD, 0, 0, 0, DEFAULT_CHARSET, 0, 0, ANTIALIASED_QUALITY, 0, L"Bahnschrift SemiBold Condensed");
-            SelectObject(dc, fnSm);
-            {
-                bool isHov = (hovItem == 4);
-                drawChamfer(34, 344, 406, 404, 12,
-                            isHov ? RGB(34, 98, 132) : RGB(12, 34, 50),
-                            isHov ? RGB(255, 178, 48) : RGB(42, 180, 225),
-                            isHov ? 4 : 2);
-                SetTextColor(dc, isHov ? RGB(255, 246, 208) : RGB(188, 236, 250));
-                RECT rcF = { 40, 344, 400, 404 };
-                DrawTextW(dc, g_cfg.english ? L"SWITCH FACTION  [Y]" : L"\u0421\u041C\u0415\u041D\u0418\u0422\u042C \u0424\u0420\u0410\u041A\u0426\u0418\u042E  [Y]", -1, &rcF, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-            }
-            {
-                bool isHov = (hovItem == 5);
-                drawChamfer(422, 344, 646, 404, 12,
-                            isHov ? RGB(86, 44, 36) : RGB(24, 30, 42),
-                            isHov ? RGB(255, 178, 48) : RGB(160, 195, 215),
-                            isHov ? 4 : 2);
-                SetTextColor(dc, isHov ? RGB(255, 246, 208) : RGB(210, 232, 244));
-                RECT rcB = { 428, 344, 640, 404 };
-                DrawTextW(dc, g_cfg.english ? L"BACK  [B]" : L"\u041D\u0410\u0417\u0410\u0414  [B]", -1, &rcB, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-            }
-
-            GdiFlush();
-            std::vector<uint32_t> px((size_t)CW * CH, 0);
-            const bool rgba = (xr.format == DXGI_FORMAT_R8G8B8A8_UNORM || xr.format == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB);
-            const uint32_t* src = (const uint32_t*)bits;
-            for (UINT p = 0; p < CW * CH; ++p) {
-                uint32_t col = src[p] & 0x00FFFFFF;
-                if (!col) continue;
-                uint32_t rr = (col >> 16) & 0xFF, gg = (col >> 8) & 0xFF, bb = col & 0xFF;
-                uint32_t lum = std::max(rr, std::max(gg, bb));
-                uint32_t aa = (lum > 95) ? 242u : 192u;
-                px[p] = (rgba ? (rr | (gg << 8) | (bb << 16)) : (bb | (gg << 8) | (rr << 16))) | (aa << 24);
-            }
-            SelectObject(dc, of); DeleteObject(fnTitle); DeleteObject(fnBtn); DeleteObject(fnSm);
-            SelectObject(dc, ob); DeleteObject(bmp); DeleteDC(dc);
-            UploadRectChain(cardChain, CW, CH, px);
-        } else {
-            DeleteDC(dc);
-        }
-    }
-
-    int outN = 0;
-    if (cardChain.sc) {
-        card.subImage.swapchain = cardChain.sc;
-        card.subImage.imageRect = { { 0, 0 }, { (int32_t)CW, (int32_t)CH } };
-        out[outN++] = card;
-    }
-
-    for (int i = 0; i < 2; ++i) {
-        int isHov = (hovItem == 6 + i) ? 1 : 0;
-        if (!arrChain[i].sc || s_lastArrHov[i] != isHov) {
-            s_lastArrHov[i] = isHov;
-            BITMAPINFO bi = {};
-            bi.bmiHeader = { sizeof(BITMAPINFOHEADER), (LONG)AS, -(LONG)AS, 1, 32, BI_RGB };
-            void* bits = nullptr;
-            HDC dc = CreateCompatibleDC(nullptr);
-            HBITMAP bmp = CreateDIBSection(dc, &bi, DIB_RGB_COLORS, &bits, nullptr, 0);
-            if (bmp) {
-                HGDIOBJ ob = SelectObject(dc, bmp);
-                memset(bits, 0, (size_t)AS * AS * 4);
-                int cx = AS / 2, cy = AS / 2, r = 74;
-                POINT hex[6];
-                for (int k = 0; k < 6; ++k) {
-                    float a = (60.0f * k - 30.0f) * 0.0174532925f;
-                    hex[k].x = cx + (int)roundf(cosf(a) * r);
-                    hex[k].y = cy + (int)roundf(sinf(a) * r);
-                }
-                HBRUSH br = CreateSolidBrush(isHov ? RGB(28, 92, 118) : RGB(8, 28, 42));
-                HPEN pn = CreatePen(PS_SOLID, isHov ? 6 : 4, isHov ? RGB(255, 174, 42) : RGB(32, 218, 255));
-                HGDIOBJ ob2 = SelectObject(dc, br), op2 = SelectObject(dc, pn);
-                Polygon(dc, hex, 6);
-                SelectObject(dc, op2); SelectObject(dc, ob2); DeleteObject(br); DeleteObject(pn);
-
-                HPEN cpn = CreatePen(PS_SOLID, 8, isHov ? RGB(255, 236, 170) : RGB(190, 246, 255));
-                HGDIOBJ ocp = SelectObject(dc, cpn);
-                int dir = (i == 0) ? -1 : 1;
-                MoveToEx(dc, cx - dir * 14, cy - 30, nullptr);
-                LineTo(dc,   cx + dir * 20, cy);
-                LineTo(dc,   cx - dir * 14, cy + 30);
-                SelectObject(dc, ocp); DeleteObject(cpn);
-                GdiFlush();
-
-                std::vector<uint32_t> px(AS * AS, 0);
-                const bool rgba = (xr.format == DXGI_FORMAT_R8G8B8A8_UNORM || xr.format == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB);
-                const uint32_t* src = (const uint32_t*)bits;
-                for (UINT p = 0; p < AS * AS; ++p) {
-                    uint32_t col = src[p] & 0x00FFFFFF;
-                    if (!col) continue;
-                    uint32_t rr = (col >> 16) & 0xFF, gg = (col >> 8) & 0xFF, bb = col & 0xFF;
-                    uint32_t lum = std::max(rr, std::max(gg, bb));
-                    uint32_t aa = (lum > 110) ? 240u : 165u;
-                    px[p] = (rgba ? (rr | (gg << 8) | (bb << 16)) : (bb | (gg << 8) | (rr << 16))) | (aa << 24);
-                }
-                SelectObject(dc, ob); DeleteObject(bmp); DeleteDC(dc);
-                UploadRectChain(arrChain[i], AS, AS, px);
-            } else {
-                DeleteDC(dc);
-            }
-        }
-        if (arrChain[i].sc) {
-            arrQuads[i].subImage.swapchain = arrChain[i].sc;
-            arrQuads[i].subImage.imageRect = { { 0, 0 }, { (int32_t)AS, (int32_t)AS } };
-            out[outN++] = arrQuads[i];
-        }
-    }
-    if (hovItem != 0 && haveRay && outN < 4) out[outN++] = hitRay;
-    return outN;
-}
-
-// Helper: draw a translucent Teletraan-1 glass hexagon + crisp vector icon
-static void DrawTeletraanHexIcon(HDC dc, int cx, int cy, int r, int iconKind, bool isHov, bool isAct, const wchar_t* caption)
-{
-    POINT hex[6];
-    for (int k = 0; k < 6; ++k) {
-        float a = (60.0f * k - 30.0f) * 0.0174532925f;
-        hex[k].x = cx + (int)roundf(cosf(a) * r);
-        hex[k].y = cy + (int)roundf(sinf(a) * r);
-    }
-    COLORREF fillCol = isHov ? RGB(26, 86, 110) : (isAct ? RGB(22, 68, 86) : RGB(8, 28, 42));
-    COLORREF edgeCol = isHov ? RGB(255, 174, 42) : (isAct ? RGB(255, 196, 80) : RGB(32, 218, 255));
-    COLORREF iconCol = isHov ? RGB(255, 240, 195) : (isAct ? RGB(255, 210, 110) : RGB(180, 244, 255));
-
-    HBRUSH br = CreateSolidBrush(fillCol);
-    HPEN pn = CreatePen(PS_SOLID, isHov ? 5 : 4, edgeCol);
-    HGDIOBJ ob = SelectObject(dc, br), op = SelectObject(dc, pn);
-    Polygon(dc, hex, 6);
-    SelectObject(dc, op); SelectObject(dc, ob); DeleteObject(br); DeleteObject(pn);
-
-    // Vector icon inside hexagon (scaled proportionally with radius r)
-    const float s = (float)r / 52.0f;
-    auto sx = [&](float v) { return cx + (int)roundf(v * s); };
-    auto sy = [&](float v) { return cy + (int)roundf(v * s); };
-    HPEN ipn = CreatePen(PS_SOLID, 4, iconCol);
-    HGDIOBJ oip = SelectObject(dc, ipn);
-    HBRUSH nullBr = (HBRUSH)GetStockObject(NULL_BRUSH);
-    HGDIOBJ oib = SelectObject(dc, nullBr);
-    switch (iconKind) {
-        case 0: // Scale (Figurine <-> Full Size)
-            Rectangle(dc, sx(-18), sy(2), sx(-6), sy(18));
-            Rectangle(dc, sx(2), sy(-16), sx(18), sy(18));
-            MoveToEx(dc, sx(-14), sy(-6), nullptr); LineTo(dc, sx(-4), sy(-16));
-            MoveToEx(dc, sx(-12), sy(-16), nullptr); LineTo(dc, sx(-4), sy(-16)); LineTo(dc, sx(-4), sy(-8));
-            break;
-        case 1: // Focus: reticle circle + 4 crosshair ticks
-            Ellipse(dc, sx(-15), sy(-15), sx(15), sy(15));
-            MoveToEx(dc, sx(-22), sy(0), nullptr); LineTo(dc, sx(-10), sy(0));
-            MoveToEx(dc, sx(10), sy(0), nullptr); LineTo(dc, sx(22), sy(0));
-            MoveToEx(dc, sx(0), sy(-22), nullptr); LineTo(dc, sx(0), sy(-10));
-            MoveToEx(dc, sx(0), sy(10), nullptr); LineTo(dc, sx(0), sy(22));
-            break;
-        case 2: // Transform: Cybertronian twin shifting chevrons
-            MoveToEx(dc, sx(-18), sy(-6), nullptr); LineTo(dc, sx(0), sy(-18)); LineTo(dc, sx(18), sy(-6));
-            MoveToEx(dc, sx(-18), sy(6), nullptr); LineTo(dc, sx(0), sy(18)); LineTo(dc, sx(18), sy(6));
-            MoveToEx(dc, sx(-10), sy(0), nullptr); LineTo(dc, sx(10), sy(0));
-            break;
-        case 3: // 1P Try-On: VR visor helmet silhouette
-            {
-                POINT helm[6] = { {sx(-16), sy(-10)}, {sx(0), sy(-20)}, {sx(16), sy(-10)},
-                                  {sx(14), sy(14)}, {sx(0), sy(18)}, {sx(-14), sy(14)} };
-                Polygon(dc, helm, 6);
-                Rectangle(dc, sx(-12), sy(-4), sx(12), sy(5));
-            }
-            break;
-        case 4: // Reset: circular arrow
-            Arc(dc, sx(-15), sy(-15), sx(15), sy(15), sx(12), sy(-10), sx(-14), sy(-4));
-            MoveToEx(dc, sx(-16), sy(-12), nullptr); LineTo(dc, sx(-14), sy(-2)); LineTo(dc, sx(-5), sy(-5));
-            break;
-        case 5: // Back [B]: sleek left return arrow
-            MoveToEx(dc, sx(16), sy(0), nullptr); LineTo(dc, sx(-14), sy(0));
-            MoveToEx(dc, sx(-2), sy(-13), nullptr); LineTo(dc, sx(-15), sy(0)); LineTo(dc, sx(-2), sy(13));
-            break;
-    }
-    SelectObject(dc, oib); SelectObject(dc, oip); DeleteObject(ipn);
-
-    SetTextColor(dc, isHov ? RGB(255, 224, 130) : (isAct ? RGB(255, 198, 90) : RGB(150, 228, 245)));
-    RECT rc = { cx - 115, cy + r + 6, cx + 115, cy + r + 44 };
-    DrawTextW(dc, caption, -1, &rc, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-}
-
-// 4-Hexagon Teletraan-1 Glass Icon Dock at low waist height (~25 deg upward tilt)
-static int BuildCustomCharToolbar(const XrPosef& head, XrTime time, XrCompositionLayerQuad (&out)[2])
-{
-    if (!g_ccCockpit.placed || SettingsIsOpen() || MovieAnyPlaying()) { g_ccToolbarHover = false; return 0; }
-    static Chain tbChain;
-    const UINT W = 960, H = 210;
-    static int s_lastKey = -1, s_prevIdx = -1;
-    static bool s_trigWas = false, s_aWas = false;
-
-    const float bw = 0.99f, bh = bw * ((float)H / (float)W);
-    XrCompositionLayerQuad bar = { XR_TYPE_COMPOSITION_LAYER_QUAD };
-    bar.layerFlags = XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT;
-    bar.space = xr.localSpace;
-    bar.eyeVisibility = XR_EYE_VISIBILITY_BOTH;
-    bar.pose = CockpitLocalToWorld(0.0f, -0.52f, -0.96f, 0.0f, 25.0f * 0.0174532925f);
-    bar.size = { bw, bh };
-
-    XrCompositionLayerQuad ray;
-    bool rawHit = false;
-    float hitU = 0.5f;
-    int hitHand = g_menuHand.load();
-    bool haveRay = BuildPanelLaserRay(head, bar, time, ray, true, &rawHit, &hitHand, &hitU);
-    int hovIdx = -1;
-    if (rawHit && hitU >= 0.0f && hitU <= 1.0f) hovIdx = std::min(std::max((int)(hitU * 4.0f), 0), 3);
-    g_ccToolbarHover = (hovIdx >= 0);
-    if (hovIdx >= 0 && hovIdx != s_prevIdx) VRHaptic(hitHand, 0.22f, 0.022f);
-    s_prevIdx = hovIdx;
-
-    bool trig = GetFloat(xr.trigger[hitHand]) > 0.65f;
-    bool aBtn = GetBool(xr.btn[kA]);
-    if (hovIdx >= 0 && ((trig && !s_trigWas) || (aBtn && !s_aWas))) {
-        switch (hovIdx) {
-            case 0: CustomCharToggleFigurine(); break;
-            case 1: CustomCharToggleFocus(); break;
-            case 2: CustomCharTriggerTransform(); break;
-            case 3: CustomCharQueueBack(); VRHapticEx(hitHand, 0.30f, 0.04f, 200.0f); break;
-        }
-    }
-    s_trigWas = trig; s_aWas = aBtn;
-
-    const bool isFig = CustomCharIsFigurine();
-    const bool isFoc = CustomCharIsFocusOn();
-    const bool isVeh = CustomCharTryOnInVehicle();
-    int stateKey = (hovIdx + 2) | ((int)isFig << 4) | ((int)isFoc << 5) | ((int)isVeh << 6) | ((int)g_cfg.english << 7);
-    if (!tbChain.sc || s_lastKey != stateKey) {
-        s_lastKey = stateKey;
-        BITMAPINFO bi = {};
-        bi.bmiHeader = { sizeof(BITMAPINFOHEADER), (LONG)W, -(LONG)H, 1, 32, BI_RGB };
-        void* bits = nullptr;
-        HDC dc = CreateCompatibleDC(nullptr);
-        HBITMAP bmp = CreateDIBSection(dc, &bi, DIB_RGB_COLORS, &bits, nullptr, 0);
-        if (!bmp) { DeleteDC(dc); return 0; }
-        HGDIOBJ ob = SelectObject(dc, bmp);
-        memset(bits, 0, (size_t)W * H * 4);
-        HFONT fn = CreateFontW(-30, 0, 0, 0, FW_BOLD, 0, 0, 0, DEFAULT_CHARSET, 0, 0, ANTIALIASED_QUALITY, 0, L"Bahnschrift SemiBold Condensed");
-        HGDIOBJ of = SelectObject(dc, fn);
-        SetBkMode(dc, TRANSPARENT);
-        const wchar_t* labels[4] = {
-            g_cfg.english ? (isFig ? L"FULL SIZE" : L"FIGURINE 1M") : (isFig ? L"\u041F\u041E\u041B\u041D\u042B\u0419 \u0420\u041E\u0421\u0422" : L"\u0424\u0418\u0413\u0423\u0420\u041A\u0410 1\u041C"),
-            g_cfg.english ? (isFoc ? L"FOCUS ON" : L"FOCUS") : (isFoc ? L"\u0424\u041E\u041A\u0423\u0421" : L"\u0424\u041E\u041A\u0423\u0421"),
-            g_cfg.english ? (isVeh ? L"ROBOT" : L"TRANSFORM") : (isVeh ? L"\u0420\u041E\u0411\u041E\u0422" : L"\u0422\u0420\u0410\u041D\u0421\u0424\u041E\u0420\u041C"),
-            g_cfg.english ? L"BACK [B]" : L"\u041D\u0410\u0417\u0410\u0414 [B]"
-        };
-        const bool activeFlags[4] = { isFig, isFoc, isVeh, false };
-        const int iconKinds[4] = { 0, 1, 2, 5 };
-        for (int i = 0; i < 4; ++i) {
-            int cx = 120 + i * 240;
-            DrawTeletraanHexIcon(dc, cx, 78, 68, iconKinds[i], hovIdx == i, activeFlags[i], labels[i]);
-        }
-        GdiFlush();
-        std::vector<uint32_t> px(W * H, 0);
-        const bool rgba = (xr.format == DXGI_FORMAT_R8G8B8A8_UNORM || xr.format == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB);
-        const uint32_t* src = (const uint32_t*)bits;
-        for (UINT i = 0; i < W * H; ++i) {
-            uint32_t col = src[i] & 0x00FFFFFF;
-            if (!col) continue;
-            uint32_t r = (col >> 16) & 0xFF, g = (col >> 8) & 0xFF, b = col & 0xFF;
-            uint32_t lum = std::max(r, std::max(g, b));
-            uint32_t a = (lum > 110) ? 235u : 155u;   // airy translucent glass fill, crisp glowing edges & icons
-            px[i] = (rgba ? (r | (g << 8) | (b << 16)) : (b | (g << 8) | (r << 16))) | (a << 24);
-        }
-        SelectObject(dc, of); DeleteObject(fn); SelectObject(dc, ob); DeleteObject(bmp); DeleteDC(dc);
-        if (!UploadRectChain(tbChain, W, H, px)) return 0;
-    }
-    bar.subImage.swapchain = tbChain.sc;
-    bar.subImage.imageRect = { { 0, 0 }, { (int32_t)W, (int32_t)H } };
-    out[0] = bar;
-    if (hovIdx >= 0 && haveRay) { out[1] = ray; return 2; }
-    return 1;
-}
-
-// Compact 2-Hexagon Teletraan-1 Glass Icon Dock during 1P Try-On: [TRANSFORM] [BACK (B)]
-static int BuildCustomCharTryOnBar(const XrPosef& head, XrTime time, XrCompositionLayerQuad (&out)[2])
-{
-    static Chain tryChain;
-    const UINT W = 520, H = 210;
-    static int s_lastKey = -1, s_prevIdx = -1;
-    static bool s_trigWas = false, s_aWas = false;
-
-    XrVector3f f = QRot(head.orientation, { 0, 0, -1 });
-    float fl = sqrtf(f.x * f.x + f.z * f.z);
-    f = fl > 1e-3f ? XrVector3f{ f.x / fl, 0, f.z / fl } : XrVector3f{ 0, 0, -1 };
-    float yaw = atan2f(-f.x, -f.z);
-    XrCompositionLayerQuad bar = { XR_TYPE_COMPOSITION_LAYER_QUAD };
-    bar.layerFlags = XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT;
-    bar.space = xr.localSpace;
-    bar.eyeVisibility = XR_EYE_VISIBILITY_BOTH;
-    bar.pose.position = { head.position.x + f.x * 0.88f, head.position.y - 0.42f, head.position.z + f.z * 0.88f };
-    XrQuaternionf qYaw = { 0, sinf(yaw * 0.5f), 0, cosf(yaw * 0.5f) };
-    XrQuaternionf qTilt = { sinf(25.0f * 0.5f * 0.0174532925f), 0, 0, cosf(25.0f * 0.5f * 0.0174532925f) };
-    bar.pose.orientation = QMul(qYaw, qTilt);
-    bar.size = { 0.56f, 0.56f * ((float)H / (float)W) };
-
-    XrCompositionLayerQuad ray;
-    bool rawHit = false;
-    float hitU = 0.5f;
-    int hitHand = g_menuHand.load();
-    bool haveRay = BuildPanelLaserRay(head, bar, time, ray, true, &rawHit, &hitHand, &hitU);
-    int hovIdx = (rawHit && hitU >= 0.0f && hitU <= 1.0f) ? (hitU < 0.5f ? 0 : 1) : -1;
-    g_ccToolbarHover = (hovIdx >= 0);
-    if (hovIdx >= 0 && hovIdx != s_prevIdx) VRHaptic(hitHand, 0.22f, 0.022f);
-    s_prevIdx = hovIdx;
-
-    bool trig = GetFloat(xr.trigger[hitHand]) > 0.65f;
-    bool aBtn = GetBool(xr.btn[kA]);
-    if (hovIdx >= 0 && ((trig && !s_trigWas) || (aBtn && !s_aWas))) {
-        if (hovIdx == 0) CustomCharTriggerTransform();
-        else CustomCharToggleTryOn1P();
-    }
-    s_trigWas = trig; s_aWas = aBtn;
-
-    const bool isVeh = CustomCharTryOnInVehicle();
-    int key = (hovIdx + 2) | ((int)isVeh << 4) | ((int)g_cfg.english << 5);
-    if (!tryChain.sc || s_lastKey != key) {
-        s_lastKey = key;
-        BITMAPINFO bi = {};
-        bi.bmiHeader = { sizeof(BITMAPINFOHEADER), (LONG)W, -(LONG)H, 1, 32, BI_RGB };
-        void* bits = nullptr;
-        HDC dc = CreateCompatibleDC(nullptr);
-        HBITMAP bmp = CreateDIBSection(dc, &bi, DIB_RGB_COLORS, &bits, nullptr, 0);
-        if (!bmp) { DeleteDC(dc); return 0; }
-        HGDIOBJ ob = SelectObject(dc, bmp);
-        memset(bits, 0, (size_t)W * H * 4);
-        HFONT fn = CreateFontW(-30, 0, 0, 0, FW_BOLD, 0, 0, 0, DEFAULT_CHARSET, 0, 0, ANTIALIASED_QUALITY, 0, L"Bahnschrift SemiBold Condensed");
-        HGDIOBJ of = SelectObject(dc, fn);
-        SetBkMode(dc, TRANSPARENT);
-        DrawTeletraanHexIcon(dc, 135, 78, 68, 2, hovIdx == 0, isVeh,
-            g_cfg.english ? (isVeh ? L"ROBOT" : L"TRANSFORM") : (isVeh ? L"\u0420\u041E\u0411\u041E\u0422" : L"\u0422\u0420\u0410\u041D\u0421\u0424\u041E\u0420\u041C"));
-        DrawTeletraanHexIcon(dc, 385, 78, 68, 5, hovIdx == 1, false,
-            g_cfg.english ? L"BACK [B]" : L"\u041D\u0410\u0417\u0410\u0414 [B]");
-        GdiFlush();
-        std::vector<uint32_t> px(W * H, 0);
-        const bool rgba = (xr.format == DXGI_FORMAT_R8G8B8A8_UNORM || xr.format == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB);
-        const uint32_t* src = (const uint32_t*)bits;
-        for (UINT i = 0; i < W * H; ++i) {
-            uint32_t col = src[i] & 0x00FFFFFF;
-            if (!col) continue;
-            uint32_t r = (col >> 16) & 0xFF, g = (col >> 8) & 0xFF, b = col & 0xFF;
-            uint32_t lum = std::max(r, std::max(g, b));
-            uint32_t a = (lum > 110) ? 235u : 155u;
-            px[i] = (rgba ? (r | (g << 8) | (b << 16)) : (b | (g << 8) | (r << 16))) | (a << 24);
-        }
-        SelectObject(dc, of); DeleteObject(fn); SelectObject(dc, ob); DeleteObject(bmp); DeleteDC(dc);
-        if (!UploadRectChain(tryChain, W, H, px)) return 0;
-    }
-    bar.subImage.swapchain = tryChain.sc;
-    bar.subImage.imageRect = { { 0, 0 }, { (int32_t)W, (int32_t)H } };
-    out[0] = bar;
-    if (hovIdx >= 0 && haveRay) { out[1] = ray; return 2; }
-    return 1;
-}
-
 static bool IntersectMenuSurface(const MenuSurface& s, const XrPosef& aim,
                                  float& outU, float& outV, XrVector3f& outHitPos, XrQuaternionf& outHitOri, float& outDist)
 {
@@ -14247,6 +13537,450 @@ static int BuildMenuPointerLayers(const XrPosef& head, const MenuSurface& surf, 
         dLayer.size = { dotSize, dotSize };
     }
     return nLayers;
+}
+
+static bool g_ccCockpitPlaced = false;
+static XrVector3f g_ccAnchorPos = { 0.0f, 0.0f, 0.0f };
+static float g_ccAnchorYaw = 0.0f;
+
+static void ResetCustomCharVRState()
+{
+    g_ccCockpitPlaced = false;
+    g_ccVrBtnHover = false;
+    CustomCharSetLaserRightWing(false);
+}
+void ResetCustomCharVRStateRef() { ResetCustomCharVRState(); }
+
+static void CustomCharDrawPill(HDC dc, int x0, int y0, int x1, int y1, bool active, bool hov,
+                               const wchar_t* text, int fontPx, COLORREF idleBrd, COLORREF actBrd)
+{
+    const int c = 14;
+    POINT pts[8] = { {x0 + c, y0}, {x1 - c, y0}, {x1, y0 + c}, {x1, y1 - c},
+                     {x1 - c, y1}, {x0 + c, y1}, {x0, y1 - c}, {x0, y0 + c} };
+    COLORREF bg = hov ? RGB(28, 108, 146) : (active ? RGB(18, 72, 108) : RGB(8, 22, 34));
+    COLORREF brd = hov ? RGB(255, 185, 62) : (active ? actBrd : idleBrd);
+    HBRUSH br = CreateSolidBrush(bg);
+    HPEN pn = CreatePen(PS_SOLID, hov ? 4 : (active ? 3 : 2), brd);
+    HGDIOBJ ob = SelectObject(dc, br), op = SelectObject(dc, pn);
+    Polygon(dc, pts, 8);
+    SelectObject(dc, op); SelectObject(dc, ob);
+    DeleteObject(br); DeleteObject(pn);
+    if (text && text[0]) {
+        HFONT fn = CreateFontW(-fontPx, 0, 0, 0, FW_BOLD, 0, 0, 0, DEFAULT_CHARSET, 0, 0, ANTIALIASED_QUALITY, 0, L"Bahnschrift SemiBold Condensed");
+        HGDIOBJ of = SelectObject(dc, fn);
+        SetBkMode(dc, TRANSPARENT);
+        SetTextColor(dc, hov ? RGB(255, 250, 224) : (active ? RGB(220, 250, 255) : RGB(175, 224, 245)));
+        RECT rc = { x0 + 12, y0 + 2, x1 - 12, y1 - 2 };
+        DrawTextW(dc, text, -1, &rc, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+        SelectObject(dc, of);
+        DeleteObject(fn);
+    }
+}
+
+template <typename Fn>
+static void UploadGdiSwapchain(Chain& ch, UINT W, UINT H, Fn drawFn, float alphaMul = 0.90f)
+{
+    BITMAPINFO bi = {};
+    bi.bmiHeader = { sizeof(BITMAPINFOHEADER), (LONG)W, -(LONG)H, 1, 32, BI_RGB };
+    void* bits = nullptr;
+    HDC dc = CreateCompatibleDC(nullptr);
+    HBITMAP bmp = CreateDIBSection(dc, &bi, DIB_RGB_COLORS, &bits, nullptr, 0);
+    if (!bmp) { DeleteDC(dc); return; }
+    HGDIOBJ ob = SelectObject(dc, bmp);
+    memset(bits, 0, (size_t)W * H * 4);
+    drawFn(dc);
+    GdiFlush();
+    std::vector<uint32_t> px((size_t)W * H, 0);
+    const uint32_t* src = (const uint32_t*)bits;
+    const bool rgba = xr.format == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB || xr.format == DXGI_FORMAT_R8G8B8A8_UNORM;
+    for (UINT y = 0; y < H; ++y) {
+        float scan = (y & 2) ? 0.95f : 1.0f;
+        for (UINT x = 0; x < W; ++x) {
+            uint32_t col = src[y * W + x];
+            if ((col & 0x00FFFFFF) == 0) continue;
+            uint32_t r = (uint32_t)(((col >> 16) & 0xFF) * alphaMul * scan);
+            uint32_t g = (uint32_t)(((col >> 8) & 0xFF) * alphaMul * scan);
+            uint32_t b = (uint32_t)((col & 0xFF) * alphaMul * scan);
+            px[y * W + x] = (rgba ? (r | (g << 8) | (b << 16)) : (b | (g << 8) | (r << 16))) | ((uint32_t)(255 * alphaMul) << 24);
+        }
+    }
+    SelectObject(dc, ob); DeleteObject(bmp); DeleteDC(dc);
+    UploadRectChain(ch, W, H, px);
+}
+
+static std::wstring Utf8ToW(const char* s)
+{
+    if (!s || !s[0]) return L"";
+    int n = MultiByteToWideChar(CP_UTF8, 0, s, -1, nullptr, 0);
+    if (n <= 1) return L"";
+    std::wstring w((size_t)n - 1, L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, s, -1, &w[0], n);
+    return w;
+}
+
+static bool BuildCustomCharLayers(const XrPosef& head, XrTime time, bool suppressed,
+                                  const XrCompositionLayerBaseHeader** layers,
+                                  uint32_t& count, uint32_t maxLayers)
+{
+    CustomCharVRState st = {};
+    CustomCharGetVRState(st);
+    if (!st.active || st.modal || !g_hudHasImage) return false;
+
+    static XrCompositionLayerQuad s_ccQuads[12] = {};
+    auto pushCc = [&](const XrCompositionLayerQuad& q) {
+        if (count < maxLayers && count < 16) {
+            uint32_t idx = count;
+            if (idx < 12) {
+                s_ccQuads[idx] = q;
+                layers[count++] = (const XrCompositionLayerBaseHeader*)&s_ccQuads[idx];
+            }
+        }
+    };
+
+    if (!g_ccCockpitPlaced || g_menuRecenterReq.exchange(false)) {
+        XrPosef anchorPose = {};
+        PlaceAtCalibratedForward(head, 0.0f, 0.0f, anchorPose, g_ccAnchorYaw);
+        g_ccAnchorPos = anchorPose.position;
+        g_ccCockpitPlaced = true;
+    }
+
+    auto yawQuat = [](float deg) -> XrQuaternionf {
+        float rad = deg * 0.0174532925f * 0.5f;
+        return { 0.0f, sinf(rad), 0.0f, cosf(rad) };
+    };
+    auto makeQuad = [&](XrSwapchain sc, XrRect2Di rect, float dx, float dy, float dz,
+                        float yawDeg, float tiltDeg, float w, float h) -> XrCompositionLayerQuad {
+        XrCompositionLayerQuad q = { XR_TYPE_COMPOSITION_LAYER_QUAD };
+        q.layerFlags = XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT;
+        q.space = xr.localSpace;
+        q.eyeVisibility = XR_EYE_VISIBILITY_BOTH;
+        q.subImage.swapchain = sc;
+        q.subImage.imageRect = rect;
+        q.pose.position = { g_ccAnchorPos.x + dx, g_ccAnchorPos.y + dy, g_ccAnchorPos.z + dz };
+        float tRad = tiltDeg * 0.0174532925f * 0.5f;
+        XrQuaternionf tiltQ = { sinf(tRad), 0.0f, 0.0f, cosf(tRad) };
+        q.pose.orientation = QMul(yawQuat(yawDeg), tiltQ);
+        q.size = { w, h };
+        return q;
+    };
+
+    static Chain s_arrowL, s_arrowR, s_badge, s_overviewCard, s_editDeck;
+    static Chain s_rayBeam, s_rayDot, s_rayDotAct;
+    if (!s_rayBeam.sc) MakeLineChain(s_rayBeam, 0.22f, 0.86f, 1.0f);
+    if (!s_rayDot.sc) MakeDotChain(s_rayDot, 0.25f, 0.88f, 1.0f);
+    if (!s_rayDotAct.sc) MakeDotChain(s_rayDotAct, 1.0f, 0.72f, 0.20f);
+
+    // Hit-test targets collected before drawing textures so hover highlights match this exact frame
+    struct CcTarget {
+        int id;         // 1=LeftWing, 2=RightWing, 10=ArrowL, 11=ArrowR, 20=OverviewCard, 30=EditDeck
+        XrCompositionLayerQuad quad;
+    };
+    std::vector<CcTarget> targets;
+    targets.reserve(6);
+
+    const float cropNorm[4] = {};
+    XrRect2Di fullCrop = ComputeMenuCrop(g_hudChain.width, g_hudChain.height, nullptr, false);
+
+    // Common flanking arrows + badge
+    XrCompositionLayerQuad qArrowL = makeQuad(s_arrowL.sc, { {0,0}, {160,190} }, -0.44f, -0.04f, -1.16f, +12.0f, 0.0f, 0.17f, 0.20f);
+    XrCompositionLayerQuad qArrowR = makeQuad(s_arrowR.sc, { {0,0}, {160,190} }, +0.44f, -0.04f, -1.16f, -12.0f, 0.0f, 0.17f, 0.20f);
+    XrCompositionLayerQuad qBadge  = makeQuad(s_badge.sc,  { {0,0}, {560,104} },  0.00f, +0.46f, -1.26f,   0.0f, 0.0f, 0.56f, 0.104f);
+
+    targets.push_back({ 10, qArrowL });
+    targets.push_back({ 11, qArrowR });
+
+    XrCompositionLayerQuad qOverview = makeQuad(s_overviewCard.sc, { {0,0}, {680,720} }, -0.84f, -0.02f, -1.22f, +24.0f, 0.0f, 0.68f, 0.72f);
+    XrRect2Di leftRect = {
+        { fullCrop.offset.x, fullCrop.offset.y + lroundf(fullCrop.extent.height * 0.03f) },
+        { lroundf(fullCrop.extent.width * 0.35f), lroundf(fullCrop.extent.height * 0.93f) }
+    };
+    XrRect2Di rightRect = {
+        { fullCrop.offset.x + lroundf(fullCrop.extent.width * 0.54f), leftRect.offset.y },
+        { lroundf(fullCrop.extent.width * 0.455f), leftRect.extent.height }
+    };
+    XrCompositionLayerQuad qLeftWing  = makeQuad(g_hudChain.sc, leftRect,  -1.02f, -0.02f, -1.30f, +26.0f, 0.0f, 0.86f, 1.24f);
+    XrCompositionLayerQuad qRightWing = makeQuad(g_hudChain.sc, rightRect, +1.06f, -0.02f, -1.30f, -26.0f, 0.0f, 1.12f, 1.24f);
+    XrCompositionLayerQuad qDeck      = makeQuad(s_editDeck.sc, { {0,0}, {960,120} }, 0.00f, -0.49f, -1.06f, 0.0f, +16.0f, 0.92f, 0.115f);
+
+    if (st.overview) {
+        targets.push_back({ 20, qOverview });
+    } else {
+        targets.push_back({ 1, qLeftWing });
+        targets.push_back({ 2, qRightWing });
+        targets.push_back({ 30, qDeck });
+    }
+
+    // Dual-hand laser raycast
+    static bool s_ccArmed[2] = {};
+    static bool s_ccTrigWas[2] = {};
+    static bool s_ccAWas = false;
+    static int  s_prevBtnHoverId = 0;
+
+    int hitTargetId = 0;
+    int hitSubId = 0;   // 10=ArrowL, 11=ArrowR, 20..27=Overview rows, 30..32=Deck buttons
+    float hitU = 0.5f, hitV = 0.5f, hitDist = 99.0f;
+    XrVector3f bestHitPos = {};
+    XrQuaternionf bestHitOri = { 0, 0, 0, 1 };
+    int hitHand = g_menuHand.load();
+    XrPosef hitAim = {};
+    bool haveAnyAim = false;
+
+    auto raycastTargets = [&](int h, XrPosef& outAim, int& outId, float& outU, float& outV,
+                              XrVector3f& outPos, XrQuaternionf& outOri, float& outD) -> bool {
+        if (!time || !xr.aimSpace[h] || !LocateSpace(xr.aimSpace[h], time, outAim)) return false;
+        haveAnyAim = true;
+        XrVector3f dir = QRot(outAim.orientation, { 0, 0, -1 });
+        float bestD = 99.0f;
+        bool found = false;
+        for (const auto& t : targets) {
+            XrQuaternionf inv = QConj(t.quad.pose.orientation);
+            XrVector3f d = QRot(inv, dir);
+            const auto& p = t.quad.pose.position;
+            XrVector3f o = QRot(inv, { outAim.position.x - p.x, outAim.position.y - p.y, outAim.position.z - p.z });
+            if (o.z >= 0.0f && d.z < -0.001f) {
+                float along = -o.z / d.z;
+                if (along > 0.05f && along < bestD && along < 6.0f) {
+                    float x = o.x + along * d.x, y = o.y + along * d.y;
+                    float u = 0.5f + x / t.quad.size.width;
+                    float v = 0.5f - y / t.quad.size.height;
+                    if (u >= 0.0f && u <= 1.0f && v >= 0.0f && v <= 1.0f) {
+                        bestD = along;
+                        outId = t.id;
+                        outU = u; outV = v;
+                        outPos = CalAdd(p, QRot(t.quad.pose.orientation, { x, y, 0.005f }));
+                        outOri = t.quad.pose.orientation;
+                        outD = along;
+                        found = true;
+                    }
+                }
+            }
+        }
+        return found;
+    };
+
+    if (!suppressed && time) {
+        if (!raycastTargets(hitHand, hitAim, hitTargetId, hitU, hitV, bestHitPos, bestHitOri, hitDist)) {
+            XrPosef altAim = {}; int altId = 0; float altU = 0, altV = 0, altD = 99.0f;
+            XrVector3f altPos = {}; XrQuaternionf altOri = { 0, 0, 0, 1 };
+            if (raycastTargets(hitHand ^ 1, altAim, altId, altU, altV, altPos, altOri, altD)) {
+                hitHand ^= 1;
+                g_menuHand = hitHand;
+                hitAim = altAim; hitTargetId = altId; hitU = altU; hitV = altV;
+                bestHitPos = altPos; bestHitOri = altOri; hitDist = altD;
+            }
+        }
+    }
+
+    // Resolve logical VR button sub-ID
+    if (hitTargetId == 10 || hitTargetId == 11) {
+        hitSubId = hitTargetId;
+    } else if (hitTargetId == 20) {
+        // Overview Card rows (8 interactive slots mapped vertically in 0.14..0.95)
+        float vn = (hitV - 0.13f) / 0.84f;
+        int row = (int)floorf(vn * 8.0f);
+        if (row >= 0 && row < 8) hitSubId = 20 + row;
+    } else if (hitTargetId == 30) {
+        int col = (int)floorf(hitU * 3.0f);
+        if (col >= 0 && col < 3) hitSubId = 30 + col;
+    }
+
+    g_ccVrBtnHover = (hitSubId >= 10);
+    g_menuRayOnPanel = (hitTargetId == 1 || hitTargetId == 2);
+    CustomCharSetLaserRightWing(hitTargetId == 2);
+
+    if (hitSubId >= 10 && hitSubId != s_prevBtnHoverId) VRHaptic(hitHand, 0.18f, 0.015f);
+    s_prevBtnHoverId = hitSubId;
+
+    bool trigDown = (!suppressed && hitHand >= 0) ? (GetFloat(xr.trigger[hitHand]) > 0.55f) : false;
+    bool aBtnNow = (!suppressed) ? GetBool(xr.btn[kA]) : false;
+    if (!trigDown) s_ccArmed[hitHand] = true;
+
+    if (hitSubId >= 10 && ((trigDown && !s_ccTrigWas[hitHand] && s_ccArmed[hitHand]) || (aBtnNow && !s_ccAWas))) {
+        if (hitSubId == 10) CustomCharTriggerPrevNext(-1);
+        else if (hitSubId == 11) CustomCharTriggerPrevNext(+1);
+        else if (hitSubId >= 20 && hitSubId <= 23) CustomCharSelectSlot(hitSubId - 20);
+        else if (hitSubId == 24) CustomCharTriggerEdit();
+        else if (hitSubId == 25) CustomCharTriggerFaction();
+        else if (hitSubId == 26) CustomCharToggleScale();
+        else if (hitSubId == 27) CustomCharTriggerBack();
+        else if (hitSubId == 30) CustomCharToggleScale();
+        else if (hitSubId == 31) CustomCharTriggerTransform();
+        else if (hitSubId == 32) CustomCharTriggerBack();
+        MenuPointer(-1.0f, -1.0f, false, 0.0f, false);
+    } else if (hitTargetId == 1 || hitTargetId == 2) {
+        float cropU0 = (hitTargetId == 1) ? 0.00f : 0.54f;
+        float cropU1 = (hitTargetId == 1) ? 0.35f : 0.995f;
+        float cropV0 = 0.03f, cropV1 = 0.96f;
+        float uMenu = cropU0 + hitU * (cropU1 - cropU0);
+        float vMenu = cropV0 + hitV * (cropV1 - cropV0);
+        float uFull = ((float)fullCrop.offset.x + uMenu * (float)fullCrop.extent.width) / (float)g_hudChain.width;
+        float vFull = ((float)fullCrop.offset.y + vMenu * (float)fullCrop.extent.height) / (float)g_hudChain.height;
+        MenuPointer(uFull, vFull, s_ccArmed[hitHand] && trigDown, TakeMenuWheelDelta(), true);
+    } else {
+        MenuPointer(-1.0f, -1.0f, false, 0.0f, haveAnyAim);
+    }
+    s_ccTrigWas[hitHand] = trigDown;
+    s_ccAWas = aBtnNow;
+
+    // Redraw dynamic VR textures on state or hover change
+    static int s_lastArrowHovL = -1, s_lastArrowHovR = -1;
+    static int s_lastBadgeSlot = -1, s_lastBadgeEdit = -1;
+    static std::string s_lastBadgeTxt;
+    static int s_lastCardSlot = -1, s_lastCardHov = -1, s_lastCardFig = -1, s_lastDeckHov = -1, s_lastDeckFig = -1;
+
+    if (!s_arrowL.sc || s_lastArrowHovL != (hitSubId == 10)) {
+        s_lastArrowHovL = (hitSubId == 10);
+        UploadGdiSwapchain(s_arrowL, 160, 190, [&](HDC dc) {
+            CustomCharDrawPill(dc, 6, 6, 154, 184, false, s_lastArrowHovL != 0, L"\x25C0", 72, RGB(48, 205, 250), RGB(80, 230, 255));
+        });
+    }
+    if (!s_arrowR.sc || s_lastArrowHovR != (hitSubId == 11)) {
+        s_lastArrowHovR = (hitSubId == 11);
+        UploadGdiSwapchain(s_arrowR, 160, 190, [&](HDC dc) {
+            CustomCharDrawPill(dc, 6, 6, 154, 184, false, s_lastArrowHovR != 0, L"\x25B6", 72, RGB(48, 205, 250), RGB(80, 230, 255));
+        });
+    }
+
+    std::string badgeKey = std::string(st.classLabel) + "|" + st.levelLabel + (st.isFigurine ? "|1m" : "|1:1");
+    if (!s_badge.sc || s_lastBadgeSlot != st.activeSlot || s_lastBadgeEdit != (st.edit ? 1 : 0) || s_lastBadgeTxt != badgeKey) {
+        s_lastBadgeSlot = st.activeSlot;
+        s_lastBadgeEdit = st.edit ? 1 : 0;
+        s_lastBadgeTxt = badgeKey;
+        std::wstring title = Utf8ToW(st.classLabel);
+        if (st.levelLabel[0]) title += L"  |  " + Utf8ToW(st.levelLabel);
+        else {
+            wchar_t tail[32];
+            swprintf_s(tail, L"  [%d/%d]", st.activeSlot + 1, st.slotCount);
+            title += tail;
+        }
+        UploadGdiSwapchain(s_badge, 560, 104, [&](HDC dc) {
+            CustomCharDrawPill(dc, 6, 6, 554, 98, true, false, title.c_str(), 32, RGB(48, 205, 250), RGB(56, 215, 255));
+        }, 0.86f);
+    }
+
+    if (st.overview && (!s_overviewCard.sc || s_lastCardSlot != st.activeSlot || s_lastCardHov != hitSubId || s_lastCardFig != (st.isFigurine ? 1 : 0))) {
+        s_lastCardSlot = st.activeSlot;
+        s_lastCardHov = hitSubId;
+        s_lastCardFig = st.isFigurine ? 1 : 0;
+        UploadGdiSwapchain(s_overviewCard, 680, 720, [&](HDC dc) {
+            CustomCharDrawPill(dc, 4, 4, 676, 716, false, false, nullptr, 24, RGB(34, 150, 205), RGB(34, 150, 205));
+            const wchar_t* hdr = g_cfg.english ? L"CHARACTER CREATOR" : L"\x0412\x042B\x0411\x041E\x0420 \x041F\x0415\x0420\x0421\x041E\x041D\x0410\x0416\x0410";
+            HFONT hfn = CreateFontW(-34, 0, 0, 0, FW_BOLD, 0, 0, 0, DEFAULT_CHARSET, 0, 0, ANTIALIASED_QUALITY, 0, L"Bahnschrift SemiBold Condensed");
+            HGDIOBJ of = SelectObject(dc, hfn);
+            SetBkMode(dc, TRANSPARENT);
+            SetTextColor(dc, RGB(125, 232, 255));
+            RECT hrc = { 20, 18, 660, 82 };
+            DrawTextW(dc, hdr, -1, &hrc, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+            SelectObject(dc, of); DeleteObject(hfn);
+
+            const wchar_t* labels[8] = {};
+            std::wstring slotW[4];
+            for (int i = 0; i < 4; ++i) {
+                wchar_t buf[96];
+                swprintf_s(buf, L"%d. %ls", i + 1, Utf8ToW(st.slotLabels[i]).c_str());
+                slotW[i] = buf;
+                labels[i] = slotW[i].c_str();
+            }
+            labels[4] = g_cfg.english ? L"EDIT CHARACTER  [A]" : L"\x0420\x0415\x0414\x0410\x041A\x0422\x0418\x0420\x041E\x0412\x0410\x0422\x042C   [A]";
+            labels[5] = g_cfg.english ? L"FACTION  [Y]" : L"\x0424\x0420\x0410\x041A\x0426\x0418\x042F   [Y]";
+            labels[6] = st.isFigurine
+                ? (g_cfg.english ? L"SCALE: ~1m -> 1:1" : L"\x041C\x0410\x0421\x0428\x0422\x0410\x0411: ~1 \x043C  \x2192  1:1")
+                : (g_cfg.english ? L"SCALE: 1:1 -> ~1m" : L"\x041C\x0410\x0421\x0428\x0422\x0410\x0411: 1:1  \x2192  ~1 \x043C");
+            labels[7] = g_cfg.english ? L"BACK TO LOBBY  [B]" : L"\x041D\x0410\x0417\x0410\x0414   [B]";
+
+            for (int r = 0; r < 8; ++r) {
+                int y0 = 96 + r * 75;
+                int y1 = y0 + 64;
+                bool act = (r == st.activeSlot) || (r == 4);
+                bool hov = (hitSubId == 20 + r);
+                COLORREF brd = (r < 4) ? RGB(54, 195, 245) : (r == 4 ? RGB(95, 240, 165) : RGB(240, 175, 65));
+                CustomCharDrawPill(dc, 24, y0, 656, y1, act, hov, labels[r], 30, RGB(44, 155, 200), brd);
+            }
+        });
+    }
+
+    if (st.edit && (!s_editDeck.sc || s_lastDeckHov != hitSubId || s_lastDeckFig != (st.isFigurine ? 1 : 0))) {
+        s_lastDeckHov = hitSubId;
+        s_lastDeckFig = st.isFigurine ? 1 : 0;
+        UploadGdiSwapchain(s_editDeck, 960, 120, [&](HDC dc) {
+            const wchar_t* b0 = st.isFigurine
+                ? (g_cfg.english ? L"SCALE: ~1m / 1:1" : L"\x041C\x0410\x0421\x0428\x0422\x0410\x0411 ~1\x043C / 1:1")
+                : (g_cfg.english ? L"SCALE: 1:1 / ~1m" : L"\x041C\x0410\x0421\x0428\x0422\x0410\x0411 1:1 / ~1\x043C");
+            const wchar_t* b1 = g_cfg.english ? L"TRANSFORM  [X]" : L"\x0422\x0420\x0410\x041D\x0421\x0424\x041E\x0420\x041C\x0410\x0426\x0418\x042F";
+            const wchar_t* b2 = g_cfg.english ? L"BACK  [B]" : L"\x041D\x0410\x0417\x0410\x0414 (B)";
+            CustomCharDrawPill(dc, 6, 8, 314, 112, !st.isFigurine, hitSubId == 30, b0, 28, RGB(48, 205, 250), RGB(80, 235, 255));
+            CustomCharDrawPill(dc, 326, 8, 634, 112, false, hitSubId == 31, b1, 28, RGB(48, 205, 250), RGB(255, 195, 70));
+            CustomCharDrawPill(dc, 646, 8, 954, 112, false, hitSubId == 32, b2, 28, RGB(240, 120, 70), RGB(255, 145, 85));
+        });
+    }
+
+    // Re-resolve quad swapchain handles after possible lazy upload & push layers
+    if (st.overview) {
+        qOverview.subImage.swapchain = s_overviewCard.sc;
+        pushCc(qOverview);
+    } else {
+        pushCc(qLeftWing);
+        pushCc(qRightWing);
+        qDeck.subImage.swapchain = s_editDeck.sc;
+        pushCc(qDeck);
+    }
+    qArrowL.subImage.swapchain = s_arrowL.sc;
+    qArrowR.subImage.swapchain = s_arrowR.sc;
+    qBadge.subImage.swapchain = s_badge.sc;
+    pushCc(qArrowL);
+    pushCc(qArrowR);
+    pushCc(qBadge);
+
+    // Laser ray + hit dot
+    if (!suppressed && haveAnyAim && s_rayBeam.sc) {
+        XrVector3f dir = QRot(hitAim.orientation, { 0, 0, -1 });
+        float beamLen = 0.22f;
+        if (hitTargetId > 0) {
+            XrVector3f toHit = CalSub(bestHitPos, hitAim.position);
+            float d = CalLen(toHit);
+            if (d > 0.05f) {
+                dir = { toHit.x / d, toHit.y / d, toHit.z / d };
+                beamLen = d - 0.015f;
+            }
+        }
+        if (beamLen >= 0.04f) {
+            const float startOff = 0.02f;
+            XrVector3f mid = { hitAim.position.x + dir.x * (startOff + beamLen * 0.5f),
+                               hitAim.position.y + dir.y * (startOff + beamLen * 0.5f),
+                               hitAim.position.z + dir.z * (startOff + beamLen * 0.5f) };
+            XrVector3f hv = CalSub(head.position, mid);
+            XrVector3f bx = { dir.y * hv.z - dir.z * hv.y, dir.z * hv.x - dir.x * hv.z, dir.x * hv.y - dir.y * hv.x };
+            float xl = CalLen(bx);
+            if (xl >= 1e-4f) {
+                bx = { bx.x / xl, bx.y / xl, bx.z / xl };
+                XrVector3f bz = { bx.y * dir.z - bx.z * dir.y, bx.z * dir.x - bx.x * dir.z, bx.x * dir.y - bx.y * dir.x };
+                XrCompositionLayerQuad ray = { XR_TYPE_COMPOSITION_LAYER_QUAD };
+                ray.layerFlags = XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT;
+                ray.space = xr.localSpace;
+                ray.eyeVisibility = XR_EYE_VISIBILITY_BOTH;
+                ray.subImage.swapchain = s_rayBeam.sc;
+                ray.subImage.imageRect = { { 0, 0 }, { 16, 128 } };
+                ray.pose.orientation = BasisToQuat(bx, dir, bz);
+                ray.pose.position = mid;
+                ray.size = { 0.008f, beamLen };
+                pushCc(ray);
+            }
+        }
+        if (hitTargetId > 0 && s_rayDot.sc) {
+            const float ds = (s_ccArmed[hitHand] && trigDown) ? 0.022f : 0.017f;
+            XrCompositionLayerQuad dl = { XR_TYPE_COMPOSITION_LAYER_QUAD };
+            dl.layerFlags = XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT;
+            dl.space = xr.localSpace;
+            dl.eyeVisibility = XR_EYE_VISIBILITY_BOTH;
+            dl.subImage.swapchain = (s_ccArmed[hitHand] && trigDown) ? s_rayDotAct.sc : s_rayDot.sc;
+            dl.subImage.imageRect = { { 0, 0 }, { 64, 64 } };
+            dl.pose.position = bestHitPos;
+            dl.pose.orientation = bestHitOri;
+            dl.size = { ds, ds };
+            pushCc(dl);
+        }
+    }
+    return true;
 }
 
 static void SavePanoFaceIfPending(ID3D11Texture2D* bb)
@@ -14707,117 +14441,63 @@ static void PresentFrame(ID3D11Texture2D* bb)
         head.position.z = (head.position.z + g_eyeViews[1].pose.position.z) * 0.5f;
 
         const bool held = CameraHeldPair();
-        const bool customChar = !held && CustomCharIsActive() && !CameraInGameplay();
-        const bool customChar1P = customChar && CustomCharIsTryOn1P();
-        const bool liveFrontEnd = !held && !customChar && CameraLiveMenuRoomActive() && !CameraInGameplay();
-        const bool mpPauseMenu = !held && !liveFrontEnd && !customChar && UIMenuCapturesInput() && !StoreInUse() && !MovieAnyPlaying();
+        const bool liveFrontEnd = !held && CameraLiveMenuRoomActive() && !CameraInGameplay();
+        const bool mpPauseMenu = !held && !liveFrontEnd && UIMenuCapturesInput() && !StoreInUse() && !MovieAnyPlaying();
         if (!held && !mpPauseMenu) g_pausePanel.placed = false;
         if (!liveFrontEnd) g_mainPanel.placed = false;
-        if (!customChar) { g_ccCockpit.placed = false; g_ccConsoleGrabbed = false; g_ccToolbarHover = false; }
 
         MenuSurface menuSurf;
-        MenuSurface ccWings[2];
-        int ccWingCount = 0;
         XrCompositionLayerCylinderKHR menuCyl = { XR_TYPE_COMPOSITION_LAYER_CYLINDER_KHR };
         XrCompositionLayerQuad menuQuad = { XR_TYPE_COMPOSITION_LAYER_QUAD };
-        XrCompositionLayerQuad ccWingQuads[2] = { { XR_TYPE_COMPOSITION_LAYER_QUAD }, { XR_TYPE_COMPOSITION_LAYER_QUAD } };
         bool isStore = false, isMenuScreen = false;
-        if (customChar && !customChar1P) {
-            ccWingCount = BuildCustomCharCockpit(head, ccWings);
-            if (ccWingCount > 0) {
-                menuSurf = ccWings[0];
-                isMenuScreen = true;
-            }
-        } else if (held && BuildStoreScreen(menuSurf)) {
+        const bool ccScreen = liveFrontEnd && CustomCharActive() && !CustomCharIsModal();
+        if (held && BuildStoreScreen(menuSurf)) {
             isStore = true;
             isMenuScreen = true;
         } else if ((held || mpPauseMenu) && !StoreInUse() && !MovieAnyPlaying() && BuildPauseScreen(head, menuSurf)) {
             isMenuScreen = true;
-        } else if (liveFrontEnd && g_hudHasImage &&
+        } else if (liveFrontEnd && !ccScreen && g_hudHasImage &&
                    BuildMainMenuScreen(head, g_hudChain.sc, g_hudChain.width, g_hudChain.height, true, menuSurf)) {
             isMenuScreen = true;
         }
         bool haveHud = false;
         XrCompositionLayerQuad hud;
-        if (customChar && !customChar1P && ccWingCount > 0) {
-            for (int wi = 0; wi < ccWingCount; ++wi) {
-                XrCompositionLayerCylinderKHR dummyCyl = { XR_TYPE_COMPOSITION_LAYER_CYLINDER_KHR };
-                if (const XrCompositionLayerBaseHeader* hdr = BuildMenuSurfaceLayer(ccWings[wi], dummyCyl, ccWingQuads[wi])) {
+        if (ccScreen) {
+            bool suppressCcPtr = SettingsIsOpen() || VrKeyboardIsOpen();
+            haveHud = BuildCustomCharLayers(head, fs.predictedDisplayTime, suppressCcPtr, layers, count, 15);
+            g_menuVrBtnHover = false;
+        } else {
+            ResetCustomCharVRState();
+            if (isMenuScreen) {
+                if (const XrCompositionLayerBaseHeader* hdr = BuildMenuSurfaceLayer(menuSurf, menuCyl, menuQuad)) {
                     pushLayer(hdr);
                     haveHud = true;
                 }
+            } else {
+                haveHud = BuildHud(head, hud);
+                if (haveHud) pushLayer((const XrCompositionLayerBaseHeader*)&hud);
             }
-        } else if (isMenuScreen) {
-            if (const XrCompositionLayerBaseHeader* hdr = BuildMenuSurfaceLayer(menuSurf, menuCyl, menuQuad)) {
-                pushLayer(hdr);
-                haveHud = true;
-            }
-        } else if (!customChar) {
-            haveHud = BuildHud(head, hud);
-            if (haveHud) pushLayer((const XrCompositionLayerBaseHeader*)&hud);
         }
 
-        const bool showMenuControls = isMenuScreen && !MovieAnyPlaying();
-        XrCompositionLayerQuad menuVrBtn[4];
-        if (customChar1P) {
-            XrCompositionLayerQuad tryBtn[2];
-            for (int i = 0, k = BuildCustomCharTryOnBar(head, fs.predictedDisplayTime, tryBtn); i < k; ++i) {
-                menuVrBtn[i] = tryBtn[i];
+        const bool showMenuControls = isMenuScreen && !MovieAnyPlaying() && !ccScreen;
+        XrCompositionLayerQuad menuVrBtn[2];
+        if (!ccScreen && (((held || mpPauseMenu) && !isStore && !MovieAnyPlaying() && isMenuScreen) || (liveFrontEnd && isMenuScreen))) {
+            for (int i = 0, k = BuildMenuVRButton(head, menuSurf, fs.predictedDisplayTime, menuVrBtn); i < k; ++i)
                 pushLayer((const XrCompositionLayerBaseHeader*)&menuVrBtn[i]);
-            }
-            g_menuVrBtnHover = g_ccToolbarHover.load();
-        } else if (customChar && CustomCharIsOverview()) {
-            // Overview: custom VR Teletraan card (Персонаж 1/2/3 + Faction + Back) + glowing ◀ / ▶ arrows (zero Flash hover!)
-            for (int i = 0, k = BuildCustomCharOverviewUI(head, fs.predictedDisplayTime, menuVrBtn); i < k; ++i)
-                pushLayer((const XrCompositionLayerBaseHeader*)&menuVrBtn[i]);
-            g_menuVrBtnHover = g_ccToolbarHover.load();
-        } else if (customChar && ccWingCount > 0) {
-            // Class Edit: 4 large hexagonal VR buttons below the Dual-Wing native panels
-            XrCompositionLayerQuad edBtn[2];
-            for (int i = 0, k = BuildCustomCharToolbar(head, fs.predictedDisplayTime, edBtn); i < k; ++i) {
-                menuVrBtn[i] = edBtn[i];
-                pushLayer((const XrCompositionLayerBaseHeader*)&menuVrBtn[i]);
-            }
-            g_menuVrBtnHover = g_ccToolbarHover.load();
-        } else if (((held || mpPauseMenu) && !isStore && !MovieAnyPlaying() && isMenuScreen) || (liveFrontEnd && isMenuScreen)) {
-            XrCompositionLayerQuad stdBtn[2];
-            for (int i = 0, k = BuildMenuVRButton(head, menuSurf, fs.predictedDisplayTime, stdBtn); i < k; ++i) {
-                menuVrBtn[i] = stdBtn[i];
-                pushLayer((const XrCompositionLayerBaseHeader*)&menuVrBtn[i]);
-            }
         } else {
             g_menuVrBtnHover = false;
         }
         XrCompositionLayerQuad menuPtr[2];
         if (showMenuControls) {
             bool suppressPtr = SettingsIsOpen() || VrKeyboardIsOpen() || g_menuVrBtnHover.load();
-            const MenuSurface* ptrSurf = &menuSurf;
-            if (customChar && ccWingCount == 2 && !suppressPtr) {
-                // Pick whichever wing (Left or Right) the active laser ray hits (with inactive-hand fallback).
-                XrPosef aimP = {};
-                float uT = 0, vT = 0, dT = 0;
-                XrVector3f hpT = {}; XrQuaternionf hoT = {};
-                int ah = g_menuHand.load();
-                bool hitActive = xr.aimSpace[ah] && LocateSpace(xr.aimSpace[ah], fs.predictedDisplayTime, aimP);
-                if (hitActive && IntersectMenuSurface(ccWings[1], aimP, uT, vT, hpT, hoT, dT)) {
-                    ptrSurf = &ccWings[1];
-                } else if (!hitActive || !IntersectMenuSurface(ccWings[0], aimP, uT, vT, hpT, hoT, dT)) {
-                    int alt = ah ^ 1;
-                    XrPosef altP = {};
-                    if (xr.aimSpace[alt] && LocateSpace(xr.aimSpace[alt], fs.predictedDisplayTime, altP) &&
-                        IntersectMenuSurface(ccWings[1], altP, uT, vT, hpT, hoT, dT)) {
-                        ptrSurf = &ccWings[1];
-                    }
-                }
-            }
-            for (int i = 0, k = BuildMenuPointerLayers(head, *ptrSurf, fs.predictedDisplayTime, suppressPtr, menuPtr); i < k; ++i)
+            for (int i = 0, k = BuildMenuPointerLayers(head, menuSurf, fs.predictedDisplayTime, suppressPtr, menuPtr); i < k; ++i)
                 pushLayer((const XrCompositionLayerBaseHeader*)&menuPtr[i]);
-        } else {
+        } else if (!ccScreen) {
             g_menuRayOnPanel = false;
             MenuPointer(-1.0f, -1.0f, false, 0.0f, false);
         }
 
-        const bool playMarks = !held && !liveFrontEnd && !customChar;
+        const bool playMarks = !held && !liveFrontEnd;
         const uint32_t marksFrom = count;   // (the marks: the first left out over the runtime's layer limit)
         XrCompositionLayerQuad pullMark;
         if (playMarks && BuildPullMark(head, pullMark)) pushLayer((const XrCompositionLayerBaseHeader*)&pullMark);
@@ -14908,9 +14588,7 @@ static void PresentFrame(ID3D11Texture2D* bb)
     }
 
     g_pausePanel.placed = false;
-    g_ccCockpit.placed = false;
-    g_ccConsoleGrabbed = false;
-    g_ccToolbarHover = false;
+    ResetCustomCharVRState();
     D3D11_TEXTURE2D_DESC tbd = {};
     bb->GetDesc(&tbd);
     float bezelRect[4] = {};
@@ -15074,7 +14752,6 @@ void VRCloseOverlaysOnTravel()
     g_set.open = false;
     g_set.ptr = false;
     ServerBrowserSetOpen(false);
-    CustomCharDeactivate("travel");
     FocusReleaseClipCursor();
 }
 

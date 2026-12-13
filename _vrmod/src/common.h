@@ -614,6 +614,7 @@ int  BodyGunSide();                    // body.cpp: the hand the game holds the 
 bool VRHandsSwapped();                 // vr.cpp: the controllers' roles are swapped (index 1 = the left controller, the gun hand)
 bool BodyRightHandFree();
 bool BodyWeaponMuzzleOffset(float outRightUpFwdM[3]);              // body.cpp: auto-aligned muzzle offset in hand frame
+bool BodyWeaponAutoForegrip(float outFg[3]);                       // body.cpp: auto-computed foregrip position from gun muzzle/bounds
 bool BodyWeaponMuzzleWorld(float outWorld[3]);
 bool BodyWeaponMuzzleWorldTransform(float outPos[3], int outRot[3], float outAxes[9]);
 bool BodyIsManagedWeaponFX(uintptr_t psc);                     // body.cpp: exact live 3D world muzzle tip of posed gun
@@ -668,9 +669,12 @@ void InputBlockInstall();              // inputblock.cpp: no DirectInput mouse/k
 bool GfxStoreCall(const char* fn);    // gfx.cpp: a button function of the store movie (game thread)
 bool GfxCloseStore();                  // gfx.cpp: the store menu's Close (game thread)
 bool GfxStoreUpgradeView();            // gfx.cpp: the store shows a weapon's upgrade nodes (game thread)
-bool GfxIsCustomCharMovieDrawn();
-bool GfxIsNonCCMenuDrawnWithoutCC();
 bool GfxIsModalPromptDrawn();
+bool GfxAutoConfirmModalActive();
+void* GfxMovieView(uintptr_t player);
+bool GfxMovieNumber(void* view, const char* path, double& outVal);
+bool GfxMovieText(void* view, const char* path, char* outBuf, int maxLen);
+bool CameraIsL01BridgeLookAround();
 bool GfxStoreBuyNode();                // gfx.cpp: buys the selected upgrade node if it can be bought (game thread)
 DWORD VRMeleeAt();                      // vr.cpp: GetTickCount of the last melee punch (0: none yet)
 void WeaponsGetList(WeaponList& out);  // any thread (empty when first person is not running)
@@ -816,6 +820,7 @@ bool GfxMenuPointerHover();
 void GfxBeginFrame();
 void CameraQueuePanoCap(const char* prefix, bool hasPos, float x, float y, float z, float yawDeg);
 bool CameraLiveMenuRoomActive();
+bool CameraIsLobbyOrCustomMap();
 void VRStartPanoCap(const char* prefix);
 void HudEnsureResetHook(void* dev9);
 bool VRPanoCapHideOverlay();
@@ -824,6 +829,7 @@ bool StoreInUseAt(float loc[3], int& yaw);   // pull.cpp: the store in use - its
 bool CameraGrappleTarget(float local[3], uintptr_t& move);
 void LeverUpdate(uintptr_t pawn);      // lever.cpp: game thread, each camera update
 void FuseUpdate(uintptr_t pawn);      // fuse.cpp: reads the native Use candidate on the game thread
+bool WeaponsHoldingFuse();             // weapons.cpp: true when player natively holds TnWeaponFuse
 bool FuseNearby();
 bool FuseHolding();
 bool FuseInput(bool eligible, const bool fresh[2], const bool down[2], const VRHandPose& head,
