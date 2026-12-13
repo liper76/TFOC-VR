@@ -651,18 +651,37 @@ void* FindDrawnStoreView()
     return nullptr;
 }
 
+static bool IsPauseMenuOpenFast()
+{
+    static int oInfo = -2, oOpen = -1;
+    if (oInfo == -2) {
+        oInfo = PropOffset("GFxUI.GFxMoviePlayer.MovieInfo");
+        oOpen = PropOffset("GFxUI.GFxMoviePlayer.bMovieIsOpen");
+    }
+    if (oInfo <= 0 || oOpen <= 0) return false;
+    for (uintptr_t m : UIMoviePlayers()) {
+        if (!m || !IsLiveObject(m)) continue;
+        if ((ReadU32(m + oOpen) & 1u) == 0) continue;
+        uintptr_t info = ReadU32(m + oInfo);
+        if (!info || !IsLiveObject(info)) continue;
+        char n[96] = "";
+        if (ObjName(info, n, sizeof n) && strstr(n, "PauseMenu")) return true;
+    }
+    return false;
+}
+
 void __fastcall HookDisplay(void* view, void* edx)
 {
     if (VRPanoCapHideOverlay()) return;
     DrawnEntry& entry = NoteDrawn(view);
     if (CustomCharViewMatches(view)) CustomCharInspectFlash(view);
     if (CustomCharSuppressMovie(view)) return;
-    if (entry.menuTag == 3 && CameraIsL01BridgeLookAround()) {
+    if (entry.menuTag == 3 && CameraIsL01ControlConfirmContext() && !IsPauseMenuOpenFast()) {
         static DWORD s_supLogAt = 0;
         DWORD nowS = GetTickCount();
         if (nowS - s_supLogAt > 1500) {
             s_supLogAt = nowS;
-            Log("gfx: suppressing & auto-confirming L01 bridge sensitivity prompt (%p)", view);
+            Log("gfx: suppressing & auto-confirming L01 control prompt (%p)", view);
         }
         return;
     }
@@ -842,7 +861,7 @@ void* GfxCustomCharView()
 
 bool GfxAutoConfirmModalActive()
 {
-    return GfxIsModalPromptDrawn() && CameraIsL01BridgeLookAround();
+    return GfxIsModalPromptDrawn() && CameraIsL01ControlConfirmContext() && !IsPauseMenuOpenFast();
 }
 
 void* GfxMovieView(uintptr_t player)

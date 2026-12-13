@@ -32,6 +32,7 @@
 bool BodyIsBruticus();
 float VRKickPhase();
 std::atomic<bool> g_mpSessionActive{ false };
+std::atomic<bool> g_hasNetSessionAtomic{ false };
 
 namespace {
 
@@ -3249,6 +3250,7 @@ DWORD WINAPI NetPoseThread(LPVOID)
                     std::lock_guard<std::mutex> lk(g_mu);
                     hasNetSess = g_hostBeaconActive || (g_ui.role != "IDLE") || (g_ui.lobbyId != 0) || (g_ui.peers > 0);
                 }
+                g_hasNetSessionAtomic.store(hasNetSess, std::memory_order_relaxed);
                 bool mp = false;
                 if (CameraInGameplay()) {
                     mp = (haveGw && gwNm >= 1) || (haveGw && gwDrv) || hasNetSess;
@@ -5926,11 +5928,7 @@ void NetSetLocalVoiceContext(const float headPos[3], const float headRight[3], i
     int gwNm = -1;
     bool gwDrv = false;
     const bool haveGw = ReadGWorldNetState(&gwNm, &gwDrv);
-    bool hasNetSess = false;
-    {
-        std::lock_guard<std::mutex> lk(g_mu);
-        hasNetSess = g_hostBeaconActive || (g_ui.role != "IDLE") || (g_ui.lobbyId != 0) || (g_ui.peers > 0);
-    }
+    const bool hasNetSess = g_hasNetSessionAtomic.load(std::memory_order_relaxed);
     bool mp = false;
     if (CameraInGameplay()) {
         mp = (haveGw ? (gwNm >= 1 || gwDrv) : (LiveGameNetMode() >= 1)) || hasNetSess;

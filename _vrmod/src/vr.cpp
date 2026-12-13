@@ -78,8 +78,8 @@ float4 PS(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target {
     // (hud 2: hud.cpp blends the layers' alpha on its own, so it is the coverage as it is)
     if (hud > 1.5) a = saturate(max(s.a, max(c.r, max(c.g, c.b))));
     else if (hud > 0.5) a = saturate(max(sqrt(saturate(s.a)), max(c.r, max(c.g, c.b))));
-    // Thin Cybertronian framing bezel inside the cropped 16:9 menu rect (curves cleanly with cylinder layers)
-    if (bezelOn > 0.5) {
+    // Screen border overlay disabled per user preference (screen floats cleanly without border)
+    if (false && bezelOn > 0.5) {
         float2 bsz = max(bezelRect.zw - bezelRect.xy, float2(0.05, 0.05));
         float2 buv = (uv - bezelRect.xy) / bsz;
         if (buv.x >= 0.0 && buv.x <= 1.0 && buv.y >= 0.0 && buv.y <= 1.0) {
@@ -1899,7 +1899,7 @@ static void GripRefresh()
     g_wg.aimOffset[0] = g_wg.aimOffset[1] = g_wg.aimOffset[2] = 0;
     if (!cls[0]) return;
     std::wstring sec = WeaponSection(cls);
-    const bool hasAutoAlignTag = GetPrivateProfileIntW(sec.c_str(), L"AutoAlign", 0, (ModDir() + L"tfocvr.ini").c_str()) != 0;
+    const bool hasAutoAlignTag = GetPrivateProfileIntW(sec.c_str(), L"AutoAlign", 0, (ModDir() + L"tfocvr.ini").c_str()) >= 2;
     const bool loadGripAndAim = !g_cfg.autoAlignWeapons || hasAutoAlignTag;
     float g[7], f[3], s[4], at[3] = {}, ao[3];
     if (loadGripAndAim) {
@@ -2446,7 +2446,7 @@ static void GripCalibSave()
     }
     std::wstring sec = cls[0] ? WeaponSection(cls) : L"VR";
     WriteIniFloats(sec.c_str(), L"GunGrip", g, 7);
-    if (g_cfg.autoAlignWeapons) WritePrivateProfileStringW(sec.c_str(), L"AutoAlign", L"1", (ModDir() + L"tfocvr.ini").c_str());
+    if (g_cfg.autoAlignWeapons) WritePrivateProfileStringW(sec.c_str(), L"AutoAlign", L"2", (ModDir() + L"tfocvr.ini").c_str());
     if (fs) WriteIniFloats(sec.c_str(), L"Foregrip", f, 3);
     const bool aimSet = cls[0] && (fabsf(at[0]) + fabsf(at[1]) + fabsf(at[2])) > 0.05f;   // (the aim: per weapon only)
     const bool aimOffSet = cls[0] && (fabsf(ao[0]) + fabsf(ao[1]) + fabsf(ao[2])) > 0.002f;
@@ -4946,7 +4946,7 @@ static bool CopyHud(ID3D11ShaderResourceView* srv, ID3D11ShaderResourceView* sub
         bool drawBezel = ((CameraHeldPair() && !StoreInUse()) || CameraLiveMenuRoomActive()) && !MovieAnyPlaying();
         if (drawBezel) ComputeMenuCrop(w, h, bezelRect, false);
         xr.blit.Draw(xr.device, imm, srv, g_hudChain.rtvs[idx], w, h, xr.linearize, true,
-                     nullptr, false, false, nullptr, false, nullptr, drawBezel ? bezelRect : nullptr);
+                     nullptr, false, false, nullptr, false, nullptr, nullptr);
         if (ServerBrowserIsOpen() && CameraLiveMenuRoomActive() && !CameraInGameplay() && !MovieAnyPlaying()) {
             BlitServerBrowserIntoTarget(xr.device, imm, g_hudChain.rtvs[idx], w, h, drawBezel ? bezelRect : nullptr, xr.linearize);
         }
@@ -13711,7 +13711,7 @@ static bool BuildCustomCharLayers(const XrPosef& head, XrTime time, bool suppres
         targets.push_back({ 11, qArrowR });
     }
 
-    XrCompositionLayerQuad qOverview = makeQuad(s_overviewCard.sc, { {0,0}, {680,720} }, -0.84f, -0.02f, -1.22f, +24.0f, 0.0f, 0.68f, 0.72f);
+    XrCompositionLayerQuad qOverview = makeQuad(s_overviewCard.sc, { {0,0}, {680,720} }, -0.98f, -0.02f, -1.24f, +24.0f, 0.0f, 0.68f, 0.72f);
     XrRect2Di leftRect = {
         { fullCrop.offset.x, fullCrop.offset.y + lroundf(fullCrop.extent.height * 0.03f) },
         { lroundf(fullCrop.extent.width * 0.35f), lroundf(fullCrop.extent.height * 0.93f) }
@@ -14471,7 +14471,7 @@ static void PresentFrame(ID3D11Texture2D* bb)
 
         const bool held = CameraHeldPair();
         const bool liveFrontEnd = !held && CameraLiveMenuRoomActive() && !CameraInGameplay();
-        const bool mpPauseMenu = !held && !liveFrontEnd && UIMenuCapturesInput() && !StoreInUse() && !MovieAnyPlaying();
+        const bool mpPauseMenu = !held && !liveFrontEnd && UIMenuCapturesInput() && !StoreInUse() && !MovieAnyPlaying() && !GfxAutoConfirmModalActive();
         if (!held && !mpPauseMenu) g_pausePanel.placed = false;
         if (!liveFrontEnd) g_mainPanel.placed = false;
 
@@ -14635,7 +14635,7 @@ static void PresentFrame(ID3D11Texture2D* bb)
         }
         SafeRelease(rtv); SafeRelease(imm);
     }
-    bool ok = fs.shouldRender && !stereo && CopyToChain(g_theater, bb, nullptr, 0, drawBezel ? bezelRect : nullptr);
+    bool ok = fs.shouldRender && !stereo && CopyToChain(g_theater, bb, nullptr, 0, nullptr);
 
     const XrCompositionLayerBaseHeader* layers[16] = {};
     uint32_t tCount = 0;

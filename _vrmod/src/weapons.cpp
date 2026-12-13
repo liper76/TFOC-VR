@@ -727,7 +727,7 @@ static void FlashScan(uintptr_t pawn, bool robot, uintptr_t formObj)
                 tipP[0],            tipP[1],            tipP[2],            1.0f
             };
             memcpy((void*)(o + l2wOff), l2w, sizeof l2w);
-            if (utAddr) CallFlashUpdateTransformSafe(utAddr, o);
+            if (utAddr && ReadU32(o + 0x30) >= 0x10000) CallFlashUpdateTransformSafe(utAddr, o);
             else if (firstSeen && reattOff > 0 && reattMask) *(volatile uint32_t*)(o + reattOff) = ReadU32(o + reattOff) | reattMask;
         }
     };

@@ -678,6 +678,7 @@ bool GfxMovieNumber(void* view, const char* path, double& outVal);
 bool GfxMovieBool(void* view, const char* path, bool& outVal);
 bool GfxMovieText(void* view, const char* path, char* outBuf, int maxLen);
 bool CameraIsL01BridgeLookAround();
+bool CameraIsL01ControlConfirmContext();
 bool GfxStoreBuyNode();                // gfx.cpp: buys the selected upgrade node if it can be bought (game thread)
 DWORD VRMeleeAt();                      // vr.cpp: GetTickCount of the last melee punch (0: none yet)
 void WeaponsGetList(WeaponList& out);  // any thread (empty when first person is not running)

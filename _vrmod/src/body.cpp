@@ -1345,7 +1345,7 @@ static Vec3 ComputeWeaponAutoShift(const Mat3& weaponMap, bool hasMuzzle, const 
         : (hasGrip ? gripAim.y : cMid.y);
     const float shiftR = clampF(-anchorY, -0.35f * ws, 0.35f * ws);
 
-    const float targetBarrelUp = 0.025f * ws;
+    const float targetBarrelUp = 0.008f * ws;
     const float anchorZ = hasMuzzle
         ? (pieceN >= 8 ? clampF(mAim.z, cMin.z - 0.015f * ws, cMax.z + 0.015f * ws) : mAim.z)
         : (hasGrip ? gripAim.z : cMid.z);
@@ -1356,13 +1356,13 @@ static Vec3 ComputeWeaponAutoShift(const Mat3& weaponMap, bool hasMuzzle, const 
 
     float shiftF = 0.0f;
     if (hasGrip) {
-        // Anchor the weapon's real handle/wrist bone (Wpn_XW) at the player's VR controller grip instead of pinning
-        // the rear buttstock/elbow cuff (cMin.x) to -10 cm, while keeping the barrel muzzle ahead of the palm.
-        shiftF = -gripAim.x;
-        if (hasMuzzle && (mAim.x + shiftF) < 0.12f * ws) {
-            shiftF = 0.12f * ws - mAim.x;
+        // Align weapon handle/barrel forward from Wpn_XW (+18 cm default matching user calibration) so barrel & cuff
+        // sit naturally on the forearm without leaving gaps or floating too far back/forward.
+        shiftF = -gripAim.x + 0.18f * ws;
+        if (hasMuzzle && (mAim.x + shiftF) < 0.14f * ws) {
+            shiftF = 0.14f * ws - mAim.x;
         }
-        shiftF = clampF(shiftF, -0.75f * ws, 0.22f * ws);
+        shiftF = clampF(shiftF, -0.36f * ws, 0.22f * ws);
     } else {
         shiftF = (pieceN >= 8) ? (-0.10f * ws - cMin.x) : 0.0f;
         if (hasMuzzle && (mAim.x + shiftF) < 0.16f * ws) {
@@ -4286,8 +4286,9 @@ void SizeLimbs(float* a, int n)
                     scaleRatio = fminf(fmaxf(rawRatio, 0.85f), 1.15f);
                     radRatio = fmaxf(fminf(fmaxf(rawRatio, 0.82f), 1.15f), scaleRatio * 0.92f);
                 } else {
-                    scaleRatio = fminf(fmaxf(rawRatio, fore ? 0.78f : 0.72f), 1.35f);
-                    radRatio = fmaxf(fminf(fmaxf(rawRatio, 0.65f), 1.35f), scaleRatio * 0.85f);
+                    // Keep longitudinal bone scale >= 0.90 of solved segment length so armor plates never pull apart at joints
+                    scaleRatio = fminf(fmaxf(rawRatio, 0.90f), 1.35f);
+                    radRatio = fmaxf(fminf(fmaxf(rawRatio, 0.72f), 1.35f), scaleRatio * 0.85f);
                 }
                 float radK = segLenS * radRatio;
                 float scaleK = segLenS * scaleRatio;

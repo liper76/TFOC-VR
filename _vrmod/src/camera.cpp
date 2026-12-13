@@ -59,6 +59,7 @@ static volatile bool g_isLobbyOrCustomMap = false;
 static volatile bool g_liveHangarActive = false;
 static std::atomic<bool> g_l01BridgeLookAround{ false };
 static std::atomic<DWORD> g_l01BridgeLookAroundUntil{ 0 };
+static std::atomic<bool> g_l01ControlConfirm{ false };
 
 bool CameraLiveMenuRoomActive() { return g_liveHangarActive; }
 bool CameraIsLobbyOrCustomMap() { return g_isLobbyOrCustomMap; }
@@ -67,6 +68,10 @@ bool CameraIsL01BridgeLookAround()
 {
     return g_l01BridgeLookAround.load(std::memory_order_relaxed) ||
            ((int)(g_l01BridgeLookAroundUntil.load(std::memory_order_relaxed) - GetTickCount()) > 0);
+}
+bool CameraIsL01ControlConfirmContext()
+{
+    return CameraIsL01BridgeLookAround() || g_l01ControlConfirm.load(std::memory_order_relaxed);
 }
 
 static bool IsMenuCamera(uintptr_t cam)
@@ -2148,10 +2153,15 @@ static int __fastcall HookLineCheck(void* world, void* edx, uint8_t* hit, void* 
 {
     uintptr_t pawn = g_playerPawn;
     const bool onTurret = pawn && WeaponsMountedTurret(pawn);
+    if (!pawn || GetCurrentThreadId() != g_gameTid || g_fp.location <= 0)
+        return g_origLineCheck(world, edx, hit, source, unused, end, start, flags, extent, a, b);
     static int oWepLc = -2;
     if (oWepLc == -2) oWepLc = PropOffset("Engine.Pawn.weapon");
-    uintptr_t curWepLc = (pawn && oWepLc > 0) ? ReadU32(pawn + oWepLc) : 0;
-    if (!pawn || (!onTurret && (uintptr_t)source != pawn && (!curWepLc || (uintptr_t)source != curWepLc)) || GetCurrentThreadId() != g_gameTid || g_fp.location <= 0)
+    uintptr_t curWepLc = (oWepLc > 0) ? ReadU32(pawn + oWepLc) : 0;
+    const bool isWepTrace = (flags == 0x228bfu || (flags & 0x20087u) == 0x20087u);
+    const bool wepZeroExt = !extent || (fabsf(extent[0]) < 1.0f && fabsf(extent[1]) < 1.0f && fabsf(extent[2]) < 1.0f);
+    const bool fromCurWep = curWepLc && (uintptr_t)source == curWepLc && isWepTrace && wepZeroExt;
+    if (!onTurret && (uintptr_t)source != pawn && !fromCurWep)
         return g_origLineCheck(world, edx, hit, source, unused, end, start, flags, extent, a, b);
     float s2[3], e2[3], l[3], len = 0.0f, along = 0.0f, fromPawn = 1e9f;
     bool moved = false, fresh = GetTickCount() - g_shotAimTick < 250;
@@ -2190,7 +2200,7 @@ static int __fastcall HookLineCheck(void* world, void* edx, uint8_t* hit, void* 
             // the game's own start a step ahead along the ray stays - unless a wall is in that step (the barrel at a
             // wall: the trace jumped past it and the shot went through)
             float ao[3] = { g_aimPov.x, g_aimPov.y, g_aimPov.z }, wt;
-            if (aimed && !offRay && t > 1.0f && WorldWallHit(pawn, ao, start, &wt)) offRay = true;
+            if (aimed && !offRay && !fromCurWep && t > 1.0f && WorldWallHit(pawn, ao, start, &wt)) offRay = true;
             if (aimed && offRay) {
                 s2[0] = g_aimPov.x; s2[1] = g_aimPov.y; s2[2] = g_aimPov.z;
                 if (along > 0.99f) {
@@ -2384,7 +2394,7 @@ static void UpdatePlayerProjectileRoll(uintptr_t pawn)
     }
     if (!s_projCls || oInst < 0 || oRot < 0) return;
 
-    if (now < s_scanUntil) {
+    if (now < s_scanUntil && (shotFired || (now - s_lastScanAt >= 33u))) {
         s_lastScanAt = now;
         char wname[96] = {};
         WeaponsInHandName(wname, sizeof wname);
@@ -2498,26 +2508,11 @@ static void UpdatePlayerProjectileRoll(uintptr_t pawn)
                                         }
                                     }
                                     if (c.oComps >= 0) {
-                                        static int utChecked = 0;
-                                        static uintptr_t utAddr = 0;
-                                        if (!utChecked) {
-                                            utChecked = 1;
-                                            uintptr_t exeBase = (uintptr_t)GetModuleHandleA(nullptr);
-                                            uintptr_t ut = exeBase ? (exeBase + 0x337770) : 0;
-                                            const uint8_t kUtSig[6] = { 0x83, 0xEC, 0x1C, 0x56, 0x8B, 0xF1 };
-                                            if (exeBase && ut > exeBase && memcmp((const void*)ut, kUtSig, sizeof kUtSig) == 0) utAddr = ut;
-                                        }
                                         uintptr_t cData = ReadU32(a + c.oComps);
                                         uint32_t cNum = ReadU32(a + c.oComps + 4);
                                         for (uint32_t ci = 0; cData >= 0x10000 && ci < cNum && ci < 32; ++ci) {
                                             uintptr_t comp = ReadU32(cData + ci * 4);
-                                            if (comp && IsLiveObject(comp)) {
-                                                *(volatile uint32_t*)(comp + 0x38) |= 0x04u;
-                                                if (utAddr) {
-                                                    typedef void(__thiscall* PFN_UpdateTransform)(void*);
-                                                    ((PFN_UpdateTransform)utAddr)((void*)comp);
-                                                }
-                                            }
+                                            if (comp && IsLiveObject(comp)) *(volatile uint32_t*)(comp + 0x38) |= 0x04u;
                                         }
                                     }
                                 } __except (EXCEPTION_EXECUTE_HANDLER) {}
@@ -4351,6 +4346,23 @@ static bool FirstPerson(uintptr_t cam, TPOV* pov, const VREyeView& eye)
         const bool br = scene && isBridgeLookAround;
         g_l01BridgeLookAround.store(br, std::memory_order_relaxed);
         if (br) g_l01BridgeLookAroundUntil.store(GetTickCount() + 1500u, std::memory_order_relaxed);
+        static uintptr_t s_l01PawnCache = 0;
+        static bool s_isL01Pkg = false;
+        if (pawn && pawn != s_l01PawnCache) {
+            s_l01PawnCache = pawn;
+            char pn[96] = "";
+            s_isL01Pkg = IsLiveObject(pawn) && ObjName(PackageOf(pawn), pn, sizeof pn) && !_strnicmp(pn, "L01_TheExodus", 13);
+        } else if (!pawn) {
+            s_l01PawnCache = 0;
+            s_isL01Pkg = false;
+        }
+        static DWORD s_l01VehUntil = 0;
+        if (s_isL01Pkg && (WeaponsVehicleForm() || WeaponsTransforming()))
+            s_l01VehUntil = GetTickCount() + 5000u;
+        const bool vehCtx = s_isL01Pkg && !CameraHeldPair() &&
+                            (WeaponsVehicleForm() || WeaponsTransforming() || ((int)(s_l01VehUntil - GetTickCount()) > 0));
+        const bool ctrlConfirm = br || vehCtx;
+        g_l01ControlConfirm.store(ctrlConfirm, std::memory_order_relaxed);
     }
     static bool s_turMounted = false;
     static bool s_sceneTurAligned = false;
@@ -4552,9 +4564,9 @@ static bool FirstPerson(uintptr_t cam, TPOV* pov, const VREyeView& eye)
             const float limitDeg = isLookAroundVt ? fminf(baseLimit, 28.0f) : baseLimit;
             if (limitDeg > 0.5f) {
                 DWORD nowC = GetTickCount();
-                const float keepDeg = limitDeg * 0.12f;
-                const bool coolOk = (nowC - s_lastAutoTurnAt >= 250);
-                const DWORD holdReqMs = 90u;
+                const float keepDeg = limitDeg * 0.35f;
+                const bool coolOk = (nowC - s_lastAutoTurnAt >= 750);
+                const DWORD holdReqMs = 240u;
                 float bodyErrDeg = remainderf((float)bodyHeading - (float)s_sceneBodyAnchor, 65536.0f) * 360.0f / 65536.0f;
                 if (fabsf(bodyErrDeg) > limitDeg && coolOk) {
                     if (!s_turnHoldSince) s_turnHoldSince = nowC;
@@ -4588,7 +4600,7 @@ static bool FirstPerson(uintptr_t cam, TPOV* pov, const VREyeView& eye)
                 dg((float)s_sceneBodyAnchor), dg((float)bodyHeading), faceOk ? dg(faceYaw) : 0.0f,
                 dg((float)g_sceneYawOff), dg(sceneTurn), dg(target), dg(g_bodyYaw));
         }
-        const float effTurnTime = fminf(fmaxf(g_cfg.cutsceneTurnTime, 0.18f), 0.35f);
+        const float effTurnTime = fminf(fmaxf(g_cfg.cutsceneTurnTime, 0.35f), 0.85f);
         if (effTurnTime <= 0.01f) {
             g_bodyYaw = target;
             g_turnDt = 0.0f;
@@ -4596,7 +4608,7 @@ static bool FirstPerson(uintptr_t cam, TPOV* pov, const VREyeView& eye)
             float diff = (float)(short)(uint16_t)(((int)target - (int)g_bodyYaw) & 0xFFFF);
             float k = 1.0f - expf(-g_turnDt / (effTurnTime / 3.0f));
             float step = diff * k;
-            float maxDegPerS = 200.0f;
+            float maxDegPerS = 80.0f;
             float maxStep = maxDegPerS * (65536.0f / 360.0f) * fminf(g_turnDt, 0.1f);
             if (step > maxStep) step = maxStep;
             if (step < -maxStep) step = -maxStep;
@@ -5529,7 +5541,12 @@ static bool FirstPerson(uintptr_t cam, TPOV* pov, const VREyeView& eye)
         float wantComfort = 0.0f;
         float rawLookP = scene ? (float)(short)(uint16_t)pov->pitch * (360.0f / 65536.0f) : 0.0f;
         float hwC[3] = {};
-        const bool lowHead = BodyHeadWorld(hwC) && (hwC[2] < loc[2] + effEyeUp * 0.68f);
+        static bool s_lowHeadLatched = false;
+        const bool haveHwC = BodyHeadWorld(hwC);
+        if (!haveHwC) s_lowHeadLatched = false;
+        else if (!s_lowHeadLatched && hwC[2] < loc[2] + effEyeUp * 0.65f) s_lowHeadLatched = true;
+        else if (s_lowHeadLatched && hwC[2] > loc[2] + effEyeUp * 0.74f) s_lowHeadLatched = false;
+        const bool lowHead = s_lowHeadLatched;
         if (scene && (isBridgeLookAround || (isLookAroundVt && rawLookP > 18.0f && lowHead))) {
             wantComfort = fminf(fmaxf(rawLookP + 10.0f, 32.0f), 38.0f);
         } else if (!scene && CameraPawnIsProne() && lowHead && s_comfortPitchDeg > 0.25f) {
@@ -5689,7 +5706,7 @@ static bool FirstPerson(uintptr_t cam, TPOV* pov, const VREyeView& eye)
     if (scene && eye.eye == 0) NoteCutscene1PFrame(lockHead ? base : CAdd(base, headWorldOff), (int)enterYaw & 0xFFFF);
     if (!scene && eye.eye == 0 && !vehicle) {
         g_lastPlayState.valid = true;
-        g_lastPlayState.eye = lockHead ? base : CAdd(base, headWorldOff);
+        g_lastPlayState.eye = base;
         g_lastPlayState.yaw = glideOn ? g_cutGlide.curYaw : g_bodyYaw;
         g_lastPlayState.tick = GetTickCount();
     }
