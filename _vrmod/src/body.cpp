@@ -931,8 +931,9 @@ static void SyncWeaponMuzzleSockets(uintptr_t weapon, int gunSide, const float* 
     uint32_t wmData = ReadU32(weapon + oMeshes), wmNum = ReadU32(weapon + oMeshes + 4);
     if (wmData < 0x10000 || wmNum == 0 || wmNum > 8) return;
 
-    uintptr_t pickedWm = 0, pickedSkel = 0;
-    for (uint32_t pass = 0; pass < 2 && !pickedSkel; ++pass) {
+    uintptr_t pickedWms[8] = {}, pickedSkels[8] = {};
+    int pickedN = 0;
+    for (uint32_t pass = 0; pass < 2 && pickedN == 0; ++pass) {
         for (uint32_t m = 0; m < wmNum; ++m) {
             uintptr_t wm = ReadU32(wmData + m * 4);
             if (!wm || !IsLiveObject(wm)) continue;
@@ -949,32 +950,48 @@ static void SyncWeaponMuzzleSockets(uintptr_t weapon, int gunSide, const float* 
                 if (wantsL && !hasL && hasR) continue;
                 if (!wantsL && !hasR && hasL) continue;
             }
-            pickedWm = wm;
-            pickedSkel = skel;
-            break;
+            if (pickedN < 8) {
+                pickedWms[pickedN] = wm;
+                pickedSkels[pickedN] = skel;
+                pickedN++;
+            }
         }
     }
-    if (!pickedSkel) return;
+    if (pickedN == 0) return;
 
     uint32_t prefNames[16] = {};
     int prefN = 0;
-    if (pickedWm && oMuzzleSocks > 0 && oFmSocks >= 0 && fmStructSz >= 12 && fmStructSz <= 128) {
-        uint32_t msData = ReadU32(pickedWm + oMuzzleSocks), msNum = ReadU32(pickedWm + oMuzzleSocks + 4);
-        for (uint32_t fm = 0; msData >= 0x10000 && fm < msNum && fm < 8; ++fm) {
-            uintptr_t fmBase = msData + fm * (uint32_t)fmStructSz;
-            uint32_t fnData = ReadU32(fmBase + oFmSocks), fnNum = ReadU32(fmBase + oFmSocks + 4);
-            for (uint32_t k = 0; fnData >= 0x10000 && k < fnNum && k < 16 && prefN < 16; ++k) {
-                uint32_t fn = ReadU32(fnData + k * 4);
-                if (!fn) continue;
-                bool dup = false;
-                for (int d = 0; d < prefN; ++d) if (prefNames[d] == fn) { dup = true; break; }
-                if (!dup) prefNames[prefN++] = fn;
+    if (oMuzzleSocks > 0 && oFmSocks >= 0 && fmStructSz >= 12 && fmStructSz <= 128) {
+        for (int pi = 0; pi < pickedN; ++pi) {
+            uintptr_t pickedWm = pickedWms[pi];
+            uint32_t msData = ReadU32(pickedWm + oMuzzleSocks), msNum = ReadU32(pickedWm + oMuzzleSocks + 4);
+            for (uint32_t fm = 0; msData >= 0x10000 && fm < msNum && fm < 8; ++fm) {
+                uintptr_t fmBase = msData + fm * (uint32_t)fmStructSz;
+                uint32_t fnData = ReadU32(fmBase + oFmSocks), fnNum = ReadU32(fmBase + oFmSocks + 4);
+                for (uint32_t k = 0; fnData >= 0x10000 && k < fnNum && k < 16 && prefN < 16; ++k) {
+                    uint32_t fn = ReadU32(fnData + k * 4);
+                    if (!fn) continue;
+                    bool dup = false;
+                    for (int d = 0; d < prefN; ++d) if (prefNames[d] == fn) { dup = true; break; }
+                    if (!dup) prefNames[prefN++] = fn;
+                }
             }
         }
     }
 
-    uintptr_t skelList[2] = { pickedSkel, (g_sk.mesh && g_sk.mesh != pickedSkel && IsLiveObject(g_sk.mesh)) ? g_sk.mesh : 0 };
-    for (int si = 0; si < 2; ++si) {
+    uintptr_t skelList[9] = {};
+    int skelN = 0;
+    for (int pi = 0; pi < pickedN; ++pi) {
+        bool dup = false;
+        for (int k = 0; k < skelN; ++k) if (skelList[k] == pickedSkels[pi]) { dup = true; break; }
+        if (!dup && skelN < 9) skelList[skelN++] = pickedSkels[pi];
+    }
+    if (g_sk.mesh && IsLiveObject(g_sk.mesh)) {
+        bool dup = false;
+        for (int k = 0; k < skelN; ++k) if (skelList[k] == g_sk.mesh) { dup = true; break; }
+        if (!dup && skelN < 9) skelList[skelN++] = g_sk.mesh;
+    }
+    for (int si = 0; si < skelN; ++si) {
         uintptr_t curSkel = skelList[si];
         if (!curSkel) continue;
         uint32_t sData = ReadU32(curSkel + oSockets), sNum = ReadU32(curSkel + oSockets + 4);
@@ -988,7 +1005,7 @@ static void SyncWeaponMuzzleSockets(uintptr_t weapon, int gunSide, const float* 
             if (!FNameStr(sFn, sName, sizeof sName)) continue;
             bool isMuz = false;
             for (int k = 0; k < prefN; ++k) if (prefNames[k] == sFn) { isMuz = true; break; }
-            if (!isMuz && MuzzleSocketRank(sName) >= 3) isMuz = true;
+            if (!isMuz && MuzzleSocketRank(sName) >= 1) isMuz = true;
             if (!isMuz) continue;
 
             float origRl[3] = {};
@@ -1295,9 +1312,13 @@ static bool ResolveWeaponSocketMap(uintptr_t weapon, int gunSide, const Arm& arm
     return true;
 }
 
+static std::atomic<bool> g_muzzleInHandOk{ false };
+static std::atomic<float> g_muzzleInHand[3] = { 0.0f, 0.0f, 0.0f };
+
 static Vec3 ComputeWeaponAutoShift(const Mat3& weaponMap, bool hasMuzzle, const Vec3& muzzleLocal,
                                    const GunPiece* pieces, int pieceN, float wWorldScale, float ws, bool isFrozen,
-                                   Vec3* outCMin = nullptr, Vec3* outCMax = nullptr, Vec3* outMAim = nullptr)
+                                   Vec3* outCMin = nullptr, Vec3* outCMax = nullptr, Vec3* outMAim = nullptr,
+                                   bool hasGrip = false, const Vec3& gripLocal = Vec3{ 0, 0, 0 })
 {
     auto clampF = [](float v, float lo, float hi) { return v < lo ? lo : (v > hi ? hi : v); };
     Vec3 cMin = { 1e9f, 1e9f, 1e9f };
@@ -1314,31 +1335,43 @@ static Vec3 ComputeWeaponAutoShift(const Mat3& weaponMap, bool hasMuzzle, const 
     }
     Vec3 cMid = Scl(Add(cMin, cMax), 0.5f);
     Vec3 mAim = hasMuzzle ? Scl(Mul(weaponMap, muzzleLocal), wWorldScale) : Vec3{ 0, 0, 0 };
+    Vec3 gripAim = hasGrip ? Scl(Mul(weaponMap, gripLocal), wWorldScale) : Vec3{ 0, 0, 0 };
     if (outCMin) *outCMin = cMin;
     if (outCMax) *outCMax = cMax;
     if (outMAim) *outMAim = mAim;
 
     const float anchorY = hasMuzzle
         ? (pieceN >= 8 ? clampF(mAim.y, cMin.y - 0.015f * ws, cMax.y + 0.015f * ws) : mAim.y)
-        : cMid.y;
+        : (hasGrip ? gripAim.y : cMid.y);
     const float shiftR = clampF(-anchorY, -0.35f * ws, 0.35f * ws);
 
     const float targetBarrelUp = 0.025f * ws;
     const float anchorZ = hasMuzzle
         ? (pieceN >= 8 ? clampF(mAim.z, cMin.z - 0.015f * ws, cMax.z + 0.015f * ws) : mAim.z)
-        : cMid.z;
+        : (hasGrip ? gripAim.z : cMid.z);
     float shiftU = clampF(targetBarrelUp - anchorZ, -0.25f * ws, 0.30f * ws);
-    if (isFrozen && pieceN >= 8 && (cMin.z + shiftU) < -0.14f * ws) {
-        shiftU = fminf(shiftU + (-0.14f * ws - (cMin.z + shiftU)) * 0.50f, 0.30f * ws);
+    if (isFrozen && pieceN >= 8 && (cMin.z + shiftU) < -0.24f * ws) {
+        shiftU = fminf(shiftU + (-0.24f * ws - (cMin.z + shiftU)) * 0.50f, 0.30f * ws);
     }
 
-    float shiftF = (pieceN >= 8) ? (-0.10f * ws - cMin.x) : 0.0f;
-    if (hasMuzzle && (mAim.x + shiftF) < 0.16f * ws) {
-        float wantF = 0.16f * ws - mAim.x;
-        if (pieceN >= 8 && (cMin.x + wantF) > -0.02f * ws) wantF = -0.02f * ws - cMin.x;
-        if (wantF > shiftF) shiftF = wantF;
+    float shiftF = 0.0f;
+    if (hasGrip) {
+        // Anchor the weapon's real handle/wrist bone (Wpn_XW) at the player's VR controller grip instead of pinning
+        // the rear buttstock/elbow cuff (cMin.x) to -10 cm, while keeping the barrel muzzle ahead of the palm.
+        shiftF = -gripAim.x;
+        if (hasMuzzle && (mAim.x + shiftF) < 0.12f * ws) {
+            shiftF = 0.12f * ws - mAim.x;
+        }
+        shiftF = clampF(shiftF, -0.75f * ws, 0.22f * ws);
+    } else {
+        shiftF = (pieceN >= 8) ? (-0.10f * ws - cMin.x) : 0.0f;
+        if (hasMuzzle && (mAim.x + shiftF) < 0.16f * ws) {
+            float wantF = 0.16f * ws - mAim.x;
+            if (pieceN >= 8 && (cMin.x + wantF) > -0.02f * ws) wantF = -0.02f * ws - cMin.x;
+            if (wantF > shiftF) shiftF = wantF;
+        }
+        shiftF = clampF(shiftF, -0.12f * ws, 0.22f * ws);
     }
-    shiftF = clampF(shiftF, -0.12f * ws, 0.22f * ws);
     return { shiftF, shiftR, shiftU };
 }
 
@@ -2144,6 +2177,7 @@ static void SyncWeaponAttachedFX(uintptr_t comp, uintptr_t weapon, int gunSide, 
     const int side = (gunSide == 0) ? 0 : 1;
     const int elbowBone = g_arm[side].elbow;
     const int wpnBone = g_arm[side].weapon;
+    const int handBone = g_arm[side].hand;
     if (elbowBone < 0 || elbowBone >= n || wpnBone < 0 || wpnBone >= n) return;
 
     static int s_init = 0, s_tmplOff = -1, s_absTOff = -1, s_absROff = -1;
@@ -2159,11 +2193,8 @@ static void SyncWeaponAttachedFX(uintptr_t comp, uintptr_t weapon, int gunSide, 
     if (!s_pscCls || s_tmplOff < 0) return;
 
     const char* elbowName = g_sk.name[elbowBone];
-    const float* eb = a + elbowBone * 8;
-    const Mat3 bRot = BoneRot(eb);
-    const Vec3 bPos = V3(eb + 4);
-    const float bScale = (eb[7] > 0.05f && eb[7] < 10.0f) ? eb[7] : 1.0f;
-    const Mat3 bRotT = Tr(bRot);
+    const char* wpnName = g_sk.name[wpnBone];
+    const char* handName = (handBone >= 0 && handBone < n) ? g_sk.name[handBone] : "";
 
     uintptr_t comps[18] = {};
     int nc = 0;
@@ -2182,14 +2213,26 @@ static void SyncWeaponAttachedFX(uintptr_t comp, uintptr_t weapon, int gunSide, 
             uintptr_t psc = ReadU32(entry + 0x00);
             if (!psc || !IsLiveObject(psc) || !IsA(psc, s_pscCls)) continue;
             char bn[64] = "";
-            if (!FNameStr(ReadU32(entry + 0x04), bn, sizeof bn) || _stricmp(bn, elbowName) != 0) continue;
+            if (!FNameStr(ReadU32(entry + 0x04), bn, sizeof bn)) continue;
+            int mb = -1;
+            if (_stricmp(bn, elbowName) == 0) mb = elbowBone;
+            else if (_stricmp(bn, wpnName) == 0) mb = wpnBone;
+            else if (handName[0] && _stricmp(bn, handName) == 0) mb = handBone;
+            else {
+                for (int bi = 0; bi < g_sk.n && bi < n; ++bi) {
+                    if (g_gunBone[bi] && !_stricmp(g_sk.name[bi], bn)) { mb = bi; break; }
+                }
+            }
+            if (mb < 0 || mb >= n) continue;
+            const float* bb = a + mb * 8;
+            const Mat3 bRot = BoneRot(bb);
+            const Vec3 bPos = V3(bb + 4);
+            const float bScale = (bb[7] > 0.05f && bb[7] < 10.0f) ? bb[7] : 1.0f;
+            const Mat3 bRotT = Tr(bRot);
 
             uintptr_t tmpl = ReadU32(psc + s_tmplOff);
             char tn[96] = "";
             if (tmpl && IsLiveObject(tmpl)) ObjName(tmpl, tn, sizeof tn);
-            // Filter transient/one-shot non-barrel FX first (keep combined beam/muzzle PSCs like
-            // TechvoltEmitter_MuzzleFlashAndTracer_FX, Pink_Laser_Muzzleflash_FX, Tracer_RepairBeam_FX, DeathBeam,
-            // plus Gear Shredder SawBlade_Weapon_FX).
             if (!tn[0] ||
                 ContainsCI(tn, "Shell") || ContainsCI(tn, "Casing") || ContainsCI(tn, "Eject") ||
                 ContainsCI(tn, "Reload") || ContainsCI(tn, "Steam") || ContainsCI(tn, "Hit") ||
@@ -2197,11 +2240,8 @@ static void SyncWeaponAttachedFX(uintptr_t comp, uintptr_t weapon, int gunSide, 
                 continue;
             }
             bool isMuz = ContainsCI(tn, "Muzzle") || ContainsCI(tn, "Flash") ||
-                         ContainsCI(tn, "RepairBeam") || ContainsCI(tn, "DeathBeam");
-            if (!isMuz && (ContainsCI(tn, "Tracer") || ContainsCI(tn, "Beam") ||
-                           ContainsCI(tn, "Laser") || ContainsCI(tn, "Lightning"))) {
-                continue;
-            }
+                         ContainsCI(tn, "RepairBeam") || ContainsCI(tn, "DeathBeam") ||
+                         ContainsCI(tn, "Tracer") || ContainsCI(tn, "Laser") || ContainsCI(tn, "Beam");
             bool isGlow = !isMuz && (ContainsCI(tn, "Idle") || ContainsCI(tn, "Charge") ||
                                      ContainsCI(tn, "Glow") || ContainsCI(tn, "Weapon_FX") ||
                                      ContainsCI(tn, "SawBlade"));
@@ -3317,15 +3357,20 @@ void ArmsIK(uintptr_t comp, float* a, int n, bool liveDrawRefresh = false)
         int pitch, yaw;
         if (useAutoAlign) {
             const bool switched = (weapon != s_sockWep || gunSide != s_sockSide);
+            static bool s_shiftSeeded = false;
             if (switched) {
                 s_sockWep = weapon;
                 s_sockSide = gunSide;
                 s_sockOk = false;
                 s_sockDone = false;
+                s_shiftSeeded = false;
                 s_autoShift = { 0, 0, 0 };
                 s_appliedShift = { 0, 0, 0 };
                 g_autoMuzzleValid.store(false, std::memory_order_release);
+                g_muzzleInHandOk.store(false, std::memory_order_release);
             }
+            const bool hasGripAnchor = G.bindWepOk || (G.l2Ref > 1.0f);
+            const Vec3 gripAnchorLocal = G.bindWepOk ? G.wPosInE : Vec3{ G.l2Ref, 0.0f, 0.0f };
             if (switched || (!s_sockDone && g_gunPieceN > 0)) {
                 char sName[64] = "-";
                 s_sockOk = ResolveWeaponSocketMap(weapon, gunSide, G, a, s_elbMap, s_sockMuzzle, sName, sizeof sName);
@@ -3353,25 +3398,38 @@ void ArmsIK(uintptr_t comp, float* a, int n, bool liveDrawRefresh = false)
                 const float wWorldScale = fminf(fmaxf(g_cfg.weaponScale, 0.1f), 2.0f);
                 Vec3 cMin = {}, cMax = {}, mAim = {};
                 s_autoShift = ComputeWeaponAutoShift(s_elbMap, s_sockOk, s_sockMuzzle, g_gunPiece, g_gunPieceN,
-                                                     wWorldScale, wsNow, true, &cMin, &cMax, &mAim);
-                if (switched) s_appliedShift = s_autoShift;
+                                                     wWorldScale, wsNow, true, &cMin, &cMax, &mAim,
+                                                     hasGripAnchor, gripAnchorLocal);
+                if (switched || (!s_shiftSeeded && (g_gunPieceN > 0 || s_sockOk))) {
+                    s_appliedShift = s_autoShift;
+                    if (g_gunPieceN > 0 || s_sockOk) s_shiftSeeded = true;
+                }
                 const float cmScale = 100.0f / wsNow;
                 Vec3 finalMuz = Add(mAim, s_autoShift);
                 char wn[64] = "?";
                 ObjName(ObjClass(weapon), wn, sizeof wn);
-                Log("body: auto-align %s (%c, Frame-0 elbow): rawMuz=(%.1f,%.1f,%.1f) -> shift=(%.1f,%.1f,%.1f) cm, finalMuz=(%.1f,%.1f,%.1f) cm",
+                Log("body: auto-align %s (%c, Frame-0 elbow): rawMuz=(%.1f,%.1f,%.1f) cX=[%.1f..%.1f] cm -> shift=(%.1f,%.1f,%.1f) cm, finalMuz=(%.1f,%.1f,%.1f) cm",
                     wn, gunSide ? 'R' : 'L', mAim.x, mAim.y, mAim.z,
+                    cMin.x * cmScale, cMax.x * cmScale,
                     s_autoShift.x * cmScale, s_autoShift.y * cmScale, s_autoShift.z * cmScale,
                     finalMuz.x * cmScale, finalMuz.y * cmScale, finalMuz.z * cmScale);
             }
             if (!liveDrawRefresh && s_sockOk && !nativeAnimNow) {
                 const float wsNow = fmaxf(CameraWorldScale(), 50.0f);
                 const float wWorldScale = fminf(fmaxf(g_cfg.weaponScale, 0.1f), 2.0f);
-                s_autoShift = ComputeWeaponAutoShift(s_elbMap, true, s_sockMuzzle, g_gunPiece, g_gunPieceN, wWorldScale, wsNow, true);
-                const float sa = morphDt > 0.0f ? (1.0f - expf(-morphDt / 0.05f)) : 1.0f;
-                s_appliedShift = Add(s_appliedShift, Scl(Sub(s_autoShift, s_appliedShift), sa));
-            } else if (switched) {
+                s_autoShift = ComputeWeaponAutoShift(s_elbMap, true, s_sockMuzzle, g_gunPiece, g_gunPieceN,
+                                                     wWorldScale, wsNow, true, nullptr, nullptr, nullptr,
+                                                     hasGripAnchor, gripAnchorLocal);
+                if (!s_shiftSeeded) {
+                    s_appliedShift = s_autoShift;
+                    s_shiftSeeded = true;
+                } else {
+                    const float sa = morphDt > 0.0f ? (1.0f - expf(-morphDt / 0.05f)) : 1.0f;
+                    s_appliedShift = Add(s_appliedShift, Scl(Sub(s_autoShift, s_appliedShift), sa));
+                }
+            } else if (switched || (!s_shiftSeeded && (g_gunPieceN > 0 || s_sockOk))) {
                 s_appliedShift = s_autoShift;
+                if (g_gunPieceN > 0 || s_sockOk) s_shiftSeeded = true;
             }
             g_weaponMap = G.bindWepOk ? Mul(s_elbMap, G.wFromE) : Mul(s_elbMap, g_gunPieceWpnInElbRot);
             g_weaponMapOk = true;
@@ -3383,8 +3441,13 @@ void ArmsIK(uintptr_t comp, float* a, int n, bool liveDrawRefresh = false)
                 g_autoMuzzleU.store(finalMuz.z / wsNow, std::memory_order_relaxed);
                 g_autoMuzzleF.store(fmaxf(finalMuz.x, 0.0f) / wsNow, std::memory_order_relaxed);
                 g_autoMuzzleValid.store(true, std::memory_order_release);
+                g_muzzleInHand[0].store(finalMuz.x, std::memory_order_relaxed);
+                g_muzzleInHand[1].store(finalMuz.y, std::memory_order_relaxed);
+                g_muzzleInHand[2].store(finalMuz.z, std::memory_order_relaxed);
+                g_muzzleInHandOk.store(true, std::memory_order_release);
             } else {
                 g_autoMuzzleValid.store(false, std::memory_order_release);
+                g_muzzleInHandOk.store(false, std::memory_order_release);
             }
         } else {
             s_sockWep = 0;
@@ -3392,6 +3455,7 @@ void ArmsIK(uintptr_t comp, float* a, int n, bool liveDrawRefresh = false)
             s_autoShift = { 0, 0, 0 };
             s_appliedShift = { 0, 0, 0 };
             g_autoMuzzleValid.store(false, std::memory_order_release);
+            g_muzzleInHandOk.store(false, std::memory_order_release);
         }
         const float* wb = (G.weapon >= 0) ? (a + G.weapon * 8) : (a + G.elbow * 8);
         const float* hb = a + G.hand * 8;
@@ -3827,7 +3891,7 @@ void ArmsIK(uintptr_t comp, float* a, int n, bool liveDrawRefresh = false)
                 int ngc = GunMeshComps(weapon, gComps, 16);
                 static int boundsOff = PropOffset("Engine.PrimitiveComponent.Bounds");
                 if (ngc > 0 && boundsOff > 0) {
-                    Vec3 wg = Add(cf.pos, Scl(Mul(cf.rot, gunElbPos), cf.scale));
+                    Vec3 wg = Add(cf.pos, Scl(Mul(cf.rot, grip), cf.scale));
                     Mat3 aw = Mul(cf.rot, ctrl);
                     for (int ci = 0; ci < ngc; ++ci) {
                         float bo[3] = {}, be[3] = {};
@@ -11026,6 +11090,34 @@ bool BodyWeaponMuzzleWorldTransform(float outPos[3], int outRot[3], float outAxe
         for (int i = 0; i < 9; ++i) outAxes[i] = g_liveMuzzleAxes[i].load(std::memory_order_relaxed);
     }
     return true;
+}
+
+bool BodyWeaponMuzzleInHand(float outHandLocal[3])
+{
+    if (!outHandLocal || !g_muzzleInHandOk.load(std::memory_order_acquire)) return false;
+    outHandLocal[0] = g_muzzleInHand[0].load(std::memory_order_relaxed);
+    outHandLocal[1] = g_muzzleInHand[1].load(std::memory_order_relaxed);
+    outHandLocal[2] = g_muzzleInHand[2].load(std::memory_order_relaxed);
+    return true;
+}
+
+void BodySetPredictedMuzzleWorld(const float pos[3], const float axes[9])
+{
+    if (!pos || !axes) return;
+    Mat3 rm = { {
+        { axes[0], axes[3], axes[6] },
+        { axes[1], axes[4], axes[7] },
+        { axes[2], axes[5], axes[8] }
+    } };
+    int r[3] = {};
+    MatToRotator(rm, r[0], r[1], r[2]);
+    for (int i = 0; i < 3; ++i) {
+        g_liveMuzzleW[i].store(pos[i], std::memory_order_relaxed);
+        g_liveMuzzleRot[i].store(r[i], std::memory_order_relaxed);
+    }
+    for (int i = 0; i < 9; ++i) g_liveMuzzleAxes[i].store(axes[i], std::memory_order_relaxed);
+    g_liveMuzzleAt.store(GetTickCount(), std::memory_order_relaxed);
+    g_liveMuzzleOk.store(true, std::memory_order_release);
 }
 
 bool BodyIsManagedWeaponFX(uintptr_t psc)

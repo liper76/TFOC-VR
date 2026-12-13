@@ -21,7 +21,17 @@ DWORD siteSeen;
 std::atomic<int> holding{ -1 };
 Vec3 pickedAt;
 DWORD insertedAt;
+bool insertedNativeFuse;
 DWORD lastBuzzAt;
+uintptr_t loggedNativePinActor;
+
+struct FuseNativePin {
+    uintptr_t actor;
+    uintptr_t comp;
+    uint32_t absT;
+    float trans[3];
+    bool active;
+} g_nativePin;
 
 // Cached nearby TnInteractFuseBox actors (fed from shared pull.cpp scan + UseableInteract -> zero sync ForEachActor!)
 uintptr_t g_scannedSite;
@@ -285,8 +295,8 @@ bool DumpCompBonesAndFindFrontSlot(uintptr_t comp, const float origin[3], const 
         float wy = l2w[13] + l2w[1] * bone[4] + l2w[5] * bone[5] + l2w[9] * bone[6];
         float wz = l2w[14] + l2w[2] * bone[4] + l2w[6] * bone[5] + l2w[10] * bone[6];
         if (logNow) Log("fuse:     Bone[%u] '%s' world=(%.1f %.1f %.1f)", bi, bn, wx, wy, wz);
-        // Look for front faceplate bones at chest/receptacle height (60..240 uu above origin.z, centered near console)
-        if (bi >= 2 && wz >= origin[2] + 60.0f && wz <= origin[2] + 240.0f) {
+        // Look for front faceplate bones up to 340 uu above origin.z (captures upper receptacle C_Robo01_XT)
+        if (bi >= 2 && wz >= origin[2] + 60.0f && wz <= origin[2] + 340.0f) {
             float dx = wx - origin[0], dy = wy - origin[1];
             float proj = dx * fwd.x + dy * fwd.y;
             float side = fabsf(-dx * fwd.y + dy * fwd.x);
@@ -299,14 +309,17 @@ bool DumpCompBonesAndFindFrontSlot(uintptr_t comp, const float origin[3], const 
     if (frontBones.empty()) return false;
     Vec3 sum = {};
     int cnt = 0;
+    float bestZ = -1e9f;
     for (const auto& fc : frontBones) {
-        if (fc.proj >= maxProj - 25.0f) {
+        if (fc.proj >= maxProj - 30.0f) {
             sum.x += fc.pos.x; sum.y += fc.pos.y; sum.z += fc.pos.z;
+            if (fc.pos.z > bestZ) bestZ = fc.pos.z;
             cnt++;
         }
     }
     if (cnt <= 0) return false;
-    outFrontSlot = { sum.x / cnt, sum.y / cnt, sum.z / cnt };
+    // Prefer the upper faceplate bone Z so the physical target never drops below the receptacle opening
+    outFrontSlot = { sum.x / cnt, sum.y / cnt, bestZ > -1e8f ? bestZ : (sum.z / cnt) };
     return true;
 }
 
@@ -416,14 +429,20 @@ bool ResolveRealFuseSlotWorld(uintptr_t actor, const float origin[3], const Mat3
                     }
                     if (!okS) continue;
                     int score = 0;
-                    for (int ak = 0; ak < attachedSockN; ++ak) {
-                        if (!_stricmp(sNm, attachedSockStr[ak])) score = 100;
+                    if (!StrContainsCI(sNm, "Placement")) {
+                        for (int ak = 0; ak < attachedSockN; ++ak) {
+                            if (!_stricmp(sNm, attachedSockStr[ak])) score = 100;
+                        }
                     }
-                    if (score == 0 && (StrContainsCI(sNm, "fuse") || StrContainsCI(sNm, "slot") ||
-                                       StrContainsCI(sNm, "insert") || StrContainsCI(sNm, "plug") ||
-                                       StrContainsCI(sNm, "attach"))) {
+                    if (score == 0 && !StrContainsCI(sNm, "Placement") &&
+                        (StrContainsCI(sNm, "fuse") || StrContainsCI(sNm, "slot") ||
+                         StrContainsCI(sNm, "insert") || StrContainsCI(sNm, "plug") ||
+                         StrContainsCI(sNm, "attach"))) {
                         score = 80;
                     }
+                    // Reject far actor-stand sockets (e.g. PlacementSocket ~375 uu in front of the console)
+                    float sdx = sp[0] - origin[0], sdy = sp[1] - origin[1];
+                    if (sdx * sdx + sdy * sdy > 220.0f * 220.0f) score = 0;
                     if (score > sockBestScore) {
                         sockBestScore = score;
                         sockCand = { sp[0], sp[1], sp[2] };
@@ -440,20 +459,23 @@ bool ResolveRealFuseSlotWorld(uintptr_t actor, const float origin[3], const Mat3
 
     auto nearOrigin = [&](Vec3 p) -> bool {
         float dx = p.x - origin[0], dy = p.y - origin[1], dz = p.z - origin[2];
-        return (dx * dx + dy * dy + dz * dz) < 250.0f * 250.0f;
+        return (dx * dx + dy * dy + dz * dz) < 380.0f * 380.0f;
     };
     if (sockBestScore >= 80 && nearOrigin(sockCand)) {
         outSlotWorld = sockCand;
+        if (outSlotWorld.z < hotspotWorld.z) outSlotWorld.z = hotspotWorld.z;
         if (logNow) Log("fuse: picked real skeletal slot (%.1f %.1f %.1f, score=%d)", outSlotWorld.x, outSlotWorld.y, outSlotWorld.z, sockBestScore);
         return true;
     }
     if (haveAttachedCand && nearOrigin(attachedSlotCand)) {
         outSlotWorld = attachedSlotCand;
+        if (outSlotWorld.z < hotspotWorld.z) outSlotWorld.z = hotspotWorld.z;
         if (logNow) Log("fuse: picked real AttachedMeshes bounds (%.1f %.1f %.1f)", outSlotWorld.x, outSlotWorld.y, outSlotWorld.z);
         return true;
     }
     if (haveFrontBoneCand && nearOrigin(frontBoneCand)) {
         outSlotWorld = frontBoneCand;
+        if (outSlotWorld.z < hotspotWorld.z) outSlotWorld.z = hotspotWorld.z;
         if (logNow) Log("fuse: picked real front faceplate receptacle (%.1f %.1f %.1f)", outSlotWorld.x, outSlotWorld.y, outSlotWorld.z);
         return true;
     }
@@ -540,6 +562,83 @@ void UpdateFuseMeshInHand(uintptr_t actor, uintptr_t pawn, int heldHand, bool in
     memcpy((void*)(m + g_off.compRot), targetRot, sizeof targetRot);
 }
 
+void RestoreNativeFusePin()
+{
+    if (!g_nativePin.active) return;
+    if (IsLiveObject(g_nativePin.comp) && ActorAlive(g_nativePin.actor)) {
+        if (g_off.absT >= 0 && g_off.absTMask)
+            *(volatile uint32_t*)(g_nativePin.comp + g_off.absT) =
+                (ReadU32(g_nativePin.comp + g_off.absT) & ~g_off.absTMask) | (g_nativePin.absT & g_off.absTMask);
+        if (g_off.translation >= 0)
+            memcpy((void*)(g_nativePin.comp + g_off.translation), g_nativePin.trans, sizeof g_nativePin.trans);
+        if (g_off.reattach >= 0 && g_off.reattachMask)
+            *(volatile uint32_t*)(g_nativePin.comp + g_off.reattach) = ReadU32(g_nativePin.comp + g_off.reattach) | g_off.reattachMask;
+    }
+    g_nativePin = {};
+}
+
+void UpdateSeatedNativeFusePin(uintptr_t actor)
+{
+    if (!actor || g_off.attached < 0 || g_off.absT < 0 || g_off.translation < 0) return;
+    uintptr_t data = ReadU32(actor + g_off.attached);
+    uint32_t num = ReadU32(actor + g_off.attached + 4);
+    if (!data || num == 0 || num > 16) return;
+
+    // Pick AttachedMeshes[0] (or first visible fuse mesh) so the inserted fuse rotates/locks strictly
+    // in-place at socketWorld without replaying a push-in translation from PlacementSocket.
+    uintptr_t targetComp = 0;
+    for (uint32_t i = 0; i < num; ++i) {
+        uintptr_t c = ReadU32(data + i * 8);
+        if (!c || !IsObjValid(c)) continue;
+        char cn[64] = "";
+        if (!ObjName(ObjClass(c), cn, sizeof cn) || !strstr(cn, "MeshComponent")) continue;
+        if (!targetComp) targetComp = c;
+        if (g_off.hiddenGame >= 0 && g_off.hiddenMask && (ReadU32(c + g_off.hiddenGame) & g_off.hiddenMask) == 0) {
+            targetComp = c;
+            break;
+        }
+    }
+    if (!targetComp) return;
+
+    if (!g_nativePin.active || g_nativePin.comp != targetComp || g_nativePin.actor != actor) {
+        RestoreNativeFusePin();
+        g_nativePin.actor = actor;
+        g_nativePin.comp = targetComp;
+        g_nativePin.absT = ReadU32(targetComp + g_off.absT);
+        ReadField(targetComp + g_off.translation, g_nativePin.trans, sizeof g_nativePin.trans);
+        g_nativePin.active = true;
+    }
+
+    if (actor != loggedNativePinActor) {
+        loggedNativePinActor = actor;
+        static int oAnims = -2, oSeqName = -1, oCurTime = -1;
+        if (oAnims == -2) {
+            oAnims = PropOffset("Engine.SkeletalMeshComponent.Animations");
+            oSeqName = PropOffset("Engine.AnimNodeSequence.AnimSeqName");
+            oCurTime = PropOffset("Engine.AnimNodeSequence.CurrentTime");
+        }
+        char seq[64] = "-";
+        float ct = -1.0f;
+        if (oAnims >= 0) {
+            uintptr_t animObj = ReadU32(targetComp + oAnims);
+            if (animObj && IsObjValid(animObj)) {
+                if (oSeqName >= 0) FNameStr(ReadU32(animObj + oSeqName), seq, sizeof seq);
+                if (oCurTime >= 0) ReadField(animObj + oCurTime, &ct, 4);
+            }
+        }
+        float lp[3] = {}, bp[3] = {};
+        bool hid = false;
+        ComputeCompWorldPoint(targetComp, lp, bp, &hid);
+        Log("fuse: seated native pin comp=%08X seq='%s' t=%.2f hid=%d preL2W=(%.1f %.1f %.1f) -> pin=(%.1f %.1f %.1f)",
+            (unsigned)targetComp, seq, ct, hid ? 1 : 0, lp[0], lp[1], lp[2], socketWorld.x, socketWorld.y, socketWorld.z);
+    }
+
+    if (g_off.absTMask) *(volatile uint32_t*)(targetComp + g_off.absT) = ReadU32(targetComp + g_off.absT) | g_off.absTMask;
+    float pW[3] = { socketWorld.x, socketWorld.y, socketWorld.z };
+    memcpy((void*)(targetComp + g_off.translation), pW, sizeof pW);
+    *(volatile uint32_t*)(targetComp + 0x38) |= 0x04u;
+}
+
 void FuseHoldEnd()
 {
     if (!g_hold.actor) return;
@@ -610,6 +709,8 @@ void SetSite(uintptr_t actor, Vec3 socket = {}, Vec3 normal = {}, Vec3 sockW = {
     if (actor != fuseSite || now - siteSeen >= 250) {
         holding.store(-1, std::memory_order_release);
         insertedAt = 0;
+        insertedNativeFuse = false;
+        loggedNativePinActor = 0;
     }
     fuseSite = actor;
     socketAt = socket;
@@ -630,6 +731,7 @@ void FuseUpdate(uintptr_t pawn)
     if (!pawn || !WeaponsRobotForm()) {
         SetSite(0);
         RestoreFuseMesh();
+        RestoreNativeFusePin();
         FuseHoldEnd();
         return;
     }
@@ -656,6 +758,7 @@ void FuseUpdate(uintptr_t pawn)
     if (!IsFuseBoxActor(actor) || g_off.rot < 0 || g_off.hotspot < 0 || g_off.desired < 0) {
         SetSite(0);
         RestoreFuseMesh();
+        RestoreNativeFusePin();
         FuseHoldEnd();
         return;
     }
@@ -703,18 +806,28 @@ void FuseUpdate(uintptr_t pawn)
 
     int heldNow = holding.load(std::memory_order_acquire);
     bool insertingNow = false;
+    bool nativeInsertActive = false;
     {
         std::lock_guard<std::mutex> lock(fuseMutex);
-        insertingNow = insertedAt && GetTickCount() - insertedAt < 1300;
+        DWORD elapsed = insertedAt ? (GetTickCount() - insertedAt) : 0xFFFFFFFFu;
+        if (insertedNativeFuse && elapsed >= 2800u) {
+            insertedNativeFuse = false;
+            loggedNativePinActor = 0;
+        }
+        insertingNow = insertedAt && elapsed < 1300u;
+        nativeInsertActive = insertedNativeFuse && elapsed < 2800u;
     }
-    if (!WeaponsHoldingFuse() && (heldNow >= 0 || insertingNow)) {
+    if (!WeaponsHoldingFuse() && !nativeInsertActive && (heldNow >= 0 || insertingNow)) {
+        RestoreNativeFusePin();
         FuseHoldUpdate(actor, pawn);
         UpdateFuseMeshInHand(actor, pawn, heldNow, insertingNow);
-    } else if (WeaponsHoldingFuse() && insertingNow) {
-        // Keep auto-walk neutralized when natively holding TnWeaponFuse and inserting!
+    } else if (nativeInsertActive || (WeaponsHoldingFuse() && insertingNow)) {
+        // Native fuse insertion: neutralize auto-walk AND pin AttachedMeshes in-place at socketWorld during twist!
         FuseHoldUpdate(actor, pawn);
         RestoreFuseMesh();
+        UpdateSeatedNativeFusePin(actor);
     } else {
+        RestoreNativeFusePin();
         RestoreFuseMesh();
         if (g_hold.actor) FuseHoldEnd();
     }
@@ -755,6 +868,8 @@ bool FuseInput(bool eligible, const bool fresh[2], const bool down[2], const VRH
     if (!eligible || !head.valid || !fuseSite || now - siteSeen >= 250) {
         holding.store(-1, std::memory_order_release);
         insertedAt = 0;
+        insertedNativeFuse = false;
+        loggedNativePinActor = 0;
         return false;
     }
     if (insertedAt && now - insertedAt < 1200) {
@@ -790,6 +905,8 @@ bool FuseInput(bool eligible, const bool fresh[2], const bool down[2], const VRH
                 VRBuzz(hand, 0.85f, 0.09f);
                 holding.store(-1, std::memory_order_release);
                 insertedAt = now;
+                insertedNativeFuse = true;
+                loggedNativePinActor = 0;
                 use = true;
                 Log("fuse: physically inserted held TnWeaponFuse with %s hand (prox), triggering native Use",
                     hand ? "right" : "left");

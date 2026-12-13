@@ -31,6 +31,7 @@
 
 bool BodyIsBruticus();
 float VRKickPhase();
+std::atomic<bool> g_mpSessionActive{ false };
 
 namespace {
 
@@ -3237,6 +3238,25 @@ DWORD WINAPI NetPoseThread(LPVOID)
                     }
                 }
             }
+
+            // Refresh multiplayer session state for thread-safe voice/radio/chat gating
+            {
+                int gwNm = -1;
+                bool gwDrv = false;
+                const bool haveGw = ReadGWorldNetState(&gwNm, &gwDrv);
+                bool hasNetSess = false;
+                {
+                    std::lock_guard<std::mutex> lk(g_mu);
+                    hasNetSess = g_hostBeaconActive || (g_ui.role != "IDLE") || (g_ui.lobbyId != 0) || (g_ui.peers > 0);
+                }
+                bool mp = false;
+                if (CameraInGameplay()) {
+                    mp = (haveGw && gwNm >= 1) || (haveGw && gwDrv) || hasNetSess;
+                } else if (CameraIsLobbyOrCustomMap()) {
+                    mp = hasNetSess;
+                }
+                g_mpSessionActive.store(mp, std::memory_order_release);
+            }
         }
 
         // Host migration: the host's plan to its clients, a client's heartbeat to its host
@@ -5854,8 +5874,14 @@ void NetOnChatSubmitted(const std::string& utf8Text, bool teamOnly)
     TextChatSendLocal(utf8Text, teamOnly);
 }
 
+bool NetIsMultiplayerSession()
+{
+    return g_mpSessionActive.load(std::memory_order_acquire);
+}
+
 void NetQueueVoicePkt(const VrNetVoicePkt& pkt)
 {
+    if (!NetIsMultiplayerSession()) return;
     std::lock_guard<std::mutex> lk(g_ch2ExtraMu);
     if (g_voiceTxQ.size() < 24) g_voiceTxQ.push_back(pkt);
 }
@@ -5890,11 +5916,28 @@ std::string NetLookupPeerName(uint64_t senderId)
 
 void NetSetLocalVoiceContext(const float headPos[3], const float headRight[3], int teamId, bool inLobby)
 {
-    std::lock_guard<std::mutex> lk(g_voiceCtxMu);
-    if (headPos) memcpy(g_vcHeadPos, headPos, 12);
-    if (headRight) memcpy(g_vcHeadRight, headRight, 12);
-    g_vcTeamId = teamId;
-    g_vcInLobby = inLobby;
+    {
+        std::lock_guard<std::mutex> lk(g_voiceCtxMu);
+        if (headPos) memcpy(g_vcHeadPos, headPos, 12);
+        if (headRight) memcpy(g_vcHeadRight, headRight, 12);
+        g_vcTeamId = teamId;
+        g_vcInLobby = inLobby;
+    }
+    int gwNm = -1;
+    bool gwDrv = false;
+    const bool haveGw = ReadGWorldNetState(&gwNm, &gwDrv);
+    bool hasNetSess = false;
+    {
+        std::lock_guard<std::mutex> lk(g_mu);
+        hasNetSess = g_hostBeaconActive || (g_ui.role != "IDLE") || (g_ui.lobbyId != 0) || (g_ui.peers > 0);
+    }
+    bool mp = false;
+    if (CameraInGameplay()) {
+        mp = (haveGw ? (gwNm >= 1 || gwDrv) : (LiveGameNetMode() >= 1)) || hasNetSess;
+    } else if (CameraIsLobbyOrCustomMap()) {
+        mp = hasNetSess;
+    }
+    g_mpSessionActive.store(mp, std::memory_order_release);
 }
 
 void NetGetLocalVoiceContext(float headPos[3], float headRight[3], int& teamId, bool& inLobby)

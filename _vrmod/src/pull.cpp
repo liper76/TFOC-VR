@@ -2856,7 +2856,7 @@ static bool BruticusApplySmash(uintptr_t pawn, uintptr_t primaryTarget, const fl
                 // Authentic vanilla TFOC 2-hit melee pacing: Hit #1 deals ~58% HP (above heavy hit-reaction threshold!)
                 // triggering authentic knockdown/stagger via TnDamageSweeper.OnHitActor, and Hit #2 finishes!
                 // Grimlock uses raw vanilla 165 TnDamageTypeEnergoSword damage uncapped, and MP PvP is uncapped!
-                if (!EngineIsMultiplayer(pawn) && !WeaponsSwordDuel() && !BodyIsGrimlock() &&
+                if (!EngineIsMultiplayer(pawn) && !BodyIsGrimlock() &&
                     haveHp && hpMax >= 40 && hpBefore > (int)(hpMax * 0.58f)) {
                     float cap1 = fmaxf((float)hpMax * 0.58f, 45.0f);
                     if (sendDmg > cap1) sendDmg = cap1;
@@ -5230,8 +5230,9 @@ static void BruticusAndKickUpdate(uintptr_t pawn, float dt)
     // from double-striking the same enemy within one swing (guarantees authentic multi-hit vanilla balance + full reactions!)
     static struct { uintptr_t actor; DWORD at; } s_targetHitLock[8];
     auto targetRecentlyHit = [&](uintptr_t act) -> bool {
+        const DWORD lockMs = WeaponsSwordDuel() ? 750u : 450u;
         for (const auto& e : s_targetHitLock)
-            if (e.actor == act && now - e.at < 450u) return true;
+            if (e.actor == act && now - e.at < lockMs) return true;
         return false;
     };
     auto markTargetHit = [&](uintptr_t act) {
@@ -5381,7 +5382,7 @@ static void BruticusAndKickUpdate(uintptr_t pawn, float dt)
                 }
             }
             float minSpd = isBrut ? ((h == 1 && !rightEmpty) ? 2.55f : 2.25f)
-                         : swordBlade ? (duelSword ? 1.55f : 1.65f)
+                         : swordBlade ? (duelSword ? 2.05f : 1.65f)
                          : grimShield ? 1.70f
                          : 2.10f;
 
@@ -5467,7 +5468,7 @@ static void BruticusAndKickUpdate(uintptr_t pawn, float dt)
             }
 
             const bool stdMelee = !isBrut && !swordBlade && !grimShield;
-            const bool mpStdMelee = EngineIsMultiplayer(pawn) && stdMelee;
+            const bool mpStdMelee = (EngineIsMultiplayer(pawn) && stdMelee) || duelSword;
             struct MpSwingSample { DWORD at; Vec3f relM; float speedM; };
             static MpSwingSample s_mpSwing[2][16] = {};
             static int s_mpSwingHead[2] = {}, s_mpSwingCount[2] = {};
@@ -5513,9 +5514,10 @@ static void BruticusAndKickUpdate(uintptr_t pawn, float dt)
             // (b) Universal Boneworks physical contact melee (requires REAL deliberate punch/swing force — never breaks on gentle touch!):
             // Normal characters (SP & MP) match vanilla arena melee cadence (950 ms shared cross-hand); Bruticus & Grimlock unchanged.
             const DWORD stdCdMs = 950u;
-            const DWORD smashCdMs = stdMelee ? stdCdMs : isBrut ? 185u : swordBlade ? 260u : 310u;
+            const DWORD sharedCdMs = duelSword ? 800u : stdCdMs;
+            const DWORD smashCdMs = stdMelee ? stdCdMs : isBrut ? 185u : duelSword ? 800u : swordBlade ? 260u : 310u;
             const bool smashOnCd = (g_brutHands.smashAt[h] && now >= g_brutHands.smashAt[h] && (now - g_brutHands.smashAt[h] < smashCdMs)) ||
-                                   (stdMelee && s_stdLastMeleeAt && now >= s_stdLastMeleeAt && (now - s_stdLastMeleeAt < stdCdMs));
+                                   ((stdMelee || duelSword) && s_stdLastMeleeAt && now >= s_stdLastMeleeAt && (now - s_stdLastMeleeAt < sharedCdMs));
             // The sword hand carrying an impaled enemy does not strike: its swings fling or pull the enemy off (2b below).
             const bool bladeLoaded = (h == 1 && g_impale.actor != 0);
             if (!handBusyGrab && !handBusyExec && !handBusyShield && !brutFlameRight && !turnTeleGuarded && !bladeLoaded && (now >= g_brutHands.smashAt[h])) {
@@ -5654,7 +5656,7 @@ static void BruticusAndKickUpdate(uintptr_t pawn, float dt)
                             hit = false;
                         }
                         if (hit && hkCheck == kBrutEnemy && (!allowThrustMisc && PawnIsDead(hitActor) || IsFriendlyPawn(pawn, hitActor) ||
-                            (!isBrut && !WeaponsSwordDuel() && targetRecentlyHit(hitActor)))) {
+                            (!isBrut && targetRecentlyHit(hitActor)))) {
                             hit = false;
                         }
                         if (hit && stdMelee && hkCheck == kBrutEnemy && effSpdM < minSpd) {
@@ -5688,11 +5690,11 @@ static void BruticusAndKickUpdate(uintptr_t pawn, float dt)
                     }
                     if (hit) {
                         g_brutHands.smashAt[h] = now;
-                        if (stdMelee) s_stdLastMeleeAt = now;
+                        if (stdMelee || duelSword) s_stdLastMeleeAt = now;
                         g_meleeCdStart[h].store(now, std::memory_order_relaxed);
                         g_meleeCdDur[h].store(smashCdMs, std::memory_order_relaxed);
                         g_meleeEarlyAt[h].store(0, std::memory_order_relaxed);
-                        if (stdMelee) {
+                        if (stdMelee || duelSword) {
                             g_meleeCdStart[1 - h].store(now, std::memory_order_relaxed);
                             g_meleeCdDur[1 - h].store(smashCdMs, std::memory_order_relaxed);
                             g_meleeEarlyAt[1 - h].store(0, std::memory_order_relaxed);
@@ -5715,7 +5717,7 @@ static void BruticusAndKickUpdate(uintptr_t pawn, float dt)
                         float dmg = isBrut ? brutDmg
                                   : grimSword ? ((hk == kBrutEnemy) ? (fmaxf(vanillaDmg, 175.0f) + fminf(fmaxf((effSpdM - 1.65f) / 2.20f, 0.0f), 1.0f) * 185.0f)
                                                                   : fminf(fmaxf(effSpdM * 185.0f, 175.0f), 440.0f))
-                                  : duelSword ? fminf(fmaxf(effSpdM * 95.0f, 140.0f), 320.0f)
+                                  : duelSword ? ((hk == kBrutEnemy) ? fminf(fmaxf(vanillaDmg, 55.0f), 95.0f) : fminf(fmaxf(effSpdM * 85.0f, 110.0f), 220.0f))
                                   : grimShield ? ((hk == kBrutEnemy) ? shieldFinalDmg : fminf(fmaxf(effSpdM * 135.0f, 150.0f), 340.0f))
                                   : (hk == kBrutEnemy) ? vanillaDmg
                                   : fminf(fmaxf(effSpdM * 55.0f, 90.0f), 175.0f);

@@ -617,6 +617,8 @@ bool BodyWeaponMuzzleOffset(float outRightUpFwdM[3]);              // body.cpp: 
 bool BodyWeaponAutoForegrip(float outFg[3]);                       // body.cpp: auto-computed foregrip position from gun muzzle/bounds
 bool BodyWeaponMuzzleWorld(float outWorld[3]);
 bool BodyWeaponMuzzleWorldTransform(float outPos[3], int outRot[3], float outAxes[9]);
+bool BodyWeaponMuzzleInHand(float outHandLocal[3]);
+void BodySetPredictedMuzzleWorld(const float pos[3], const float axes[9]);
 bool BodyIsManagedWeaponFX(uintptr_t psc);                     // body.cpp: exact live 3D world muzzle tip of posed gun
 bool BodyExecutionAnimActive(uintptr_t pawn); // body.cpp: true while Grimlock/robot plays a native Grapple_Execution/Assassinate custom anim
 void BodyTriggerSwordHitStop(float durationSec, float drag01 = 0.18f); // body.cpp: brief blade-bite hit-stop on Grimlock sword hit

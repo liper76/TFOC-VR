@@ -76,6 +76,7 @@ void NetRefreshCustomContent();
 void NetUiHost();
 void NetUiUpdateServer();
 bool NetIsHostingServer();
+bool NetIsMultiplayerSession();
 std::string NetGetCurrentHostUrl();
 void NetUiRefreshServers();
 void NetUiSetServerFilter(int filter);

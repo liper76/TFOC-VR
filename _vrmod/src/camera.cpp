@@ -2148,7 +2148,10 @@ static int __fastcall HookLineCheck(void* world, void* edx, uint8_t* hit, void* 
 {
     uintptr_t pawn = g_playerPawn;
     const bool onTurret = pawn && WeaponsMountedTurret(pawn);
-    if (!pawn || (!onTurret && (uintptr_t)source != pawn) || GetCurrentThreadId() != g_gameTid || g_fp.location <= 0)
+    static int oWepLc = -2;
+    if (oWepLc == -2) oWepLc = PropOffset("Engine.Pawn.weapon");
+    uintptr_t curWepLc = (pawn && oWepLc > 0) ? ReadU32(pawn + oWepLc) : 0;
+    if (!pawn || (!onTurret && (uintptr_t)source != pawn && (!curWepLc || (uintptr_t)source != curWepLc)) || GetCurrentThreadId() != g_gameTid || g_fp.location <= 0)
         return g_origLineCheck(world, edx, hit, source, unused, end, start, flags, extent, a, b);
     float s2[3], e2[3], l[3], len = 0.0f, along = 0.0f, fromPawn = 1e9f;
     bool moved = false, fresh = GetTickCount() - g_shotAimTick < 250;
@@ -2190,7 +2193,11 @@ static int __fastcall HookLineCheck(void* world, void* edx, uint8_t* hit, void* 
             if (aimed && !offRay && t > 1.0f && WorldWallHit(pawn, ao, start, &wt)) offRay = true;
             if (aimed && offRay) {
                 s2[0] = g_aimPov.x; s2[1] = g_aimPov.y; s2[2] = g_aimPov.z;
-                for (int k = 0; k < 3; k++) e2[k] = s2[k] + l[k];
+                if (along > 0.99f) {
+                    for (int k = 0; k < 3; k++) e2[k] = s2[k] + l[k];
+                } else {
+                    e2[0] = s2[0] + ad.x * len; e2[1] = s2[1] + ad.y * len; e2[2] = s2[2] + ad.z * len;
+                }
                 moved = true;
             }
         }
@@ -2344,9 +2351,16 @@ static void UpdatePlayerProjectileRoll(uintptr_t pawn)
         if (!pawn) return;
     }
 
+    static bool s_trigWasDown = false;
+    static unsigned s_lastProjShot = 0;
     XINPUT_GAMEPAD pad = {};
-    if ((VRGetPad(pad) && pad.bRightTrigger > 20) || WeaponsAnimActive())
-        s_scanUntil = now + 1000u;
+    const bool trigDown = VRGetPad(pad) && pad.bRightTrigger > 20;
+    unsigned curProjShot = WeaponsShotCount();
+    const bool shotFired = (curProjShot != s_lastProjShot);
+    s_lastProjShot = curProjShot;
+    if (trigDown || s_trigWasDown || WeaponsAnimActive() || shotFired)
+        s_scanUntil = now + 1200u;
+    s_trigWasDown = trigDown;
 
     for (int i = 0; i < 24; ++i) {
         if (!s_proj[i].actor) continue;
@@ -2374,7 +2388,7 @@ static void UpdatePlayerProjectileRoll(uintptr_t pawn)
         s_lastScanAt = now;
         char wname[96] = {};
         WeaponsInHandName(wname, sizeof wname);
-        if (!strstr(wname, "FlameThrower") && !strstr(wname, "Shotgun")) {
+        if (!strstr(wname, "FlameThrower")) {
             static int oWep = -2, oSimProjs = -2;
             if (oWep == -2) {
                 oWep = PropOffset("Engine.Pawn.weapon");
@@ -2415,7 +2429,7 @@ static void UpdatePlayerProjectileRoll(uintptr_t pawn)
             bool hasMuz = BodyWeaponMuzzleWorld(muzW);
             if (oLoc > 0) ReadMem(pawn + oLoc, pLoc, 12);
             Vec3 aDir = RotatorToMat(g_aimPov.pitch, g_aimPov.yaw, 0).col(0);
-            float hitDist = fminf(fmaxf(g_aimHitMeters * kWorldScale, 600.0f), 12000.0f);
+            float hitDist = fminf(fmaxf(g_aimHitMeters * kWorldScale, 45.0f), 12000.0f);
             float tgtW[3] = { g_aimPov.x + aDir.x * hitDist, g_aimPov.y + aDir.y * hitDist, g_aimPov.z + aDir.z * hitDist };
             const float maxD = fmaxf(380.0f, 1.65f * kWorldScale);
             ScanCtx ctx = { pawn, s_projCls, oInst, oHidden, oLoc, oRot, oVel, oComps, mHidden, s_proj, g_aimPov.roll, now, GrenadeHeld(),
@@ -2484,11 +2498,26 @@ static void UpdatePlayerProjectileRoll(uintptr_t pawn)
                                         }
                                     }
                                     if (c.oComps >= 0) {
+                                        static int utChecked = 0;
+                                        static uintptr_t utAddr = 0;
+                                        if (!utChecked) {
+                                            utChecked = 1;
+                                            uintptr_t exeBase = (uintptr_t)GetModuleHandleA(nullptr);
+                                            uintptr_t ut = exeBase ? (exeBase + 0x337770) : 0;
+                                            const uint8_t kUtSig[6] = { 0x83, 0xEC, 0x1C, 0x56, 0x8B, 0xF1 };
+                                            if (exeBase && ut > exeBase && memcmp((const void*)ut, kUtSig, sizeof kUtSig) == 0) utAddr = ut;
+                                        }
                                         uintptr_t cData = ReadU32(a + c.oComps);
                                         uint32_t cNum = ReadU32(a + c.oComps + 4);
                                         for (uint32_t ci = 0; cData >= 0x10000 && ci < cNum && ci < 32; ++ci) {
                                             uintptr_t comp = ReadU32(cData + ci * 4);
-                                            if (comp && IsLiveObject(comp)) *(volatile uint32_t*)(comp + 0x38) |= 0x04u;
+                                            if (comp && IsLiveObject(comp)) {
+                                                *(volatile uint32_t*)(comp + 0x38) |= 0x04u;
+                                                if (utAddr) {
+                                                    typedef void(__thiscall* PFN_UpdateTransform)(void*);
+                                                    ((PFN_UpdateTransform)utAddr)((void*)comp);
+                                                }
+                                            }
                                         }
                                     }
                                 } __except (EXCEPTION_EXECUTE_HANDLER) {}
@@ -3293,12 +3322,13 @@ static int SceneCameraPolicy(uintptr_t viewTarget, uintptr_t pawn, bool pawnShow
     const bool knownShowcase = !isLookAround && !isDuelFinisher && (
         HasCI(scene, "IntroCine") || HasCI(scene, "Ending") || HasCI(scene, "Outro") ||
         HasCI(scene, "TansprtTrnform") || HasCI(scene, "TransExterior") || HasCI(scene, "BridgeCollapse") ||
-        HasCI(scene, "Bumblebee_VIG") || HasCI(scene, "Bruticus") || HasCI(vt, "TransitionCam"));
+        HasCI(scene, "Bruticus") || HasCI(vt, "TransitionCam"));
     const bool knownCloseFP =
         isLookAround || isDuelFinisher || HasCI(scene, "SwindleDoor") || HasCI(scene, "BrawlIntro") ||
+        HasCI(scene, "FinalPlatform") || HasCI(scene, "ArkBridge") ||
         HasCI(scene, "CableRoom") || HasCI(scene, "TowCable") || HasCI(scene, "Zipline");
 
-    if (forceFP) policy = 1;
+    if (forceFP || HasCI(scene, "FinalPlatform")) policy = 1;
     else if (explicit3P || knownShowcase || isSoundwaveIntro) policy = 2;
     else if (isLookAround || isDuelFinisher) policy = 1;
     else if (!knownCloseFP && levelListed3P && (HasCI(scene, "CINE_") || HasCI(scene, "IntroCine"))) policy = 2;
@@ -3398,7 +3428,8 @@ static bool UpdateCutsceneAutoThirdPerson(uintptr_t viewTarget, uintptr_t pawn, 
         Log("camera: cutscene transition reset (%s / %s look=%d shown=%d)", vn, pk, isLookAround ? 1 : 0, pawnShown ? 1 : 0);
     }
     const bool isStruggleQte = IsDuelFinisherOrStruggle(vn, pk);
-    const bool fastRideFP = isStruggleQte || HasCI(pk, "CableRoom") || HasCI(pk, "TowCable") || HasCI(pk, "Zipline");
+    const bool keepClose1P = HasCI(pk, "FinalPlatform") || CameraPawnIsProne();
+    const bool fastRideFP = isStruggleQte || HasCI(pk, "CableRoom") || HasCI(pk, "TowCable") || HasCI(pk, "Zipline") || keepClose1P;
 
     auto finishClassify = [&](CutsceneIntent intent, const char* reason, float camDist, bool losCam, bool losFocus) {
         g_cutClass.intent = intent;
@@ -3430,9 +3461,8 @@ static bool UpdateCutsceneAutoThirdPerson(uintptr_t viewTarget, uintptr_t pawn, 
                     g_cutClass.matineeChecked = true;
                 }
             }
-            const bool trueMultiCutCine = g_cutClass.mat.found && (!pawnShown || CameraCinematic()) &&
-                ((g_cutClass.mat.interpLen >= 12.0f && (g_cutClass.mat.cutCount >= 4 || g_cutClass.mat.uniqueCams >= 3)) ||
-                 (g_cutClass.mat.interpLen >= 15.0f && g_cutClass.mat.groupCount >= 5));
+            const bool trueMultiCutCine = !keepClose1P && g_cutClass.mat.found && !pawnShown && CameraCinematic() &&
+                (g_cutClass.mat.interpLen >= 12.0f && (g_cutClass.mat.cutCount >= 4 || g_cutClass.mat.uniqueCams >= 3));
             if (trueMultiCutCine) {
                 finishClassify(kCutShowcase3P, "full story matinee cinematic", 0.0f, false, false);
             } else if (!g_cutClass.classified) {
@@ -3503,7 +3533,11 @@ static bool UpdateCutsceneAutoThirdPerson(uintptr_t viewTarget, uintptr_t pawn, 
     }
 
     // Level 4: Minimal hard-break safety net only (pawn swap or massive puppet teleport in hidden-pawn cinematic)
-    if (!g_cutClass.latchedThirdPerson && !isLookAround && !isStruggleQte) {
+    if (keepClose1P && g_cutClass.latchedThirdPerson) {
+        g_cutClass.latchedThirdPerson = false;
+        g_cutClass.intent = kCutPersonal1P;
+    }
+    if (!g_cutClass.latchedThirdPerson && !isLookAround && !isStruggleQte && !keepClose1P) {
         auto latchRuntime = [&](const char* reason) {
             g_cutClass.intent = kCutShowcase3P;
             g_cutClass.latchedThirdPerson = true;
@@ -4191,9 +4225,10 @@ static bool FirstPerson(uintptr_t cam, TPOV* pov, const VREyeView& eye)
         s_inDuelFinisherCam = isDuelFinisherCam;
         const bool isVig = StrContainsCI(pkQ, "_VIG_") || StrContainsCI(pkQ, "_VIG");
         const bool isGrimCell = StrContainsCI(pkQ, "GrimlockCell") || StrContainsCI(pkQ, "Shockwave");
+        const bool isInteractiveDesign1P = !isVig && pawnShown && (StrContainsCI(pkQ, "_DESIGN_") || StrContainsCI(pkQ, "_DSN_") || g_cutClass.intent == kCutPersonal1P);
         const bool isSwIntro = IsSoundwaveChar() && (viewTarget && viewTarget != pawn) && StrContainsCI(pkQ, "L05_Soundwave_VIG") && (isLookAroundVt || !pawnShown);
         g_cutSkipBlocked.store(isSwIntro, std::memory_order_relaxed);
-        const bool allow = !isSwIntro && (isDuelFinisherCam || isLookAroundVt || isGrimCell ||
+        const bool allow = !isSwIntro && (isDuelFinisherCam || isLookAroundVt || isGrimCell || isInteractiveDesign1P ||
                            (StrContainsCI(pkQ, "OptiMegs") && !StrContainsCI(vtQ, "TransitionCam")) ||
                            ((BodyIsGrimlock() || BodyIsBruticus()) && !isVig));
         g_cutAllowsQTE.store(allow, std::memory_order_relaxed);
@@ -4240,7 +4275,9 @@ static bool FirstPerson(uintptr_t cam, TPOV* pov, const VREyeView& eye)
         // Tight proximity for regular CameraActor cutscenes (1300 enter / 1800 stay, scaled for giant characters like
         // Grimlock/Bruticus so close-ups remain 1st-person!), while LookAround, Action-1P, and direct-LOS vignettes use generous bounds.
         const float giantScale = fminf(fmaxf(kWorldScale / 200.0f, 1.0f), 2.5f);
-        const float camLim = (isLookAroundActive || isAction1P) ? (g_scene ? 6500.0f : 4500.0f)
+        char pkLim[96] = "";
+        if (IsLiveObject(viewTarget)) ObjName(PackageOf(viewTarget), pkLim, sizeof pkLim);
+        const float camLim = (isLookAroundActive || isAction1P || g_cutClass.intent == kCutPersonal1P || HasCI(pkLim, "FinalPlatform")) ? (g_scene ? 6500.0f : 4500.0f)
                            : (g_cutClass.intent == kCutVignetteLos1P) ? (8000.0f * giantScale)
                            : ((g_scene ? 1800.0f : 1300.0f) * giantScale);
         bool nearCam = fake || turretMountCam || pawnCamDist < camLim;
@@ -5490,10 +5527,12 @@ static bool FirstPerson(uintptr_t cam, TPOV* pov, const VREyeView& eye)
     if (eye.eye == 0) {
         const float pdtC = fminf(fmaxf(g_pairDraw ? dt : dt * 2.0f, 0.001f), 0.1f);
         float wantComfort = 0.0f;
-        if (scene && (isLookAroundVt || isBridgeLookAround)) {
-            float rawLookP = (float)(short)(uint16_t)pov->pitch * (360.0f / 65536.0f);
+        float rawLookP = scene ? (float)(short)(uint16_t)pov->pitch * (360.0f / 65536.0f) : 0.0f;
+        float hwC[3] = {};
+        const bool lowHead = BodyHeadWorld(hwC) && (hwC[2] < loc[2] + effEyeUp * 0.68f);
+        if (scene && (isBridgeLookAround || (isLookAroundVt && rawLookP > 18.0f && lowHead))) {
             wantComfort = fminf(fmaxf(rawLookP + 10.0f, 32.0f), 38.0f);
-        } else if (!scene && CameraPawnIsProne() && s_comfortPitchDeg > 0.25f) {
+        } else if (!scene && CameraPawnIsProne() && lowHead && s_comfortPitchDeg > 0.25f) {
             wantComfort = s_comfortPitchDeg;
         }
         const float tauC = (wantComfort < s_comfortPitchDeg) ? 0.45f : 0.22f;
@@ -5970,8 +6009,19 @@ static bool FirstPerson(uintptr_t cam, TPOV* pov, const VREyeView& eye)
         // Mounted weapons retain their native barrel origin in the view/trace hooks.
         const bool onTurretAim = WeaponsMountedTurret(pawn);
         if (!onTurretAim && WeaponsRobotForm()) {
-            float muzW[3] = {};
-            if (BodyWeaponMuzzleWorld(muzW)) {
+            float relH[3] = {}, muzW[3] = {};
+            bool haveLiveMuz = false;
+            if (BodyWeaponMuzzleInHand(relH)) {
+                Vec3 mw = CAdd({ aim.x, aim.y, aim.z }, Mul(aimMat, Vec3{ relH[0], relH[1], relH[2] }));
+                muzW[0] = mw.x; muzW[1] = mw.y; muzW[2] = mw.z;
+                Vec3 mf = aimMat.col(0), mr = aimMat.col(1), mu = aimMat.col(2);
+                float axes[9] = { mf.x, mf.y, mf.z, mr.x, mr.y, mr.z, mu.x, mu.y, mu.z };
+                BodySetPredictedMuzzleWorld(muzW, axes);
+                haveLiveMuz = true;
+            } else {
+                haveLiveMuz = BodyWeaponMuzzleWorld(muzW);
+            }
+            if (haveLiveMuz) {
                 float mdx = muzW[0] - aim.x, mdy = muzW[1] - aim.y, mdz = muzW[2] - aim.z;
                 if (mdx * mdx + mdy * mdy + mdz * mdz < (1.4f * kWorldScale) * (1.4f * kWorldScale)) {
                     aim.x = muzW[0]; aim.y = muzW[1]; aim.z = muzW[2];
@@ -8468,8 +8518,7 @@ static void __fastcall HookGetViewPoint(void* self, void* edx, float* loc, int* 
                                 (VRRightEmpty() || (BodyRightHandFree() && !VRDesignatorOn())) &&
                                 !WeaponsMountedTurret(g_playerPawn) && !g_vehicleShotValid;
         const TPOV& aim = useHeadRot ? g_headPov : (g_vehicleShotValid ? g_vehicleShot : g_aimPov);
-        const TPOV& orig = g_headPov;
-        loc[0] = orig.x; loc[1] = orig.y; loc[2] = orig.z;
+        loc[0] = aim.x; loc[1] = aim.y; loc[2] = aim.z;
         rot[0] = aim.pitch; rot[1] = aim.yaw; rot[2] = 0;
     }
     if (CameraOwnsTurning()) NoteCaller(g_cvpCallers, (const uint32_t*)_AddressOfReturnAddress());

@@ -153,9 +153,13 @@ void TextChatOnRemotePacket(const VrNetTextPkt& pkt)
 
 const uint32_t* TextChatPixels(int& outW, int& outH, bool& outDirty, bool forceVisible)
 {
+    if (!NetIsMultiplayerSession()) {
+        outW = kChatW; outH = kChatH; outDirty = false;
+        return nullptr;
+    }
     DWORD now = GetTickCount();
     auto speakers = VoiceGetActiveSpeakers();
-    bool localRadio = VoiceIsRadioPtt() && g_cfg.voiceEnabled && !g_cfg.voiceMuted;
+    bool localRadio = NetIsMultiplayerSession() && VoiceIsRadioPtt() && g_cfg.voiceEnabled && !g_cfg.voiceMuted;
 
     std::lock_guard<std::mutex> lk(g_chatMu);
     std::vector<const ChatMsg*> vis;

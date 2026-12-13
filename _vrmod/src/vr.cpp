@@ -3479,6 +3479,7 @@ static void UpdateInput()
     }
     if (!gameplay) {
         g_duelBlocking = false;
+        VoiceSetRadioPtt(false);
         const bool gL = GetFloat(xr.grip[0]) > 0.6f;
         const bool gR = GetFloat(xr.grip[1]) > 0.6f;
         if (g_in.wasGameplay) {
@@ -4080,15 +4081,16 @@ static void UpdateInput()
             if (fuseFeedback >= 0) VRHaptic(fuseFeedback, fuseUse ? 0.65f : 0.35f, fuseUse ? 0.10f : 0.045f);
             if (fuseUse) p.wButtons |= XINPUT_GAMEPAD_X;
         }
-        // Contractors VR style left-chest/collarbone Grip Radio PTT (team-wide tactical radio)
+        // Contractors VR style left-chest/collarbone Grip Radio PTT (multiplayer-only team tactical radio)
         static bool g_radioPttHeld = false;
         static int  g_radioPttHand = -1;
         {
             XrPosef headR = {};
             bool wantRadio = false;
             int radioH = -1;
+            const bool mpActive = NetIsMultiplayerSession();
             const XrTime rt = g_lastDisplayTime.load();
-            if (g_cfg.voiceEnabled && !g_cfg.voiceMuted && rt && LocateSpace(xr.viewSpace, rt, headR)) {
+            if (mpActive && g_cfg.voiceEnabled && !g_cfg.voiceMuted && rt && LocateSpace(xr.viewSpace, rt, headR)) {
                 XrVector3f fwdR = QRot(headR.orientation, { 0, 0, -1 });
                 float hYaw = atan2f(-fwdR.x, -fwdR.z);
                 XrQuaternionf qHeadYaw = { 0.0f, sinf(hYaw * 0.5f), 0.0f, cosf(hYaw * 0.5f) };
@@ -4111,7 +4113,10 @@ static void UpdateInput()
                     }
                 }
             }
-            if (wantRadio && !g_radioPttHeld) {
+            if (!mpActive) {
+                g_radioPttHeld = false;
+                g_radioPttHand = -1;
+            } else if (wantRadio && !g_radioPttHeld) {
                 VRHapticEx(radioH, 0.35f, 0.03f, 260.0f);
                 g_radioPttHand = radioH;
             } else if (!wantRadio && g_radioPttHeld) {
@@ -4152,7 +4157,17 @@ static void UpdateInput()
         const bool grip1Fresh = grip1Down && !g_in.grip1Was;
         if ((isDuel || isTRex || (isGrim && !driving && !WeaponsVehicleForm() && !VRRightEmpty())) && !cine && !WheelIsOpen()) {
             // Final Sword Duel, T-Rex, & Grimlock (when sword drawn): Right Grip drives native XboxTypeS_B (Melee / Bite / Sword)!
-            if (grip1Down) {
+            if (isDuel) {
+                if (grip1Fresh) {
+                    if (!g_in.meleeAt || now - g_in.meleeAt >= 800) {
+                        g_in.meleeAt = g_in.punchAt = now;
+                        g_in.bruticusMeleePulse = 6;
+                        VRHaptic(1, 0.42f, 0.04f);
+                    } else {
+                        g_duelEarlyAt.store(now, std::memory_order_relaxed);
+                    }
+                }
+            } else if (grip1Down) {
                 p.wButtons |= XINPUT_GAMEPAD_B;
                 if (!g_in.grip1Was) {
                     g_in.meleeAt = g_in.punchAt = now;
@@ -4246,12 +4261,16 @@ static void UpdateInput()
         g_brutGrip[1] = (isBrut || isGrim) && !isTRex && !driving && !WeaponsVehicleForm() && !CameraSceneOn() && grip1Down && VRRightEmpty() && (!WheelIsOpen() || hold1) && !pulled1 && !CameraClimbHandActive(1);
         if (isDuel && !cine && !CameraSceneOn() && !g_duelBlocking.load() && g_cfg.meleeGesture && !calibHeld) {
             // L09 Final Sword Duel (Optimus Energon Sword / Megatron Dark Star Saber): fast physical right-hand
-            // sword slash in any direction triggers native Melee combo (XboxTypeS_B) + crisp blade haptic!
-            if (DuelSwordSwing()) {
-                if (now - g_in.meleeAt > 280) {
+            // sword slash triggers native Melee combo (XboxTypeS_B) with strict 800 ms cooldown!
+            if (!g_in.meleeAt || now - g_in.meleeAt >= 800) {
+                if (DuelSwordSwing()) {
                     g_in.meleeAt = g_in.punchAt = now;
                     g_in.bruticusMeleePulse = 6;
-                } else {
+                }
+            } else {
+                static DWORD s_earlyCheckAt = 0;
+                if (now - s_earlyCheckAt >= 90 && DuelSwordSwing()) {
+                    s_earlyCheckAt = now;
                     g_duelEarlyAt.store(now, std::memory_order_relaxed);
                 }
             }
@@ -10157,9 +10176,9 @@ static int BuildMeleeCooldownArcs(const XrPosef& head, XrTime time, XrCompositio
             }
         }
         if (h == 1) {
-            if (isDuel && g_in.meleeAt && now - g_in.meleeAt < 280) {
+            if (isDuel && g_in.meleeAt && now - g_in.meleeAt < 800) {
                 active = true;
-                bestProg = std::min(bestProg, (float)(now - g_in.meleeAt) / 280.0f);
+                bestProg = std::min(bestProg, (float)(now - g_in.meleeAt) / 800.0f);
                 DWORD ea = g_duelEarlyAt.load(std::memory_order_relaxed);
                 if (ea && now - ea < 190) earlyWarn = true;
             }
@@ -13687,8 +13706,10 @@ static bool BuildCustomCharLayers(const XrPosef& head, XrTime time, bool suppres
     XrCompositionLayerQuad qArrowR = makeQuad(s_arrowR.sc, { {0,0}, {160,190} }, +0.44f, -0.04f, -1.16f, -12.0f, 0.0f, 0.17f, 0.20f);
     XrCompositionLayerQuad qBadge  = makeQuad(s_badge.sc,  { {0,0}, {560,104} },  0.00f, +0.46f, -1.26f,   0.0f, 0.0f, 0.56f, 0.104f);
 
-    targets.push_back({ 10, qArrowL });
-    targets.push_back({ 11, qArrowR });
+    if (st.overview) {
+        targets.push_back({ 10, qArrowL });
+        targets.push_back({ 11, qArrowR });
+    }
 
     XrCompositionLayerQuad qOverview = makeQuad(s_overviewCard.sc, { {0,0}, {680,720} }, -0.84f, -0.02f, -1.22f, +24.0f, 0.0f, 0.68f, 0.72f);
     XrRect2Di leftRect = {
@@ -13715,7 +13736,12 @@ static bool BuildCustomCharLayers(const XrPosef& head, XrTime time, bool suppres
     static bool s_ccArmed[2] = {};
     static bool s_ccTrigWas[2] = {};
     static bool s_ccAWas = false;
+    static bool s_prevOverview = false;
     static int  s_prevBtnHoverId = 0;
+    if (st.overview != s_prevOverview) {
+        s_ccArmed[0] = s_ccArmed[1] = false;
+        s_prevOverview = st.overview;
+    }
 
     int hitTargetId = 0;
     int hitSubId = 0;   // 10=ArrowL, 11=ArrowR, 20..27=Overview rows, 30..32=Deck buttons
@@ -13925,11 +13951,13 @@ static bool BuildCustomCharLayers(const XrPosef& head, XrTime time, bool suppres
         qDeck.subImage.swapchain = s_editDeck.sc;
         pushCc(qDeck);
     }
-    qArrowL.subImage.swapchain = s_arrowL.sc;
-    qArrowR.subImage.swapchain = s_arrowR.sc;
+    if (st.overview) {
+        qArrowL.subImage.swapchain = s_arrowL.sc;
+        qArrowR.subImage.swapchain = s_arrowR.sc;
+        pushCc(qArrowL);
+        pushCc(qArrowR);
+    }
     qBadge.subImage.swapchain = s_badge.sc;
-    pushCc(qArrowL);
-    pushCc(qArrowR);
     pushCc(qBadge);
 
     // Laser ray + hit dot
@@ -14803,11 +14831,12 @@ static void FlatOverlayPresent(IDXGISwapChain* sc)
     if (!rootWnd) rootWnd = sd.OutputWindow;
     const bool fgOk = (!rootWnd || g_cfg.alwaysFocused || GetForegroundWindow() == rootWnd);
     if (!VRIsRunning()) {
-        bool vKey = fgOk && !VrKeyboardIsOpen() && ((GetAsyncKeyState('V') & 0x8000) != 0);
+        const bool mpActive = NetIsMultiplayerSession();
+        bool vKey = mpActive && fgOk && !VrKeyboardIsOpen() && ((GetAsyncKeyState('V') & 0x8000) != 0);
         VoiceSetRadioPtt(vKey);
         static bool s_tWas = false, s_yWas = false;
-        bool tKey = fgOk && !VrKeyboardIsOpen() && !g_set.open && !ServerBrowserIsOpen() && ((GetAsyncKeyState('T') & 0x8000) != 0);
-        bool yKey = fgOk && !VrKeyboardIsOpen() && !g_set.open && !ServerBrowserIsOpen() && ((GetAsyncKeyState('Y') & 0x8000) != 0);
+        bool tKey = mpActive && fgOk && !VrKeyboardIsOpen() && !g_set.open && !ServerBrowserIsOpen() && ((GetAsyncKeyState('T') & 0x8000) != 0);
+        bool yKey = mpActive && fgOk && !VrKeyboardIsOpen() && !g_set.open && !ServerBrowserIsOpen() && ((GetAsyncKeyState('Y') & 0x8000) != 0);
         if (tKey && !s_tWas) VrKeyboardOpenChat(false);
         else if (yKey && !s_yWas) VrKeyboardOpenChat(true);
         s_tWas = tKey; s_yWas = yKey;

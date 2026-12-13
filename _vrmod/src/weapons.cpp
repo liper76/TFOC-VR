@@ -766,6 +766,12 @@ static void FlashScan(uintptr_t pawn, bool robot, uintptr_t formObj)
     }
     cachedN = wr;
 
+    static unsigned s_lastFlashShot = 0;
+    XINPUT_GAMEPAD flPad = {};
+    unsigned curFlashShot = WeaponsShotCount();
+    const bool shotFired = (curFlashShot != s_lastFlashShot);
+    s_lastFlashShot = curFlashShot;
+    if ((VRGetPad(flPad) && flPad.bRightTrigger > 20) || shotFired) s_scanUntil = now + 2000;
     const bool wantScan = !robot || WeaponsAnimActive() || (s_scanUntil && (int)(s_scanUntil - now) > 0) || cachedN == 0;
     if (!wantScan) return;
     uint32_t n = ObjCount();

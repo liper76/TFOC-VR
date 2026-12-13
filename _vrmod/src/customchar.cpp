@@ -24,6 +24,11 @@ struct SavedPawn {
     int origRot[3] = {};
     float origDrawScale = 1.0f;
     bool origHidden = false;
+    bool compHiddenApplied = false;
+    bool hasRenderHideState = false;
+    uintptr_t turnObj = 0;
+    uint32_t origTurnWord = 0;
+    bool hasOrigTurn = false;
     char name[64] = {};
     char label[64] = {};
 };
@@ -50,6 +55,15 @@ struct Offsets {
     int actorVel = -1;
     int pawnAccel = -1;
     int pawnMesh = -1;
+    int actorComps = -1;
+    int primHiddenGame = -1;
+    uint32_t mPrimHiddenGame = 0;
+    int compReattach = -1;
+    uint32_t mCompReattach = 0;
+    int turnInPlace = -1;
+    int turnEnabled = -1;
+    uint32_t mTurnEnabled = 0;
+    uintptr_t clsPrimComp = 0;
     uintptr_t clsTnPawn = 0;
     uintptr_t clsSkelActor = 0;
     void Init() {
@@ -63,6 +77,12 @@ struct Offsets {
         actorVel = PropOffset("Engine.Actor.Velocity");
         pawnAccel = PropOffset("Engine.Pawn.Acceleration");
         pawnMesh = PropOffset("Engine.Pawn.Mesh");
+        actorComps = PropOffset("Engine.Actor.Components");
+        primHiddenGame = PropOffset("Engine.PrimitiveComponent.HiddenGame", &mPrimHiddenGame);
+        compReattach = PropOffset("Engine.ActorComponent.bNeedsReattach", &mCompReattach);
+        turnInPlace = PropOffset("TransGame.TnPawn._LocomotionTurnInPlace");
+        turnEnabled = PropOffset("TransGame.TnLocomotionTurnInPlace._Enabled", &mTurnEnabled);
+        clsPrimComp = FindObject("Engine.PrimitiveComponent");
         clsTnPawn = FindObject("TransGame.TnPawn");
         if (!clsTnPawn) clsTnPawn = FindObject("TnPawn", FindObject("Class"));
         clsSkelActor = FindObject("Engine.SkeletalMeshActor");
@@ -79,6 +99,10 @@ std::atomic<void*> g_ccView{ nullptr };
 
 std::vector<SavedPawn> g_pawns;
 int   g_activeSlot = 0;
+int   g_nativeSlot = 0;
+float g_centerAnchorPos[3] = {};
+int   g_centerAnchorRot[3] = {};
+bool  g_hasCenterAnchor = false;
 bool  g_isFigurine = true;
 float g_targetScale = kFigurineScale;
 float g_curScale = kFigurineScale;
@@ -293,15 +317,77 @@ static void DeriveClassLabel(const char* actorName, int slotIdx, char out[64])
     snprintf(out, 64, "%s", en ? kDefEn[idx] : kDefRu[idx]);
 }
 
+static void SetPawnTurnDisabled(SavedPawn& sp, bool disable)
+{
+    if (!sp.ptr || !IsLiveObject(sp.ptr) || ReadU32(sp.ptr + 0x04) != sp.name04) return;
+    if (g_off.turnInPlace > 0 && g_off.turnEnabled >= 0 && g_off.mTurnEnabled) {
+        uintptr_t tip = ReadU32(sp.ptr + g_off.turnInPlace);
+        if (tip && IsLiveObject(tip)) {
+            if (!sp.hasOrigTurn) {
+                sp.turnObj = tip;
+                sp.origTurnWord = ReadU32(tip + g_off.turnEnabled);
+                sp.hasOrigTurn = true;
+            }
+            uint32_t cur = ReadU32(tip + g_off.turnEnabled);
+            uint32_t want = disable ? (cur & ~g_off.mTurnEnabled)
+                                    : ((cur & ~g_off.mTurnEnabled) | (sp.origTurnWord & g_off.mTurnEnabled));
+            if (want != cur) SafeWriteU32(tip + g_off.turnEnabled, want);
+        }
+    }
+    if (disable) {
+        const float zero[3] = { 0.0f, 0.0f, 0.0f };
+        if (g_off.actorVel > 0) SafeWriteVec3(sp.ptr + g_off.actorVel, zero);
+        if (g_off.pawnAccel > 0) SafeWriteVec3(sp.ptr + g_off.pawnAccel, zero);
+    }
+}
+
+static void SetPawnRenderHidden(SavedPawn& sp, bool hide)
+{
+    if (!sp.ptr || !IsLiveObject(sp.ptr) || ReadU32(sp.ptr + 0x04) != sp.name04) return;
+    const bool changed = !sp.hasRenderHideState || (sp.compHiddenApplied != hide);
+    auto applyPrim = [&](uintptr_t comp) {
+        if (!comp || !IsLiveObject(comp)) return;
+        if (g_off.clsPrimComp && !IsA(comp, g_off.clsPrimComp)) return;
+        if (g_off.primHiddenGame >= 0 && g_off.mPrimHiddenGame) {
+            uint32_t cur = ReadU32(comp + g_off.primHiddenGame);
+            uint32_t nxt = hide ? (cur | g_off.mPrimHiddenGame) : (cur & ~g_off.mPrimHiddenGame);
+            if (nxt != cur) {
+                SafeWriteU32(comp + g_off.primHiddenGame, nxt);
+                if (g_off.compReattach >= 0 && g_off.mCompReattach) {
+                    uint32_t ra = ReadU32(comp + g_off.compReattach);
+                    SafeWriteU32(comp + g_off.compReattach, ra | g_off.mCompReattach);
+                }
+            }
+        }
+    };
+    if (changed || hide) {
+        if (g_off.pawnMesh > 0) applyPrim(ReadU32(sp.ptr + g_off.pawnMesh));
+        if (g_off.actorComps > 0) {
+            uintptr_t cData = ReadU32(sp.ptr + g_off.actorComps);
+            uint32_t cNum = ReadU32(sp.ptr + g_off.actorComps + 4);
+            for (uint32_t ci = 0; cData >= 0x10000 && ci < cNum && ci < 48; ++ci) {
+                applyPrim(ReadU32(cData + ci * 4));
+            }
+        }
+        sp.compHiddenApplied = hide;
+        sp.hasRenderHideState = true;
+    }
+}
+
 static void RestoreAllPawnsLocked()
 {
-    for (const auto& sp : g_pawns) {
+    for (auto& sp : g_pawns) {
         if (!sp.ptr || !IsLiveObject(sp.ptr)) continue;
         if (ReadU32(sp.ptr + 0x04) != sp.name04) continue;
+        SetPawnRenderHidden(sp, false);
+        SetPawnTurnDisabled(sp, false);
+        SafeWriteVec3(sp.ptr + g_off.actorLoc, sp.origPos);
+        SafeWriteRot(sp.ptr + g_off.actorRot, sp.origRot);
         SetActorHidden(sp.ptr, sp.origHidden);
         if (g_off.actorDrawScale > 0) SafeWriteFloat(sp.ptr + g_off.actorDrawScale, sp.origDrawScale);
     }
     g_pawns.clear();
+    g_hasCenterAnchor = false;
 }
 
 static void ScanHangarPawnsLocked(const float camPos[3], int camPitch, int camYaw)
@@ -351,10 +437,10 @@ static void ScanHangarPawnsLocked(const float camPos[3], int camPitch, int camYa
 
     std::vector<SavedPawn>& found = !ctx.pawns.empty() ? ctx.pawns : ctx.skels;
     if (found.empty()) return;
-    // Prefer visible pawns first, then sort cleanly by Y coordinate for consistent left-to-right slot indexing
+    // Sort descending Y so slot[0..3] matches native Flash UI order [Scout, Destroyer, Titan, Scientist] in -X hangar
     std::sort(found.begin(), found.end(), [](const SavedPawn& a, const SavedPawn& b) {
         if (a.origHidden != b.origHidden) return !a.origHidden && b.origHidden;
-        return a.origPos[1] < b.origPos[1];
+        return a.origPos[1] > b.origPos[1];
     });
     if (found.size() > 4) found.resize(4);
 
@@ -369,27 +455,33 @@ static void ScanHangarPawnsLocked(const float camPos[3], int camPitch, int camYa
     }
     g_pawns = std::move(found);
 
-    // Pick initial active slot closest to native camera forward vector
-    float yr = (float)(camYaw & 0xFFFF) * (6.2831853f / 65536.0f);
-    float pr = (float)(camPitch & 0xFFFF) * (6.2831853f / 65536.0f);
-    float fx = cosf(pr) * cosf(yr), fy = cosf(pr) * sinf(yr), fz = sinf(pr);
-    int best = 0;
-    float bestDot = -2.0f;
-    for (int i = 0; i < (int)g_pawns.size(); ++i) {
-        float dx = g_pawns[i].origPos[0] - camPos[0];
-        float dy = g_pawns[i].origPos[1] - camPos[1];
-        float dz = g_pawns[i].origPos[2] - camPos[2];
-        float len = sqrtf(dx * dx + dy * dy + dz * dz);
-        if (len > 1.0f) {
-            float d = (dx * fx + dy * fy + dz * fz) / len;
-            if (d > bestDot) { bestDot = d; best = i; }
-        }
+    // Fixed single-spot stage in front of a stationary VR camera: midpoint of the 4 pedestals facing the viewer
+    float sx = 0.0f, sy = 0.0f, minZ = g_pawns[0].origPos[2];
+    for (const auto& p : g_pawns) {
+        sx += p.origPos[0];
+        sy += p.origPos[1];
+        minZ = fminf(minZ, p.origPos[2]);
     }
-    g_activeSlot = best;
-    memcpy(g_camFocusPos, g_pawns[best].origPos, 12);
-    g_camFrontYawDeg = (float)(short)(uint16_t)g_pawns[best].origRot[1] * (360.0f / 65536.0f);
+    const float invN = 1.0f / (float)g_pawns.size();
+    g_centerAnchorPos[0] = sx * invN;
+    g_centerAnchorPos[1] = sy * invN;
+    g_centerAnchorPos[2] = minZ;
+    int refIdx = (g_pawns.size() >= 2) ? 1 : 0;
+    memcpy(g_centerAnchorRot, g_pawns[refIdx].origRot, sizeof g_centerAnchorRot);
+    g_hasCenterAnchor = true;
+
+    // Deterministic entry cursor sync: g_activeSlot = g_nativeSlot = 0 (Scout) matching 3x DPAD_LEFT homing
+    g_activeSlot = 0;
+    g_nativeSlot = 0;
+    g_camFocusPos[0] = g_centerAnchorPos[0];
+    g_camFocusPos[1] = g_centerAnchorPos[1];
+    g_camFocusPos[2] = g_centerAnchorPos[2] + 32.0f * Clampf(g_curScale, 0.2f, 1.0f);
+    g_camFrontYawDeg = (float)(short)(uint16_t)g_centerAnchorRot[1] * (360.0f / 65536.0f);
     g_camFocusValid = true;
-    snprintf(g_classLabel, sizeof g_classLabel, "%s", g_pawns[best].label);
+    snprintf(g_classLabel, sizeof g_classLabel, "%s", g_pawns[0].label);
+    Log("customchar: fixed center anchor=(%.0f,%.0f,%.0f) frontYaw=%.1f",
+        g_centerAnchorPos[0], g_centerAnchorPos[1], g_centerAnchorPos[2], g_camFrontYawDeg);
+    (void)camPos; (void)camPitch; (void)camYaw;
 }
 
 static void SyncActiveSlotFromNativeCamLocked(const float camPos[3], int camPitch, int camYaw, DWORD now)
@@ -560,17 +652,21 @@ void CustomCharTickGame(uintptr_t cam, const float rawCamPos[3], int rawPitch, i
         g_worldScaleUU = kBaseWorldScale;
         g_camHeightOffsetM = 0.0f;
         g_userYawDeg = 0.0f;
-        g_spinRemDeg = 12.0f;
+        g_spinRemDeg = 0.0f;
         g_yawVelDeg = 0.0f;
         g_lastDetentStep = 0;
         g_camFocusValid = false;
+        g_pulseQueue.clear();
+        g_curPulseMask = 0;
         g_levelLabel[0] = '\0';
         g_factionLabel[0] = '\0';
         memcpy(g_lastRawCamPos, rawCamPos, sizeof g_lastRawCamPos);
         g_lastRawCamYaw = rawYaw;
         g_haveRawCam = true;
         ScanHangarPawnsLocked(rawCamPos, rawPitch, rawYaw);
-        Log("customchar: ACTIVE (mov=%08X view=%p pawns=%d activeSlot=%d figurine=1)",
+        // Home native Flash cursor deterministically to slot 0 (Infiltrator/Scout) so native Edit always matches VR selection
+        for (int k = 0; k < 3; ++k) QueuePulseLocked(XINPUT_GAMEPAD_DPAD_LEFT);
+        Log("customchar: ACTIVE (mov=%08X view=%p pawns=%d activeSlot=%d nativeHomed=0 figurine=1)",
             (unsigned)mov, view, (int)g_pawns.size(), g_activeSlot);
     } else if (view) {
         g_ccView.store(view, std::memory_order_release);
@@ -586,8 +682,6 @@ void CustomCharTickGame(uintptr_t cam, const float rawCamPos[3], int rawPitch, i
     }
 
     if (g_pawns.empty()) return;
-
-    SyncActiveSlotFromNativeCamLocked(rawCamPos, rawPitch, rawYaw, now);
 
     // Smooth scale, spin-in, and turntable inertia
     g_curScale += (g_targetScale - g_curScale) * (1.0f - expf(-12.0f * dt));
@@ -610,36 +704,39 @@ void CustomCharTickGame(uintptr_t cam, const float rawCamPos[3], int rawPitch, i
     const bool canDrawScale = (g_off.actorDrawScale > 0);
     g_worldScaleUU = canDrawScale ? kBaseWorldScale : (kBaseWorldScale / Clampf(g_curScale, 0.25f, 1.0f));
 
-    // NEVER write Actor.Rotation or Actor.Location on TnCustomizationPawn (triggers leg/arm turn-in-place anims!).
-    // Keep every robot stationary on its native pedestal while only adjusting DrawScale and smoothly gliding the VR camera!
+    // Show ONLY the active character centered at the fixed stage spot while hiding the other 3 via
+    // PrimitiveComponent.HiddenGame + tiny DrawScale (keeping Actor.bHidden unchanged so CountVisibleCustomizationPawns
+    // stays >= 2), with TnLocomotionTurnInPlace disabled + velocity zeroed so no leg/arm shuffle ever triggers.
     for (int i = 0; i < (int)g_pawns.size(); ++i) {
         auto& sp = g_pawns[i];
         if (!sp.ptr || !IsLiveObject(sp.ptr)) continue;
-        SetActorHidden(sp.ptr, (i == g_activeSlot) ? false : sp.origHidden);
+        const bool isActive = (i == g_activeSlot);
+        SetPawnTurnDisabled(sp, true);
+        SetPawnRenderHidden(sp, !isActive);
+        if (isActive && g_hasCenterAnchor) {
+            SafeWriteVec3(sp.ptr + g_off.actorLoc, g_centerAnchorPos);
+            SafeWriteRot(sp.ptr + g_off.actorRot, g_centerAnchorRot);
+            if (g_off.pawnMesh > 0) {
+                uintptr_t pm = ReadU32(sp.ptr + g_off.pawnMesh);
+                if (pm && IsLiveObject(pm)) *(volatile uint32_t*)(pm + 0x38) |= 0x04u;
+            }
+        }
         if (canDrawScale) {
-            float targetDs = (i == g_activeSlot) ? (sp.origDrawScale * g_curScale) : sp.origDrawScale;
+            float targetDs = isActive ? (sp.origDrawScale * g_curScale) : 0.0001f;
             SafeWriteFloat(sp.ptr + g_off.actorDrawScale, targetDs);
         }
     }
 
-    if (g_activeSlot >= 0 && g_activeSlot < (int)g_pawns.size()) {
-        const auto& sp = g_pawns[g_activeSlot];
+    if (g_hasCenterAnchor) {
         float wantPos[3] = {
-            sp.origPos[0],
-            sp.origPos[1],
-            sp.origPos[2] + 32.0f * Clampf(g_curScale, 0.2f, 1.0f)
+            g_centerAnchorPos[0],
+            g_centerAnchorPos[1],
+            g_centerAnchorPos[2] + 32.0f * Clampf(g_curScale, 0.2f, 1.0f)
         };
-        float frontYaw = (float)(short)(uint16_t)sp.origRot[1] * (360.0f / 65536.0f);
-        if (!g_camFocusValid) {
-            memcpy(g_camFocusPos, wantPos, 12);
-            g_camFrontYawDeg = frontYaw;
-            g_camFocusValid = true;
-        } else {
-            float k = 1.0f - expf(-9.5f * dt);
-            for (int c = 0; c < 3; ++c) g_camFocusPos[c] += (wantPos[c] - g_camFocusPos[c]) * k;
-            float dy = remainderf(frontYaw - g_camFrontYawDeg, 360.0f);
-            g_camFrontYawDeg = remainderf(g_camFrontYawDeg + dy * k, 360.0f);
-        }
+        float frontYaw = (float)(short)(uint16_t)g_centerAnchorRot[1] * (360.0f / 65536.0f);
+        memcpy(g_camFocusPos, wantPos, 12);
+        g_camFrontYawDeg = frontYaw;
+        g_camFocusValid = true;
     }
 }
 
@@ -778,12 +875,15 @@ void CustomCharTriggerPrevNext(int dir)
     if (!CustomCharActive() || dir == 0) return;
     std::lock_guard<std::mutex> lock(g_ccMtx);
     int n = std::max(1, (int)g_pawns.size());
-    g_activeSlot = (g_activeSlot + (dir > 0 ? 1 : -1) + n) % n;
-    g_spinRemDeg += (dir > 0 ? 18.0f : -18.0f);
+    int targetSlot = (g_activeSlot + (dir > 0 ? 1 : -1) + n) % n;
+    int diff = targetSlot - g_nativeSlot;
+    uint16_t mask = (diff > 0) ? XINPUT_GAMEPAD_DPAD_RIGHT : XINPUT_GAMEPAD_DPAD_LEFT;
+    for (int i = 0; i < abs(diff); ++i) QueuePulseLocked(mask);
+    g_activeSlot = targetSlot;
+    g_nativeSlot = targetSlot;
     snprintf(g_classLabel, sizeof g_classLabel, "%s", g_pawns[g_activeSlot].label);
-    QueuePulseLocked(dir > 0 ? XINPUT_GAMEPAD_DPAD_RIGHT : XINPUT_GAMEPAD_DPAD_LEFT);
     QueueHapticLocked(1, 0.30f, 0.024f);
-    Log("customchar: switch %s -> slot %d (%s)", dir > 0 ? "NEXT" : "PREV", g_activeSlot, g_classLabel);
+    Log("customchar: switch %s -> slot %d (%s, nativeDiff=%d)", dir > 0 ? "NEXT" : "PREV", g_activeSlot, g_classLabel, diff);
 }
 
 void CustomCharSelectSlot(int slot)
@@ -799,18 +899,15 @@ void CustomCharSelectSlot(int slot)
         Log("customchar: slot %d clicked again -> entering Edit", slot);
         return;
     }
-    int diff = slot - g_activeSlot;
-    int wrapDiff = diff;
-    if (diff > n / 2) wrapDiff = diff - n;
-    if (diff < -n / 2) wrapDiff = diff + n;
-    int steps = abs(wrapDiff);
-    uint16_t mask = (wrapDiff >= 0) ? XINPUT_GAMEPAD_DPAD_RIGHT : XINPUT_GAMEPAD_DPAD_LEFT;
+    int diff = slot - g_nativeSlot;
+    int steps = abs(diff);
+    uint16_t mask = (diff >= 0) ? XINPUT_GAMEPAD_DPAD_RIGHT : XINPUT_GAMEPAD_DPAD_LEFT;
     for (int i = 0; i < steps; ++i) QueuePulseLocked(mask);
     g_activeSlot = slot;
-    g_spinRemDeg += (wrapDiff >= 0 ? 18.0f : -18.0f);
+    g_nativeSlot = slot;
     snprintf(g_classLabel, sizeof g_classLabel, "%s", g_pawns[g_activeSlot].label);
     QueueHapticLocked(1, 0.30f, 0.024f);
-    Log("customchar: select slot -> %d (%s)", g_activeSlot, g_classLabel);
+    Log("customchar: select slot -> %d (%s, nativeDiff=%d)", g_activeSlot, g_classLabel, diff);
 }
 
 void CustomCharTriggerEdit()
@@ -870,9 +967,10 @@ void CustomCharTriggerTransform()
 void CustomCharNotifyPhysicalA()
 {
     if (!CustomCharActive() || CustomCharIsModal()) return;
-    if (g_subMode.load(std::memory_order_relaxed) == kCCModeOverview) {
+    std::lock_guard<std::mutex> lock(g_ccMtx);
+    if (g_subMode.load(std::memory_order_relaxed) == kCCModeOverview && !g_curPulseMask && g_pulseQueue.empty()) {
         g_subMode.store(kCCModeEdit, std::memory_order_release);
-        Log("customchar: physical A -> Edit");
+        Log("customchar: physical A -> Edit (slot=%d)", g_activeSlot);
     }
 }
 
@@ -896,6 +994,12 @@ void CustomCharNotifyPhysicalY()
 void CustomCharPollGamePad(uint16_t& wButtons)
 {
     std::lock_guard<std::mutex> lock(g_ccMtx);
+    if ((g_curPulseMask != 0 || !g_pulseQueue.empty()) && (wButtons & XINPUT_GAMEPAD_A)) {
+        wButtons &= ~XINPUT_GAMEPAD_A;
+        bool hasA = (g_curPulseMask == XINPUT_GAMEPAD_A);
+        for (const auto& qp : g_pulseQueue) if (qp.mask == XINPUT_GAMEPAD_A) { hasA = true; break; }
+        if (!hasA) QueuePulseLocked(XINPUT_GAMEPAD_A);
+    }
     DWORD now = GetTickCount();
     if (g_curPulseMask) {
         if ((int)(g_curPulseUntil - now) > 0) {
@@ -909,6 +1013,9 @@ void CustomCharPollGamePad(uint16_t& wButtons)
         g_curPulseMask = g_pulseQueue.front().mask;
         g_pulseQueue.erase(g_pulseQueue.begin());
         g_curPulseUntil = now + 80;
+        if (g_curPulseMask == XINPUT_GAMEPAD_A && g_subMode.load(std::memory_order_relaxed) == kCCModeOverview && !CustomCharIsModal()) {
+            g_subMode.store(kCCModeEdit, std::memory_order_release);
+        }
         wButtons |= g_curPulseMask;
     }
 }

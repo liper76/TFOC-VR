@@ -199,7 +199,7 @@ void CaptureThreadFn()
     int vadHoldFrames = 0;
 
     while (g_running.load(std::memory_order_acquire)) {
-        if (!g_cfg.voiceEnabled) {
+        if (!g_cfg.voiceEnabled || !NetIsMultiplayerSession()) {
             g_transmitting.store(false, std::memory_order_relaxed);
             Sleep(100);
             continue;
@@ -245,7 +245,7 @@ void CaptureThreadFn()
         ring.clear();
         Log("voice: WASAPI capture started (%d Hz %d ch float=%d)", srcRate, srcCh, (int)isFloat);
 
-        while (g_running.load(std::memory_order_acquire) && g_cfg.voiceEnabled && !g_reinitCap.load(std::memory_order_relaxed)) {
+        while (g_running.load(std::memory_order_acquire) && g_cfg.voiceEnabled && NetIsMultiplayerSession() && !g_reinitCap.load(std::memory_order_relaxed)) {
             Sleep(10);
             UINT32 pktLen = 0;
             while (SUCCEEDED(cap->GetNextPacketSize(&pktLen)) && pktLen > 0) {
@@ -335,7 +335,18 @@ void PlaybackThreadFn()
     HANDLE hAv = AvSetMmThreadCharacteristicsW(L"Pro Audio", &taskIdx);
 
     while (g_running.load(std::memory_order_acquire)) {
-        if (!g_cfg.voiceEnabled) { Sleep(100); continue; }
+        if (!g_cfg.voiceEnabled || !NetIsMultiplayerSession()) {
+            {
+                std::lock_guard<std::mutex> lk(g_peerMu);
+                g_peers.clear();
+            }
+            {
+                std::lock_guard<std::mutex> lk(g_clickMu);
+                g_squelchBuf.clear();
+            }
+            Sleep(100);
+            continue;
+        }
 
         IMMDeviceEnumerator* en = nullptr;
         IMMDevice* dev = nullptr;
@@ -372,7 +383,7 @@ void PlaybackThreadFn()
         double frac = 0.0;
         float lastL = 0.0f, lastR = 0.0f;
 
-        while (g_running.load(std::memory_order_acquire) && g_cfg.voiceEnabled) {
+        while (g_running.load(std::memory_order_acquire) && g_cfg.voiceEnabled && NetIsMultiplayerSession()) {
             Sleep(10);
             UINT32 pad = 0;
             if (FAILED(ac->GetCurrentPadding(&pad))) break;
@@ -513,8 +524,10 @@ void VoiceStop()
 
 void VoiceSetRadioPtt(bool held)
 {
+    const bool mp = NetIsMultiplayerSession();
+    if (!mp) held = false;
     bool prev = g_radioPtt.exchange(held, std::memory_order_acq_rel);
-    if (held != prev && g_cfg.voiceEnabled && !g_cfg.voiceMuted) {
+    if (mp && held != prev && g_cfg.voiceEnabled && !g_cfg.voiceMuted) {
         PushSquelchClick(held);
     }
 }
