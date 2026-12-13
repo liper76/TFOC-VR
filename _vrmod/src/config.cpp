@@ -457,6 +457,8 @@ static void LoadConfigInto(Config& cfg)
     cfg.chaseAutoFirstPerson = (int)IniFloat(ini, L"VR", L"ChaseAutoFirstPerson", (float)kDef.chaseAutoFirstPerson);
     cfg.vehicleHeadAim = (int)IniFloat(ini, L"VR", L"VehicleHeadAim", (float)kDef.vehicleHeadAim);
     cfg.boostSteerLead = IniFloat(ini, L"VR", L"BoostSteerLead", kDef.boostSteerLead);
+    cfg.vehicleViewFollow = fminf(fmaxf(IniFloat(ini, L"VR", L"VehicleViewFollow", kDef.vehicleViewFollow), 0.0f), 3.0f);
+    cfg.vehicleViewReturn = fminf(fmaxf(IniFloat(ini, L"VR", L"VehicleViewReturn", kDef.vehicleViewReturn), 0.0f), 10.0f);
     cfg.vehicleEyeHeight = CharFloat(ini, csec, L"VehicleEyeHeight", kDef.vehicleEyeHeight);
     cfg.vehicleEyeForward = CharFloat(ini, csec, L"VehicleEyeForward", kDef.vehicleEyeForward);
     cfg.moveByHead = (int)IniFloat(ini, L"Input", L"MoveByHead", (float)kDef.moveByHead);

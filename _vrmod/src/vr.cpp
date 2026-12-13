@@ -1899,8 +1899,13 @@ static void GripRefresh()
     g_wg.aimOffset[0] = g_wg.aimOffset[1] = g_wg.aimOffset[2] = 0;
     if (!cls[0]) return;
     std::wstring sec = WeaponSection(cls);
+    const bool isMeleeOrSpecial =
+        !_stricmp(cls, "TnWeaponEnergoSword") || !_stricmp(cls, "TnWeaponOptimusPrimeSword") ||
+        !_stricmp(cls, "TnWeaponMegatronSword") || !_stricmp(cls, "TnWeaponBruticusFlameThrower") ||
+        !_stricmp(cls, "TnWeaponTRexFlameThrower") || !_stricmp(cls, "TnWeaponFuse") ||
+        !_stricmp(cls, "TnWeaponOptimusFuse");
     const bool hasAutoAlignTag = GetPrivateProfileIntW(sec.c_str(), L"AutoAlign", 0, (ModDir() + L"tfocvr.ini").c_str()) >= 2;
-    const bool loadGripAndAim = !g_cfg.autoAlignWeapons || hasAutoAlignTag;
+    const bool loadGripAndAim = !g_cfg.autoAlignWeapons || hasAutoAlignTag || isMeleeOrSpecial;
     float g[7], f[3], s[4], at[3] = {}, ao[3];
     if (loadGripAndAim) {
         int nAt = ReadIniFloats(sec.c_str(), L"AimTurn", at, 3);
@@ -2055,32 +2060,25 @@ static bool AimOffsetFor(float o[3])
     return (fabsf(o[0]) + fabsf(o[1]) + fabsf(o[2])) > 0.001f;
 }
 
-// LocateEyes: the gun hand's aim shifted to calibrated bullet origin and turned to where it shoots
+// LocateEyes: the gun hand's aim turned to where it shoots; when autoAligned, origin stays at physical grip
+// so camera.cpp adds BodyWeaponMuzzleInHand() ONCE (eliminating the double muzzle offset bug!).
 static VRHandPose ShotPose(const VRHandPose& aim, const VRHandPose& grip)
 {
     float t[3] = {}, off[3] = {};
     if (!aim.valid || !(g_calib.active || GunInRightHand())) return aim;
     float autoOff[3] = {};
     const bool autoAligned = !g_calib.active && g_cfg.autoAlignWeapons && BodyWeaponMuzzleOffset(autoOff);
-    const bool hasTurn = !autoAligned && AimTurnFor(t);
-    bool hasOff = false;
-    if (autoAligned) {
-        off[0] = autoOff[0];
-        off[1] = autoOff[1];
-        off[2] = autoOff[2];
-        hasOff = true;
-    } else {
-        hasOff = AimOffsetFor(off);
-    }
-    if (!hasTurn && !hasOff) return aim;
+    const bool hasTurn = AimTurnFor(t);
+    const bool hasUserOff = AimOffsetFor(off);
+    if (!hasTurn && !hasUserOff && !(autoAligned && grip.valid)) return aim;
     VRHandPose s = aim;
     if (autoAligned && grip.valid) {
-        // Auto-aligned muzzle offset is authored relative to the physical grip origin (matching body.cpp gunElbPos)
+        // Anchor shot pose at physical controller grip (camera.cpp applies BodyWeaponMuzzleInHand ONCE).
         s.px = grip.px;
         s.py = grip.py;
         s.pz = grip.pz;
     }
-    if (hasOff) {
+    if (hasUserOff) {
         XrQuaternionf aq = { aim.qx, aim.qy, aim.qz, aim.qw };
         XrVector3f right = QRot(aq, { 1, 0, 0 }), up = QRot(aq, { 0, 1, 0 }), fwd = QRot(aq, { 0, 0, -1 });
         s.px += right.x * off[0] + up.x * off[1] + fwd.x * off[2];

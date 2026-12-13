@@ -214,6 +214,8 @@ struct Config {
     int   chaseAutoFirstPerson = 1; // ... and goes to the driver's seat while it is pulled in under 40% of its distance
     int   vehicleHeadAim = 0;       // (no longer used: in vehicle form the head steers, the right controller shoots)
     float boostSteerLead = 0.25f;   // vehicle boost: seconds of the vehicle's own turn counted ahead when it steers to the arrow
+    float vehicleViewFollow = 0.30f; // vehicle form: seconds to ease view heading toward vehicle yaw (0 = off)
+    float vehicleViewReturn = 2.5f;  // vehicle form: seconds after right-stick look-aside before easing back to heading
     float vehicleEyeHeight = 154.6557f;  // vehicle form: eye height above the pawn origin
     float vehicleEyeForward = 20.9122f; // vehicle form: eye offset forward (negative = behind)
     int   cameraMode = 1;       // 0 = third person (game camera), 1 = first person (at the pawn's eyes)
@@ -618,6 +620,7 @@ bool BodyWeaponAutoForegrip(float outFg[3]);                       // body.cpp: 
 bool BodyWeaponMuzzleWorld(float outWorld[3]);
 bool BodyWeaponMuzzleWorldTransform(float outPos[3], int outRot[3], float outAxes[9]);
 bool BodyWeaponMuzzleInHand(float outHandLocal[3]);
+void BodyWeaponAuditLog();
 void BodySetPredictedMuzzleWorld(const float pos[3], const float axes[9]);
 bool BodyIsManagedWeaponFX(uintptr_t psc);                     // body.cpp: exact live 3D world muzzle tip of posed gun
 bool BodyExecutionAnimActive(uintptr_t pawn); // body.cpp: true while Grimlock/robot plays a native Grapple_Execution/Assassinate custom anim

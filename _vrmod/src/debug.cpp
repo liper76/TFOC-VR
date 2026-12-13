@@ -1513,6 +1513,16 @@ static void RunLine(const char* line)
     XINPUT_GAMEPAD p = {};
     Log("debug: %s", line);
     if (!strncmp(line, "skipmovie", 9)) { MovieSkip(); return; }   // skipmovie: skip the playing movie
+    if (!strncmp(line, "weaponaudit", 11)) { BodyWeaponAuditLog(); return; }
+    if (!strncmp(line, "armwidth ", 9)) {
+        float aw = 0.0f;
+        if (sscanf(line + 9, "%f", &aw) == 1 && isfinite(aw) && aw >= 0.15f && aw <= 1.8f) {
+            g_cfg.armWidth = aw;
+            g_cfg.upperArmWidth = aw;
+            Log("debug: in-memory ArmWidth/UpperArmWidth set to %.2f", aw);
+        }
+        return;
+    }
     if (sscanf_s(line, "press %31s %f", a, 32u, &ms) == 2) {
         if (!_stricmp(a, "LT")) p.bLeftTrigger = 255;
         else if (!_stricmp(a, "RT")) p.bRightTrigger = 255;

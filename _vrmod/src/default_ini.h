@@ -145,6 +145,8 @@ static const char kDefaultIni[] =
     "; Boost: how far ahead (s) the steering counts the vehicle's own turn - it straightens out before it overshoots the\n"
     ";     arrow (0 = steer until the heading meets the arrow: the car swings past it)\n"
     "BoostSteerLead=0.25\n"
+    "VehicleViewFollow=0.30\n"
+    "VehicleViewReturn=2.5\n"
     "VehicleEyeHeight=154.6557\n"
     "VehicleEyeForward=20.9122\n"
     "FirstPersonEyeHeight=190\n"

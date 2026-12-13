@@ -388,6 +388,8 @@ static void PreferGamepad(uintptr_t cam)
 // ---- first person ----
 static float g_turnInput;             // right stick x, from the XInput proxy
 static float g_bodyYaw;               // our own body yaw (rotator units)
+static float g_vehLook;               // vehicle form: right-stick look-aside on top of vehicle heading (UU)
+static DWORD g_vehLookAt;             // last tick the right stick turned in vehicle form
 static float g_sceneUserTurn;         // the player's own stick turns in scenes, summed (UU; SceneLook takes them off the view's)
 static bool g_bodyInit;
 static Vec3 g_vehRef;                 // VehicleHeadLeash: the head's flat room offset taken off the vehicle's seat (body axes, m)
@@ -3876,6 +3878,7 @@ static struct {
     float elapsed = 0.0f;
     float duration = 0.34f;
     Vec3  startEye = {};
+    Vec3  startBase = {};
     float startYaw = 0.0f;
     DWORD lastTick = 0;
 } g_cutEnterGlide;
@@ -3883,6 +3886,7 @@ static struct {
 static struct {
     bool  valid = false;
     Vec3  eye = {};
+    Vec3  base = {};
     float yaw = 0.0f;
     DWORD tick = 0;
 } g_lastPlayState;
@@ -4327,6 +4331,7 @@ static bool FirstPerson(uintptr_t cam, TPOV* pov, const VREyeView& eye)
                 g_cutEnterGlide.elapsed = 0.0f;
                 g_cutEnterGlide.duration = 0.35f;
                 g_cutEnterGlide.startEye = g_lastPlayState.eye;
+                g_cutEnterGlide.startBase = g_lastPlayState.base;
                 g_cutEnterGlide.startYaw = g_lastPlayState.yaw;
                 g_cutEnterGlide.lastTick = nowEnt;
             }
@@ -4658,7 +4663,7 @@ static bool FirstPerson(uintptr_t cam, TPOV* pov, const VREyeView& eye)
         }
         // The stick turns room-forward. Gaze and the boost arrow both steer toward a fixed world heading.
         LONG face = InterlockedExchange(&g_faceYaw, -1);
-        if (face >= 0) { g_bodyYaw = (float)face; turn = 0.0f; Log("camera: body faces %.1f deg", face * 360.0f / 65536.0f); }
+        if (face >= 0) { g_bodyYaw = (float)face; turn = 0.0f; g_vehLook = 0.0f; Log("camera: body faces %.1f deg", face * 360.0f / 65536.0f); }
         const bool turretNow = WeaponsTurretMounting(pawn);
         if (turretNow) {
             int tp = 0, ty = pawnYaw;
@@ -4732,7 +4737,28 @@ static bool FirstPerson(uintptr_t cam, TPOV* pov, const VREyeView& eye)
             } else {
                 g_turGlide = {};
             }
-            g_bodyYaw = fmodf(g_bodyYaw + turn + 65536.0f, 65536.0f);
+            static bool s_vehFollowing = false;
+            const bool vehFollow = !scene && WeaponsVehicleForm() && !WeaponsTRexForm() && pawnYawOk
+                && g_cfg.vehicleViewFollow > 0.01f && face < 0;
+            if (vehFollow) {
+                if (!s_vehFollowing) {
+                    Log("camera: the view follows the vehicle's heading (%.2f s; look-aside return %.1f s)",
+                        g_cfg.vehicleViewFollow, g_cfg.vehicleViewReturn);
+                }
+                if (fabsf(turn) > 0.5f) g_vehLookAt = GetTickCount();
+                float head = g_bodyYaw - g_vehLook;
+                head += remainderf((float)pawnYaw - head, 65536.0f) * (1.0f - expf(-g_turnDt / g_cfg.vehicleViewFollow));
+                g_vehLook = remainderf(g_vehLook + turn, 65536.0f);
+                if (g_vehLook != 0.0f && GetTickCount() - g_vehLookAt > (DWORD)(fmaxf(g_cfg.vehicleViewReturn, 0.0f) * 1000.0f)) {
+                    g_vehLook *= expf(-g_turnDt / 0.4f);
+                    if (fabsf(g_vehLook) < 15.0f) g_vehLook = 0.0f;
+                }
+                g_bodyYaw = fmodf(head + g_vehLook + 131072.0f, 65536.0f);
+            } else {
+                g_vehLook = 0.0f;
+                g_bodyYaw = fmodf(g_bodyYaw + turn + 65536.0f, 65536.0f);
+            }
+            s_vehFollowing = vehFollow;
         }
         g_turnDt = 0.0f;
     }
@@ -5343,6 +5369,43 @@ static bool FirstPerson(uintptr_t cam, TPOV* pov, const VREyeView& eye)
             float floorZ = pa[2] + (pb[2] - pa[2]) * ft;
             if (g_base.z < floorZ + minFloor) g_base.z = floorZ + minFloor;
         }
+        // Non-puppet 1P cutscenes: never allow head-bone drift or close Boneworks-hitbox stance to shove eyes into walls/consoles!
+        if (!g_scenePuppet && !isBridgeLookAround) {
+            static DWORD s_cutWallLogAt = 0;
+            const float giantScaleC = fminf(fmaxf(kWorldScale / 200.0f, 1.0f), 2.5f);
+            float dx = g_base.x - loc[0], dy = g_base.y - loc[1];
+            float span = sqrtf(dx * dx + dy * dy);
+            if (g_base.z - loc[2] > 60.0f) {
+                const float maxSpan = 120.0f * giantScaleC;
+                if (span > maxSpan && span > 1e-3f) {
+                    const float sc = maxSpan / span;
+                    g_base.x = loc[0] + dx * sc;
+                    g_base.y = loc[1] + dy * sc;
+                    dx = g_base.x - loc[0];
+                    dy = g_base.y - loc[1];
+                    span = maxSpan;
+                }
+            }
+            if (span > 4.0f && span < 260.0f) {
+                const float nearUU = (g_cfg.nearClip > 0.0f) ? g_cfg.nearClip : 30.0f;
+                const float headSkin = fminf(fmaxf(0.14f * kWorldScale, nearUU + 8.0f), fmaxf(0.22f * kWorldScale, nearUU + 14.0f));
+                float wa[3] = { loc[0], loc[1], g_base.z };
+                float wb[3] = { g_base.x, g_base.y, g_base.z };
+                float hp[3] = {}, hn[3] = {}, ht = 1.0f;
+                uintptr_t ha = 0;
+                if (WorldWallSweep(pawn, wa, wb, headSkin, hp, hn, &ht, &ha) && ht < 0.99f &&
+                    !IsMovablePropActor(ha) && !PullIsPawnAttachedOrHeld(ha, pawn)) {
+                    float safe = fmaxf(ht - 2.0f / span, 0.0f);
+                    g_base.x = loc[0] + dx * safe;
+                    g_base.y = loc[1] + dy * safe;
+                    DWORD nowCw = GetTickCount();
+                    if (eye.eye == 0 && nowCw - s_cutWallLogAt > 1500u) {
+                        s_cutWallLogAt = nowCw;
+                        Log("camera: 1P cutscene wall-sweep clamped %.0f -> %.0f uu (ht=%.2f)", span, span * safe, ht);
+                    }
+                }
+            }
+        }
     }
     g_basePawn = { loc[0], loc[1], loc[2] };
     base = g_base;
@@ -5530,12 +5593,14 @@ static bool FirstPerson(uintptr_t cam, TPOV* pov, const VREyeView& eye)
         }
         float u = fminf(g_cutEnterGlide.elapsed / fmaxf(g_cutEnterGlide.duration, 0.05f), 1.0f);
         float ease = u * u * u * (u * (u * 6.0f - 15.0f) + 10.0f);
-        Vec3 diff = CSub(base, g_cutEnterGlide.startEye);
+        const bool willLockHead = g_cfg.cutsceneLockHead || (g_cutClass.intent == kCutAction1P);
+        const Vec3 startP = willLockHead ? g_cutEnterGlide.startEye : g_cutEnterGlide.startBase;
+        Vec3 diff = CSub(base, startP);
         float dist = sqrtf(diff.x * diff.x + diff.y * diff.y + diff.z * diff.z);
         if (dist > 1500.0f || u >= 1.0f) {
             g_cutEnterGlide.active = false;
         } else {
-            base = CAdd(g_cutEnterGlide.startEye, CScl(diff, ease));
+            base = CAdd(startP, CScl(diff, ease));
             float dYaw = remainderf(g_bodyYaw - g_cutEnterGlide.startYaw, 65536.0f);
             enterYaw = fmodf(g_cutEnterGlide.startYaw + dYaw * ease + 65536.0f, 65536.0f);
         }
@@ -5722,7 +5787,8 @@ static bool FirstPerson(uintptr_t cam, TPOV* pov, const VREyeView& eye)
     if (scene && eye.eye == 0) NoteCutscene1PFrame(lockHead ? base : CAdd(base, headWorldOff), (int)enterYaw & 0xFFFF);
     if (!scene && eye.eye == 0 && !vehicle) {
         g_lastPlayState.valid = true;
-        g_lastPlayState.eye = base;
+        g_lastPlayState.base = base;
+        g_lastPlayState.eye = lockHead ? base : CAdd(base, headWorldOff);
         g_lastPlayState.yaw = glideOn ? g_cutGlide.curYaw : g_bodyYaw;
         g_lastPlayState.tick = GetTickCount();
     }
@@ -5914,12 +5980,17 @@ static bool FirstPerson(uintptr_t cam, TPOV* pov, const VREyeView& eye)
         char vform[64] = {};
         WeaponsVehicleFormName(vform, sizeof vform);
         const bool isTank = WeaponsTankForm() || (strstr(vform, "Tank") != nullptr);
-        const bool boostSteer = !isTank && VRVehicleBoostSteering() && eye.aim[leftHand].valid;
+        static DWORD s_leftValidAt = 0;
+        const DWORD nowVeh = GetTickCount();
+        if (eye.aim[leftHand].valid) s_leftValidAt = nowVeh;
+        const bool leftTrackOk = eye.aim[leftHand].valid || (s_leftValidAt && (nowVeh - s_leftValidAt) < 250u);
+        const bool boostSteer = !isTank && VRVehicleBoostSteering() && leftTrackOk;
         const auto& steering = isTank ? a : (boostSteer ? eye.aim[leftHand] : a);
         bool gaze = !boostSteer && (!isTank || !a.valid); // tanks follow right-hand weapon aim; T-Rex turns with head gaze
 
         const int shotHand = 1;
         bool independentShot = (boostSteer || gaze) && eye.aim[shotHand].valid;
+        Mat3 bodyLevelNoLook = RotatorToMat(0, (int)(g_bodyYaw - g_vehLook) & 0xFFFF, 0);
         Vec3 rayO, dir;
         if (gaze) {
             // Compute steering ray in un-tilted bodyLevel frame so ImmersiveVehicle camera pitch/bank never feeds back into flight steering!
@@ -5929,7 +6000,7 @@ static bool FirstPerson(uintptr_t cam, TPOV* pov, const VREyeView& eye)
             Vec3 h = CSub(XrToUE({ steering.px, steering.py, steering.pz }), headMid);
             Vec3 hw = CAdd(headWorldOff, Mul(bodyLevel, Vec3{ h.x * kWorldScale, h.y * kWorldScale, h.z * kWorldScale }));
             rayO = CAdd(base, hw);
-            dir = Mul(bodyLevel, XrRotToUE(QuatToMat(steering.qx, steering.qy, steering.qz, steering.qw))).col(0);
+            dir = Mul(bodyLevelNoLook, XrRotToUE(QuatToMat(steering.qx, steering.qy, steering.qz, steering.qw))).col(0);
         }
         Vec3 o = chase ? Vec3{ loc[0], loc[1], loc[2] + vehEye } : rayO;
         // the shots go to what the ray hits, near or far (TWFC-VR's), and the reticle sits there (50 m: nothing hit yet)
@@ -5945,10 +6016,33 @@ static bool FirstPerson(uintptr_t cam, TPOV* pov, const VREyeView& eye)
         aim.pitch = (int)(atan2f(t.z, sqrtf(t.x * t.x + t.y * t.y)) / kUURotToRad) & 0xFFFF;   // (the game limits it)
         aim.yaw = (int)(atan2f(t.y, t.x) / kUURotToRad) & 0xFFFF;
         aim.roll = 0;
+        if (independentShot && !boostSteer) aim.yaw = (aim.yaw - (int)g_vehLook) & 0xFFFF;
+        static float s_hoverYawUU = 0.0f;
+        static bool s_wasNitro = false;
+        static DWORD s_hoverSlewAt = 0;
+        const bool nitroNow = WeaponsNitro();
         if (boostSteer) {
             if (!flying) aim.pitch = 0;
-            if (WeaponsNitro() && !flying && !isTank) aim.yaw = pawnYawOk ? pawnYaw : (int)g_bodyYaw;
+            if (nitroNow && !flying && !isTank) {
+                aim.yaw = pawnYawOk ? pawnYaw : (int)g_bodyYaw;
+                s_hoverYawUU = (float)aim.yaw;
+                s_hoverSlewAt = nowVeh;
+            } else if (!nitroNow && !flying && !isTank && pawnYawOk) {
+                // Collision cooldown (Driving -> Hovering for 1.0 s): slew smoothly instead of snapping 95 deg in 1 frame!
+                if (s_wasNitro) { s_hoverYawUU = (float)pawnYaw; s_hoverSlewAt = nowVeh; }
+                if (eye.eye == 0) {
+                    float hdt = s_hoverSlewAt ? fminf((float)(nowVeh - s_hoverSlewAt) * 0.001f, 0.1f) : 0.016f;
+                    s_hoverSlewAt = nowVeh;
+                    float diffH = remainderf((float)aim.yaw - s_hoverYawUU, 65536.0f);
+                    float maxStep = (90.0f * (65536.0f / 360.0f)) * hdt;
+                    if (diffH > maxStep) diffH = maxStep;
+                    else if (diffH < -maxStep) diffH = -maxStep;
+                    s_hoverYawUU = fmodf(s_hoverYawUU + diffH + 65536.0f, 65536.0f);
+                }
+                aim.yaw = (int)s_hoverYawUU & 0xFFFF;
+            }
         }
+        if (eye.eye == 0) s_wasNitro = nitroNow;
         aim.x = o.x; aim.y = o.y; aim.z = o.z;
         g_aimPov = aim;
         g_shotAimTick = isTank ? GetTickCount() : 0;
@@ -5982,46 +6076,98 @@ static bool FirstPerson(uintptr_t cam, TPOV* pov, const VREyeView& eye)
         int vyaw = ok ? (int)ReadU32(pawn + rotOff + 4, &ok) : 0;
         if (ok) {
             int err = (short)(uint16_t)((aim.yaw - vyaw) & 0xFFFF);
-            if (boostSteer) {
-                // [VR] boost (user, 2026-11-15: "it goes the wrong way"): the vehicle drives where the blue arrow over
-                // the left controller points - a world direction (the arrow's, through the body's yaw), not a turn
-                // rate from the controller's angle in the room (that kept turning while the arrow pointed ahead of
-                // the player but not along the room's forward axis). Turns until its heading is the arrow's, then
-                // goes straight; full stick at 25 degrees off, as the gaze steering.
-                Vec3 forward = Mul(bodyLevel, XrRotToUE(QuatToMat(steering.qx, steering.qy, steering.qz, steering.qw))).col(0);
-                // [VR] boost lag (user, 2026-11-15: "sometimes a very big delay"): the car answers a steer change
-                // ~0.5 s late (its yaw inertia, the tyres) - steering until the heading met the arrow, it turned on
-                // past it and swung back and forth. The steer aims at where the heading will be BoostSteerLead s on at
-                // the vehicle's own yaw rate (filtered over ~80 ms), so it counter-steers before the overshoot.
-                static LARGE_INTEGER rateAt;
-                static int rateYaw;
-                static float rate;   // rad/s, + = turning right (yaw up)
-                static LARGE_INTEGER freqQ;
-                if (!freqQ.QuadPart) QueryPerformanceFrequency(&freqQ);
-                LARGE_INTEGER nowQ;
-                QueryPerformanceCounter(&nowQ);
-                float rdt = rateAt.QuadPart ? (float)(nowQ.QuadPart - rateAt.QuadPart) / (float)freqQ.QuadPart : 1.0f;
-                if (rdt > 0.005f) {
-                    if (rdt < 0.25f) {
-                        float r = (short)(uint16_t)((vyaw - rateYaw) & 0xFFFF) * kUURotToRad / rdt;
-                        rate += (r - rate) * fminf(rdt / 0.08f, 1.0f);
-                    } else rate = 0.0f;
-                    rateAt = nowQ; rateYaw = vyaw;
+            static LARGE_INTEGER rateAt = {};
+            static int rateYaw = 0;
+            static float rate = 0.0f;       // rad/s, + = turning right (yaw up)
+            static float lastSide = 1.0f;
+            static float smoothW = 0.0f;
+            static uintptr_t boostPawn = 0;
+            static bool boostActivePrev = false;
+            const bool boostDrivingNow = boostSteer && nitroNow && !flying && !isTank;
+            if (eye.eye == 0) {
+                if (!boostDrivingNow || pawn != boostPawn) {
+                    rate = 0.0f;
+                    rateAt.QuadPart = 0;
+                    lastSide = 1.0f;
+                    smoothW = 0.0f;
+                    boostPawn = pawn;
+                    boostActivePrev = false;
                 }
-                float ahead = rate * fminf(fmaxf(g_cfg.boostSteerLead, 0.0f), 1.5f);
-                float off = remainderf(atan2f(forward.y, forward.x) - vyaw * kUURotToRad - ahead, 6.2831853f);
-                static float lastSide = 1.0f;
-                // straight back is ambiguous: keep the side the turn began on, never flip across 180 degrees
-                if (fabsf(off) < 2.9670597f) lastSide = off > 0 ? 1.0f : -1.0f;
-                else off = lastSide * fabsf(off);
-                float flat = forward.x * forward.x + forward.y * forward.y;
-                g_vehicleSteer = flat < 0.01f ? 0.0f : fminf(fmaxf(off / (25.0f * 0.0174533f), -1.0f), 1.0f);
-                static DWORD told;
-                if (GetTickCount() - told > 500) {
-                    told = GetTickCount();
-                    Log("camera: boost - the arrow %.0f deg, the vehicle %.0f deg turning %.0f deg/s (%.0f deg ahead): %.0f deg off, steer %.2f",
-                        atan2f(forward.y, forward.x) * 57.29578f, (short)(uint16_t)(vyaw & 0xFFFF) * kUURotToRad * 57.29578f,
-                        rate * 57.29578f, ahead * 57.29578f, off * 57.29578f, (float)g_vehicleSteer);
+            }
+            if (boostSteer) {
+                if (!eye.aim[leftHand].valid) {
+                    // Brief left-hand tracking dropout: decay steer smoothly to 0 instead of snapping to head gaze
+                    if (eye.eye == 0) {
+                        smoothW *= 0.80f;
+                        if (fabsf(smoothW) < 0.005f) smoothW = 0.0f;
+                        g_vehicleSteer = smoothW;
+                    }
+                } else if (eye.eye == 0) {
+                    static LARGE_INTEGER freqQ = {};
+                    if (!freqQ.QuadPart) QueryPerformanceFrequency(&freqQ);
+                    LARGE_INTEGER nowQ;
+                    QueryPerformanceCounter(&nowQ);
+                    float rdt = rateAt.QuadPart ? (float)(nowQ.QuadPart - rateAt.QuadPart) / (float)freqQ.QuadPart : 0.016f;
+                    if (rdt > 0.004f) {
+                        if (rdt < 0.25f && boostActivePrev) {
+                            float r = (short)(uint16_t)((vyaw - rateYaw) & 0xFFFF) * kUURotToRad / rdt;
+                            if (r > 2.44f) r = 2.44f;
+                            else if (r < -2.44f) r = -2.44f; // clamp collision yaw spikes to +/-140 deg/s
+                            rate += (r - rate) * fminf(rdt / 0.09f, 1.0f);
+                        } else {
+                            rate = 0.0f;
+                        }
+                        rateAt = nowQ;
+                        rateYaw = vyaw;
+                    }
+                    boostActivePrev = boostDrivingNow;
+
+                    Mat3 steerMat = Mul(bodyLevelNoLook, XrRotToUE(QuatToMat(steering.qx, steering.qy, steering.qz, steering.qw)));
+                    Vec3 forward = steerMat.col(0);
+                    float horiz = sqrtf(forward.x * forward.x + forward.y * forward.y);
+                    float gain = (horiz < 0.15f) ? (horiz / 0.15f) : 1.0f;
+                    int fallbackYawUU = (int)lrintf(atan2f(forward.y, forward.x) / kUURotToRad) & 0xFFFF;
+                    int arrowYawUU = horizonStableYaw(steerMat, fallbackYawUU);
+                    float arrowYawRad = (short)(uint16_t)(arrowYawUU & 0xFFFF) * kUURotToRad;
+                    float vyawRad = (short)(uint16_t)(vyaw & 0xFFFF) * kUURotToRad;
+
+                    // Compute shortest angular error FIRST (NEVER put `ahead` inside remainderf, which wrapped past -180 into +166!)
+                    float rawErr = remainderf(arrowYawRad - vyawRad, 6.2831853f);
+                    if (fabsf(rawErr) < 2.87979f) lastSide = rawErr >= 0.0f ? 1.0f : -1.0f; // 165 deg rear hysteresis
+                    else rawErr = lastSide * fabsf(rawErr);
+
+                    float ahead = rate * fminf(fmaxf(g_cfg.boostSteerLead, 0.0f), 0.50f);
+                    if (ahead > 0.5236f) ahead = 0.5236f;       // clamp lead to +/-30 deg
+                    else if (ahead < -0.5236f) ahead = -0.5236f;
+
+                    float effErr = rawErr - ahead;
+                    if (fabsf(rawErr) > 0.5236f && (effErr * rawErr < 0.0f)) effErr = 0.0f; // never reverse an intentional >30 deg turn
+
+                    // Proportional wheel target [1.5..35 deg] + exact inverse of TFOC's DeadZone(0.25) and Sign(s)*s*s curve
+                    const float kDeadRad = 1.5f * 0.0174533f;
+                    const float kFullRad = 35.0f * 0.0174533f;
+                    float w = 0.0f;
+                    if (fabsf(effErr) > kDeadRad) {
+                        float mag = fminf((fabsf(effErr) - kDeadRad) / (kFullRad - kDeadRad), 1.0f);
+                        w = (effErr > 0.0f ? 1.0f : -1.0f) * mag * gain;
+                    }
+                    float smDt = fminf(fmaxf(rdt, 0.004f), 0.1f);
+                    smoothW += (w - smoothW) * fminf(smDt / 0.03f, 1.0f);
+                    float stick = 0.0f;
+                    if (fabsf(smoothW) > 0.005f) {
+                        float sNeed = sqrtf(fabsf(smoothW));
+                        stick = (smoothW > 0.0f ? 1.0f : -1.0f) * fminf(0.26f + 0.74f * sNeed, 1.0f);
+                    }
+                    g_vehicleSteer = stick;
+
+                    static DWORD told = 0;
+                    if (GetTickCount() - told > 400u) {
+                        told = GetTickCount();
+                        Log("camera: boost - the arrow %.0f deg, the vehicle %.0f deg turning %.0f deg/s (%.0f deg ahead): raw %.0f eff %.0f deg, steer %.2f (w=%.2f, look=%.0f)",
+                            arrowYawRad * 57.29578f, vyawRad * 57.29578f,
+                            rate * 57.29578f, ahead * 57.29578f, rawErr * 57.29578f, effErr * 57.29578f,
+                            (float)g_vehicleSteer, smoothW, g_vehLook * (360.0f / 65536.0f));
+                    }
                 }
             } else g_vehicleSteer = fminf(fmaxf(err * kUURotToRad / (25.0f * 0.0174533f), -1.0f), 1.0f);
             g_vehicleTick = GetTickCount();
@@ -6045,6 +6191,12 @@ static bool FirstPerson(uintptr_t cam, TPOV* pov, const VREyeView& eye)
             float relH[3] = {}, muzW[3] = {};
             bool haveLiveMuz = false;
             if (BodyWeaponMuzzleInHand(relH)) {
+                // Single source of truth: eye.shot.p is at physical grip (0x muzzle offset in ShotPose),
+                // so add validated muzzle-in-hand offset ONCE here (clamped to realistic 8..72 cm ahead of grip).
+                const float minF = 0.08f * kWorldScale;
+                const float maxF = 0.72f * kWorldScale;
+                if (relH[0] < minF) relH[0] = minF;
+                else if (relH[0] > maxF) relH[0] = maxF;
                 Vec3 mw = CAdd({ aim.x, aim.y, aim.z }, Mul(aimMat, Vec3{ relH[0], relH[1], relH[2] }));
                 muzW[0] = mw.x; muzW[1] = mw.y; muzW[2] = mw.z;
                 Vec3 mf = aimMat.col(0), mr = aimMat.col(1), mu = aimMat.col(2);
@@ -6056,7 +6208,7 @@ static bool FirstPerson(uintptr_t cam, TPOV* pov, const VREyeView& eye)
             }
             if (haveLiveMuz) {
                 float mdx = muzW[0] - aim.x, mdy = muzW[1] - aim.y, mdz = muzW[2] - aim.z;
-                if (mdx * mdx + mdy * mdy + mdz * mdz < (1.4f * kWorldScale) * (1.4f * kWorldScale)) {
+                if (mdx * mdx + mdy * mdy + mdz * mdz < (1.0f * kWorldScale) * (1.0f * kWorldScale)) {
                     aim.x = muzW[0]; aim.y = muzW[1]; aim.z = muzW[2];
                 }
             }
