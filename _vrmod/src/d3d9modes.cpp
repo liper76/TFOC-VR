@@ -213,11 +213,15 @@ static IDirect3DTexture9* GameD3D9Texture(uintptr_t tex2d)
     static uintptr_t lo, hi;
     if (!lo) {
         HMODULE m = nullptr;
-        if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-                                (LPCWSTR) * (void**)g_dev, &m) || !m) return nullptr;
+        void* vt0 = nullptr;
+        __try { vt0 = *(void**)g_dev; } __except (EXCEPTION_EXECUTE_HANDLER) { vt0 = nullptr; }
+        if (!vt0 || !GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                                (LPCWSTR)vt0, &m) || !m) return nullptr;
         lo = (uintptr_t)m;
-        auto nt = (IMAGE_NT_HEADERS*)(lo + ((IMAGE_DOS_HEADER*)lo)->e_lfanew);
-        hi = lo + nt->OptionalHeader.SizeOfImage;
+        __try {
+            auto nt = (IMAGE_NT_HEADERS*)(lo + ((IMAGE_DOS_HEADER*)lo)->e_lfanew);
+            hi = lo + nt->OptionalHeader.SizeOfImage;
+        } __except (EXCEPTION_EXECUTE_HANDLER) { lo = hi = 0; return nullptr; }
     }
     bool ok;
     uintptr_t res = ReadU32(tex2d + ro, &ok);
@@ -334,18 +338,14 @@ static void EncodeDxtBlock(const uint32_t px[16], int fmt, uint8_t* out)
 // FTexture2DResource) -> its TextureRHI (+0x14) -> the D3D9 texture the RHI object holds just before that pointer
 // (found by debug texprobe 2026-11-18: [vtable, refs, IDirect3DTexture9*] then the RHI pointer's target). The UI icons
 // are DXT5 64x64 in the managed pool, so LockRect reads them. False if anything does not look as expected.
-bool GameTexturePixels(uintptr_t tex2d, std::vector<uint32_t>& rgba, int& w, int& h)
+static bool SafeCopyD3D9TexturePixels(IDirect3DTexture9* t, uint32_t* dst, int w, int h, int fmt)
 {
-    IDirect3DTexture9* t = GameD3D9Texture(tex2d);
-    if (!t) return false;
-    D3DSURFACE_DESC d = {};
     bool done = false;
-    if (SUCCEEDED(t->GetLevelDesc(0, &d)) && d.Width >= 4 && d.Height >= 4 && d.Width <= 1024 && d.Height <= 1024) {
-        const int fmt = DxtFormatCode(d.Format);
-        D3DLOCKED_RECT lr = {};
-        if (fmt && SUCCEEDED(t->LockRect(0, &lr, nullptr, D3DLOCK_READONLY))) {
-            w = (int)d.Width; h = (int)d.Height;
-            rgba.assign((size_t)w * h, 0);
+    D3DLOCKED_RECT lr = {};
+    bool locked = false;
+    __try {
+        if (SUCCEEDED(t->LockRect(0, &lr, nullptr, D3DLOCK_READONLY)) && lr.pBits && lr.Pitch > 0) {
+            locked = true;
             const uint8_t* src = (const uint8_t*)lr.pBits;
             if (fmt <= 5) {
                 const int bs = fmt == 1 ? 8 : 16;
@@ -353,21 +353,44 @@ bool GameTexturePixels(uintptr_t tex2d, std::vector<uint32_t>& rgba, int& w, int
                     for (int bx = 0; bx < w / 4; bx++) {
                         uint32_t px[16];
                         DxtBlock(src + by * lr.Pitch + bx * bs, fmt, px);
-                        for (int i = 0; i < 16; i++) rgba[(size_t)(by * 4 + i / 4) * w + bx * 4 + i % 4] = px[i];
+                        for (int i = 0; i < 16; i++) dst[(size_t)(by * 4 + i / 4) * w + bx * 4 + i % 4] = px[i];
                     }
             } else {
                 for (int y = 0; y < h; y++)
                     for (int x = 0; x < w; x++) {
                         uint32_t c = *(const uint32_t*)(src + y * lr.Pitch + x * 4);   // (A R G B from the high byte)
                         uint32_t A = fmt == 32 ? c >> 24 : 255;
-                        rgba[(size_t)y * w + x] = (c >> 16 & 255) | (c & 0xFF00) | (c & 255) << 16 | A << 24;
+                        dst[(size_t)y * w + x] = (c >> 16 & 255) | (c & 0xFF00) | (c & 255) << 16 | A << 24;
                     }
             }
-            t->UnlockRect(0);
             done = true;
         }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        done = false;
     }
-    t->Release();
+    if (locked) {
+        __try { t->UnlockRect(0); } __except (EXCEPTION_EXECUTE_HANDLER) {}
+    }
+    return done;
+}
+
+bool GameTexturePixels(uintptr_t tex2d, std::vector<uint32_t>& rgba, int& w, int& h)
+{
+    IDirect3DTexture9* t = GameD3D9Texture(tex2d);
+    if (!t) return false;
+    D3DSURFACE_DESC d = {};
+    bool descOk = false;
+    __try { descOk = SUCCEEDED(t->GetLevelDesc(0, &d)); } __except (EXCEPTION_EXECUTE_HANDLER) { descOk = false; }
+    bool done = false;
+    if (descOk && d.Width >= 4 && d.Height >= 4 && d.Width <= 1024 && d.Height <= 1024) {
+        const int fmt = DxtFormatCode(d.Format);
+        if (fmt) {
+            w = (int)d.Width; h = (int)d.Height;
+            rgba.assign((size_t)w * h, 0);
+            done = SafeCopyD3D9TexturePixels(t, rgba.data(), w, h, fmt);
+        }
+    }
+    __try { t->Release(); } __except (EXCEPTION_EXECUTE_HANDLER) {}
     return done;
 }
 

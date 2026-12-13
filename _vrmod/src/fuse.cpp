@@ -211,10 +211,12 @@ bool EvalSkelSocketWorld(uintptr_t comp, uintptr_t sock, float outPos[3], float 
     uint32_t bFn = ReadU32(sock + g_off.sockBone);
     char bName[64] = "";
     if (!FNameStr(bFn, bName, sizeof bName)) return false;
+    if (!EngineIsKnownTfocExe()) return false;
     uintptr_t exe = (uintptr_t)GetModuleHandleW(nullptr);
     int idx = (int)ReadU32(skel + 0x68);
     uintptr_t table = exe ? ReadU32(exe + 0x1601A60u) : 0;
-    if (idx < 0 || table < 0x10000) return false;
+    uint32_t tableNum = exe ? ReadU32(exe + 0x1601A64u) : 0;
+    if (idx < 0 || (uint32_t)idx >= tableNum || table < 0x10000) return false;
     uintptr_t bones = ReadU32(table + (uint32_t)idx * 0x20u + 8u);
     uint32_t refN = ReadU32(table + (uint32_t)idx * 0x20u + 12u);
     if (bones < 0x10000 || refN == 0 || refN > 512) return false;
@@ -268,11 +270,13 @@ bool DumpCompBonesAndFindFrontSlot(uintptr_t comp, const float origin[3], const 
 {
     if (!comp || g_off.skelMesh < 0 || g_off.spaceBases < 0 || g_off.l2w < 0) return false;
     uintptr_t skel = ReadU32(comp + g_off.skelMesh);
+    if (!EngineIsKnownTfocExe()) return false;
     uintptr_t exe = (uintptr_t)GetModuleHandleW(nullptr);
     if (!skel || !exe) return false;
     int idx = (int)ReadU32(skel + 0x68);
     uintptr_t table = ReadU32(exe + 0x1601A60u);
-    if (idx < 0 || table < 0x10000) return false;
+    uint32_t tableNum = ReadU32(exe + 0x1601A64u);
+    if (idx < 0 || (uint32_t)idx >= tableNum || table < 0x10000) return false;
     uintptr_t bones = ReadU32(table + (uint32_t)idx * 0x20u + 8u);
     uint32_t refN = ReadU32(table + (uint32_t)idx * 0x20u + 12u);
     uintptr_t sbData = ReadU32(comp + g_off.spaceBases);
@@ -607,16 +611,20 @@ void RestoreNativeFusePin()
     g_nativePin = {};
 }
 
+struct SeenFuse { uintptr_t ptr; uint32_t name04; uint32_t internalIdx; };
+static SeenFuse g_seenFuse[16] = {};
+static int g_seenFuseN = 0;
+
 void NeutralizeFuseInteractActions(uintptr_t actor)
 {
     if (!actor || !ActorAlive(actor)) return;
-    static uintptr_t s_seen[16] = {};
-    static int s_seenN = 0;
-    for (int i = 0; i < s_seenN; ++i) {
-        if (s_seen[i] == actor) return;
+    uint32_t n04 = ReadU32(actor + 0x04);
+    uint32_t iIdx = ReadU32(actor + 0x18);
+    for (int i = 0; i < g_seenFuseN; ++i) {
+        if (g_seenFuse[i].ptr == actor && g_seenFuse[i].name04 == n04 && g_seenFuse[i].internalIdx == iIdx) return;
     }
-    if (s_seenN < 16) s_seen[s_seenN++] = actor;
-    else s_seen[0] = actor;
+    if (g_seenFuseN < 16) g_seenFuse[g_seenFuseN++] = { actor, n04, iIdx };
+    else g_seenFuse[0] = { actor, n04, iIdx };
 
     static bool init = false;
     static int offInterActs = -2, offSeqActs = -2;
@@ -796,6 +804,11 @@ void UpdateSeatedNativeFusePin(uintptr_t actor)
         }
         if (seqLen > 0.04f && isfinite(seqLen)) {
             endT = seqLen - 0.02f;
+            if (oCurTime >= 0 && oldCt < endT - 0.05f) {
+                *(volatile float*)(seqNode + oCurTime) = endT;
+            }
+            if (oRate >= 0) *(volatile float*)(seqNode + oRate) = 0.0f;
+            if (oPlaying >= 0 && mPlaying) *(volatile uint32_t*)(seqNode + oPlaying) = ReadU32(seqNode + oPlaying) & ~mPlaying;
         }
     }
 
@@ -996,12 +1009,18 @@ void FuseUpdate(uintptr_t pawn)
     if (!ActorPos(actor, origin) || !ReadField(actor + g_off.rot, rotation, sizeof rotation) ||
         !ReadField(actor + g_off.hotspot, &offset, sizeof offset)) {
         SetSite(0);
+        RestoreFuseMesh();
+        RestoreNativeFusePin();
+        FuseHoldEnd();
         return;
     }
     if (g_hold.actor == actor) {
         stand = { g_hold.origLoc[0], g_hold.origLoc[1], g_hold.origLoc[2] };
     } else if (!ReadField(actor + g_off.desired, &stand, sizeof stand)) {
         SetSite(0);
+        RestoreFuseMesh();
+        RestoreNativeFusePin();
+        FuseHoldEnd();
         return;
     }
     const Mat3 basis = RotatorToMat(rotation[0], rotation[1], rotation[2]);
@@ -1020,12 +1039,18 @@ void FuseUpdate(uintptr_t pawn)
     const float f[3] = {w[0] + normal.x, w[1] + normal.y, w[2] + normal.z};
     if (!CameraWorldToVR(w, socket) || !CameraWorldToVR(f, front)) {
         SetSite(0);
+        RestoreFuseMesh();
+        RestoreNativeFusePin();
+        FuseHoldEnd();
         return;
     }
     Vec3 nLocal = {front[0] - socket[0], front[1] - socket[1], front[2] - socket[2]};
     const float localLength = sqrtf(Dot(nLocal, nLocal));
     if (!(localLength > 1e-6f)) {
         SetSite(0);
+        RestoreFuseMesh();
+        RestoreNativeFusePin();
+        FuseHoldEnd();
         return;
     }
     SetSite(actor, {socket[0], socket[1], socket[2]},
@@ -1191,3 +1216,20 @@ bool FuseInput(bool eligible, const bool fresh[2], const bool down[2], const VRH
 }
 
 void FuseNoteActor(uintptr_t actor) { FuseScanNote(actor); }
+
+void FuseOnWorldUnload()
+{
+    SetSite(0);
+    g_mesh = {};
+    g_nativePin = {};
+    g_hold = {};
+    g_seenFuseN = 0;
+    g_dumpedBox = 0;
+    g_scannedSite = 0;
+    memset(g_fuseSites, 0, sizeof g_fuseSites);
+    holding.store(-1, std::memory_order_release);
+    std::lock_guard<std::mutex> lock(fuseMutex);
+    insertedAt = 0;
+    insertedNativeFuse = false;
+    loggedNativePinActor = 0;
+}

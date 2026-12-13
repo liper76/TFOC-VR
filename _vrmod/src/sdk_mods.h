@@ -1,5 +1,6 @@
 #pragma once
 #include <stdint.h>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -47,7 +48,7 @@ struct SdkAttachDef {
     float rotDeg[3] = { 0, 0, 0 };
     float scale = 1.0f;
     uint32_t tint = 0xFF88F6EEu;
-    SdkMeshData mesh;
+    std::shared_ptr<SdkMeshData> mesh;
 };
 
 struct SdkModInfo {
@@ -99,15 +100,15 @@ struct SdkModInfo {
 };
 
 struct SdkRenderInstance {
-    const SdkMeshData* mesh = nullptr;
+    std::shared_ptr<const SdkMeshData> mesh;
     float worldMat[16]; // row-major 4x4 D3D9 world matrix
     uint32_t tint = 0xFFFFFFFFu;
 };
 
 void SdkRefreshMods();
 int  SdkModCount();
-const SdkModInfo* SdkModAt(int idx);
-const SdkModInfo* SdkFindMod(const std::string& id);
+bool SdkModAt(int idx, SdkModInfo& out);
+bool SdkFindMod(const std::string& id, SdkModInfo& out);
 bool SdkHasMod(const std::string& id, uint32_t expectedHash = 0);
 
 bool SdkActivateMod(const std::string& id);

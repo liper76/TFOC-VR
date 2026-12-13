@@ -34,8 +34,13 @@ IDirect3DTexture9* LoadPngTextureD3D9(IDirect3DDevice9* dev, const std::string& 
     std::wstring wpath((size_t)wn, L'\0');
     MultiByteToWideChar(CP_UTF8, 0, path.c_str(), (int)path.size(), &wpath[0], wn);
 
+    const HRESULT hrCo = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    const bool coInit = SUCCEEDED(hrCo);
     IWICImagingFactory* fac = nullptr;
-    if (FAILED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&fac))) || !fac) return nullptr;
+    if (FAILED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&fac))) || !fac) {
+        if (coInit) CoUninitialize();
+        return nullptr;
+    }
     IWICBitmapDecoder* dec = nullptr;
     IWICBitmapFrameDecode* frame = nullptr;
     IWICFormatConverter* conv = nullptr;
@@ -60,6 +65,7 @@ IDirect3DTexture9* LoadPngTextureD3D9(IDirect3DDevice9* dev, const std::string& 
     if (frame) frame->Release();
     if (dec) dec->Release();
     fac->Release();
+    if (coInit) CoUninitialize();
     return tex;
 }
 
@@ -217,7 +223,7 @@ void SdkRenderWorld3D(IDirect3DDevice9* dev)
 
     uint32_t totalTris = 0;
     for (const auto& inst : insts) {
-        GpuMesh* gm = EnsureGpuMesh(dev, inst.mesh);
+        GpuMesh* gm = EnsureGpuMesh(dev, inst.mesh.get());
         if (!gm || !gm->vb || gm->vertCount < 3) continue;
         D3DMATRIX mWorld;
         memcpy(&mWorld, inst.worldMat, sizeof(mWorld));

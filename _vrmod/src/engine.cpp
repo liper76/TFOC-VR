@@ -1106,6 +1106,17 @@ bool EngineSetCurrentWeapon(uintptr_t invManager, uintptr_t desiredWeapon)
     return EngineProcessEvent(invManager, fnSet, buf);
 }
 
+static int Utf8ToWideBuf(const char* src, wchar_t* dst, int dstCap)
+{
+    if (!src || !*src || !dst || dstCap < 2) { if (dst && dstCap > 0) dst[0] = 0; return 0; }
+    int n = MultiByteToWideChar(CP_UTF8, 0, src, -1, dst, dstCap);
+    if (n > 0) return n - 1;
+    n = 0;
+    for (; src[n] && n < dstCap - 1; ++n) dst[n] = (wchar_t)(unsigned char)src[n];
+    dst[n] = 0;
+    return n;
+}
+
 bool EngineSwitchLevel(uintptr_t pc, const char* url)
 {
     if (!pc || !url || !*url || !IsObj(pc) || !ObjCount()) return false;
@@ -1127,9 +1138,7 @@ bool EngineSwitchLevel(uintptr_t pc, const char* url)
     }
     if (!fnSwitch || parmsSz < 12 || parmsSz > 64 || oUrl < 0) return false;
     wchar_t wbuf[1024] = {};
-    int n = 0;
-    for (; url[n] && n < 1022; n++) wbuf[n] = (wchar_t)(unsigned char)url[n];
-    wbuf[n] = 0;
+    int n = Utf8ToWideBuf(url, wbuf, 1023);
     struct FStr { wchar_t* data; int32_t num; int32_t max; };
     FStr fs = { wbuf, n + 1, n + 1 };
     alignas(16) uint8_t buf[64] = {};
@@ -1166,9 +1175,7 @@ bool EngineClientTravel(uintptr_t pc, const char* url)
     }
     if (!fnTravel || parmsSz < 12 || parmsSz > 256 || oUrl < 0) return false;
     wchar_t wbuf[1024] = {};
-    int n = 0;
-    for (; url[n] && n < 1022; n++) wbuf[n] = (wchar_t)(unsigned char)url[n];
-    wbuf[n] = 0;
+    int n = Utf8ToWideBuf(url, wbuf, 1023);
     struct FStr { wchar_t* data; int32_t num; int32_t max; };
     FStr fs = { wbuf, n + 1, n + 1 };
     alignas(16) uint8_t buf[256] = {};
@@ -1247,9 +1254,7 @@ bool EngineServerTravel(uintptr_t pc, const char* url, bool bAbsolute, bool bSki
     }
 
     wchar_t wbuf[1024] = {};
-    int n = 0;
-    for (; url[n] && n < 1022; n++) wbuf[n] = (wchar_t)(unsigned char)url[n];
-    wbuf[n] = 0;
+    int n = Utf8ToWideBuf(url, wbuf, 1023);
     struct FStr { wchar_t* data; int32_t num; int32_t max; };
     FStr fs = { wbuf, n + 1, n + 1 };
 
@@ -1303,9 +1308,7 @@ bool EngineServerTravel(uintptr_t pc, const char* url, bool bAbsolute, bool bSki
 static bool CallWithCommand(uintptr_t obj, uintptr_t fn, int oStr, const char* cmd)
 {
     wchar_t wbuf[1024] = {};
-    int n = 0;
-    for (; cmd[n] && n < 1022; n++) wbuf[n] = (wchar_t)(unsigned char)cmd[n];
-    wbuf[n] = 0;
+    int n = Utf8ToWideBuf(cmd, wbuf, 1023);
     struct FStr { wchar_t* data; int32_t num; int32_t max; };
     FStr fs = { wbuf, n + 1, n + 1 };
     alignas(16) uint8_t buf[96] = {};
@@ -1455,8 +1458,7 @@ static void CallSkipToCheckpoint(uintptr_t cheat, uintptr_t f, const char* str)
     if (psz < 12 || psz > 96) return;
     alignas(16) uint8_t buf[96] = {};
     wchar_t wbuf[256] = {};
-    int n = 0;
-    for (; str[n] && n < 254; n++) wbuf[n] = (wchar_t)(unsigned char)str[n];
+    int n = Utf8ToWideBuf(str, wbuf, 255);
     struct FStr { wchar_t* data; int32_t num; int32_t max; };
     FStr fs = { wbuf, n + 1, n + 1 };
     int offStr = EngineFuncParamOffset(f, "CheckpointName");
@@ -1912,14 +1914,11 @@ static bool GetSkelMeshRefBones(uintptr_t skelComp, uintptr_t& outBones, uint32_
     if (!smcCls || !IsA(skelComp, smcCls) || oSkelMesh <= 0) return false;
     uintptr_t mesh = U32(skelComp + oSkelMesh);
     if (!mesh || !IsObj(mesh)) return false;
-    int refIdx = (int)U32(mesh + 0x68);
-    uintptr_t refTable = U32(g_imgLo + 0x1601A60);
-    if (refIdx < 0 || refIdx > 100000 || refTable < 0x10000) return false;
-    uintptr_t bones = U32(refTable + refIdx * 0x20 + 8);
-    uint32_t nRef = U32(refTable + refIdx * 0x20 + 12);
-    if (bones < 0x10000 || nRef == 0) return false;
+    uintptr_t bones = 0;
+    uint32_t nRef = 0;
+    if (!EngineRefSkeleton(mesh, bones, nRef) || !bones || nRef == 0) return false;
     outBones = bones;
-    outNum = nRef > 256 ? 256 : nRef;
+    outNum = (nRef > 256u ? 256u : nRef);
     return true;
 }
 
@@ -2725,6 +2724,10 @@ static void __fastcall HookUnloadOldWorld(void* self, void* edx, void* a1, void*
     BossModeOnWorldUnload();
     BodyOnWorldUnload();
     PullOnWorldUnload();
+    WeaponsOnWorldUnload();
+    FuseOnWorldUnload();
+    LeverOnWorldUnload();
+    UIOnWorldUnload();
     PruneStaleWorldDelegates();
     {
         AcquireSRWLockExclusive(&g_parentLock);

@@ -362,6 +362,11 @@ uintptr_t EngineSpawnPropProxyByMesh(uintptr_t contextActor, uint32_t meshPathHa
 void EngineDestroyActor(uintptr_t actor);
 bool EngineFindOpenSpot(const float extent[3], float inOutLoc[3]);
 
+void WeaponsOnWorldUnload();
+void FuseOnWorldUnload();
+void LeverOnWorldUnload();
+void UIOnWorldUnload();
+
 // net.cpp: Multiplayer & Escalation session manager (IpDrv.TcpNetDriver + Steam Spacewar sidecar)
 void NetStart();
 void NetEarlyPatches();

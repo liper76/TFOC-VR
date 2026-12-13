@@ -41,7 +41,7 @@ bool CustomCharUpdateStereoCamera(const float rawCamPos[3], int rawPitch, int ra
 float CustomCharCameraWorldScale();
 
 void CustomCharGetVRState(CustomCharVRState& out);
-void CustomCharApplyTurntable(bool gripL, bool gripR, const float posL[3], const float posR[3], float dt);
+void CustomCharApplyTurntable(bool gripL, bool gripR, const float posL[3], const float posR[3], float dt, const float headRight[3] = nullptr);
 void CustomCharAdjustCamera(float stickRx, float stickRy, bool rayOnRightWing, float dt);
 void CustomCharSetLaserRightWing(bool onRightWing);
 

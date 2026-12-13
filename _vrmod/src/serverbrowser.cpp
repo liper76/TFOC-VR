@@ -844,17 +844,18 @@ void RenderCanvas(std::vector<uint32_t>& out)
     uint32_t* buf = out.data();
 
     NetUiState st;
-    int tab, modeFilter, sortCol, selIdx, scroll, ptrX, ptrY, hoverRow;
-    bool sortAsc, ipFocused, drawCursor;
+    int tab, modeFilter, modFilter, sortCol, selIdx, scroll, ptrX, ptrY, hoverRow;
+    bool sortAsc, ipFocused, drawCursor, keypadOpen;
     HitKind hoverKind;
     std::string ipText;
     {
         std::lock_guard<std::mutex> lk(g_mu);
         EnsureIpInitLocked();
-        tab = g_tab; modeFilter = g_modeFilter; sortCol = g_sortCol; sortAsc = g_sortAsc;
+        tab = g_tab; modeFilter = g_modeFilter; modFilter = g_modFilter; sortCol = g_sortCol; sortAsc = g_sortAsc;
         selIdx = g_selIdx; scroll = g_scroll; ipFocused = g_ipFocused; ipText = g_ipText;
         ptrX = g_ptrX; ptrY = g_ptrY; hoverKind = g_hoverKind; hoverRow = g_hoverRow;
         drawCursor = g_drawCursor && g_ptrActive;
+        keypadOpen = g_keypadOpen;
     }
     st = GetEffectiveState();
     const bool en = g_cfg.english != 0;
@@ -988,10 +989,10 @@ void RenderCanvas(std::vector<uint32_t>& out)
     bool modHov = (hoverKind == kHitModFilter);
     FillRectGrad(buf, rcModF.x0, rcModF.y0, rcModF.x1, rcModF.y1, modHov ? 28 : 18, modHov ? 70 : 46, modHov ? 78 : 54, 12, 32, 38, 235, 2);
     DrawRectBorder(buf, rcModF.x0, rcModF.y0, rcModF.x1, rcModF.y1,
-                   g_modFilter ? 240 : (modHov ? 78 : 48), g_modFilter ? 196 : (modHov ? 216 : 108), g_modFilter ? 84 : (modHov ? 212 : 116), 225, 2);
-    DrawTextMasked(dc, mask, buf, fCol, en ? kModFiltEn[g_modFilter] : kModFiltRu[g_modFilter],
+                   modFilter ? 240 : (modHov ? 78 : 48), modFilter ? 196 : (modHov ? 216 : 108), modFilter ? 84 : (modHov ? 212 : 116), 225, 2);
+    DrawTextMasked(dc, mask, buf, fCol, en ? kModFiltEn[modFilter] : kModFiltRu[modFilter],
                    rcModF.x0 + 6, rcModF.y0, rcModF.x1 - 6, rcModF.y1, DT_CENTER | DT_VCENTER,
-                   g_modFilter ? 255 : 154, g_modFilter ? 228 : 234, g_modFilter ? 132 : 228);
+                   modFilter ? 255 : 154, modFilter ? 228 : 234, modFilter ? 132 : 228);
 
     const wchar_t* kModeFiltRu[4] = {
         L"\u0420\u0415\u0416\u0418\u041C: \u0412\u0421\u0415",
@@ -1296,7 +1297,7 @@ void RenderCanvas(std::vector<uint32_t>& out)
                 hoverKind == kHitBtnBack, false, false, false);
 
     // 8. Virtual IP Keypad Popup (VR laser + Flatscreen click)
-    if (g_keypadOpen) {
+    if (keypadOpen) {
         RectI kp = RcKeypadBox();
         FillRectGrad(buf, kp.x0, kp.y0, kp.x1, kp.y1, 14, 38, 44, 8, 22, 26, 250, 6);
         DrawRectBorder(buf, kp.x0, kp.y0, kp.x1, kp.y1, 112, 246, 240, 245, 6);
@@ -1362,6 +1363,7 @@ void ServerBrowserSetOpen(bool open)
         EnsureIpInitLocked();
         g_closeReq.store(false, std::memory_order_relaxed);
         g_ipFocused = false;
+        g_keypadOpen = false;
         g_scrollDragging = false;
         g_renderHash = 0;
         g_autoRefreshAt = GetTickCount() + 15000u;
@@ -1372,9 +1374,11 @@ void ServerBrowserSetOpen(bool open)
     } else if (!open && prev) {
         std::lock_guard<std::mutex> lk(g_mu);
         g_ipFocused = false;
+        g_keypadOpen = false;
         g_scrollDragging = false;
         g_hoverAny.store(false, std::memory_order_relaxed);
         Log("netui: CS-style Server Browser closed");
+        FocusReleaseClipCursor();
     }
 }
 
@@ -1597,6 +1601,10 @@ void ServerBrowserPollFlatInput(float u, float v, bool active, bool fgOk)
     for (int i = 0; i < 8; ++i) {
         const WPARAM vk = kNavKeys[i];
         const bool down = (GetAsyncKeyState((int)vk) & 0x8000) != 0;
+        if (g_ipFocused && vk != VK_RETURN && vk != VK_ESCAPE) {
+            g_sbPollPrevNav[i] = down;
+            continue;
+        }
         if (down && !g_sbPollPrevNav[i]) {
             const bool deduped = (g_sbLastWmKey == vk && (now - g_sbLastWmKeyTick) < 120u);
             if (!deduped) {
@@ -1780,6 +1788,7 @@ bool ServerBrowserHandleGamepad(XINPUT_GAMEPAD& pad)
     }
     g_prevStickDir = stickDir;
 
+    bool closeBrowser = false;
     if (move != 0 || pressed != 0) {
         std::lock_guard<std::mutex> lk(g_mu);
         NetUiState st = GetEffectiveState();
@@ -1808,11 +1817,11 @@ bool ServerBrowserHandleGamepad(XINPUT_GAMEPAD& pad)
             else {
                 if (g_demo.load(std::memory_order_relaxed)) { g_demo.store(false); }
                 else { g_closeReq.store(true); }
-                g_open.store(false);
-                FocusReleaseClipCursor();
+                closeBrowser = true;
             }
         }
     }
+    if (closeBrowser) ServerBrowserSetOpen(false);
 
     // Swallow all gamepad inputs so hidden Scaleform playlists never react
     pad.wButtons = 0;

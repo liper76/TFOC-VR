@@ -17,7 +17,7 @@ static PFN_QueryA g_origQueryA;
 static PFN_SetW g_origSetW;
 static PFN_SetA g_origSetA;
 
-static bool ForceSize() { return g_cfg.renderWidth > 0 && g_cfg.renderHeight > 0; }
+static bool ForceSize() { return g_cfg.vrEnabled != 0 && g_cfg.renderWidth > 0 && g_cfg.renderHeight > 0; }
 
 // RenderWidth x RenderHeight (VR: square, see vr.cpp VRRenderSizeStart), windowed.
 static LSTATUS Answer(LPDWORD type, LPBYTE data, LPDWORD cb, const void* str, DWORD bytes)
@@ -41,7 +41,7 @@ static LSTATUS WINAPI HookQueryW(HKEY k, LPCWSTR name, LPDWORD res, LPDWORD type
         return Answer(type, data, cb, s, (DWORD)((wcslen(s) + 1) * sizeof(wchar_t)));
     }
     LSTATUS r = g_origQueryW(k, name, res, type, data, cb);
-    if (r == ERROR_SUCCESS && data && cb && name && !_wcsicmp(name, L"ScreenResolution")) {
+    if (g_cfg.vrEnabled != 0 && r == ERROR_SUCCESS && data && cb && (!type || *type == REG_SZ) && name && !_wcsicmp(name, L"ScreenResolution")) {
         wchar_t* s = (wchar_t*)data;
         size_t n = *cb / sizeof(wchar_t);
         for (size_t i = 0; i + 12 <= n; i++)
@@ -62,7 +62,7 @@ static LSTATUS WINAPI HookQueryA(HKEY k, LPCSTR name, LPDWORD res, LPDWORD type,
         return Answer(type, data, cb, s, (DWORD)(strlen(s) + 1));
     }
     LSTATUS r = g_origQueryA(k, name, res, type, data, cb);
-    if (r == ERROR_SUCCESS && data && cb && name && !_stricmp(name, "ScreenResolution")) {
+    if (g_cfg.vrEnabled != 0 && r == ERROR_SUCCESS && data && cb && (!type || *type == REG_SZ) && name && !_stricmp(name, "ScreenResolution")) {
         char* s = (char*)data;
         size_t n = *cb;
         for (size_t i = 0; i + 12 <= n; i++)
@@ -75,13 +75,13 @@ static LSTATUS WINAPI HookQueryA(HKEY k, LPCSTR name, LPDWORD res, LPDWORD type,
 
 static LSTATUS WINAPI HookSetW(HKEY k, LPCWSTR name, DWORD r, DWORD type, const BYTE* data, DWORD cb)
 {
-    if (name && !_wcsicmp(name, L"ScreenResolution")) return ERROR_SUCCESS;
+    if (g_cfg.vrEnabled != 0 && name && !_wcsicmp(name, L"ScreenResolution")) return ERROR_SUCCESS;
     return g_origSetW(k, name, r, type, data, cb);
 }
 
 static LSTATUS WINAPI HookSetA(HKEY k, LPCSTR name, DWORD r, DWORD type, const BYTE* data, DWORD cb)
 {
-    if (name && !_stricmp(name, "ScreenResolution")) return ERROR_SUCCESS;
+    if (g_cfg.vrEnabled != 0 && name && !_stricmp(name, "ScreenResolution")) return ERROR_SUCCESS;
     return g_origSetA(k, name, r, type, data, cb);
 }
 

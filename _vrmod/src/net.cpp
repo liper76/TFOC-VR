@@ -3251,9 +3251,16 @@ DWORD WINAPI NetPoseThread(LPVOID)
                     hasNetSess = g_hostBeaconActive || (g_ui.role != "IDLE") || (g_ui.lobbyId != 0) || (g_ui.peers > 0);
                 }
                 g_hasNetSessionAtomic.store(hasNetSess, std::memory_order_relaxed);
+                bool mpMap = false;
+                if (uintptr_t pc = CameraPlayerController()) {
+                    char ppath[160] = "";
+                    if (ObjPath(pc, ppath, sizeof ppath)) {
+                        mpMap = !_strnicmp(ppath, "MP_", 3) || !_strnicmp(ppath, "ESC_", 4) || !_strnicmp(ppath, "UI_Lobby", 8);
+                    }
+                }
                 bool mp = false;
                 if (CameraInGameplay()) {
-                    mp = (haveGw && gwNm >= 1) || (haveGw && gwDrv) || hasNetSess;
+                    mp = mpMap && ((haveGw && gwNm >= 1) || (haveGw && gwDrv) || hasNetSess);
                 } else if (CameraIsLobbyOrCustomMap()) {
                     mp = hasNetSess;
                 }
@@ -3643,6 +3650,7 @@ void NetStart()
 
 void NetShutdown()
 {
+    VoiceStop();
     {
         std::lock_guard<std::mutex> lk(g_mu);
         g_hostBeaconActive = false;
@@ -3788,8 +3796,10 @@ void NetUiHost()
         BossModeSetHostActive(false, 0);
         NetClearBossState();
     }
-    Log("net: hosting \"%s\"", url.c_str());
-    GfxQueueClientTravel(url.c_str());
+    const bool useServerTravel = md.listen && (InListenMpMap() || (LiveGameNetMode() == 2 && !CameraIsMenuMap()));
+    Log("net: hosting \"%s\" (%s)", url.c_str(), useServerTravel ? "ServerTravel" : "ClientTravel");
+    if (useServerTravel) GfxQueueServerTravel(url.c_str());
+    else GfxQueueClientTravel(url.c_str());
     if (md.listen) {
         const int maxP = EffectiveMaxPlayers(mode, o);
         {
@@ -5850,6 +5860,18 @@ void NetSetPlayerName(const std::string& utf8Name, bool customOverride)
         clean.push_back((char)c);
         if (clean.size() >= 48) break;
     }
+    // Truncate at a valid UTF-8 codepoint boundary so multi-byte characters are never split
+    while (!clean.empty()) {
+        unsigned char last = (unsigned char)clean.back();
+        if ((last & 0x80u) == 0) break; // ASCII
+        // Find the start of the trailing UTF-8 sequence
+        size_t i = clean.size() - 1;
+        while (i > 0 && (((unsigned char)clean[i] & 0xC0u) == 0x80u)) --i;
+        unsigned char lead = (unsigned char)clean[i];
+        size_t need = (lead >= 0xF0u) ? 4u : (lead >= 0xE0u) ? 3u : (lead >= 0xC0u) ? 2u : 1u;
+        if (clean.size() - i == need && (lead & 0xC0u) == 0xC0u) break; // complete sequence
+        clean.resize(i);
+    }
     while (!clean.empty() && clean.front() == ' ') clean.erase(clean.begin());
     while (!clean.empty() && clean.back() == ' ') clean.pop_back();
     if (clean.empty()) return;
@@ -5929,9 +5951,16 @@ void NetSetLocalVoiceContext(const float headPos[3], const float headRight[3], i
     bool gwDrv = false;
     const bool haveGw = ReadGWorldNetState(&gwNm, &gwDrv);
     const bool hasNetSess = g_hasNetSessionAtomic.load(std::memory_order_relaxed);
+    bool mpMap = false;
+    if (uintptr_t pc = CameraPlayerController()) {
+        char ppath[160] = "";
+        if (ObjPath(pc, ppath, sizeof ppath)) {
+            mpMap = !_strnicmp(ppath, "MP_", 3) || !_strnicmp(ppath, "ESC_", 4) || !_strnicmp(ppath, "UI_Lobby", 8);
+        }
+    }
     bool mp = false;
     if (CameraInGameplay()) {
-        mp = (haveGw ? (gwNm >= 1 || gwDrv) : (LiveGameNetMode() >= 1)) || hasNetSess;
+        mp = mpMap && ((haveGw ? (gwNm >= 1 || gwDrv) : (LiveGameNetMode() >= 1)) || hasNetSess);
     } else if (CameraIsLobbyOrCustomMap()) {
         mp = hasNetSess;
     }
@@ -5959,6 +5988,8 @@ bool NetHostReturnAllToLobby()
     const char* lobbyUrl = isEsc
         ? "UI_Lobby_ESC_m?game=TransContent.TnLobbyGame?GameTeamStatus=2?listen"
         : "UI_Lobby_m?game=TransContent.TnLobbyGame?GameTeamStatus=3?listen";
+    BossModeSetHostActive(false, 0);
+    NetClearBossState();
     TextChatPushSystem("Host is returning all players to lobby...");
     Log("net: host requested early return to lobby (%s)", lobbyUrl);
     GfxQueueServerTravel(lobbyUrl);

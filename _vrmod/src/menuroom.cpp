@@ -82,7 +82,7 @@ float4 RenderEmitter(float3 ro, float3 rd, float3 hp, float3 hf, float selected,
     if (denom < 1e-6) return 0;
     float ra = dot(rd, ao);
     float aa = dot(ab, ao);
-    float t = (ra * ab2 - dd * aa) / denom;
+    float t = (dd * aa - ra * ab2) / denom;
     float s = (t * dd + aa) / ab2;
     if (t <= 0.03 || t >= bestT || s < 0.0 || s > 1.0) return 0;
     float3 cpRay = ro + rd * t;
@@ -311,7 +311,26 @@ bool MenuRoomRenderEye(ID3D11Device* dev, ID3D11DeviceContext* imm,
     if (!MenuRoomInit(dev) || !g_mr.dc) return false;
 
     ID3D11ShaderResourceView* cubeSrv = nullptr;
-    (void)themeIdx;
+    if (themeIdx >= 0 && themeIdx < 3) {
+        if (!g_mr.cubes[themeIdx]) {
+            DWORD now = GetTickCount();
+            if (!g_mr.retryAt[themeIdx] || now - g_mr.retryAt[themeIdx] >= 5000u) {
+                g_mr.retryAt[themeIdx] = now ? now : 1u;
+                wchar_t modDir[MAX_PATH] = {};
+                if (GetModuleFileNameW(nullptr, modDir, MAX_PATH)) {
+                    wchar_t* slash = wcsrchr(modDir, L'\\');
+                    if (slash) slash[1] = L'\0';
+                    std::wstring fullPath = std::wstring(modDir) + kThemeFiles[themeIdx];
+                    g_mr.cubes[themeIdx] = LoadCubemapFromStripWIC(dev, fullPath);
+                    if (!g_mr.cubes[themeIdx] && !g_mr.loggedMiss[themeIdx]) {
+                        g_mr.loggedMiss[themeIdx] = true;
+                        Log("menuroom: cubemap theme %d not found at %ls (using procedural bay)", themeIdx, fullPath.c_str());
+                    }
+                }
+            }
+        }
+        cubeSrv = g_mr.cubes[themeIdx];
+    }
 
     ID3D11DeviceContext* dc = g_mr.dc;
 
@@ -326,7 +345,7 @@ bool MenuRoomRenderEye(ID3D11Device* dev, ID3D11DeviceContext* imm,
     c.flags[0] = cubeSrv ? 1.0f : 0.0f;
     c.flags[1] = linearize ? 1.0f : 0.0f;
     c.flags[2] = timeSec;
-    c.flags[3] = hands.showEmitters ? 1.0f : 0.0f;
+    c.flags[3] = hands.showEmitters ? 2.0f : 0.0f;
 
     dc->UpdateSubresource(g_mr.cb, 0, nullptr, &c, 0, 0);
     D3D11_VIEWPORT vp = { 0, 0, (float)eye.width, (float)eye.height, 0, 1 };

@@ -77,7 +77,6 @@ static void FreeLayer(Layer& L)
     L.w = L.h = 0;
     L.draws = 0;
     L.cleared = false;
-    L.fails = 0;
 }
 
 static bool IsOurs(IDirect3DSurface9* s) { return s && (s == g_layer[0].surf9 || s == g_layer[1].surf9 || s == g_layer[2].surf9); }
@@ -373,8 +372,7 @@ static void __fastcall HookSetRT(void* self, void* edx, void* rt, void* depth)
 {
     bool trace = g_rtTrace > 0;
     if (trace) { g_rtTrace--; TraceSetRT(self, rt, _AddressOfReturnAddress()); }
-    if (g_frameRT) { g_frameRT->Release(); g_frameRT = nullptr; }   // the HUD's drawing ended: the call binds another target
-    LayerAlphaOff(D3D9Device());
+    UnbindLayer(D3D9Device());
     g_origSetRT(self, edx, rt, depth);
     int eye = VRDrawEye();
     IDirect3DDevice9* dev = D3D9Device();
@@ -417,6 +415,7 @@ static void __fastcall HookSetRT(void* self, void* edx, void* rt, void* depth)
         SdkRenderWorld3D(dev);
     }
     if (!wantHudLayer || !g_dev || !dev || eye < 0) return;
+    if (isSubBind && !(g_cfg.vrHud != 0 && !menuNeedsLayer)) isSubBind = false;
     if (!isSubBind && !isHudBind) return;   // not the HUD's or the subtitles' bind
     Layer& L = isSubBind ? g_layer[2] : g_panel;
     IDirect3DSurface9* cur = nullptr;

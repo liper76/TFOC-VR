@@ -4,6 +4,7 @@
 #include "net.h"
 #include "voice.h"
 #include <windows.h>
+#include <atomic>
 #include <mutex>
 #include <deque>
 #include <string>
@@ -27,7 +28,7 @@ struct ChatMsg {
 
 std::mutex g_chatMu;
 std::deque<ChatMsg> g_msgs;
-uint16_t g_chatSeq = 0;
+std::atomic<uint16_t> g_chatSeq{ 0 };
 bool g_dirty = true;
 DWORD g_lastDrawMs = 0;
 
@@ -49,10 +50,13 @@ std::wstring U8ToW(const std::string& s)
 
 void EnsureGdi()
 {
-    if (g_hdc) return;
-    HDC scr = GetDC(nullptr);
-    g_hdc = CreateCompatibleDC(scr);
-    ReleaseDC(nullptr, scr);
+    if (g_hdc && g_dib && g_bits) return;
+    if (!g_hdc) {
+        HDC scr = GetDC(nullptr);
+        g_hdc = CreateCompatibleDC(scr);
+        ReleaseDC(nullptr, scr);
+    }
+    if (!g_hdc) return;
     BITMAPINFO bi = {};
     bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
     bi.bmiHeader.biWidth = kChatW;
@@ -60,11 +64,12 @@ void EnsureGdi()
     bi.bmiHeader.biPlanes = 1;
     bi.bmiHeader.biBitCount = 32;
     bi.bmiHeader.biCompression = BI_RGB;
-    g_dib = CreateDIBSection(g_hdc, &bi, DIB_RGB_COLORS, (void**)&g_bits, nullptr, 0);
+    if (!g_dib) g_dib = CreateDIBSection(g_hdc, &bi, DIB_RGB_COLORS, (void**)&g_bits, nullptr, 0);
+    if (!g_dib || !g_bits) return;
     SelectObject(g_hdc, g_dib);
     SetBkMode(g_hdc, TRANSPARENT);
-    g_font     = CreateFontW(20, 0, 0, 0, FW_SEMIBOLD, 0, 0, 0, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, L"Segoe UI");
-    g_fontBold = CreateFontW(20, 0, 0, 0, FW_BOLD, 0, 0, 0, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, L"Segoe UI");
+    if (!g_font)     g_font     = CreateFontW(20, 0, 0, 0, FW_SEMIBOLD, 0, 0, 0, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, L"Segoe UI");
+    if (!g_fontBold) g_fontBold = CreateFontW(20, 0, 0, 0, FW_BOLD, 0, 0, 0, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, L"Segoe UI");
 }
 
 void FillRectC(int x, int y, int w, int h, uint32_t bgra)
@@ -110,7 +115,7 @@ void TextChatSendLocal(const std::string& utf8Text, bool teamOnly)
     pkt.magic = kVrTextMagic;
     pkt.flags = teamOnly ? 1u : 0u;
     pkt.teamId = (uint8_t)std::max(0, std::min(255, teamId));
-    pkt.seq = ++g_chatSeq;
+    pkt.seq = g_chatSeq.fetch_add(1, std::memory_order_relaxed) + 1u;
     strncpy_s(pkt.senderName, myName.c_str(), _TRUNCATE);
     strncpy_s(pkt.text, utf8Text.c_str(), _TRUNCATE);
     NetQueueTextPkt(pkt);
@@ -139,7 +144,7 @@ void TextChatOnRemotePacket(const VrNetTextPkt& pkt)
     if (teamOnly) {
         float hp[3], hr[3]; int localTeam = 255; bool inLobby = false;
         NetGetLocalVoiceContext(hp, hr, localTeam, inLobby);
-        if (!inLobby && localTeam != 255 && pkt.teamId != (uint8_t)localTeam) return;
+        if (!inLobby && (localTeam == 255 || pkt.teamId != (uint8_t)localTeam)) return;
     }
     std::string nm = pkt.senderName[0] ? std::string(pkt.senderName) : NetLookupPeerName(pkt.senderId);
     {
@@ -154,6 +159,8 @@ void TextChatOnRemotePacket(const VrNetTextPkt& pkt)
 const uint32_t* TextChatPixels(int& outW, int& outH, bool& outDirty, bool forceVisible)
 {
     if (!NetIsMultiplayerSession()) {
+        std::lock_guard<std::mutex> lk(g_chatMu);
+        if (!g_msgs.empty()) { g_msgs.clear(); g_dirty = true; }
         outW = kChatW; outH = kChatH; outDirty = false;
         return nullptr;
     }
@@ -180,6 +187,7 @@ const uint32_t* TextChatPixels(int& outW, int& outH, bool& outDirty, bool forceV
     if (!needDraw) return g_bits;
 
     EnsureGdi();
+    if (!g_hdc || !g_dib || !g_bits) { outDirty = false; return nullptr; }
     memset(g_bits, 0, (size_t)kChatW * (size_t)kChatH * 4u);
 
     int y = 6;

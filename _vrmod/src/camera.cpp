@@ -327,6 +327,14 @@ static int CountXboxBindings(uintptr_t pi)
     return count;
 }
 
+static void CamSafeWriteU8(uintptr_t addr, uint8_t v)  { __try { *(volatile uint8_t*)addr  = v; } __except (EXCEPTION_EXECUTE_HANDLER) {} }
+static void CamSafeWriteU32(uintptr_t addr, uint32_t v){ __try { *(volatile uint32_t*)addr = v; } __except (EXCEPTION_EXECUTE_HANDLER) {} }
+static void CamSafeWriteI32(uintptr_t addr, int32_t v) { __try { *(volatile int32_t*)addr  = v; } __except (EXCEPTION_EXECUTE_HANDLER) {} }
+static void CamSafeWriteF(uintptr_t addr, float v)     { __try { *(volatile float*)addr    = v; } __except (EXCEPTION_EXECUTE_HANDLER) {} }
+static float g_comfortPitchDeg = 0.0f;
+static bool  g_lowHeadLatched = false;
+static uintptr_t g_proneLastPawn = 0;
+
 static void PreferGamepad(uintptr_t cam)
 {
     if (!g_cfg.vrEnabled || !VRIsRunning()) return;
@@ -334,13 +342,14 @@ static void PreferGamepad(uintptr_t cam)
     if (!p.ready) return;
     HookPreferGamepadRead();
     uintptr_t pc = ReadU32(cam + p.pcOwner);
-    uintptr_t pi = pc ? ReadU32(pc + p.playerInput) : 0;
-    if (!pi || ObjClass(pi) != p.tnPlayerInput) return;
+    if (!pc || !IsLiveObject(pc)) return;
+    uintptr_t pi = ReadU32(pc + p.playerInput);
+    if (!pi || !IsLiveObject(pi) || ObjClass(pi) != p.tnPlayerInput) return;
     g_playerInput = pi;
-    uint32_t* using_ = (uint32_t*)(pi + p.usingPad);
-    uint32_t* prefers = (uint32_t*)(pi + p.prefersPad);
-    uint32_t* connected = (uint32_t*)(pc + p.connected);
-    bool flagsOk = (*using_ & p.usingMask) && (*prefers & p.prefersMask) && (*connected & p.connectedMask);
+    uint32_t usingVal = ReadU32(pi + p.usingPad);
+    uint32_t prefersVal = ReadU32(pi + p.prefersPad);
+    uint32_t connectedVal = ReadU32(pc + p.connected);
+    bool flagsOk = (usingVal & p.usingMask) && (prefersVal & p.prefersMask) && (connectedVal & p.connectedMask);
     DWORD now = GetTickCount();
     static uintptr_t s_lastBindPi = 0, s_lastBindData = 0;
     static int s_lastBindNum = -1;
@@ -364,19 +373,19 @@ static void PreferGamepad(uintptr_t cam)
             logged = pi;
             char path[256] = "";
             ObjPath(pi, path, sizeof path);
-            Log("camera: gamepad prompts on for %s (were %s/%s/%s)", path, (*using_ & p.usingMask) ? "using" : "-",
-                (*prefers & p.prefersMask) ? "prefers" : "-", (*connected & p.connectedMask) ? "connected" : "-");
+            Log("camera: gamepad prompts on for %s (were %s/%s/%s)", path, (usingVal & p.usingMask) ? "using" : "-",
+                (prefersVal & p.prefersMask) ? "prefers" : "-", (connectedVal & p.connectedMask) ? "connected" : "-");
         }
     }
-    bool rebuild = p.prefersMask && !(*prefers & p.prefersMask);
-    *using_ |= p.usingMask;
-    *prefers |= p.prefersMask;
-    *connected |= p.connectedMask;
+    bool rebuild = p.prefersMask && !(prefersVal & p.prefersMask);
+    CamSafeWriteU32(pi + p.usingPad, usingVal | p.usingMask);
+    CamSafeWriteU32(pi + p.prefersPad, prefersVal | p.prefersMask);
+    CamSafeWriteU32(pc + p.connected, connectedVal | p.connectedMask);
     if ((rebuild || (missingPadBinds && now - s_lastRebuildAt >= 1000u)) &&
         g_setControlMode && g_rebuildBindings && p.controlMode > 0) {
         s_lastRebuildAt = now;
-        uint8_t mode = *(uint8_t*)(pi + p.controlMode);
-        if (mode < 16) {
+        uint8_t mode = 0xFF;
+        if (ReadMem(pi + p.controlMode, &mode, 1) && mode < 16) {
             g_setControlMode((void*)(pi + 0x10), nullptr, mode);
             g_rebuildBindings((void*)(pi + 0x10), nullptr);
             Log("camera: pad bindings %s (control mode %u, xbox=%d)",
@@ -2546,14 +2555,14 @@ static void UpdatePlayerProjectileRoll(uintptr_t pawn)
         int rot[3] = {};
         if (!ReadMem(tp.actor + oRot, rot, sizeof rot)) continue;
         if (rot[2] != tp.rollUU || now - tp.bornTick < 150u) {
-            *(volatile int*)(tp.actor + oRot + 8) = tp.rollUU;
+            CamSafeWriteI32(tp.actor + oRot + 8, tp.rollUU);
             if (oComps >= 0) {
                 uintptr_t cData = ReadU32(tp.actor + oComps);
                 uint32_t cNum = ReadU32(tp.actor + oComps + 4);
                 for (uint32_t ci = 0; cData >= 0x10000 && ci < cNum && ci < 32; ++ci) {
                     uintptr_t comp = ReadU32(cData + ci * 4);
                     if (!comp || !IsLiveObject(comp)) continue;
-                    *(volatile uint32_t*)(comp + 0x38) |= 0x04u;
+                    CamSafeWriteU32(comp + 0x38, ReadU32(comp + 0x38) | 0x04u);
                 }
             }
         }
@@ -2631,15 +2640,17 @@ static uintptr_t LookAroundCamera(uintptr_t cam)
         if (!cls) return 0;
     }
     uintptr_t o = cam ? ReadU32(cam + 0x33C) : 0;   // (Camera.ViewTarget.Target)
-    if (o && ObjClass(o) != cls) o = 0;
+    if (o && (!IsLiveObject(o) || ObjClass(o) != cls)) o = 0;
     if (o != last) {
         last = o;
         char p[256] = "-";
         if (o) ObjPath(o, p, sizeof p);
         Log("camera: the scene looks around with %s", p);
-        if (o)
-            Log("camera: (its limits: left %.0f right %.0f up %.0f down %.0f deg)", *(float*)(o + kLacLeft),
-                *(float*)(o + kLacRight), *(float*)(o + kLacUp), *(float*)(o + kLacDown));
+        if (o) {
+            float lim[4] = {};
+            if (ReadMem(o + kLacUp, lim, sizeof lim))
+                Log("camera: (its limits: left %.0f right %.0f up %.0f down %.0f deg)", lim[2], lim[3], lim[0], lim[1]);
+        }
     }
     return o;
 }
@@ -2712,10 +2723,9 @@ static bool LosTarget(const TPOV& game, const TPOV& head, const Vec3& d, float o
     float nl3[3] = {};
     bool got = false;
     for (int i = 0; i < n; i++) {
-        bool ok = false;
-        ReadU32(list[i] + kLacLoc, &ok);
-        if (!ok || ObjClass(list[i]) != cls) continue;
-        float* l = (float*)(list[i] + kLacLoc);
+        if (!list[i] || !IsLiveObject(list[i]) || ObjClass(list[i]) != cls) continue;
+        float l[3] = {};
+        if (!ReadMem(list[i] + kLacLoc, l, sizeof l)) continue;
         float gx = l[0] - game.x, gy = l[1] - game.y, gz = l[2] - game.z;
         if (l[0] == 0 && l[1] == 0 && l[2] == 0) continue;   // (the class default)
         if (gx * gx + gy * gy + gz * gz > 3000.0f * 3000.0f) continue;
@@ -2773,13 +2783,14 @@ static void SceneLook(uintptr_t cam, const TPOV& game, const TPOV& head)
     int cur[2] = { game.yaw, game.pitch }, want[2] = { wantYaw, wantPitch };
     auto deg = [](int r) { return (short)(uint16_t)(r & 0xFFFF) * kUURotToRad * 57.2958f; };
     if (uintptr_t lac = LookAroundCamera(cam)) {
-        int32_t* rot = (int32_t*)(lac + kLacRot);
-        int32_t* in = (int32_t*)(lac + kLacInput);
+        int32_t rot[3] = {};
+        float lim[4] = {};
+        if (!ReadMem(lac + kLacRot, rot, sizeof rot) || !ReadMem(lac + kLacUp, lim, sizeof lim)) return;
         auto clampTo = [](float v, float lo, float hi) { return v < lo ? lo : v > hi ? hi : v; };
-        float p = clampTo(deg(wantPitch - rot[0]), -*(float*)(lac + kLacDown), *(float*)(lac + kLacUp));
-        float y = clampTo(deg(wantYaw - rot[1]), -*(float*)(lac + kLacLeft), *(float*)(lac + kLacRight));
-        in[0] = (int32_t)(p / 57.2958f / kUURotToRad);
-        in[1] = (int32_t)(y / 57.2958f / kUURotToRad);
+        float p = clampTo(deg(wantPitch - rot[0]), -lim[1], lim[0]);
+        float y = clampTo(deg(wantYaw - rot[1]), -lim[2], lim[3]);
+        CamSafeWriteI32(lac + kLacInput, (int32_t)(p / 57.2958f / kUURotToRad));
+        CamSafeWriteI32(lac + kLacInput + 4, (int32_t)(y / 57.2958f / kUURotToRad));
         static DWORD logAt2;
         if (now - logAt2 > 1000) {
             logAt2 = now;
@@ -4934,10 +4945,16 @@ static bool FirstPerson(uintptr_t cam, TPOV* pov, const VREyeView& eye)
     const bool assassinating = !scene && !vehicle && (pawnAssassinating(pawn) || executing);
     const float pawnLiveAcc = PawnLiveAccelRate(pawn);
     if (eye.eye == 0) {
+        if (pawn != g_proneLastPawn || vehicle) {
+            g_proneLastPawn = pawn;
+            g_pawnIsProne.store(false, std::memory_order_relaxed);
+            g_comfortPitchDeg = 0.0f;
+            g_lowHeadLatched = false;
+        }
         const bool wasProne = g_pawnIsProne.load(std::memory_order_relaxed);
-        const bool rawProne = !vehicle && pawnLiveAcc >= 0.0f && pawnLiveAcc < 1.0f;
         float hwChk[3] = {};
-        const bool headLow = BodyHeadWorld(hwChk) && hwChk[2] < loc[2] + effEyeUp * (wasProne ? 0.78f : 0.72f);
+        const bool headLow = !g_scenePuppet && BodyHeadWorld(hwChk) && hwChk[2] < loc[2] + effEyeUp * (wasProne ? 0.78f : 0.72f);
+        const bool rawProne = !vehicle && headLow && pawnLiveAcc >= 0.0f && pawnLiveAcc < 1.0f;
         // Hysteresis: stay prone across bCinematicMode=1 lead-in and while head remains low until standup completes
         const bool proneNow = !vehicle && (rawProne || (wasProne && (CameraCinematic() || headLow)));
         g_pawnIsProne.store(proneNow, std::memory_order_relaxed);
@@ -5556,8 +5573,10 @@ static bool FirstPerson(uintptr_t cam, TPOV* pov, const VREyeView& eye)
                     Log("camera: grapple landed (%s, d2=%.0f spd=%.0f landedFlag=%d) -> instant unlock",
                         cls, sqrtf(d2), spd, landedFlag ? 1 : 0);
                 }
-                if (ignoreMoveOff > 0 && pc && *(uint8_t*)(pc + ignoreMoveOff) > 0)
-                    *(uint8_t*)(pc + ignoreMoveOff) = 0;
+                if (ignoreMoveOff > 0 && pc && IsLiveObject(pc)) {
+                    uint8_t im = 0;
+                    if (ReadMem(pc + ignoreMoveOff, &im, 1) && im > 0) CamSafeWriteU8(pc + ignoreMoveOff, 0);
+                }
                 XINPUT_GAMEPAD pad = {};
                 float lx = 0.0f, ly = 0.0f, mag = 0.0f;
                 if (VRGetPad(pad)) {
@@ -5593,8 +5612,10 @@ static bool FirstPerson(uintptr_t cam, TPOV* pov, const VREyeView& eye)
         }
         if (s_landedAt) {
             if (nowMs - s_landedAt <= 500) {
-                if (ignoreMoveOff > 0 && pc && *(uint8_t*)(pc + ignoreMoveOff) > 0)
-                    *(uint8_t*)(pc + ignoreMoveOff) = 0;
+                if (ignoreMoveOff > 0 && pc && IsLiveObject(pc)) {
+                    uint8_t im = 0;
+                    if (ReadMem(pc + ignoreMoveOff, &im, 1) && im > 0) CamSafeWriteU8(pc + ignoreMoveOff, 0);
+                }
             } else if (nowMs - s_landedAt > 600 && !moveActive) {
                 s_landedAt = 0;
                 s_landedMove = 0;
@@ -5633,32 +5654,30 @@ static bool FirstPerson(uintptr_t cam, TPOV* pov, const VREyeView& eye)
     const bool glideOutside = CameraCutsceneGlideOutside();
     if (glideOn) base = g_cutGlide.curBase;
 
-    static float s_comfortPitchDeg = 0.0f;
     if (eye.eye == 0) {
         const float pdtC = fminf(fmaxf(g_pairDraw ? dt : dt * 2.0f, 0.001f), 0.1f);
         float wantComfort = 0.0f;
         float rawLookP = scene ? (float)(short)(uint16_t)pov->pitch * (360.0f / 65536.0f) : 0.0f;
         float hwC[3] = {};
-        static bool s_lowHeadLatched = false;
-        const bool haveHwC = BodyHeadWorld(hwC);
-        if (!haveHwC) s_lowHeadLatched = false;
-        else if (!s_lowHeadLatched && hwC[2] < loc[2] + effEyeUp * 0.65f) s_lowHeadLatched = true;
-        else if (s_lowHeadLatched && hwC[2] > loc[2] + effEyeUp * 0.74f) s_lowHeadLatched = false;
-        const bool lowHead = s_lowHeadLatched;
+        const bool haveHwC = !g_scenePuppet && BodyHeadWorld(hwC);
+        if (!haveHwC) g_lowHeadLatched = false;
+        else if (!g_lowHeadLatched && hwC[2] < loc[2] + effEyeUp * 0.65f) g_lowHeadLatched = true;
+        else if (g_lowHeadLatched && hwC[2] > loc[2] + effEyeUp * 0.74f) g_lowHeadLatched = false;
+        const bool lowHead = g_lowHeadLatched;
         if (scene && (isBridgeLookAround || (isLookAroundVt && rawLookP > 18.0f && lowHead))) {
             wantComfort = fminf(fmaxf(rawLookP + 10.0f, 32.0f), 38.0f);
-        } else if (!scene && CameraPawnIsProne() && lowHead && s_comfortPitchDeg > 0.25f) {
-            wantComfort = s_comfortPitchDeg;
+        } else if (!scene && CameraPawnIsProne() && lowHead && g_comfortPitchDeg > 0.25f) {
+            wantComfort = g_comfortPitchDeg;
         }
-        const float tauC = (wantComfort < s_comfortPitchDeg) ? 0.45f : 0.22f;
+        const float tauC = (wantComfort < g_comfortPitchDeg) ? 0.45f : 0.22f;
         float kc = 1.0f - expf(-pdtC / tauC);
-        s_comfortPitchDeg += (wantComfort - s_comfortPitchDeg) * kc;
-        if (fabsf(s_comfortPitchDeg) < 0.05f && wantComfort <= 0.01f) s_comfortPitchDeg = 0.0f;
+        g_comfortPitchDeg += (wantComfort - g_comfortPitchDeg) * kc;
+        if (fabsf(g_comfortPitchDeg) < 0.05f && wantComfort <= 0.01f) g_comfortPitchDeg = 0.0f;
     }
 
     Mat3 bodyLevel = RotatorToMat(0, (int)(glideOn ? g_cutGlide.curYaw : enterYaw) & 0xFFFF, 0);
-    if (fabsf(s_comfortPitchDeg) > 0.05f) {
-        int cpUU = (int)lroundf(s_comfortPitchDeg * (65536.0f / 360.0f));
+    if (fabsf(g_comfortPitchDeg) > 0.05f) {
+        int cpUU = (int)lroundf(g_comfortPitchDeg * (65536.0f / 360.0f));
         bodyLevel = Mul(bodyLevel, RotatorToMat(cpUU, 0, 0));
     }
     const bool useImmTilt = (g_cfg.immersiveHeadRot || g_cfg.immersiveVehicle) && g_immTiltDeg > 0.01f;
@@ -6104,8 +6123,9 @@ static bool FirstPerson(uintptr_t cam, TPOV* pov, const VREyeView& eye)
             static uintptr_t boostPawn = 0;
             static bool boostActivePrev = false;
             const bool boostDrivingNow = boostSteer && nitroNow && !flying && !isTank;
+            const bool boostFilterActive = boostSteer && !isTank && (flying || nitroNow);
             if (eye.eye == 0) {
-                if (!boostDrivingNow || pawn != boostPawn) {
+                if (!boostFilterActive || pawn != boostPawn) {
                     rate = 0.0f;
                     rateAt.QuadPart = 0;
                     lastSide = 1.0f;
@@ -6140,7 +6160,7 @@ static bool FirstPerson(uintptr_t cam, TPOV* pov, const VREyeView& eye)
                         rateAt = nowQ;
                         rateYaw = vyaw;
                     }
-                    boostActivePrev = boostDrivingNow;
+                    boostActivePrev = boostFilterActive;
 
                     Mat3 steerMat = Mul(bodyLevel, XrRotToUE(QuatToMat(steering.qx, steering.qy, steering.qz, steering.qw)));
                     Vec3 forward = steerMat.col(0);
@@ -6183,16 +6203,19 @@ static bool FirstPerson(uintptr_t cam, TPOV* pov, const VREyeView& eye)
                     }
                     static int velOffB = -2, curFormOffB = -2, carSimOffB = -2, allWOff = -2, anyWOff = -2;
                     static uint32_t allWMask = 0, anyWMask = 0;
+                    static uintptr_t carFormCls = 0;
                     if (velOffB == -2) {
                         velOffB = PropOffset("Engine.Actor.Velocity");
                         curFormOffB = PropOffset("TransGame.TnPawn._CurrentForm");
+                        carFormCls = FindObject("TransGame.TnCarForm");
                         carSimOffB = PropOffset("TransGame.TnCarForm._CarSimulation");
                         allWOff = PropOffset("TransGame.TnCarSimulation._AllWheelsOnTheGround", &allWMask);
                         anyWOff = PropOffset("TransGame.TnCarSimulation._AnyWheelOnTheGround", &anyWMask);
                     }
                     int allW = 1, anyW = 1;
                     uintptr_t formB = (curFormOffB > 0) ? ReadU32(pawn + curFormOffB) : 0;
-                    uintptr_t simB = (formB && carSimOffB > 0) ? ReadU32(formB + carSimOffB) : 0;
+                    uintptr_t simB = (formB && IsLiveObject(formB) && (!carFormCls || IsA(formB, carFormCls)) && carSimOffB > 0)
+                        ? ReadU32(formB + carSimOffB) : 0;
                     if (simB && IsLiveObject(simB)) {
                         if (allWOff > 0 && allWMask) allW = (ReadU32(simB + allWOff) & allWMask) ? 1 : 0;
                         if (anyWOff > 0 && anyWMask) anyW = (ReadU32(simB + anyWOff) & anyWMask) ? 1 : 0;
@@ -7942,7 +7965,7 @@ static void UpdateTightWallCollision(uintptr_t pawn)
             (pcFam2 && IsLiveObject(pcFam2) && oFamOn2 > 0 && mFamOn2 && (ReadU32(pcFam2 + oFamOn2) & mFamOn2) != 0);
         // Never slow down movement while aiming (ADS / LT): keep full standing speed!
         const bool vanillaSlowActive = !fineAimingNow && (liveGS > 50.0f && liveGS < g_pl.origGroundSpeed * 0.94f);
-        const float sp01 = EngineIsNetworkClient(pawn) ? 0.0f : fmaxf(VRBonelabSprint01(), g_pl.dbgSprint01);
+        const float sp01 = (EngineIsNetworkClient(pawn) || !g_cfg.bonelabSprint) ? 0.0f : fmaxf(VRBonelabSprint01(), g_pl.dbgSprint01);
         const float briskMult = (1.0f + (sprintMult - 1.0f) * sp01);
         if (!abilityBurst && !vanillaSlowActive) {
             const float targetGS = g_pl.origGroundSpeed * briskMult;
@@ -7955,8 +7978,11 @@ static void UpdateTightWallCollision(uintptr_t pawn)
         }
     }
     if (oAcc > 0 && g_pl.origAccelRate > 100.0f) {
-        // Keep full crisp native AccelRate so left-stick movement never feels sluggish or smeared
-        writeF(pawn + oAcc, g_pl.origAccelRate);
+        // Keep full crisp native AccelRate so left-stick movement never feels sluggish or smeared,
+        // without clobbering intentional UE3 AccelRate == 0 (e.g. prone / pinned scenes)
+        float liveAcc = 0.0f;
+        if (ReadMem(pawn + oAcc, &liveAcc, 4) && isfinite(liveAcc) && liveAcc > 1.0f)
+            writeF(pawn + oAcc, g_pl.origAccelRate);
     }
 
     // ---- E) Subtle Horizontal Wall Pushback & Havok Prop Body-Shove (Bare-Hand Push-Up Vault Removed; Never on Bruticus/Grimlock!) ----
@@ -8142,9 +8168,10 @@ static bool TryLiveFrontEndHangar(void* self, uintptr_t cam, TPOV* pov)
     static float s_hangarPos[3] = { 260.0f, 0.0f, 300.0f };
 
     // Live 3D UI_CustomCharacter_m rotunda hangar on Main Menu (UI_FrontEnd_m) AND MP/Escalation lobbies (UI_Lobby_m / UI_Lobby_ESC_m).
+    const bool ccForced = CustomCharActive() || GfxIsCustomCharMovieDrawn();
     const int mapMode = (!pov || !cam) ? 0 : (g_isLobbyOrCustomMap ? 2 : (g_isFrontEndMap ? 1 : 0));
-    if (g_cfg.menuRoomMode != 1 || mapMode == 0 || !g_cfg.vrEnabled || !g_cfg.vrMode || MovieAnyPlaying() || g_panoCap.active) {
-        if (mapMode == 0 || g_cfg.menuRoomMode != 1) { s_tried = false; s_failed = false; s_found = false; s_lastMapMode = 0; s_lastCam = 0; s_retries = 0; s_streamAt = 0; s_scanAt = 0; }
+    if ((g_cfg.menuRoomMode != 1 && !ccForced) || mapMode == 0 || !g_cfg.vrEnabled || !g_cfg.vrMode || MovieAnyPlaying() || g_panoCap.active) {
+        if (mapMode == 0 || (g_cfg.menuRoomMode != 1 && !ccForced)) { s_tried = false; s_failed = false; s_found = false; s_lastMapMode = 0; s_lastCam = 0; s_retries = 0; s_streamAt = 0; s_scanAt = 0; }
         g_liveHangarActive = false;
         return false;
     }
@@ -8243,7 +8270,8 @@ static bool TryLiveFrontEndHangar(void* self, uintptr_t cam, TPOV* pov)
 
 static bool TryLiveFrontEndFromViewport()
 {
-    if (g_cfg.menuRoomMode != 1 || !g_cfg.vrEnabled || !g_cfg.vrMode || MovieAnyPlaying() || g_panoCap.active) return false;
+    const bool ccForced = CustomCharActive() || GfxIsCustomCharMovieDrawn();
+    if ((g_cfg.menuRoomMode != 1 && !ccForced) || !g_cfg.vrEnabled || !g_cfg.vrMode || MovieAnyPlaying() || g_panoCap.active) return false;
     if (CameraInGameplay()) return false;
     static uintptr_t s_vpCam = 0;
     static DWORD s_lastScanAt = 0;
@@ -8460,7 +8488,7 @@ static void __fastcall HookFillCameraCache(void* self, void* edx, TPOV* pov)
         g_liveHangarActive = false;
         g_gameplayTick = GetTickCount();
         // Compensate UE3 LOD distance for wide VR FOV (~105 deg vs 70 deg flatscreen) so meshes don't pop to low-poly LODs up close
-        {
+        if (g_pad.ready) {
             static int oLodDist = -2, oWi = -2, oAggLod = -1, oDropDet = -1;
             static uint32_t mAggLod = 0, mDropDet = 0;
             static uintptr_t s_lodPc = 0;
@@ -8470,14 +8498,14 @@ static void __fastcall HookFillCameraCache(void* self, void* edx, TPOV* pov)
                 oAggLod = PropOffset("Engine.WorldInfo.bAggressiveLOD", &mAggLod);
                 oDropDet = PropOffset("Engine.WorldInfo.bDropDetail", &mDropDet);
             }
-            uintptr_t pc = ReadU32((uintptr_t)self + g_pad.pcOwner);
+            uintptr_t pc = ReadU32(cam + g_pad.pcOwner);
             if (pc && IsLiveObject(pc) && pc != s_lodPc) {
                 s_lodPc = pc;
-                if (oLodDist > 0) *(volatile float*)(pc + oLodDist) = 0.50f;
+                if (oLodDist > 0) CamSafeWriteF(pc + oLodDist, 0.50f);
                 uintptr_t wi = (oWi > 0) ? ReadU32(pc + oWi) : 0;
                 if (wi && IsLiveObject(wi)) {
-                    if (oAggLod > 0 && mAggLod) *(volatile uint32_t*)(wi + oAggLod) &= ~mAggLod;
-                    if (oDropDet > 0 && mDropDet) *(volatile uint32_t*)(wi + oDropDet) &= ~mDropDet;
+                    if (oAggLod > 0 && mAggLod) CamSafeWriteU32(wi + oAggLod, ReadU32(wi + oAggLod) & ~mAggLod);
+                    if (oDropDet > 0 && mDropDet) CamSafeWriteU32(wi + oDropDet, ReadU32(wi + oDropDet) & ~mDropDet);
                 }
                 Log("camera: VR LOD compensation active (LODDistanceFactor=%.2f off=+%X, bAggressiveLOD=0, bDropDetail=0)",
                     oLodDist > 0 ? 0.50f : -1.0f, oLodDist);
@@ -8586,6 +8614,11 @@ static void __fastcall HookFillCameraCache(void* self, void* edx, TPOV* pov)
         InterlockedExchange(&g_sceneSkipAsk, 0);
         ResetCutsceneGlide();
         g_fpPawn = 0;
+        g_playerPawn = 0;
+        g_pawnIsProne.store(false, std::memory_order_relaxed);
+        g_comfortPitchDeg = 0.0f;
+        g_lowHeadLatched = false;
+        g_proneLastPawn = 0;
         g_fpTick = 0;
         g_aimValid = false;
         g_aimPC = 0;
@@ -9095,7 +9128,7 @@ static void MenuLookOff(bool off)
                 uint32_t was = field >= 0 ? ReadU32(e + field, &rd) : 0;
                 if (!rd) return;
                 g_menuLook.push_back({ e, ObjClass(e), ReadU32(e + 0x04), ReadU32(e + 0x18), field, mask, was });
-                *(volatile uint32_t*)(e + field) = v;
+                CamSafeWriteU32(e + field, v);
             };
             if (!strcmp(cls, "MaterialEffect")) set(showOff, showMask, ReadU32(e + showOff) & ~showMask);
         }
@@ -9127,7 +9160,7 @@ static void PlaceStoreScreen()
     float z = g_base.z + o[2];
     float a[3] = { g_base.x, g_base.y, z }, b[3] = { at[0] + dx * 200.0f, at[1] + dy * 200.0f, z }, h[3];
     float dist = len;   // (nothing in the way: over the store's origin)
-    bool hit = WorldLineHit(g_fpPawn, a, b, h, nullptr, 0x228bfu);
+    bool hit = WorldLineHit(CameraFirstPersonPawn(), a, b, h, nullptr, 0x228bfu);
     if (hit) dist = sqrtf((h[0] - a[0]) * (h[0] - a[0]) + (h[1] - a[1]) * (h[1] - a[1]));
     float surface = dist;
     dist = std::max(dist - o[0], 60.0f);
@@ -9273,11 +9306,12 @@ static void FixStereoSmokeBillboards()
     unsigned changed = 0, hist[8] = {};
     for (uint32_t i = 0; i < curCnt; ++i) {
         uintptr_t o = ObjAt(i);
-        if (!o || !IsA(o, clsReq)) continue;
-        uint8_t al = *(volatile uint8_t*)(o + oAlign);
+        if (!o || !IsLiveObject(o) || !IsA(o, clsReq)) continue;
+        uint8_t al = 0;
+        if (!ReadMem(o + oAlign, &al, 1)) continue;
         if (al < 8) hist[al]++;
         if (al == 4) {
-            *(volatile uint8_t*)(o + oAlign) = 0; // PSA_FacingCameraPosition -> PSA_Square
+            CamSafeWriteU8(o + oAlign, 0); // PSA_FacingCameraPosition -> PSA_Square
             changed++;
         }
     }
@@ -9317,7 +9351,7 @@ static void UpdateStereoPostProcess()
     UpdateStereoSystemSettings(vrStereoOn);
     FixStereoSmokeBillboards();
     uintptr_t lp = RightEyeLocalPlayer();
-    if (!lp) return;
+    if (!lp || !IsLiveObject(lp)) return;
     bool ok = false;
     if (lp != s_dofLoggedLP) { s_dofLoggedLP = lp; s_dofLoggedNear = false; s_dofLoggedScene = false; }
 
@@ -9330,8 +9364,7 @@ static void UpdateStereoPostProcess()
             float nv = 0.0f;
             if (ok) memcpy(&nv, &u, 4);
             if (ok && isfinite(nv) && nv > 0.001f) {
-                float zero = 0.0f;
-                memcpy((void*)(lp + curPPOff + dofNearOff), &zero, 4);
+                CamSafeWriteF(lp + curPPOff + dofNearOff, 0.0f);
                 if (!s_dofLoggedNear) {
                     s_dofLoggedNear = true;
                     Log("camera: stereo PP: clamped near-field DOF blur %.2f -> 0.00 (scene=%d)", nv, inScene ? 1 : 0);
@@ -9341,9 +9374,9 @@ static void UpdateStereoPostProcess()
         if (inScene && dofEnOff >= 0 && dofEnMask) {
             uint32_t ev = ReadU32(lp + curPPOff + dofEnOff, &ok);
             if (ok && (ev & dofEnMask)) {
-                *(volatile uint32_t*)(lp + curPPOff + dofEnOff) = ev & ~dofEnMask;
-                if (dofKernOff >= 0) { float zero = 0.0f; memcpy((void*)(lp + curPPOff + dofKernOff), &zero, 4); }
-                if (dofFarOff >= 0)  { float zero = 0.0f; memcpy((void*)(lp + curPPOff + dofFarOff), &zero, 4); }
+                CamSafeWriteU32(lp + curPPOff + dofEnOff, ev & ~dofEnMask);
+                if (dofKernOff >= 0) CamSafeWriteF(lp + curPPOff + dofKernOff, 0.0f);
+                if (dofFarOff >= 0)  CamSafeWriteF(lp + curPPOff + dofFarOff, 0.0f);
                 if (!s_dofLoggedScene) {
                     s_dofLoggedScene = true;
                     Log("camera: stereo PP: cutscene close DOF disabled (crisp 1P stereo)");
@@ -9354,7 +9387,7 @@ static void UpdateStereoPostProcess()
 
     if (ppChainOff < 0 || effOff < 0 || showOff < 0 || !showMask) return;
     uintptr_t chain = ReadU32(lp + ppChainOff, &ok);
-    if (!ok || !chain) return;
+    if (!ok || !chain || !IsLiveObject(chain)) return;
     const int wantShow = g_cfg.motionBlur ? 1 : 0;
     const int cfgKey = wantShow | (vrStereoOn ? 2 : 0);
     if (chain == s_lastChain && cfgKey == s_lastCfg) return;
@@ -9364,7 +9397,7 @@ static void UpdateStereoPostProcess()
     int changed = 0, aoChanged = 0, dofClamped = 0;
     for (uint32_t i = 0; i < cnt; ++i) {
         uintptr_t e = ReadU32(data + i * 4, &ok);
-        if (!ok || !e) continue;
+        if (!ok || !e || !IsLiveObject(e)) continue;
         char cls[64] = "";
         if (!ObjName(ObjClass(e), cls, sizeof cls)) continue;
         if (!strcmp(cls, "MotionBlurEffect")) {
@@ -9372,7 +9405,7 @@ static void UpdateStereoPostProcess()
             if (!ok) continue;
             uint32_t nv = wantShow ? (v | showMask) : (v & ~showMask);
             if (nv != v) {
-                *(volatile uint32_t*)(e + showOff) = nv;
+                CamSafeWriteU32(e + showOff, nv);
                 changed++;
             }
         } else if (!strcmp(cls, "AmbientOcclusionEffect")) {
@@ -9380,7 +9413,7 @@ static void UpdateStereoPostProcess()
             if (!ok) continue;
             uint32_t nv = vrStereoOn ? (v & ~showMask) : (v | showMask);
             if (nv != v) {
-                *(volatile uint32_t*)(e + showOff) = nv;
+                CamSafeWriteU32(e + showOff, nv);
                 aoChanged++;
             }
         } else if (nearBlurEffOff >= 0 && (strstr(cls, "DOF") || !strcmp(cls, "UberPostProcessEffect"))) {
@@ -9388,8 +9421,7 @@ static void UpdateStereoPostProcess()
             float nb = 0.0f;
             if (ok) memcpy(&nb, &u, 4);
             if (ok && isfinite(nb) && nb > 0.001f) {
-                float zero = 0.0f;
-                memcpy((void*)(e + nearBlurEffOff), &zero, 4);
+                CamSafeWriteF(e + nearBlurEffOff, 0.0f);
                 dofClamped++;
             }
         }

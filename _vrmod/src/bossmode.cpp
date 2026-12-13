@@ -865,8 +865,8 @@ static bool FindOpenBossSpawnSpot(uintptr_t newPawn, uintptr_t worldInfo, float 
 
     ForEachActor([](uintptr_t a, void* p) -> bool {
         SpawnSpotScanCtx& ctx = *(SpawnSpotScanCtx*)p;
-        if (a < 0x10000 || (a & 3)) return true;
-        uint16_t cid = (uint16_t)(*(const uint32_t*)(a + 0x14) & 0x1FFFu);
+        if (a < 0x10000 || (a & 3) || !IsLiveObject(a)) return true;
+        uint16_t cid = (uint16_t)(ReadU32Local(a + 0x14) & 0x1FFFu);
         uintptr_t cls = ClassByIdFast(cid);
         if (!cls) return true;
         if (ctx.cidCls[cid] != cls) {
@@ -1535,15 +1535,12 @@ static float ApplyArmorPlateDamage(int plateIdx, float rawDmg)
     return rawDmg;
 }
 
-static void __fastcall HookBossTakeDamage(
-    void* targetVfs, void* /*edx*/,
+static void HookBossTakeDamageImpl(
+    BossTakeDamageFn orig,
+    void* targetVfs,
     float damage, void* instigatorVfs, const float* hitLocation, const float* momentum,
     void* damageTypeClassVfs, const void* traceHitInfo, void* damageCauserVfs)
 {
-    BossTakeDamageFn orig = g_origBossTakeDamage;
-    if (!orig) {
-        for (const auto& s : g_tdSlots) if (s.orig) { orig = s.orig; break; }
-    }
     if (!orig) return;
 
     float finalDmg = damage;
@@ -1611,6 +1608,23 @@ static void __fastcall HookBossTakeDamage(
     orig(targetVfs, finalDmg, instigatorVfs, hitLocation, momentum, damageTypeClassVfs, traceHitInfo, damageCauserVfs);
 }
 
+template <int Slot>
+static void __fastcall HookBossTakeDamageSlot(
+    void* targetVfs, void* /*edx*/,
+    float damage, void* instigatorVfs, const float* hitLocation, const float* momentum,
+    void* damageTypeClassVfs, const void* traceHitInfo, void* damageCauserVfs)
+{
+    HookBossTakeDamageImpl(g_tdSlots[Slot].orig, targetVfs, damage, instigatorVfs, hitLocation, momentum,
+                           damageTypeClassVfs, traceHitInfo, damageCauserVfs);
+}
+
+static void* const kTdDetours[4] = {
+    (void*)&HookBossTakeDamageSlot<0>,
+    (void*)&HookBossTakeDamageSlot<1>,
+    (void*)&HookBossTakeDamageSlot<2>,
+    (void*)&HookBossTakeDamageSlot<3>
+};
+
 static void EnsureBossTakeDamageHook(uintptr_t bossPawn)
 {
     if (!bossPawn || !IsLiveObject(bossPawn)) return;
@@ -1619,20 +1633,20 @@ static void EnsureBossTakeDamageHook(uintptr_t bossPawn)
     uintptr_t vt = ReadU32Local(bossPawn + 0x10);
     if (vt < imgLo || vt >= imgHi) return;
     uintptr_t fnAddr = ReadU32Local(vt + 0x14C);
-    if (fnAddr < imgLo || fnAddr >= imgHi || fnAddr == (uintptr_t)&HookBossTakeDamage) return;
-    for (const auto& s : g_tdSlots) {
-        if (s.fnAddr == fnAddr) { g_origBossTakeDamage = s.orig; return; }
+    if (fnAddr < imgLo || fnAddr >= imgHi) return;
+    for (int i = 0; i < 4; ++i) {
+        if (fnAddr == (uintptr_t)kTdDetours[i] || g_tdSlots[i].fnAddr == fnAddr) return;
     }
-    for (auto& s : g_tdSlots) {
-        if (s.fnAddr == 0) {
+    for (int i = 0; i < 4; ++i) {
+        if (g_tdSlots[i].fnAddr == 0) {
             BossTakeDamageFn orig = nullptr;
-            if (MH_CreateHook((LPVOID)fnAddr, (LPVOID)&HookBossTakeDamage, (LPVOID*)&orig) == MH_OK &&
+            if (MH_CreateHook((LPVOID)fnAddr, kTdDetours[i], (LPVOID*)&orig) == MH_OK &&
                 MH_EnableHook((LPVOID)fnAddr) == MH_OK) {
-                s.fnAddr = fnAddr;
-                s.orig = orig;
+                g_tdSlots[i].fnAddr = fnAddr;
+                g_tdSlots[i].orig = orig;
                 g_origBossTakeDamage = orig;
-                Log("boss: hooked AActor::TakeDamage vtable+0x14C at +0x%X (vt=%08X)",
-                    (unsigned)(fnAddr - imgLo), (unsigned)vt);
+                Log("boss: hooked AActor::TakeDamage slot[%d] vtable+0x14C at +0x%X (vt=%08X)",
+                    i, (unsigned)(fnAddr - imgLo), (unsigned)vt);
             } else {
                 Log("boss: FAILED to hook TakeDamage at +0x%X", (unsigned)(fnAddr - imgLo));
             }
@@ -3090,7 +3104,16 @@ void BossModeTick()
     UpdateLocalGrabEscapeQte(now);
     if (!g_boss.hostActive) {
         uintptr_t cpc = CameraPlayerController();
-        if (cpc && IsLiveObject(cpc) && EngineIsNetworkClient(cpc)) BossModeClientTick(cpc, now);
+        if (cpc && IsLiveObject(cpc) && EngineIsNetworkClient(cpc)) {
+            BossModeClientTick(cpc, now);
+        } else if (g_boss.clientGrabIgnMoveSaved) {
+            static int oIgnMoveDisc = -2;
+            if (oIgnMoveDisc == -2) oIgnMoveDisc = PropOffset("Engine.PlayerController.bIgnoreMoveInput");
+            if (cpc && IsLiveObject(cpc) && oIgnMoveDisc >= 0)
+                *(volatile uint8_t*)(cpc + oIgnMoveDisc) = g_boss.clientGrabOrigIgnMove;
+            g_boss.clientGrabIgnMoveSaved = false;
+            g_boss.clientGrabbedPawn = 0;
+        }
         return;
     }
     const DWORD tickMs = (g_boss.grabVictimHash != 0) ? 24u : 80u;
@@ -3145,8 +3168,7 @@ void BossModeTick()
     if (!wi || !IsLiveObject(wi)) return;
     if (oNextUrl >= 0) {
         FStrRaw nu = {};
-        memcpy(&nu, (const void*)(wi + oNextUrl), sizeof(nu));
-        if (nu.data && nu.num > 1) return;
+        if (ReadMem(wi + oNextUrl, &nu, sizeof(nu)) && nu.data && nu.num > 1) return;
     }
     uintptr_t worldOuter = OutermostPkg(wi);
     char lvlName[96] = "";
@@ -3682,6 +3704,7 @@ void BossModeTick()
         }
 
         if (bossDead) {
+            if (g_boss.heldHunterPawn) BossModeUpdateHeldHunter(g_boss.grabPos, nullptr, false);
             g_boss.phase = kBossHuntersWin;
             g_boss.heldHunterPawn = 0;
             g_boss.grabVictimHash = 0;
@@ -3698,6 +3721,7 @@ void BossModeTick()
             }
             Log("boss: HUNTERS WIN — %s!", bossDisconnectedMidRound ? "Boss player disconnected" : "Bruticus defeated");
         } else if (g_boss.dbgForceTimeout || timeLeft == 0) {
+            if (g_boss.heldHunterPawn) BossModeUpdateHeldHunter(g_boss.grabPos, nullptr, false);
             g_boss.phase = kBossBruticusWin;
             g_boss.heldHunterPawn = 0;
             g_boss.grabVictimHash = 0;
@@ -4127,9 +4151,9 @@ void BossModeUpdateLocalGrabPhysics()
     } else {
         g_boss.clientGrabRestoreUntil = 0;
         g_boss.clientGrabWasVehicle = false;
+        g_boss.clientGrabbedPawn = 0;
         restoreIgnMove();
         if (lp && IsLiveObject(lp) && oPhys >= 0) {
-            g_boss.clientGrabbedPawn = lp;
             if (EngineIsPawnInVehicleForm(lp)) {
                 uint8_t curP = *(volatile uint8_t*)(lp + oPhys);
                 if (curP != 0 && curP != 2) g_boss.clientLastValidVehPhys = curP;

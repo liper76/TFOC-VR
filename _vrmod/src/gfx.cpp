@@ -8,6 +8,7 @@
 #include "sdk_mods.h"
 #include "vricons.h"
 #include "vrprompts.h"
+#include "vrkeyboard.h"
 #include "customchar.h"
 #include "MinHook.h"
 #include <string>
@@ -588,8 +589,11 @@ uint8_t ClassifyDrawnView(void* view, uint8_t* outMenuTag = nullptr)
     return kViewInteractive;
 }
 
-DrawnEntry& NoteDrawn(void* view)
+std::mutex g_drawnMu;
+
+DrawnEntry NoteDrawn(void* view)
 {
+    std::lock_guard<std::mutex> dlk(g_drawnMu);
     DWORD now = GetTickCount();
     if (g_gfxLastOrderSeq != g_gfxFrameSeq) {
         g_gfxLastOrderSeq = g_gfxFrameSeq;
@@ -632,6 +636,7 @@ DrawnEntry& NoteDrawn(void* view)
 bool IsViewRecentlyDrawn(void* view, DWORD maxAgeMs)
 {
     if (!view) return false;
+    std::lock_guard<std::mutex> dlk(g_drawnMu);
     DWORD now = GetTickCount();
     for (const auto& d : g_drawn)
         if (d.view == view && now - d.at <= maxAgeMs) return true;
@@ -640,6 +645,7 @@ bool IsViewRecentlyDrawn(void* view, DWORD maxAgeMs)
 
 void* FindDrawnStoreView()
 {
+    std::lock_guard<std::mutex> dlk(g_drawnMu);
     DWORD now = GetTickCount();
     for (auto& d : g_drawn) {
         if (!d.view || d.kind != kViewInteractive || now - d.at > 500) continue;
@@ -673,10 +679,10 @@ static bool IsPauseMenuOpenFast()
 void __fastcall HookDisplay(void* view, void* edx)
 {
     if (VRPanoCapHideOverlay()) return;
-    DrawnEntry& entry = NoteDrawn(view);
-    if (CustomCharViewMatches(view)) CustomCharInspectFlash(view);
+    DrawnEntry entry = NoteDrawn(view);
+    CustomCharInspectFlash(view);
     if (CustomCharSuppressMovie(view)) return;
-    if (entry.menuTag == 3 && CameraIsL01ControlConfirmContext() && !IsPauseMenuOpenFast()) {
+    if (g_cfg.vrEnabled && VRIsRunning() && entry.menuTag == 3 && CameraIsL01ControlConfirmContext() && !IsPauseMenuOpenFast()) {
         static DWORD s_supLogAt = 0;
         DWORD nowS = GetTickCount();
         if (nowS - s_supLogAt > 1500) {
@@ -685,7 +691,7 @@ void __fastcall HookDisplay(void* view, void* edx)
         }
         return;
     }
-    if (entry.kind == kViewCursor && (g_menuPtrActive.load() || ServerBrowserIsOpen() || VRFlatSettingsOpen()) && !g_dbgShowCursor.load()) {
+    if (entry.kind == kViewCursor && (g_menuPtrActive.load() || ServerBrowserIsOpen() || VRFlatSettingsOpen() || VrKeyboardIsOpen()) && !g_dbgShowCursor.load()) {
         if (!g_loggedCursorHide) { g_loggedCursorHide = true; Log("gfx: hiding native flash mouse cursor while VR laser or overlay is active"); }
         return;
     }
@@ -1234,8 +1240,10 @@ void MenuMouseTick(const std::vector<MenuPointerSample>& samples)
         if (now - sample.at > 500) continue;
         if (!sample.active) {
             if (g_menuMouse.pressed) NotifyMenuMouse(view, -1.0f, -1.0f, true, 0.0f, false);
-            NotifyMenuMouse(view, -1.0f, -1.0f, false, 0.0f, false);
+            NotifyMenuMouse(view, -1.0f, -1.0f, false, 0.0f, true);
             g_menuMouse.pressed = false;
+            g_menuMouse.hasOpenUv = false;
+            g_menuMouse.movedSinceOpen = false;
             g_gfxMenuHover = false;
             continue;
         }
@@ -2229,6 +2237,7 @@ void GfxQueueBruticusPreload(bool applyBossBalance)
 void GfxQueueSwitchLevel(const char* url)
 {
     if (!url || !*url) return;
+    VRCloseOverlaysOnTravel();
     std::lock_guard<std::mutex> g(g_lock);
     g_pendingSwitchLevel = url;
 }
@@ -2244,6 +2253,7 @@ void GfxQueueClientTravel(const char* url)
 void GfxQueueServerTravel(const char* url)
 {
     if (!url || !*url) return;
+    VRCloseOverlaysOnTravel();
     std::lock_guard<std::mutex> g(g_lock);
     g_pendingServerTravel = url;
 }
@@ -2289,7 +2299,10 @@ void GfxTick()
     uintptr_t curPcNow = CameraPlayerController();
     if (curPcNow != s_lastPc) {
         s_lastPc = curPcNow;
-        memset(g_drawn, 0, sizeof g_drawn);
+        {
+            std::lock_guard<std::mutex> dlk(g_drawnMu);
+            memset(g_drawn, 0, sizeof g_drawn);
+        }
         g_clipsView = nullptr;
         g_hitView = nullptr;
         g_menuMouse = {};

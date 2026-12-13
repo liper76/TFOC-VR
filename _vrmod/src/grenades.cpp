@@ -152,7 +152,7 @@ void FlyStep(uintptr_t pawn, float dt, DWORD now)
     Flight& f = g_fly;
     if (!ActorAlive(f.actor) || now - f.since > 5000) { f.actor = 0; return; }
     if (dt <= 0.0f) return;
-    float next[3], vel[3] = { f.vel[0], f.vel[1], f.vel[2] - 9.8f * g_cfg.worldScale * g_cfg.grenadeGravity * dt };
+    float next[3], vel[3] = { f.vel[0], f.vel[1], f.vel[2] - 9.8f * CameraWorldScale() * g_cfg.grenadeGravity * dt };
     for (int k = 0; k < 3; k++) next[k] = f.pos[k] + (f.vel[k] + vel[k]) * 0.5f * dt;
     memcpy(f.vel, vel, sizeof vel);
     // (just out of the hand the robot's own gun and body are around it: walls only at first)
@@ -208,6 +208,7 @@ void GrenadesUpdate(uintptr_t pawn)
     bool grab = InterlockedExchange(&g_reqGrab, 0) != 0, arm = InterlockedExchange(&g_reqArm, 0) != 0,
          release = InterlockedExchange(&g_reqRelease, 0) != 0;
     if (!pawn || !g_cfg.grenadeGrab || !WeaponsRobotForm() || EngineIsNetworkClient(pawn) || !ActorsReady(pawn) || !InitOffsets()) {
+        if (g_grenade && ActorAlive(g_grenade)) Spin(g_grenade, true);
         g_state = Idle;
         g_grenade = g_spare = g_fly.actor = 0;
         g_prevValid = false;
@@ -224,8 +225,13 @@ void GrenadesUpdate(uintptr_t pawn)
     // A tracking gap or reset must not retain a previous throw's speed.
     if (!hand || !g_prevValid) memset(g_vel, 0, sizeof g_vel);
     if (hand && g_prevValid && dt > 0) {   // the hand's own motion in the world (walking adds to a throw)
-        float a = fminf(dt / 0.03f, 1.0f);
-        for (int k = 0; k < 3; k++) g_vel[k] += ((pos[k] - g_prevPos[k]) / dt - g_vel[k]) * a;
+        float dx = pos[0] - g_prevPos[0], dy = pos[1] - g_prevPos[1], dz = pos[2] - g_prevPos[2];
+        float stepDist = sqrtf(dx * dx + dy * dy + dz * dz);
+        // Reject snap-turn / teleport spikes (> 0.45 m in one frame) so velocity never explodes
+        if (stepDist <= 0.45f * CameraWorldScale()) {
+            float a = fminf(dt / 0.03f, 1.0f);
+            for (int k = 0; k < 3; k++) g_vel[k] += ((pos[k] - g_prevPos[k]) / dt - g_vel[k]) * a;
+        }
     }
     if (hand) memcpy(g_prevPos, pos, sizeof pos);
     g_prevValid = hand;

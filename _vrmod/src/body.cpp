@@ -4,6 +4,7 @@
 #include "vrmath.h"
 #include "net.h"
 #include "bossmode.h"
+#include "customchar.h"
 #include "MinHook.h"
 #include <mutex>
 #include <string>
@@ -288,7 +289,7 @@ void BodyTickGameThread()
     static bool set = false;
     if (off == -2) return;
     if (off < 0) {
-        if (!CameraInGameplay()) return;
+        if (!CameraInGameplay() && !CustomCharActive()) return;
         BodyInstallHooks();   // MinHook is initialised by now (camera.cpp), the engine scan is done
         off = PropOffset("TransGame.TnDebugManager.DisablePawnTransparency", &mask);
         cls = FindObject("TransGame.TnDebugManager");
@@ -361,7 +362,7 @@ void BodyTickGameThread()
             }
         }
     }
-    bool want = fp != 0;
+    bool want = (fp != 0) || CustomCharActive();
     if (mgr && (!IsLiveObject(mgr) || ObjClass(mgr) != cls)) mgr = 0;   // the level changed: a new manager
     if (oActWi >= 0 && oWiDbg >= 0) {
         uintptr_t actor = (pp && IsLiveObject(pp)) ? pp : CameraPlayerController();
@@ -2335,6 +2336,29 @@ struct ManagedWeaponFxEntry {
 static ManagedWeaponFxEntry g_managedFx[128] = {};
 static int g_managedFxN = 0;
 
+static void RestoreWeaponAttachedFX()
+{
+    for (int k = 0; k < g_managedFxN; ++k) {
+        const auto& c = g_managedFx[k];
+        if (!c.smc || !IsLiveObject(c.smc) || !c.psc || !IsLiveObject(c.psc)) continue;
+        if (ObjClass(c.psc) != c.cls || ReadU32(c.psc + 0x04) != c.name04 || ReadU32(c.psc + 0x18) != c.idx18) continue;
+        uintptr_t attData = ReadU32(c.smc + 0x2F8);
+        uint32_t attNum = ReadU32(c.smc + 0x2F8 + 4);
+        if (attData < 0x10000 || attNum == 0 || attNum > 64) continue;
+        for (uint32_t i = 0; i < attNum; ++i) {
+            uintptr_t entry = attData + i * 0x30;
+            if (ReadU32(entry + 0x00) == c.psc) {
+                __try {
+                    memcpy((void*)(entry + 0x0C), c.origLoc, 12);
+                    memcpy((void*)(entry + 0x18), c.origRot, 12);
+                } __except (EXCEPTION_EXECUTE_HANDLER) {}
+                break;
+            }
+        }
+    }
+    g_managedFxN = 0;
+}
+
 // Universal post-SizeLimbs weapon FX attachment sync:
 // Updates SkeletalMeshComponent->Attachments (+0x2F8, stride 0x30) RelativeLocation (+0x0C) and
 // RelativeRotation (+0x18) directly in the active arm's FINAL post-SizeLimbs elbow bone space so
@@ -2347,9 +2371,9 @@ static void SyncWeaponAttachedFX(uintptr_t comp, uintptr_t weapon, int gunSide, 
     if (!weapon || !IsLiveObject(weapon) || g_isBruticus || !a || n <= 0) return;
     static uintptr_t s_lastFxComp = 0, s_lastFxWep = 0;
     if (comp != s_lastFxComp || weapon != s_lastFxWep) {
+        RestoreWeaponAttachedFX();
         s_lastFxComp = comp;
         s_lastFxWep = weapon;
-        g_managedFxN = 0;
     }
     const int side = (gunSide == 0) ? 0 : 1;
     const int elbowBone = g_arm[side].elbow;
@@ -2473,6 +2497,7 @@ static void SyncWeaponAttachedFX(uintptr_t comp, uintptr_t weapon, int gunSide, 
                 inCompP = Add(muzComp, Scl(muzRotComp.col(0), 4.0f));
                 inCompR = muzRotComp;
             } else {
+                if (mb != elbowBone && mb != wpnBone && mb != handBone) continue;
                 Mat3 origR = RotatorToMat(ce->origRot[0], ce->origRot[1], ce->origRot[2]);
                 Vec3 origP = { ce->origLoc[0], ce->origLoc[1], ce->origLoc[2] };
                 inCompR = Mul(g_syncElbRot, origR);
@@ -3445,7 +3470,8 @@ void ArmsIK(uintptr_t comp, float* a, int n, bool liveDrawRefresh = false)
     const bool execNow = BodyExecutionAnimActive(pawn) ||
                          (CameraSpecialMove() && !CameraGrappleActive() && !LeverInteractionActive());
     if (g_isGrimlock && !WeaponsTRexForm()) {
-        const bool holdOut = (execNow && !PawnInNativeNonLeverInteract(pawn)) || CameraSceneOn() || !VRRightEmpty();
+        const bool doorInteract = PawnInNativeNonLeverInteract(pawn);
+        const bool holdOut = !doorInteract && (execNow || CameraSceneOn() || !VRRightEmpty());
         const float targetG = holdOut ? 1.0f : 0.0f;
         if (!liveDrawRefresh) {
             if (holdOut && !s_prevGrimHoldOut && !execNow && !CameraSceneOn()) {
@@ -4048,7 +4074,9 @@ void ArmsIK(uintptr_t comp, float* a, int n, bool liveDrawRefresh = false)
 
             // Defer SyncWeaponMuzzleSockets & SyncWeaponAttachedFX until AFTER SizeLimbs(a, n)
             if (s_sockOk && !lensHides && !putAway) {
-                Vec3 muzComp = Add(gunElbPos, Mul(gunElbRot, Scl(s_sockMuzzle, wScale)));
+                Vec3 muzComp = (useAutoAlign && s_clampedMuzInHand.x > 0.5f)
+                    ? Add(grip, Mul(ctrl, Scl(s_clampedMuzInHand, 1.0f / fmaxf(cf.scale, 0.05f))))
+                    : Add(gunElbPos, Mul(gunElbRot, Scl(s_sockMuzzle, wScale)));
                 Mat3 muzRotComp = Mul(gunElbRot, Tr(curElbMap));
                 g_syncWep = weapon;
                 g_syncGunSide = gunSide;
@@ -4083,6 +4111,7 @@ void ArmsIK(uintptr_t comp, float* a, int n, bool liveDrawRefresh = false)
             } else {
                 g_syncValid = false;
                 if (g_patchedSockWep) RestoreWeaponMuzzleSockets();
+                if (g_managedFxN > 0) RestoreWeaponAttachedFX();
                 g_liveMuzzleOk.store(false, std::memory_order_release);
             }
             if (!liveDrawRefresh && !g_isBruticus && !lensHides && !putAway) {
@@ -4737,8 +4766,13 @@ static void ApplyAnisoToAttachedArmComps(uintptr_t rootComp, const float* a, int
         }
     }
 
+    int wr = 0;
     for (int i = 0; i < g_anisoAttN; ++i) {
-        if (seen[i]) continue;
+        if (seen[i]) {
+            if (wr != i) g_anisoAtt[wr] = g_anisoAtt[i];
+            wr++;
+            continue;
+        }
         const AnisoAttEntry& e = g_anisoAtt[i];
         if (!e.comp || !IsLiveObject(e.comp)) continue;
         float cur = 1.0f;
@@ -4758,6 +4792,7 @@ static void ApplyAnisoToAttachedArmComps(uintptr_t rootComp, const float* a, int
             }
         }
     }
+    g_anisoAttN = wr;
 }
 
 static void ClearAnisoArmState()
@@ -5073,7 +5108,10 @@ void SizeLimbs(float* a, int n)
                 if (g_anisoHookOn) {
                     // Preserve 100% uniform segment length segLenS in SpaceBases (ZERO gaps between parts!),
                     // while GPU skinning matrices radially pinch each bone toward its segment axis!
-                    if (i < kMaxBones) localBoneSeg[i] = (uint8_t)(s * 2 + (fore ? 2 : 1));
+                    // Exclude Bruticus right-arm flamethrower barrel bones so the barrel stays undistorted.
+                    bool skipBrutBarrel = g_isBruticus && s == 1 && fore &&
+                        (!strcmp(g_sk.name[i], "R_CloudA_ElbowRobo12_XT") || !strcmp(g_sk.name[i], "R_CloudA_ElbowRobo10_XT"));
+                    if (i < kMaxBones && !skipBrutBarrel) localBoneSeg[i] = (uint8_t)(s * 2 + (fore ? 2 : 1));
                     Vec3 o = fore ? E : S;
                     float* b = a + i * 8;
                     Vec3 d = Sub(V3(b + 4), o);
@@ -11071,20 +11109,83 @@ void BodyTriggerRemoteBruticusKickFX(uintptr_t bossPawn)
 {
     if (!bossPawn || !IsLiveObject(bossPawn) || EngineInServerTravel()) return;
     uintptr_t comp = 0, slot = 0;
-    if (EngineFindPawnAnimSlot(bossPawn, comp, slot) && comp && slot) {
-        InvokeBrutKickNotifies(comp, slot, true);
+    if (!EngineFindPawnAnimSlot(bossPawn, comp, slot) || !comp || !slot) return;
+    if (g_brutKickNotifyComp != comp || g_brutKickNotifyN <= 0) {
+        static int animSetsOff = -2, seqsOff = -1, seqNameOff = -1, notifiesOff = -1, notifyObjOff = -1, notifyTimeOff = -1, notifySz = 0;
+        if (animSetsOff == -2) {
+            animSetsOff = PropOffset("Engine.SkeletalMeshComponent.AnimSets");
+            seqsOff = PropOffset("Engine.AnimSet.Sequences");
+            seqNameOff = PropOffset("Engine.AnimSequence.SequenceName");
+            notifiesOff = PropOffset("Engine.AnimSequence.Notifies");
+            notifyObjOff = PropOffset("Engine.AnimSequence.AnimNotifyEvent.Notify");
+            notifyTimeOff = PropOffset("Engine.AnimSequence.AnimNotifyEvent.Time");
+            uintptr_t ns = FindObject("Engine.AnimSequence.AnimNotifyEvent");
+            notifySz = ns ? (int)(ReadU32(ns + 0x34) & 0xFFFF) : 0;
+        }
+        g_brutKickNotifyComp = comp;
+        g_brutKickNotifyN = 0;
+        g_brutKickAnimSeq = 0;
+        if (animSetsOff > 0 && seqsOff > 0 && seqNameOff > 0 && notifiesOff > 0 && notifyObjOff >= 0 && notifySz >= 8 && notifySz <= 128) {
+            uintptr_t asData = ReadU32(comp + animSetsOff);
+            uint32_t asNum = ReadU32(comp + animSetsOff + 4);
+            for (uint32_t si = 0; asData >= 0x10000 && si < asNum && si < 32 && g_brutKickNotifyN == 0; ++si) {
+                uintptr_t aset = ReadU32(asData + si * 4);
+                if (!aset || !IsLiveObject(aset)) continue;
+                uintptr_t sqData = ReadU32(aset + seqsOff);
+                uint32_t sqNum = ReadU32(aset + seqsOff + 4);
+                for (uint32_t qi = 0; sqData >= 0x10000 && qi < sqNum && qi < 512; ++qi) {
+                    uintptr_t seq = ReadU32(sqData + qi * 4);
+                    if (!seq || !IsLiveObject(seq)) continue;
+                    char sn[96] = "";
+                    if (!FNameStr(ReadU32(seq + seqNameOff), sn, sizeof sn)) continue;
+                    if (!ContainsCI(sn, "Stomp") && !ContainsCI(sn, "Combo3")) continue;
+                    uintptr_t nData = ReadU32(seq + notifiesOff);
+                    uint32_t nNum = ReadU32(seq + notifiesOff + 4);
+                    for (uint32_t ni = 0; nData >= 0x10000 && ni < nNum && ni < 32 && g_brutKickNotifyN < 12; ++ni) {
+                        uintptr_t ev = nData + ni * notifySz;
+                        uintptr_t nObj = ReadU32(ev + notifyObjOff);
+                        if (!nObj || !IsLiveObject(nObj)) continue;
+                        char nCls[48] = "";
+                        ObjName(ObjClass(nObj), nCls, sizeof nCls);
+                        if (!strstr(nCls, "PlayEffect") && !strstr(nCls, "Sound") && !strstr(nCls, "Camera")) continue;
+                        float nt = 0.0f;
+                        if (notifyTimeOff >= 0) ReadMem(ev + notifyTimeOff, &nt, 4);
+                        g_brutKickNotifies[g_brutKickNotifyN++] = { nObj, nt, nt < 0.25f, "" };
+                        strncpy_s(g_brutKickNotifies[g_brutKickNotifyN - 1].clsName, nCls, _TRUNCATE);
+                        g_brutKickAnimSeq = seq;
+                    }
+                    if (g_brutKickNotifyN > 0) break;
+                }
+            }
+        }
     }
+    InvokeBrutKickNotifies(comp, slot, true);
 }
 
 void BodyOnWorldUnload()
 {
     RestoreWeaponMuzzleSockets();
+    RestoreWeaponAttachedFX();
+    ClearAnisoArmState();
+    g_anisoAttN = 0;
     BodyClearArmorChunks(false);
     g_robotComp = 0;
     g_rawComposeComp = 0;
     g_vehComp = 0;
+    g_playerCharPkg = 0;
+    g_isBruticus = false;
+    g_isGrimlock = false;
+    g_cachedFullBodyComp = 0;
+    g_cachedFullBodySlot = 0;
+    g_cachedBrutKickFName = 0;
+    g_cachedGrimEquipSlot = 0;
+    g_cachedGrimEquipFName = 0;
+    g_brutKickNotifyComp = 0;
+    g_brutKickNotifyN = 0;
+    g_brutKickAnimSeq = 0;
     g_remBrutFlameTick = 0;
     g_remBrutShieldTick = 0;
+    g_liveMuzzleOk.store(false, std::memory_order_release);
     AcquireSRWLockExclusive(&g_bossCapLock);
     g_bossCapCount = 0;
     g_bossCapPawn = 0;
@@ -12092,8 +12193,11 @@ void BodyTriggerKickNotify(bool impact)
 {
     if (impact) {
         // Trigger immediately on the game thread if already on it, else queue for next DispatchBruticusNativeAnim
-        if (!InvokeBrutKickNotifies(g_cachedFullBodyComp, g_cachedFullBodySlot, true))
+        if (InvokeBrutKickNotifies(g_cachedFullBodyComp, g_cachedFullBodySlot, true) > 0) {
+            if (g_isBruticus) g_brutKickSeq.fetch_add(1, std::memory_order_relaxed);
+        } else {
             InterlockedExchange(&g_kickNotifyImpactReq, 1);
+        }
     } else {
         InterlockedExchange(&g_kickNotifyStartReq, 1);
     }

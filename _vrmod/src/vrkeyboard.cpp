@@ -13,7 +13,7 @@
 // Forward hook for Milestone 3 Text Chat submission (weak/stubbed until textchat.cpp links or provided by net.cpp)
 void NetOnChatSubmitted(const std::string& utf8Text, bool teamOnly);
 void VRHapticEx(int hand, float amp, float durSec, float freqHz);
-static bool NetUiUseEnglish() { return PRIMARYLANGID(GetUserDefaultUILanguage()) != LANG_RUSSIAN; }
+static bool NetUiUseEnglish() { return g_cfg.english != 0; }
 
 namespace {
 
@@ -71,10 +71,13 @@ std::wstring U8ToW(const std::string& s)
 
 void EnsureGdi()
 {
-    if (g_hdc) return;
-    HDC scr = GetDC(nullptr);
-    g_hdc = CreateCompatibleDC(scr);
-    ReleaseDC(nullptr, scr);
+    if (g_hdc && g_dib && g_bits) return;
+    if (!g_hdc) {
+        HDC scr = GetDC(nullptr);
+        g_hdc = CreateCompatibleDC(scr);
+        ReleaseDC(nullptr, scr);
+    }
+    if (!g_hdc) return;
     BITMAPINFO bi = {};
     bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
     bi.bmiHeader.biWidth = kKbW;
@@ -82,13 +85,14 @@ void EnsureGdi()
     bi.bmiHeader.biPlanes = 1;
     bi.bmiHeader.biBitCount = 32;
     bi.bmiHeader.biCompression = BI_RGB;
-    g_dib = CreateDIBSection(g_hdc, &bi, DIB_RGB_COLORS, (void**)&g_bits, nullptr, 0);
+    if (!g_dib) g_dib = CreateDIBSection(g_hdc, &bi, DIB_RGB_COLORS, (void**)&g_bits, nullptr, 0);
+    if (!g_dib || !g_bits) return;
     SelectObject(g_hdc, g_dib);
     SetBkMode(g_hdc, TRANSPARENT);
-    g_fontTitle = CreateFontW(24, 0, 0, 0, FW_BOLD, 0, 0, 0, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, L"Segoe UI");
-    g_fontInput = CreateFontW(28, 0, 0, 0, FW_SEMIBOLD, 0, 0, 0, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, L"Segoe UI");
-    g_fontKey   = CreateFontW(24, 0, 0, 0, FW_BOLD, 0, 0, 0, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, L"Segoe UI");
-    g_fontSmall = CreateFontW(18, 0, 0, 0, FW_BOLD, 0, 0, 0, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, L"Segoe UI");
+    if (!g_fontTitle) g_fontTitle = CreateFontW(24, 0, 0, 0, FW_BOLD, 0, 0, 0, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, L"Segoe UI");
+    if (!g_fontInput) g_fontInput = CreateFontW(28, 0, 0, 0, FW_SEMIBOLD, 0, 0, 0, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, L"Segoe UI");
+    if (!g_fontKey)   g_fontKey   = CreateFontW(24, 0, 0, 0, FW_BOLD, 0, 0, 0, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, L"Segoe UI");
+    if (!g_fontSmall) g_fontSmall = CreateFontW(18, 0, 0, 0, FW_BOLD, 0, 0, 0, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, L"Segoe UI");
 }
 
 void RebuildLayout()
@@ -138,9 +142,12 @@ void RebuildLayout()
     g_keys.push_back({ 126 + 10 * (72 + gap), 314, 88, kh, L"CLR", L"", 5 });
 
     // Row 4: RU/EN, optional Steam/Team toggle, Space, Cancel, OK
+    const bool enUi = NetUiUseEnglish();
     g_keys.push_back({ 22, 378, 108, 60, ru ? L"RU / EN" : L"EN / RU", L"", 3 });
     if (mode == kKbChat) {
-        g_keys.push_back({ 138, 378, 140, 60, g_teamOnly ? L"\x041A\x041E\x041C\x0410\x041D\x0414\x0410" : L"\x0412\x0421\x0415\x041C", L"", 9 });
+        g_keys.push_back({ 138, 378, 140, 60,
+            g_teamOnly ? (enUi ? L"TEAM" : L"\x041A\x041E\x041C\x0410\x041D\x0414\x0410")
+                       : (enUi ? L"ALL"  : L"\x0412\x0421\x0415\x041C"), L"", 9 });
         g_keys.push_back({ 286, 378, 370, 60, L"SPACE", L" ", 4 });
     } else {
         NetUiState st = NetGetUiState();
@@ -152,10 +159,10 @@ void RebuildLayout()
         }
     }
     if (!g_mandatory) {
-        g_keys.push_back({ 664, 378, 150, 60, L"\x041E\x0422\x041C\x0415\x041D\x0410", L"", 7 });
+        g_keys.push_back({ 664, 378, 150, 60, enUi ? L"CANCEL" : L"\x041E\x0422\x041C\x0415\x041D\x0410", L"", 7 });
     }
     g_keys.push_back({ g_mandatory ? 664 : 822, 378, g_mandatory ? 338 : 180, 60,
-                       mode == kKbChat ? L"\x041E\x0422\x041F\x0420\x0410\x0412\x0418\x0422\x042C" : L"OK", L"", 6 });
+                       mode == kKbChat ? (enUi ? L"SEND" : L"\x041E\x0422\x041F\x0420\x0410\x0412\x0418\x0422\x042C") : L"OK", L"", 6 });
 
     g_layoutDirty = false;
 }
@@ -196,6 +203,7 @@ void DrawTextBox(const std::wstring& s, int x, int y, int w, int h, HFONT font, 
 void Redraw()
 {
     EnsureGdi();
+    if (!g_hdc || !g_dib || !g_bits) return;
     if (g_layoutDirty) RebuildLayout();
     const int mode = g_mode.load(std::memory_order_relaxed);
     const bool en = NetUiUseEnglish();

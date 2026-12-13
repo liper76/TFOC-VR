@@ -231,7 +231,7 @@ void Cross3(const float* a, const float* b, float* o) { o[0] = a[1] * b[2] - a[2
 bool OwnMesh(uintptr_t m, uintptr_t actor)
 {
     char cls[64] = {};
-    return m && ObjName(ObjClass(m), cls, sizeof cls) && strstr(cls, "MeshComponent") && ReadU32(m + 0x3C) == actor;
+    return m && IsLiveObject(m) && ObjName(ObjClass(m), cls, sizeof cls) && strstr(cls, "MeshComponent") && ReadU32(m + 0x3C) == actor;
 }
 
 // AttachedMeshes[1] (the array's entries are 8 bytes: the component, a word)
@@ -284,6 +284,8 @@ struct {
     int nCond;
 } g_hold;
 
+std::unordered_set<uintptr_t> g_neutralizedDetpacks;
+
 void HoldEnd(const char* why)
 {
     if (!g_hold.actor) return;
@@ -294,7 +296,12 @@ void HoldEnd(const char* why)
     if (ActorAlive(g_hold.actor)) {
         memcpy((void*)(g_hold.actor + loc), g_hold.loc, sizeof g_hold.loc);
         *(volatile int*)(g_hold.actor + rot + 4) = g_hold.yaw;
-        for (int i = 0; i < g_hold.nCond; i++) *(volatile uint32_t*)(g_hold.cond[i] + dis) = g_hold.condWord[i];
+        for (int i = 0; i < g_hold.nCond; i++) {
+            if (g_hold.cond[i] && IsLiveObject(g_hold.cond[i])) {
+                *(volatile uint32_t*)(g_hold.cond[i] + dis) =
+                    (ReadU32(g_hold.cond[i] + dis) & ~mask) | (g_hold.condWord[i] & mask);
+            }
+        }
         Log("plant: the site's own walk target and use conditions back (%s)", why);
     }
     g_hold = {};
@@ -338,10 +345,9 @@ void HoldUpdate(uintptr_t actor, uintptr_t pawn)
         Log("plant: the use conditions off till the plant is over: %s(bDisabled +0x%X/%X)", names, dis, mask);
     }
     // Neutralize UE3 adjust-to-interact actions on TnInteractDetpack so Boneworks tight hitbox / wall trim never stalls the plant!
-    static std::unordered_set<uintptr_t> s_neutralizedDetpacks;
-    if (!s_neutralizedDetpacks.count(actor)) {
-        if (s_neutralizedDetpacks.size() > 64) s_neutralizedDetpacks.clear();
-        s_neutralizedDetpacks.insert(actor);
+    if (!g_neutralizedDetpacks.count(actor)) {
+        if (g_neutralizedDetpacks.size() > 64) g_neutralizedDetpacks.clear();
+        g_neutralizedDetpacks.insert(actor);
         static int offInterActs = -2, offSeqActs = -2;
         static int offAdjDur = -2, offAdjZ = -2, offAdjSpd = -2;
         static uint32_t maskAdjZ = 0;
@@ -446,9 +452,9 @@ void PutBack(bool hide, const char* why)
     if (Kept() && IsLiveObject(m)) {
         uintptr_t g = g_show.ghost;
         if (g && IsLiveObject(g)) {
-            *(volatile uint32_t*)(g + g_off.absT) = g_show.gAbsT;
-            *(volatile uint32_t*)(g + g_off.absR) = g_show.gAbsR;
-            *(volatile uint32_t*)(g + g_off.absS) = g_show.gAbsS;
+            *(volatile uint32_t*)(g + g_off.absT) = (ReadU32(g + g_off.absT) & ~g_off.absTMask) | (g_show.gAbsT & g_off.absTMask);
+            *(volatile uint32_t*)(g + g_off.absR) = (ReadU32(g + g_off.absR) & ~g_off.absRMask) | (g_show.gAbsR & g_off.absRMask);
+            *(volatile uint32_t*)(g + g_off.absS) = (ReadU32(g + g_off.absS) & ~g_off.absSMask) | (g_show.gAbsS & g_off.absSMask);
             memcpy((void*)(g + g_off.translation), g_show.gTrans, sizeof g_show.gTrans);
             memcpy((void*)(g + g_off.rotation), g_show.gRot, sizeof g_show.gRot);
         }
@@ -889,6 +895,11 @@ void PlantResetSites(bool forceIfActive)
     g_detClsCache.clear();
     if (forceIfActive || g_show.mesh == 0) {
         Off("level transition");
+        g_show = {};
+        g_hold = {};
+        g_neutralizedDetpacks.clear();
+        g_xStart = 0;
+        g_xUntil = 0;
         memset(g_sites, 0, sizeof g_sites);
         g_nSites = 0;
         g_cur = -1;

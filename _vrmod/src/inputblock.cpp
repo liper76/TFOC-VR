@@ -2,6 +2,7 @@
 // would otherwise turn the view or press buttons. (TFOC: the game takes them through DirectInput8 too.)
 #include "common.h"
 #include "serverbrowser.h"
+#include "vrkeyboard.h"
 #define DIRECTINPUT_VERSION 0x0800
 #include <dinput.h>
 #include "MinHook.h"
@@ -13,7 +14,7 @@ typedef HRESULT(STDMETHODCALLTYPE* GetDeviceDataFn)(void* dev, DWORD size, DIDEV
 GetDeviceStateFn g_origState[2];
 GetDeviceDataFn g_origData[2];
 
-bool Blocking() { return (g_cfg.blockMouseKeyboard && VRIsRunning()) || VRFlatSettingsOpen() || ServerBrowserIsOpen(); }
+bool Blocking() { return (g_cfg.blockMouseKeyboard && VRIsRunning()) || VRFlatSettingsOpen() || ServerBrowserIsOpen() || VrKeyboardIsOpen(); }
 
 template <int K>
 HRESULT STDMETHODCALLTYPE HookState(void* dev, DWORD size, void* data)
@@ -27,7 +28,7 @@ template <int K>
 HRESULT STDMETHODCALLTYPE HookData(void* dev, DWORD size, DIDEVICEOBJECTDATA* data, DWORD* count, DWORD flags)
 {
     HRESULT r = g_origData[K](dev, size, data, count, flags);
-    if (SUCCEEDED(r) && count && Blocking() && !(flags & DIGDD_PEEK)) *count = 0;   // events read and dropped
+    if (SUCCEEDED(r) && count && Blocking()) *count = 0;   // events read/peeked and dropped
     return r;
 }
 

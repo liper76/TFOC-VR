@@ -172,6 +172,10 @@ static DWORD Merged(PFN_GetState fn, DWORD user, XINPUT_STATE* st)
         MergePad(st->Gamepad, v);
     }
     if (DebugGetPad(v)) MergePad(st->Gamepad, v);
+    if (!VRIsRunning() && VRFlatSettingsOpen() && VRFlatSettingsHandleGamepad(st->Gamepad)) {
+        st->Gamepad = {};
+        return r;
+    }
     if (ServerBrowserIsOpen() && ServerBrowserHandleGamepad(st->Gamepad)) {
         st->Gamepad = {};
         return r;

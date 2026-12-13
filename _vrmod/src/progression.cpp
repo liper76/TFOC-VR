@@ -68,6 +68,13 @@ void LoadLocked()
 void SaveLocked()
 {
     std::wstring path = ProfilePath();
+    size_t sl = path.find_last_of(L"\\/");
+    if (sl != std::wstring::npos) {
+        std::wstring saveDir = path.substr(0, sl);
+        size_t sl2 = saveDir.find_last_of(L"\\/");
+        if (sl2 != std::wstring::npos) CreateDirectoryW(saveDir.substr(0, sl2).c_str(), nullptr);
+        CreateDirectoryW(saveDir.c_str(), nullptr);
+    }
     WritePrivateProfileStringW(L"Progression", L"XpScout",     std::to_wstring(g_prof.xp[0]).c_str(), path.c_str());
     WritePrivateProfileStringW(L"Progression", L"XpSoldier",   std::to_wstring(g_prof.xp[1]).c_str(), path.c_str());
     WritePrivateProfileStringW(L"Progression", L"XpScientist", std::to_wstring(g_prof.xp[2]).c_str(), path.c_str());
@@ -104,9 +111,12 @@ void EnableNativeXpEvents()
         if (!o || !IsLiveObject(o) || ObjClass(o) != xpCls) continue;
         char p[160] = "";
         if (ObjPath(o, p, sizeof p) && strstr(p, "TnLocalPlayer")) {
-            uint32_t arg = 1; // bEnable = true
-            NetCallOrigProcessEvent((void*)o, (void*)fn, &arg, nullptr);
-            Log("prog: TnXpManager.EnableXpEvents(true) invoked on %08X", (unsigned)o);
+            alignas(16) uint8_t parms[64] = {};
+            const int ps = EngineFuncParmsSize(fn);
+            if (ps > (int)sizeof(parms)) return;
+            *(uint32_t*)parms = 1; // bEnable = true
+            NetCallOrigProcessEvent((void*)o, (void*)fn, parms, nullptr);
+            Log("prog: TnXpManager.EnableXpEvents(true) invoked on %08X (parms=%d)", (unsigned)o, ps);
             return;
         }
     }
@@ -124,18 +134,24 @@ void ProgressionInit()
 
 void ProgressionTick(bool inLobby, bool inMpMatch)
 {
-    std::lock_guard<std::mutex> lk(g_progMu);
-    if (!g_loaded) LoadLocked();
-    if (inLobby && !g_syncedToEngine) {
-        g_syncedToEngine = true;
-        g_xpEnabledInMatch = false;
-        PushProfileToEngineLocked();
-    } else if (!inLobby && !inMpMatch) {
-        g_syncedToEngine = false;
-        g_xpEnabledInMatch = false;
+    bool needEnableXp = false;
+    {
+        std::lock_guard<std::mutex> lk(g_progMu);
+        if (!g_loaded) LoadLocked();
+        if (inLobby && !g_syncedToEngine) {
+            g_syncedToEngine = true;
+            g_xpEnabledInMatch = false;
+            PushProfileToEngineLocked();
+        } else if (!inLobby && !inMpMatch) {
+            g_syncedToEngine = false;
+            g_xpEnabledInMatch = false;
+        }
+        if (inMpMatch && !g_xpEnabledInMatch) {
+            g_xpEnabledInMatch = true;
+            needEnableXp = true;
+        }
     }
-    if (inMpMatch && !g_xpEnabledInMatch) {
-        g_xpEnabledInMatch = true;
+    if (needEnableXp) {
         EnableNativeXpEvents();
     }
 }

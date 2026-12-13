@@ -189,7 +189,8 @@ IMMDevice* OpenCaptureDevice(IMMDeviceEnumerator* en)
 
 void CaptureThreadFn()
 {
-    CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    HRESULT hrCo = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    const bool didCoInit = (hrCo == S_OK || hrCo == S_FALSE);
     DWORD taskIdx = 0;
     HANDLE hAv = AvSetMmThreadCharacteristicsW(L"Pro Audio", &taskIdx);
 
@@ -275,8 +276,13 @@ void CaptureThreadFn()
                     phase -= (double)frames;
                 } else {
                     phase = 0.0;
+                    g_transmitting.store(false, std::memory_order_relaxed);
                 }
                 cap->ReleaseBuffer(frames);
+            }
+            if (g_cfg.voiceMuted) {
+                ring.clear();
+                g_transmitting.store(false, std::memory_order_relaxed);
             }
 
             while ((int)ring.size() >= kFrameSamples) {
@@ -325,12 +331,13 @@ void CaptureThreadFn()
     }
 
     if (hAv) AvRevertMmThreadCharacteristics(hAv);
-    CoUninitialize();
+    if (didCoInit) CoUninitialize();
 }
 
 void PlaybackThreadFn()
 {
-    CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    HRESULT hrCo = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    const bool didCoInit = (hrCo == S_OK || hrCo == S_FALSE);
     DWORD taskIdx = 0;
     HANDLE hAv = AvSetMmThreadCharacteristicsW(L"Pro Audio", &taskIdx);
 
@@ -400,9 +407,12 @@ void PlaybackThreadFn()
             const float vol = std::max(0.0f, std::min(2.0f, (float)g_cfg.voiceVolume * 0.01f));
             const float ws = g_cfg.worldScale > 10.0f ? g_cfg.worldScale : 95.0f;
 
-            // Compute how many 16 kHz samples we need for `avail` output frames
-            int need16k = (int)ceil((double)avail * ratio) + 2;
-            std::vector<float> mixL((size_t)need16k, 0.0f), mixR((size_t)need16k, 0.0f);
+            // Compute exact number of 16 kHz samples consumed by `avail` output frames (zero sample drop!)
+            const double endFrac = frac + (double)avail * ratio;
+            const int need16k = (int)floor(endFrac);
+            std::vector<float> mixL((size_t)std::max(need16k + 1, 1), 0.0f), mixR((size_t)std::max(need16k + 1, 1), 0.0f);
+            mixL[0] = lastL;
+            mixR[0] = lastR;
 
             // Mix local radio squelch clicks
             {
@@ -410,8 +420,8 @@ void PlaybackThreadFn()
                 for (int i = 0; i < need16k && !g_squelchBuf.empty(); ++i) {
                     float s = g_squelchBuf.front() * vol;
                     g_squelchBuf.pop_front();
-                    mixL[i] += s;
-                    mixR[i] += s;
+                    mixL[i + 1] += s;
+                    mixR[i + 1] += s;
                 }
             }
 
@@ -457,20 +467,20 @@ void PlaybackThreadFn()
                             ps.samples.pop_front();
                             if (!audible) continue;
                             if (ps.isRadio && g_cfg.voiceRadioFx) s = ps.radioFlt.Process(s);
-                            mixL[i] += s * gainL * vol;
-                            mixR[i] += s * gainR * vol;
+                            mixL[i + 1] += s * gainL * vol;
+                            mixR[i + 1] += s * gainR * vol;
                         }
                     }
                     ++it;
                 }
             }
 
-            // Resample 16 kHz stereo mix -> WASAPI mix format
+            // Resample 16 kHz stereo mix -> WASAPI mix format (zero-filled + supports float32, int16, int32)
+            memset(out, 0, (size_t)avail * (size_t)wf->nBlockAlign);
             for (UINT32 f = 0; f < avail; ++f) {
-                int i0 = std::min((int)frac, need16k - 1);
+                int i0 = std::min((int)frac, need16k);
                 float sl = std::max(-1.0f, std::min(1.0f, mixL[i0]));
                 float sr = std::max(-1.0f, std::min(1.0f, mixR[i0]));
-                lastL = sl; lastR = sr;
                 if (isFloat) {
                     float* dst = (float*)out + f * dstCh;
                     if (dstCh == 1) dst[0] = 0.5f * (sl + sr);
@@ -486,10 +496,20 @@ void PlaybackThreadFn()
                         dst[1] = (int16_t)(sr * 32767.0f);
                         for (int c = 2; c < dstCh; ++c) dst[c] = 0;
                     }
+                } else if (wf->wBitsPerSample == 32) {
+                    int32_t* dst = (int32_t*)out + f * dstCh;
+                    if (dstCh == 1) dst[0] = (int32_t)(0.5f * (sl + sr) * 2147483647.0);
+                    else {
+                        dst[0] = (int32_t)((double)sl * 2147483647.0);
+                        dst[1] = (int32_t)((double)sr * 2147483647.0);
+                        for (int c = 2; c < dstCh; ++c) dst[c] = 0;
+                    }
                 }
                 frac += ratio;
             }
-            frac -= floor(frac);
+            lastL = mixL[need16k];
+            lastR = mixR[need16k];
+            frac -= (double)need16k;
             ren->ReleaseBuffer(avail, 0);
         }
 
@@ -502,7 +522,7 @@ void PlaybackThreadFn()
     }
 
     if (hAv) AvRevertMmThreadCharacteristics(hAv);
-    CoUninitialize();
+    if (didCoInit) CoUninitialize();
 }
 
 } // namespace
@@ -558,7 +578,8 @@ void VoiceOnRemotePacket(const VrNetVoicePkt& pkt)
 std::vector<std::string> VoiceListCaptureDevices()
 {
     std::vector<std::string> out;
-    CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    HRESULT hrCo = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    const bool didCoInit = (hrCo == S_OK || hrCo == S_FALSE);
     IMMDeviceEnumerator* en = nullptr;
     if (SUCCEEDED(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL, __uuidof(IMMDeviceEnumerator), (void**)&en)) && en) {
         IMMDeviceCollection* col = nullptr;
@@ -585,6 +606,7 @@ std::vector<std::string> VoiceListCaptureDevices()
         }
         en->Release();
     }
+    if (didCoInit) CoUninitialize();
     return out;
 }
 
@@ -625,11 +647,28 @@ void VoiceApplyConfig()
 std::vector<VoiceSpeakerInfo> VoiceGetActiveSpeakers()
 {
     std::vector<VoiceSpeakerInfo> out;
+    float hPos[3] = {}, hRight[3] = {};
+    int localTeam = 255;
+    bool localLobby = false;
+    NetGetLocalVoiceContext(hPos, hRight, localTeam, localLobby);
+    const float ws = g_cfg.worldScale > 10.0f ? g_cfg.worldScale : 95.0f;
     std::lock_guard<std::mutex> lk(g_peerMu);
     DWORD now = GetTickCount();
     for (const auto& kv : g_peers) {
-        if (now - kv.second.lastRxMs < 450) {
-            out.push_back({ kv.first, NetLookupPeerName(kv.first), kv.second.isRadio });
+        const PeerStream& ps = kv.second;
+        if (now - ps.lastRxMs >= 450) continue;
+        bool audible = true;
+        if (!(localLobby || ps.isLobby)) {
+            if (ps.isRadio) {
+                audible = (localTeam != 255 && ps.teamId == (uint8_t)localTeam);
+            } else {
+                float dx = ps.pos[0] - hPos[0], dy = ps.pos[1] - hPos[1], dz = ps.pos[2] - hPos[2];
+                float distM = sqrtf(dx * dx + dy * dy + dz * dz) / ws;
+                audible = (distM < kProxMaxM);
+            }
+        }
+        if (audible) {
+            out.push_back({ kv.first, NetLookupPeerName(kv.first), ps.isRadio });
         }
     }
     return out;

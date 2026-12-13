@@ -339,3 +339,17 @@ bool UIMenuCapturesInput()
     if (g_flags.load(std::memory_order_relaxed) <= 0) return false;
     return g_capturesInput.load(std::memory_order_relaxed);
 }
+
+void UIOnWorldUnload()
+{
+    g_isMovieClass.clear();
+    g_parent.clear();
+    g_parentBuilding = false;
+    g_parentCursor = 0;
+    g_movieEntries.clear();
+    g_notedEntries.clear();
+    g_shown = 0;
+    g_capturesInput.store(false, std::memory_order_relaxed);
+    std::lock_guard<std::mutex> lock(g_mutex);
+    g_movies.clear();
+}

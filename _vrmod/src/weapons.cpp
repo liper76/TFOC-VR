@@ -702,10 +702,42 @@ static void FlashScan(uintptr_t pawn, bool robot, uintptr_t formObj)
     const bool haveMuz = robot && BodyWeaponMuzzleWorldTransform(muzP, muzR, muzAxes);
     const uintptr_t utAddr = GetFlashUpdateTransformAddr();
 
-    auto pinFlashComp = [&](uintptr_t o, bool firstSeen) {
+    struct CachedFlash {
+        uintptr_t comp = 0;
+        uint32_t origAbsT = 0, origAbsR = 0;
+        float origScale = 1.0f;
+        bool saved = false;
+    };
+    static uintptr_t loggedT[16];
+    static int loggedN = 0;
+    static CachedFlash cachedComps[32];
+    static int cachedN = 0;
+    static uintptr_t s_lastCachePawn = 0;
+    static bool s_lastCacheRobot = true;
+    auto restoreFlashComp = [&](const CachedFlash& cf) {
+        if (!cf.saved || !cf.comp || !IsLiveObject(cf.comp) || ObjClass(cf.comp) != cls) return;
+        if (absTOff > 0 && absTMask)
+            *(volatile uint32_t*)(cf.comp + absTOff) = (ReadU32(cf.comp + absTOff) & ~absTMask) | (cf.origAbsT & absTMask);
+        if (absROff > 0 && absRMask)
+            *(volatile uint32_t*)(cf.comp + absROff) = (ReadU32(cf.comp + absROff) & ~absRMask) | (cf.origAbsR & absRMask);
+        if (scaleOff > 0 && isfinite(cf.origScale) && cf.origScale > 0.01f && cf.origScale < 20.0f)
+            *(volatile float*)(cf.comp + scaleOff) = cf.origScale;
+    };
+    auto pinFlashComp = [&](CachedFlash& cf, bool firstSeen) {
+        uintptr_t o = cf.comp;
+        if (!o || !IsLiveObject(o)) return;
+        if (!cf.saved) {
+            cf.origAbsT = (absTOff > 0) ? ReadU32(o + absTOff) : 0;
+            cf.origAbsR = (absROff > 0) ? ReadU32(o + absROff) : 0;
+            cf.origScale = (scaleOff > 0) ? *(float*)(o + scaleOff) : 1.0f;
+            if (!(cf.origScale > 0.01f && cf.origScale < 20.0f)) cf.origScale = 1.0f;
+            cf.saved = true;
+        }
         if (applyScale || !robot) {
             float was = *(float*)(o + scaleOff);
             if (fabsf(was - targetScale) > 0.02f) *(float*)(o + scaleOff) = targetScale;
+        } else if (cf.saved && fabsf(*(float*)(o + scaleOff) - cf.origScale) > 0.02f) {
+            *(float*)(o + scaleOff) = cf.origScale;
         }
         if (BodyIsManagedWeaponFX(o)) return;
         if (haveMuz && transOff > 0 && rotOff > 0 && l2wOff > 0) {
@@ -732,13 +764,10 @@ static void FlashScan(uintptr_t pawn, bool robot, uintptr_t formObj)
         }
     };
 
-    static uintptr_t loggedT[16];
-    static int loggedN = 0;
-    static uintptr_t cachedComps[32];
-    static int cachedN = 0;
-    static uintptr_t s_lastCachePawn = 0;
-    if (pawn != s_lastCachePawn) {
+    if (pawn != s_lastCachePawn || robot != s_lastCacheRobot) {
+        for (int ci = 0; ci < cachedN; ++ci) restoreFlashComp(cachedComps[ci]);
         s_lastCachePawn = pawn;
+        s_lastCacheRobot = robot;
         cachedN = 0;
         loggedN = 0;
     }
@@ -751,18 +780,26 @@ static void FlashScan(uintptr_t pawn, bool robot, uintptr_t formObj)
         return fl;
     };
     // Keep EVERY previously discovered pooled muzzle flash component pinned to the barrel tip on EVERY frame,
-    // while evicting recycled HmParticleEffectManagerComponent slots immediately if their Template/Outer changed!
+    // while evicting & restoring recycled HmParticleEffectManagerComponent slots immediately if their Template/Outer changed!
     int wr = 0;
     for (int ci = 0; ci < cachedN; ci++) {
-        uintptr_t o = cachedComps[ci];
+        CachedFlash cf = cachedComps[ci];
+        uintptr_t o = cf.comp;
         if (!o || !IsLiveObject(o) || ObjClass(o) != cls) continue;
         uintptr_t outer = ObjOuter(o);
-        if (outer != pawn && (!curWep || outer != curWep) && (!formObj || outer != formObj)) continue;
+        if (outer != pawn && (!curWep || outer != curWep) && (!formObj || outer != formObj)) {
+            restoreFlashComp(cf);
+            continue;
+        }
         uintptr_t t = ReadU32(o + tmplOff);
         char tmplNm[128] = "";
-        if (!t || !IsLiveObject(t) || !ObjName(t, tmplNm, sizeof tmplNm) || !isFlashTemplate(tmplNm)) continue;
-        cachedComps[wr++] = o;
-        pinFlashComp(o, false);
+        if (!t || !IsLiveObject(t) || !ObjName(t, tmplNm, sizeof tmplNm) || !isFlashTemplate(tmplNm)) {
+            restoreFlashComp(cf);
+            continue;
+        }
+        cachedComps[wr] = cf;
+        pinFlashComp(cachedComps[wr], false);
+        wr++;
     }
     cachedN = wr;
 
@@ -778,19 +815,24 @@ static void FlashScan(uintptr_t pawn, bool robot, uintptr_t formObj)
     const int budget = WeaponsAnimActive() ? 512 : 256;
     for (int k = 0; k < budget && cursor < n; k++, cursor++) {
         uintptr_t o = ObjAt(cursor);
-        if (!o || ObjClass(o) != cls) continue;
+        if (!o || !IsLiveObject(o) || ObjClass(o) != cls) continue;
         uintptr_t outer = ObjOuter(o);
         if (outer != pawn && (!curWep || outer != curWep) && (!formObj || outer != formObj)) continue;
         uintptr_t t = ReadU32(o + tmplOff);
         char name[128] = "";
-        if (!t || !ObjName(t, name, sizeof name)) continue;
+        if (!t || !IsLiveObject(t) || !ObjName(t, name, sizeof name)) continue;
         if (!isFlashTemplate(name)) continue;
-        bool known = false;
-        for (int ci = 0; ci < cachedN; ci++) if (cachedComps[ci] == o) { known = true; break; }
-        if (!known && cachedN < 32) cachedComps[cachedN++] = o;
-        if (!IsLiveObject(o)) continue;
+        int idx = -1;
+        for (int ci = 0; ci < cachedN; ci++) if (cachedComps[ci].comp == o) { idx = ci; break; }
+        bool known = (idx >= 0);
+        if (!known && cachedN < 32) {
+            idx = cachedN++;
+            cachedComps[idx] = {};
+            cachedComps[idx].comp = o;
+        }
+        if (idx < 0) continue;
         float was = *(float*)(o + scaleOff);
-        pinFlashComp(o, !known);
+        pinFlashComp(cachedComps[idx], !known);
         bool seen = false;
         for (int li = 0; li < loggedN; li++) if (loggedT[li] == t) { seen = true; break; }
         if (!seen && loggedN < 16) {
@@ -1038,18 +1080,25 @@ void WeaponsUpdate(uintptr_t pawn)
             s_flashOff, s_flashLocOff, s_wtypeOff);
     }
     if (cur && s_ammoOff == -2) {
-        s_ammoOff = -1;
-        uintptr_t wCls = ObjClass((uintptr_t)cur);
-        char propNm[96] = "";
-        int off = EngineFindPropOnClass(wCls, "_AmmoClipCount", "IntProperty", propNm, sizeof propNm);
-        if (off < 0) off = EngineFindPropOnClass(wCls, "ClipCount", "IntProperty", propNm, sizeof propNm);
-        if (off < 0) off = EngineFindPropOnClass(wCls, "Ammo", "IntProperty", propNm, sizeof propNm);
-        if (off < 0) off = EngineFindPropOnClass(wCls, "Clip", "IntProperty", propNm, sizeof propNm);
-        if (off > 0) {
-            s_ammoOff = off;
-            Log("weapons: recoil shot tracker using %s +0x%X", propNm, off);
+        int directOff = PropOffset("HM_Engine.HmWeapon._AmmoClipCount");
+        if (directOff <= 0) directOff = PropOffset("TransGame.TnWeapon._AmmoClipCount");
+        if (directOff > 0) {
+            s_ammoOff = directOff;
+            Log("weapons: recoil shot tracker using HmWeapon._AmmoClipCount +0x%X", s_ammoOff);
         } else {
-            Log("weapons: recoil shot tracker: no IntProperty ammo on class (using FlashCount/FlashImpact)");
+            s_ammoOff = -1;
+            uintptr_t wCls = ObjClass((uintptr_t)cur);
+            char propNm[96] = "";
+            int off = EngineFindPropOnClass(wCls, "_AmmoClipCount", "IntProperty", propNm, sizeof propNm);
+            if (off < 0) off = EngineFindPropOnClass(wCls, "ClipCount", "IntProperty", propNm, sizeof propNm);
+            if (off < 0) off = EngineFindPropOnClass(wCls, "Ammo", "IntProperty", propNm, sizeof propNm);
+            if (off < 0) off = EngineFindPropOnClass(wCls, "Clip", "IntProperty", propNm, sizeof propNm);
+            if (off > 0) {
+                s_ammoOff = off;
+                Log("weapons: recoil shot tracker using %s +0x%X", propNm, off);
+            } else {
+                Log("weapons: recoil shot tracker: no IntProperty ammo on class (using FlashCount/FlashImpact)");
+            }
         }
     }
     // Unified shot detector for VR weapon haptics (robot guns, vehicle guns, mounted turrets):
@@ -1641,3 +1690,31 @@ int WeaponsVehicleFormName(char* out, int n)
 }
 
 bool WeaponsWantPress() { return InterlockedExchange(&g_pressNext, 0) != 0; }
+
+void WeaponsOnWorldUnload()
+{
+    g_seenAt = 0;
+    g_robot = true;
+    g_formsKnown = false;
+    g_transforming = false;
+    g_bodyWeight = 1.0f;
+    g_xformProg.store(0.0f, std::memory_order_relaxed);
+    g_xformEnv.store(0.0f, std::memory_order_relaxed);
+    g_reloadingNow.store(false, std::memory_order_relaxed);
+    g_liveAnimUntil.store(0, std::memory_order_relaxed);
+    g_want = nullptr;
+    g_tries = 0;
+    {
+        std::lock_guard<std::mutex> lock(g_handMutex);
+        g_handName[0] = '\0';
+        g_formName[0] = '\0';
+        g_handVersion++;
+        g_formVersion++;
+    }
+    {
+        std::lock_guard<std::mutex> lock(g_equipmentMutex);
+        g_equipmentSlots = 0;
+        g_equipmentPawn = 0;
+        g_equipmentTick = 0;
+    }
+}

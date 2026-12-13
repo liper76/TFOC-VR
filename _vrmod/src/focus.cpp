@@ -47,12 +47,11 @@ static HWND WINAPI HookGetFocus() { return (g_cfg.alwaysFocused && OwnThreadOwns
 static bool ShouldMuteDesktopMouse() { return g_cfg.vrEnabled && (VRIsRunning() || g_offscreen); }
 static bool OverlayMouseActive() { return !VRIsRunning() && (VRFlatSettingsOpen() || ServerBrowserIsOpen() || VrKeyboardIsOpen()); }
 
-static HWND s_extraSubWnd = nullptr;
-static WNDPROC s_extraOrigProc = nullptr;
-
 static LRESULT CALLBACK GameWndProc(HWND h, UINT msg, WPARAM w, LPARAM l)
 {
-    WNDPROC origProc = (h == s_extraSubWnd && s_extraOrigProc) ? s_extraOrigProc : g_origWndProc;
+    WNDPROC origProc = (WNDPROC)GetPropW(h, L"TFOCVR_OrigProc");
+    if (!origProc) origProc = g_origWndProc;
+    if (!origProc) return DefWindowProcW(h, msg, w, l);
     if (VrKeyboardIsOpen()) {
         if (msg == WM_SETCURSOR) { SetCursor(LoadCursorW(nullptr, IDC_ARROW)); return TRUE; }
         if (msg == WM_CHAR) { VrKeyboardHandleChar((wchar_t)w); return 0; }
@@ -133,14 +132,15 @@ static LRESULT CALLBACK GameWndProc(HWND h, UINT msg, WPARAM w, LPARAM l)
 
 void FocusEnsureSubclassHwnd(HWND h)
 {
-    if (!h || !IsWindow(h) || h == g_gameWnd || h == s_extraSubWnd) return;
+    if (!h || !IsWindow(h) || h == g_gameWnd) return;
+    if (GetPropW(h, L"TFOCVR_OrigProc")) return;
     DWORD pid = 0;
     GetWindowThreadProcessId(h, &pid);
     if (pid != GetCurrentProcessId()) return;
     WNDPROC cur = (WNDPROC)GetWindowLongPtrW(h, GWLP_WNDPROC);
     if (!cur || cur == GameWndProc) return;
-    s_extraSubWnd = h;
-    s_extraOrigProc = (WNDPROC)SetWindowLongPtrW(h, GWLP_WNDPROC, (LONG_PTR)GameWndProc);
+    SetPropW(h, L"TFOCVR_OrigProc", (HANDLE)cur);
+    SetWindowLongPtrW(h, GWLP_WNDPROC, (LONG_PTR)GameWndProc);
     Log("focus: attached secondary WndProc to SwapChain window %p", (void*)h);
 }
 
@@ -149,7 +149,12 @@ static void AttachToGameWindow(HWND h)
     if (g_gameWnd) return;
     g_gameWnd = h;
     if (g_offscreen) SetWindowPos(h, nullptr, kOffX, kOffY, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS);
-    g_origWndProc = (WNDPROC)SetWindowLongPtrW(h, GWLP_WNDPROC, (LONG_PTR)GameWndProc);
+    WNDPROC cur = (WNDPROC)GetWindowLongPtrW(h, GWLP_WNDPROC);
+    if (cur && cur != GameWndProc) {
+        SetPropW(h, L"TFOCVR_OrigProc", (HANDLE)cur);
+        g_origWndProc = cur;
+        SetWindowLongPtrW(h, GWLP_WNDPROC, (LONG_PTR)GameWndProc);
+    }
     if (ForceSize()) {
         SIZE s = WindowSizeFor(h);
         SetWindowPos(h, nullptr, 0, 0, s.cx, s.cy, SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOMOVE | SWP_ASYNCWINDOWPOS);
@@ -196,7 +201,7 @@ static DWORD WINAPI FocusThread(LPVOID)
         // A window that never became the real foreground window (VR, test runs) got no WM_ACTIVATE from Windows, and the
         // one posted above can come before the engine's viewport listens; without it UE3 ignores the pad. Repeat it.
         // (only in the first 20 s: each WM_ACTIVATE makes UE3 reset its input and viewport - a hitch every 2 s)
-        if (g_cfg.alwaysFocused && tick % 20 == 0 && tick <= 200 && g_origGetForeground() != g_gameWnd) {
+        if (g_cfg.alwaysFocused && tick % 20 == 0 && tick <= 200 && g_origGetForeground && g_origGetForeground() != g_gameWnd) {
             PostMessageW(g_gameWnd, WM_ACTIVATEAPP, TRUE, 0);
             PostMessageW(g_gameWnd, WM_ACTIVATE, WA_ACTIVE, 0);
             PostMessageW(g_gameWnd, WM_SETFOCUS, 0, 0);

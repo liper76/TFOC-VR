@@ -558,6 +558,12 @@ void ConfigReloadIfChanged()
         next.singleThreadRender = 0;
         next.stereoPerFrame = 0;
     }
+    {
+        wchar_t multiEnv[8] = {};
+        if (GetEnvironmentVariableW(L"TFOCVR_ALLOW_MULTI", multiEnv, 8) > 0 && multiEnv[0] == L'1') {
+            next.alwaysFocused = 1;
+        }
+    }
     g_cfg = next;
     Log("config reloaded: worldScale %.0f eyeHeight %.0f camera %d aim %d snap %d", g_cfg.worldScale,
         g_cfg.eyeHeight, g_cfg.cameraMode, g_cfg.aimMode, g_cfg.snapTurnDeg);

@@ -1038,15 +1038,19 @@ void GameViewTick()
 
 void RefreshServers();   // Find Game's
 
+std::mutex g_lobbySyncMu;
+std::vector<VrNetLobbyPkt> g_lobbySyncQ;
+std::atomic<bool> g_lobbySyncPending{ false };
+
 static void HandleLobbySync(const VrNetLobbyPkt& lp)
 {
     if (lp.flags & kVrLobbyHostState) {
         int m = NetUiModeByTag(lp.modeTag);
-        if (m >= 0 && m != g_viewMode) {
+        if (m >= 0 && (m != g_viewMode || (lp.mapId > 0 && lp.mapId != g_viewMapId))) {
             g_viewMode = m;
-            g_viewMapId = lp.mapId;
+            if (lp.mapId > 0) g_viewMapId = lp.mapId;
             if (LobbyGri()) {
-                if (lp.mapId > 0) GriInt("TnGameReplicationInfoLobby.SelectedMapID", lp.mapId);
+                if (lp.mapId > 0) GriInt("TnGameReplicationInfo.SelectedMapID", lp.mapId);
                 GriCall("RefreshLobbyDataStores");
             }
             Log("netui: synced host lobby mode=%s mapId=%d", lp.modeTag, lp.mapId);
@@ -1072,6 +1076,10 @@ void LobbyWatch()
                 Log("netui: client entered host's post-match Game Lobby (netMode=3)");
             }
             return;
+        }
+        if (g_gameView && !g_lobbyGame) {
+            Log("netui: client left host Game Lobby");
+            GameViewReset();
         }
     }
     if (g_lobbyGame && (!IsLiveObject(g_lobbyGame) || ObjClass(g_lobbyGame) != g_lobbyCls)) {
@@ -1618,6 +1626,9 @@ void SyncServerBrowserNative()
         char path[160];
         sprintf_s(path, "%s._visible", kPlaylistsMenu);
         GfxReadVar(view, path, &open, nullptr, 0);
+    }
+    if (!open) {
+        ServerBrowserConsumeCloseRequest(); // drop stale close request so next open doesn't close immediately
     }
     if (open && ServerBrowserConsumeCloseRequest()) {
         char path[160];
@@ -2834,7 +2845,9 @@ bool SettingsMenuHook(void* obj, void* func, void* parms, void* result)
 {
     if (StrArg(kFnReadValue, parms) != "<Strings:UIText.Shared.Settings>") return false;
     NetCallOrigProcessEvent(obj, func, parms, result);
-    void* view = PauseView(obj);
+    void* view = nullptr;
+    uintptr_t o = ObjOuter((uintptr_t)obj);
+    for (int up = 0; o && up < 4 && !view; up++, o = ObjOuter(o)) view = PauseMovieView(o);
     if (!view) return true;
     static const char* const kSetAnchors[] = {
         "_root.shellAnchor_mc.shell_mc.menuAnchor_mc",
@@ -2847,7 +2860,7 @@ bool SettingsMenuHook(void* obj, void* func, void* parms, void* result)
         if (GfxReadNum(view, (std::string(a) + ".RootMenuProvider.length").c_str(), &len) && len >= 1) { A = a; break; }
     }
     if (!A) return true;
-    g_pmSeq = 0;
+    if (g_pmSeq < 1000) g_pmSeq = 1000;
     const std::string item = PmVoiceMenu(view, A, "");
     if (!item.empty()) {
         PmInsert(view, std::string(A) + ".RootMenuProvider", item);
@@ -3095,10 +3108,28 @@ void NativeUiPump(void* obj, void* func)
     const DWORD now = GetTickCount();
     const bool srvDue = (int)(now - g_srvNext) >= 0;
     const bool wantLobbyTick = g_lobbyGame && (IsTickFn(func) || g_escFind);
-    if (g_inPump || (!g_pending && !g_watchUntil && !g_joinWatchUntil && !g_gameView && !g_srvPending && !g_leaveAt && !srvDue && !wantLobbyTick && !ServerBrowserIsOpen()) ||
+    const bool lobbySyncDue = g_lobbySyncPending.load(std::memory_order_acquire);
+    static DWORD s_progNext = 0;
+    const bool progDue = (int)(now - s_progNext) >= 0;
+    if (g_inPump || (!g_pending && !g_watchUntil && !g_joinWatchUntil && !g_gameView && !g_srvPending && !g_leaveAt && !srvDue && !wantLobbyTick && !lobbySyncDue && !progDue && !ServerBrowserIsOpen()) ||
         GetCurrentThreadId() != g_gameTid)
         return;
     g_inPump = true;
+    if (progDue) {
+        s_progNext = now + 500;
+        const bool inLobby = (g_lobbyGame != 0) || (g_gameView && LobbyGri() != 0);
+        const bool inMpMatch = CameraInGameplay() && NetIsMultiplayerSession();
+        ProgressionTick(inLobby, inMpMatch);
+    }
+    if (lobbySyncDue) {
+        std::vector<VrNetLobbyPkt> lq;
+        {
+            std::lock_guard<std::mutex> lk(g_lobbySyncMu);
+            lq.swap(g_lobbySyncQ);
+            g_lobbySyncPending.store(false, std::memory_order_release);
+        }
+        for (const auto& lp : lq) HandleLobbySync(lp);
+    }
     if (srvDue) {
         g_srvNext = now + 1000;
         SrvWatch();
@@ -3531,5 +3562,7 @@ bool NativeUiCommand(const char* args)
 
 void NetUiOnLobbySync(const VrNetLobbyPkt& lp)
 {
-    HandleLobbySync(lp);
+    std::lock_guard<std::mutex> lk(g_lobbySyncMu);
+    if (g_lobbySyncQ.size() < 16) g_lobbySyncQ.push_back(lp);
+    g_lobbySyncPending.store(true, std::memory_order_release);
 }

@@ -1067,6 +1067,7 @@ void Offer(Lever& lever, uintptr_t pawn, uintptr_t candidate, const float p[3], 
 {
     Bar bar = {};
     if (!ReadBar(lever, bar)) return;
+    Bar rawBar = bar; // preserve unmodified bar Z so EnsureLeverExtended sees true retracted height!
     // If the lever is enabled (e.g. showing native "Press X" prompt) while its visual handle bone is still
     // retracted deep inside the console (e.g. L05_Soundwave left Megatron lever), project grab height up to
     // comfortable console-top reach so VR Grip can grab it & send native X to pop the handle out cleanly!
@@ -1092,7 +1093,7 @@ void Offer(Lever& lever, uintptr_t pawn, uintptr_t candidate, const float p[3], 
     int state = ActionState(lever.actor, pawn);
     const bool engaged = (userCount > 0 || ((state & 2) && !(state & 24)));
     if (engaged) g_leverEngagedUntil.store(now + 350u, std::memory_order_relaxed);
-    EnsureLeverExtended(lever, bar, p, userCount, engaged, now);
+    EnsureLeverExtended(lever, rawBar, p, userCount, engaged, now);
     VRSetLever(lever.actor, local[0], local[1], true, engaged ? 1 : 0);
     static uintptr_t stateOf;
     static int stateWas;
@@ -1345,7 +1346,7 @@ void LeverUpdate(uintptr_t pawn)
         // Compute crossbar angle directly about the real world hinge C_Robo04_XT!
         float d[3], angle = 0.0f, across = 0.0f, want = g_hold.travel;
         for (int i = 0; i < 3; i++) d[i] = (p[i] + rel[i]) - bar.hinge[i];
-        if (AngleOf(bar, d, angle, across) && across > 0.05f * ws && fabsf(angle) <= 135.0f) {
+        if (AngleOf(bar, d, angle, across) && across > 0.14f * ws && fabsf(angle) <= 135.0f) {
             want = PathTravel(angle);
         }
         double t = Seconds();
@@ -1427,7 +1428,7 @@ void LeverUpdate(uintptr_t pawn)
             }
             float d[3], angle = 0.0f, across = 0.0f, want = g_hold.travel;
             for (int i = 0; i < 3; i++) d[i] = (p[i] + rel[i]) - bar.hinge[i];
-            if (AngleOf(bar, d, angle, across) && across > 0.05f * ws && fabsf(angle) <= 135.0f) want = PathTravel(angle);
+            if (AngleOf(bar, d, angle, across) && across > 0.14f * ws && fabsf(angle) <= 135.0f) want = PathTravel(angle);
             double t = Seconds();
             float dt = (float)(t - g_hold.at);
             dt = dt < 0.0f ? 0.0f : dt > 0.1f ? 0.1f : dt;
@@ -1469,4 +1470,16 @@ void LeverUpdate(uintptr_t pawn)
         PruneLeverTouchDists((pawn && ActorPos(pawn, pp)) ? pp : nullptr, fmaxf(g_cfg.leverNear + 0.5f, 4.0f) * CameraWorldScale());
         SpotRestore();
     }
+}
+
+void LeverOnWorldUnload()
+{
+    Off();
+    g_hold = {};
+    g_current = 0;
+    g_push = false;
+    g_heldProgress = -1.0f;
+    g_strain = 0.0f;
+    g_hand = -1;
+    g_leverEngagedUntil.store(0, std::memory_order_relaxed);
 }

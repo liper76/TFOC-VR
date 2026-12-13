@@ -18,7 +18,7 @@ std::vector<SdkModInfo> g_mods;
 std::string g_activeMapId;
 std::string g_activeModeId;
 std::string g_activeCharId;
-SdkMeshData g_activeMapMesh;
+std::shared_ptr<SdkMeshData> g_activeMapMesh;
 bool g_sdkInited = false;
 DWORD g_lastJumpPadTick = 0;
 
@@ -338,17 +338,21 @@ int SdkModCount()
     return (int)g_mods.size();
 }
 
-const SdkModInfo* SdkModAt(int idx)
+bool SdkModAt(int idx, SdkModInfo& out)
 {
     std::lock_guard<std::mutex> lk(g_sdkModMu);
-    if (idx < 0 || idx >= (int)g_mods.size()) return nullptr;
-    return &g_mods[idx];
+    if (idx < 0 || idx >= (int)g_mods.size()) return false;
+    out = g_mods[idx];
+    return true;
 }
 
-const SdkModInfo* SdkFindMod(const std::string& id)
+bool SdkFindMod(const std::string& id, SdkModInfo& out)
 {
     std::lock_guard<std::mutex> lk(g_sdkModMu);
-    return FindModMutLocked(id);
+    const SdkModInfo* m = FindModMutLocked(id);
+    if (!m) return false;
+    out = *m;
+    return true;
 }
 
 bool SdkHasMod(const std::string& id, uint32_t expectedHash)
@@ -364,8 +368,8 @@ static void UpdateSdkModFlagsLocked();
 
 bool SdkActivateMod(const std::string& id)
 {
-    std::lock_guard<std::mutex> lk(g_sdkModMu);
-    if (!g_sdkInited) { g_sdkModMu.unlock(); SdkRefreshMods(); g_sdkModMu.lock(); }
+    std::unique_lock<std::mutex> lk(g_sdkModMu);
+    if (!g_sdkInited) { lk.unlock(); SdkRefreshMods(); lk.lock(); }
     SdkModInfo* m = FindModMutLocked(id);
     if (!m) {
         Log("sdk: activate failed - unknown mod '%s'", id.c_str());
@@ -373,29 +377,32 @@ bool SdkActivateMod(const std::string& id)
     }
     if (m->type == "map") {
         g_activeMapId = m->id;
-        g_activeMapMesh = {};
-        g_activeMapMesh.id = m->id;
+        auto mapMesh = std::make_shared<SdkMeshData>();
+        mapMesh->id = m->id;
         if (!m->mapMeshFile.empty()) {
             std::string objPath = m->dir + "\\" + m->mapMeshFile;
-            if (LoadWavefrontObj(objPath, m->scaleUU, g_activeMapMesh)) {
-                if (!m->mapTexFile.empty()) g_activeMapMesh.texturePath = m->dir + "\\" + m->mapTexFile;
-                Log("sdk: loaded map mesh '%s' (%u tris)", objPath.c_str(), (unsigned)(g_activeMapMesh.verts.size() / 3));
+            if (LoadWavefrontObj(objPath, m->scaleUU, *mapMesh)) {
+                if (!m->mapTexFile.empty()) mapMesh->texturePath = m->dir + "\\" + m->mapTexFile;
+                Log("sdk: loaded map mesh '%s' (%u tris)", objPath.c_str(), (unsigned)(mapMesh->verts.size() / 3));
             } else {
                 Log("sdk: WARNING failed to load map mesh '%s'", objPath.c_str());
             }
         }
+        g_activeMapMesh = std::move(mapMesh);
     } else if (m->type == "mode") {
         g_activeModeId = m->id;
     } else if (m->type == "character") {
         g_activeCharId = m->id;
         for (auto& a : m->attachments) {
             std::string objPath = m->dir + "\\" + a.meshFile;
-            a.mesh.id = m->id + ":" + a.meshFile;
-            if (LoadWavefrontObj(objPath, 1.0f, a.mesh)) {
-                if (!a.textureFile.empty()) a.mesh.texturePath = m->dir + "\\" + a.textureFile;
+            auto attMesh = std::make_shared<SdkMeshData>();
+            attMesh->id = m->id + ":" + a.meshFile;
+            if (LoadWavefrontObj(objPath, 1.0f, *attMesh)) {
+                if (!a.textureFile.empty()) attMesh->texturePath = m->dir + "\\" + a.textureFile;
                 Log("sdk: loaded attach mesh '%s' (%u tris, bone=%s)",
-                    objPath.c_str(), (unsigned)(a.mesh.verts.size() / 3), a.boneName.c_str());
+                    objPath.c_str(), (unsigned)(attMesh->verts.size() / 3), a.boneName.c_str());
             }
+            a.mesh = std::move(attMesh);
         }
     }
     UpdateSdkModFlagsLocked();
@@ -408,7 +415,7 @@ bool SdkActivateMod(const std::string& id)
 void SdkDeactivateMod(const std::string& type)
 {
     std::lock_guard<std::mutex> lk(g_sdkModMu);
-    if (type.empty() || type == "map") { g_activeMapId.clear(); g_activeMapMesh = {}; }
+    if (type.empty() || type == "map") { g_activeMapId.clear(); g_activeMapMesh.reset(); }
     if (type.empty() || type == "mode") g_activeModeId.clear();
     if (type.empty() || type == "character") g_activeCharId.clear();
     UpdateSdkModFlagsLocked();
@@ -429,7 +436,7 @@ std::atomic<bool> g_hasActiveRenderMod{ false };
 std::atomic<bool> g_hasActiveRuntimeMod{ false };
 static void UpdateSdkModFlagsLocked()
 {
-    g_hasActiveRenderMod.store(!g_activeCharId.empty() || (!g_activeMapId.empty() && g_activeMapMesh.loaded), std::memory_order_release);
+    g_hasActiveRenderMod.store(!g_activeCharId.empty() || (!g_activeMapId.empty() && g_activeMapMesh && g_activeMapMesh->loaded), std::memory_order_release);
     g_hasActiveRuntimeMod.store(!g_activeModeId.empty() || !g_activeMapId.empty() || !g_activeCharId.empty(), std::memory_order_release);
 }
 
@@ -454,8 +461,12 @@ void SdkTick()
     VrNetSdkPkt hostPkt = {};
     if (!NetIsHostingServer() && NetGetLatestHostSdkPkt(hostPkt)) {
         std::string wantMap(hostPkt.mapMod), wantMode(hostPkt.modeMod);
-        bool needMap = !wantMap.empty() && wantMap != g_activeMapId;
-        bool needMode = !wantMode.empty() && wantMode != g_activeModeId;
+        bool needMap = false, needMode = false;
+        {
+            std::lock_guard<std::mutex> lk(g_sdkModMu);
+            needMap = !wantMap.empty() && wantMap != g_activeMapId;
+            needMode = !wantMode.empty() && wantMode != g_activeModeId;
+        }
         if (needMap) SdkActivateMod(wantMap);
         if (needMode) SdkActivateMod(wantMode);
     }
@@ -628,11 +639,11 @@ void SdkCollectRenderInstances(std::vector<SdkRenderInstance>& out)
     std::lock_guard<std::mutex> lk(g_sdkModMu);
 
     // 1. Custom Map .obj geometry
-    if (!g_activeMapId.empty() && g_activeMapMesh.loaded) {
+    if (!g_activeMapId.empty() && g_activeMapMesh && g_activeMapMesh->loaded) {
         if (SdkModInfo* mapMod = FindModMutLocked(g_activeMapId)) {
             SdkRenderInstance inst = {};
-            inst.mesh = &g_activeMapMesh;
-            inst.tint = g_activeMapMesh.rgbaColor;
+            inst.mesh = g_activeMapMesh;
+            inst.tint = g_activeMapMesh->rgbaColor;
             memset(inst.worldMat, 0, sizeof(inst.worldMat));
             inst.worldMat[0] = 1.0f; inst.worldMat[5] = 1.0f; inst.worldMat[10] = 1.0f; inst.worldMat[15] = 1.0f;
             inst.worldMat[12] = mapMod->arenaOffset[0];
@@ -665,7 +676,7 @@ void SdkCollectRenderInstances(std::vector<SdkRenderInstance>& out)
                 if (EngineCompLocalToWorld(skelComp, l2w)) {
                     int bCount = EngineSkelBoneCount(skelComp);
                     for (const auto& a : cm->attachments) {
-                        if (!a.mesh.loaded) continue;
+                        if (!a.mesh || !a.mesh->loaded) continue;
                         int bIdx = -1;
                         for (int bi = 0; bi < bCount; ++bi) {
                             char bn[64] = {};
@@ -683,7 +694,7 @@ void SdkCollectRenderInstances(std::vector<SdkRenderInstance>& out)
                             bc[0] * l2w[2] + bc[1] * l2w[6] + bc[2] * l2w[10] + l2w[14] + a.offset[2]
                         };
                         SdkRenderInstance inst = {};
-                        inst.mesh = &a.mesh;
+                        inst.mesh = a.mesh;
                         inst.tint = a.tint;
                         memset(inst.worldMat, 0, sizeof(inst.worldMat));
                         const float kDeg2Rad = 0.0174532925f;
