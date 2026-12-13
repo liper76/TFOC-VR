@@ -3469,7 +3469,7 @@ static void UpdateInput()
     // L3 click recenters the world-locked Main/Pause Menu screen in front of the player
     {
         static bool s_lClickMenuWas = false;
-        if (gameMenu && !SettingsIsOpen() && lClick) {
+        if (gameMenu && !SettingsIsOpen() && !ccActiveInteractive && lClick) {
             if (!s_lClickMenuWas) g_menuRecenterReq = true;
             lClick = false;
         }
@@ -13682,7 +13682,7 @@ static bool BuildCustomCharLayers(const XrPosef& head, XrTime time, bool suppres
         return q;
     };
 
-    static Chain s_arrowL, s_arrowR, s_badge, s_overviewCard, s_editDeck;
+    static Chain s_arrowL, s_arrowR, s_classBar, s_overviewDeck, s_editDeck;
     static Chain s_rayBeam, s_rayDot, s_rayDotAct;
     if (!s_rayBeam.sc) MakeLineChain(s_rayBeam, 0.22f, 0.86f, 1.0f);
     if (!s_rayDot.sc) MakeDotChain(s_rayDot, 0.25f, 0.88f, 1.0f);
@@ -13690,7 +13690,7 @@ static bool BuildCustomCharLayers(const XrPosef& head, XrTime time, bool suppres
 
     // Hit-test targets collected before drawing textures so hover highlights match this exact frame
     struct CcTarget {
-        int id;         // 1=LeftWing, 2=RightWing, 10=ArrowL, 11=ArrowR, 20=OverviewCard, 30=EditDeck
+        int id;         // 1=LeftWing, 2=RightWing, 10=ArrowL, 11=ArrowR, 20=ClassBar, 25=OverviewDeck, 30=EditDeck
         XrCompositionLayerQuad quad;
     };
     std::vector<CcTarget> targets;
@@ -13699,31 +13699,30 @@ static bool BuildCustomCharLayers(const XrPosef& head, XrTime time, bool suppres
     const float cropNorm[4] = {};
     XrRect2Di fullCrop = ComputeMenuCrop(g_hudChain.width, g_hudChain.height, nullptr, false);
 
-    // Common flanking arrows + badge
-    XrCompositionLayerQuad qArrowL = makeQuad(s_arrowL.sc, { {0,0}, {160,190} }, -0.44f, -0.04f, -1.16f, +12.0f, 0.0f, 0.17f, 0.20f);
-    XrCompositionLayerQuad qArrowR = makeQuad(s_arrowR.sc, { {0,0}, {160,190} }, +0.44f, -0.04f, -1.16f, -12.0f, 0.0f, 0.17f, 0.20f);
-    XrCompositionLayerQuad qBadge  = makeQuad(s_badge.sc,  { {0,0}, {560,104} },  0.00f, +0.46f, -1.26f,   0.0f, 0.0f, 0.56f, 0.104f);
+    // Flanking arrows + top horizontal 4-class bar (directly clickable in Overview; status header in Edit)
+    XrCompositionLayerQuad qArrowL    = makeQuad(s_arrowL.sc,      { {0,0}, {160,190}  }, -0.44f, -0.04f, -1.16f, +12.0f, 0.0f, 0.17f, 0.20f);
+    XrCompositionLayerQuad qArrowR    = makeQuad(s_arrowR.sc,      { {0,0}, {160,190}  }, +0.44f, -0.04f, -1.16f, -12.0f, 0.0f, 0.17f, 0.20f);
+    XrCompositionLayerQuad qClassBar  = makeQuad(s_classBar.sc,    { {0,0}, {1040,104} },  0.00f, +0.46f, -1.24f,   0.0f, 0.0f, 1.04f, 0.104f);
+    XrCompositionLayerQuad qOverDeck  = makeQuad(s_overviewDeck.sc,{ {0,0}, {1120,120} },  0.00f, -0.47f, -1.06f,   0.0f, +16.0f, 1.08f, 0.115f);
 
-    if (st.overview) {
-        targets.push_back({ 10, qArrowL });
-        targets.push_back({ 11, qArrowR });
-    }
-
-    XrCompositionLayerQuad qOverview = makeQuad(s_overviewCard.sc, { {0,0}, {680,720} }, -0.98f, -0.02f, -1.24f, +24.0f, 0.0f, 0.68f, 0.72f);
+    // Tighten Edit wings bottom crop to V=0.03..0.85 so residual native bottom button hints are 100% cropped out
     XrRect2Di leftRect = {
         { fullCrop.offset.x, fullCrop.offset.y + lroundf(fullCrop.extent.height * 0.03f) },
-        { lroundf(fullCrop.extent.width * 0.35f), lroundf(fullCrop.extent.height * 0.93f) }
+        { lroundf(fullCrop.extent.width * 0.35f), lroundf(fullCrop.extent.height * 0.82f) }
     };
     XrRect2Di rightRect = {
         { fullCrop.offset.x + lroundf(fullCrop.extent.width * 0.54f), leftRect.offset.y },
         { lroundf(fullCrop.extent.width * 0.455f), leftRect.extent.height }
     };
-    XrCompositionLayerQuad qLeftWing  = makeQuad(g_hudChain.sc, leftRect,  -1.02f, -0.02f, -1.30f, +26.0f, 0.0f, 0.86f, 1.24f);
-    XrCompositionLayerQuad qRightWing = makeQuad(g_hudChain.sc, rightRect, +1.06f, -0.02f, -1.30f, -26.0f, 0.0f, 1.12f, 1.24f);
-    XrCompositionLayerQuad qDeck      = makeQuad(s_editDeck.sc, { {0,0}, {960,120} }, 0.00f, -0.49f, -1.06f, 0.0f, +16.0f, 0.92f, 0.115f);
+    XrCompositionLayerQuad qLeftWing  = makeQuad(g_hudChain.sc, leftRect,  -1.02f, -0.02f, -1.30f, +26.0f, 0.0f, 0.86f, 1.12f);
+    XrCompositionLayerQuad qRightWing = makeQuad(g_hudChain.sc, rightRect, +1.06f, -0.02f, -1.30f, -26.0f, 0.0f, 1.12f, 1.12f);
+    XrCompositionLayerQuad qDeck      = makeQuad(s_editDeck.sc, { {0,0}, {1120,120} }, 0.00f, -0.49f, -1.06f, 0.0f, +16.0f, 1.08f, 0.115f);
 
     if (st.overview) {
-        targets.push_back({ 20, qOverview });
+        targets.push_back({ 10, qArrowL });
+        targets.push_back({ 11, qArrowR });
+        targets.push_back({ 20, qClassBar });
+        targets.push_back({ 25, qOverDeck });
     } else {
         targets.push_back({ 1, qLeftWing });
         targets.push_back({ 2, qRightWing });
@@ -13800,13 +13799,14 @@ static bool BuildCustomCharLayers(const XrPosef& head, XrTime time, bool suppres
     if (hitTargetId == 10 || hitTargetId == 11) {
         hitSubId = hitTargetId;
     } else if (hitTargetId == 20) {
-        // Overview Card rows (8 interactive slots mapped vertically in 0.14..0.95)
-        float vn = (hitV - 0.13f) / 0.84f;
-        int row = (int)floorf(vn * 8.0f);
-        if (row >= 0 && row < 8) hitSubId = 20 + row;
+        int col = (int)floorf(hitU * 4.0f);
+        if (col >= 0 && col < 4) hitSubId = 20 + col;
+    } else if (hitTargetId == 25) {
+        int col = (int)floorf(hitU * 4.0f);
+        if (col >= 0 && col < 4) hitSubId = 24 + col; // 24=Edit, 25=Faction, 26=Scale, 27=Back
     } else if (hitTargetId == 30) {
-        int col = (int)floorf(hitU * 3.0f);
-        if (col >= 0 && col < 3) hitSubId = 30 + col;
+        int col = (int)floorf(hitU * 4.0f);
+        if (col >= 0 && col < 4) hitSubId = 30 + col; // 30=NextTab, 31=Transform, 32=Scale, 33=Back
     }
 
     g_ccVrBtnHover = (hitSubId >= 10);
@@ -13828,14 +13828,15 @@ static bool BuildCustomCharLayers(const XrPosef& head, XrTime time, bool suppres
         else if (hitSubId == 25) CustomCharTriggerFaction();
         else if (hitSubId == 26) CustomCharToggleScale();
         else if (hitSubId == 27) CustomCharTriggerBack();
-        else if (hitSubId == 30) CustomCharToggleScale();
+        else if (hitSubId == 30) CustomCharTriggerNextTab();
         else if (hitSubId == 31) CustomCharTriggerTransform();
-        else if (hitSubId == 32) CustomCharTriggerBack();
+        else if (hitSubId == 32) CustomCharToggleScale();
+        else if (hitSubId == 33) CustomCharTriggerBack();
         MenuPointer(-1.0f, -1.0f, false, 0.0f, false);
     } else if (hitTargetId == 1 || hitTargetId == 2) {
         float cropU0 = (hitTargetId == 1) ? 0.00f : 0.54f;
         float cropU1 = (hitTargetId == 1) ? 0.35f : 0.995f;
-        float cropV0 = 0.03f, cropV1 = 0.96f;
+        float cropV0 = 0.03f, cropV1 = 0.85f;
         float uMenu = cropU0 + hitU * (cropU1 - cropU0);
         float vMenu = cropV0 + hitV * (cropV1 - cropV0);
         float uFull = ((float)fullCrop.offset.x + uMenu * (float)fullCrop.extent.width) / (float)g_hudChain.width;
@@ -13849,9 +13850,9 @@ static bool BuildCustomCharLayers(const XrPosef& head, XrTime time, bool suppres
 
     // Redraw dynamic VR textures on state or hover change
     static int s_lastArrowHovL = -1, s_lastArrowHovR = -1;
-    static int s_lastBadgeSlot = -1, s_lastBadgeEdit = -1;
-    static std::string s_lastBadgeTxt;
-    static int s_lastCardSlot = -1, s_lastCardHov = -1, s_lastCardFig = -1, s_lastDeckHov = -1, s_lastDeckFig = -1;
+    static int s_lastBarSlot = -1, s_lastBarHov = -1, s_lastBarEdit = -1;
+    static int s_lastOverHov = -1, s_lastOverFig = -1;
+    static int s_lastDeckHov = -1, s_lastDeckFig = -1;
 
     if (!s_arrowL.sc || s_lastArrowHovL != (hitSubId == 10)) {
         s_lastArrowHovL = (hitSubId == 10);
@@ -13866,97 +13867,84 @@ static bool BuildCustomCharLayers(const XrPosef& head, XrTime time, bool suppres
         });
     }
 
-    std::string badgeKey = std::string(st.classLabel) + "|" + st.levelLabel + (st.isFigurine ? "|1m" : "|1:1");
-    if (!s_badge.sc || s_lastBadgeSlot != st.activeSlot || s_lastBadgeEdit != (st.edit ? 1 : 0) || s_lastBadgeTxt != badgeKey) {
-        s_lastBadgeSlot = st.activeSlot;
-        s_lastBadgeEdit = st.edit ? 1 : 0;
-        s_lastBadgeTxt = badgeKey;
-        std::wstring title = Utf8ToW(st.classLabel);
-        if (st.levelLabel[0]) title += L"  |  " + Utf8ToW(st.levelLabel);
-        else {
-            wchar_t tail[32];
-            swprintf_s(tail, L"  [%d/%d]", st.activeSlot + 1, st.slotCount);
-            title += tail;
-        }
-        UploadGdiSwapchain(s_badge, 560, 104, [&](HDC dc) {
-            CustomCharDrawPill(dc, 6, 6, 554, 98, true, false, title.c_str(), 32, RGB(48, 205, 250), RGB(56, 215, 255));
-        }, 0.86f);
+    int barHov = (hitSubId >= 20 && hitSubId <= 23) ? hitSubId : 0;
+    if (!s_classBar.sc || s_lastBarSlot != st.activeSlot || s_lastBarHov != barHov || s_lastBarEdit != (st.edit ? 1 : 0)) {
+        s_lastBarSlot = st.activeSlot;
+        s_lastBarHov = barHov;
+        s_lastBarEdit = st.edit ? 1 : 0;
+        UploadGdiSwapchain(s_classBar, 1040, 104, [&](HDC dc) {
+            for (int c = 0; c < 4; ++c) {
+                int x0 = 6 + c * 258;
+                int x1 = x0 + 248;
+                bool act = (c == st.activeSlot);
+                bool hov = st.overview && (barHov == 20 + c);
+                std::wstring lbl = Utf8ToW(st.slotLabels[c]);
+                COLORREF brd = act ? RGB(95, 240, 180) : RGB(54, 195, 245);
+                CustomCharDrawPill(dc, x0, 8, x1, 96, act, hov, lbl.c_str(), 28, RGB(44, 165, 215), brd);
+            }
+        }, 0.88f);
     }
 
-    if (st.overview && (!s_overviewCard.sc || s_lastCardSlot != st.activeSlot || s_lastCardHov != hitSubId || s_lastCardFig != (st.isFigurine ? 1 : 0))) {
-        s_lastCardSlot = st.activeSlot;
-        s_lastCardHov = hitSubId;
-        s_lastCardFig = st.isFigurine ? 1 : 0;
-        UploadGdiSwapchain(s_overviewCard, 680, 720, [&](HDC dc) {
-            CustomCharDrawPill(dc, 4, 4, 676, 716, false, false, nullptr, 24, RGB(34, 150, 205), RGB(34, 150, 205));
-            const wchar_t* hdr = g_cfg.english ? L"CHARACTER CREATOR" : L"\x0412\x042B\x0411\x041E\x0420 \x041F\x0415\x0420\x0421\x041E\x041D\x0410\x0416\x0410";
-            HFONT hfn = CreateFontW(-34, 0, 0, 0, FW_BOLD, 0, 0, 0, DEFAULT_CHARSET, 0, 0, ANTIALIASED_QUALITY, 0, L"Bahnschrift SemiBold Condensed");
-            HGDIOBJ of = SelectObject(dc, hfn);
-            SetBkMode(dc, TRANSPARENT);
-            SetTextColor(dc, RGB(125, 232, 255));
-            RECT hrc = { 20, 18, 660, 82 };
-            DrawTextW(dc, hdr, -1, &hrc, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-            SelectObject(dc, of); DeleteObject(hfn);
-
-            const wchar_t* labels[8] = {};
-            std::wstring slotW[4];
-            for (int i = 0; i < 4; ++i) {
-                wchar_t buf[96];
-                swprintf_s(buf, L"%d. %ls", i + 1, Utf8ToW(st.slotLabels[i]).c_str());
-                slotW[i] = buf;
-                labels[i] = slotW[i].c_str();
-            }
-            labels[4] = g_cfg.english ? L"EDIT CHARACTER  [A]" : L"\x0420\x0415\x0414\x0410\x041A\x0422\x0418\x0420\x041E\x0412\x0410\x0422\x042C   [A]";
-            labels[5] = g_cfg.english ? L"FACTION  [Y]" : L"\x0424\x0420\x0410\x041A\x0426\x0418\x042F   [Y]";
-            labels[6] = st.isFigurine
-                ? (g_cfg.english ? L"SCALE: ~1m -> 1:1" : L"\x041C\x0410\x0421\x0428\x0422\x0410\x0411: ~1 \x043C  \x2192  1:1")
-                : (g_cfg.english ? L"SCALE: 1:1 -> ~1m" : L"\x041C\x0410\x0421\x0428\x0422\x0410\x0411: 1:1  \x2192  ~1 \x043C");
-            labels[7] = g_cfg.english ? L"BACK TO LOBBY  [B]" : L"\x041D\x0410\x0417\x0410\x0414   [B]";
-
-            for (int r = 0; r < 8; ++r) {
-                int y0 = 96 + r * 75;
-                int y1 = y0 + 64;
-                bool act = (r == st.activeSlot) || (r == 4);
-                bool hov = (hitSubId == 20 + r);
-                COLORREF brd = (r < 4) ? RGB(54, 195, 245) : (r == 4 ? RGB(95, 240, 165) : RGB(240, 175, 65));
-                CustomCharDrawPill(dc, 24, y0, 656, y1, act, hov, labels[r], 30, RGB(44, 155, 200), brd);
+    int overHov = (hitSubId >= 24 && hitSubId <= 27) ? hitSubId : 0;
+    if (st.overview && (!s_overviewDeck.sc || s_lastOverHov != overHov || s_lastOverFig != (st.isFigurine ? 1 : 0))) {
+        s_lastOverHov = overHov;
+        s_lastOverFig = st.isFigurine ? 1 : 0;
+        UploadGdiSwapchain(s_overviewDeck, 1120, 120, [&](HDC dc) {
+            const wchar_t* btns[4] = {
+                g_cfg.english ? L"EDIT" : L"\x0420\x0415\x0414\x0410\x041A\x0422\x0418\x0420\x041E\x0412\x0410\x0422\x042C",
+                g_cfg.english ? L"FACTION" : L"\x0424\x0420\x0410\x041A\x0426\x0418\x042F",
+                st.isFigurine
+                    ? (g_cfg.english ? L"SCALE: 1:1" : L"\x041C\x0410\x0421\x0428\x0422\x0410\x0411 1:1")
+                    : (g_cfg.english ? L"SCALE: ~1m" : L"\x041C\x0410\x0421\x0428\x0422\x0410\x0411 ~1\x043C"),
+                g_cfg.english ? L"BACK" : L"\x041D\x0410\x0417\x0410\x0414"
+            };
+            COLORREF brds[4] = {
+                RGB(95, 240, 165), RGB(80, 220, 255), RGB(80, 235, 255), RGB(255, 145, 85)
+            };
+            for (int c = 0; c < 4; ++c) {
+                int x0 = 6 + c * 278;
+                int x1 = x0 + 270;
+                bool act = (c == 0) || (c == 2 && !st.isFigurine);
+                bool hov = (overHov == 24 + c);
+                CustomCharDrawPill(dc, x0, 8, x1, 112, act, hov, btns[c], 26, RGB(44, 165, 215), brds[c]);
             }
         });
     }
 
-    if (st.edit && (!s_editDeck.sc || s_lastDeckHov != hitSubId || s_lastDeckFig != (st.isFigurine ? 1 : 0))) {
-        s_lastDeckHov = hitSubId;
+    int deckHov = (hitSubId >= 30 && hitSubId <= 33) ? hitSubId : 0;
+    if (st.edit && (!s_editDeck.sc || s_lastDeckHov != deckHov || s_lastDeckFig != (st.isFigurine ? 1 : 0))) {
+        s_lastDeckHov = deckHov;
         s_lastDeckFig = st.isFigurine ? 1 : 0;
-        UploadGdiSwapchain(s_editDeck, 960, 120, [&](HDC dc) {
-            const wchar_t* b0 = st.isFigurine
-                ? (g_cfg.english ? L"SCALE: ~1m / 1:1" : L"\x041C\x0410\x0421\x0428\x0422\x0410\x0411 ~1\x043C / 1:1")
-                : (g_cfg.english ? L"SCALE: 1:1 / ~1m" : L"\x041C\x0410\x0421\x0428\x0422\x0410\x0411 1:1 / ~1\x043C");
-            const wchar_t* b1 = g_cfg.english ? L"TRANSFORM  [X]" : L"\x0422\x0420\x0410\x041D\x0421\x0424\x041E\x0420\x041C\x0410\x0426\x0418\x042F";
-            const wchar_t* b2 = g_cfg.english ? L"BACK  [B]" : L"\x041D\x0410\x0417\x0410\x0414 (B)";
-            CustomCharDrawPill(dc, 6, 8, 314, 112, !st.isFigurine, hitSubId == 30, b0, 28, RGB(48, 205, 250), RGB(80, 235, 255));
-            CustomCharDrawPill(dc, 326, 8, 634, 112, false, hitSubId == 31, b1, 28, RGB(48, 205, 250), RGB(255, 195, 70));
-            CustomCharDrawPill(dc, 646, 8, 954, 112, false, hitSubId == 32, b2, 28, RGB(240, 120, 70), RGB(255, 145, 85));
+        UploadGdiSwapchain(s_editDeck, 1120, 120, [&](HDC dc) {
+            const wchar_t* b0 = g_cfg.english ? L"NEXT TAB" : L"\x0421\x041B\x0415\x0414. \x0412\x041A\x041B\x0410\x0414\x041A\x0410";
+            const wchar_t* b1 = g_cfg.english ? L"TRANSFORM" : L"\x0422\x0420\x0410\x041D\x0421\x0424\x041E\x0420\x041C\x0410\x0426\x0418\x042F";
+            const wchar_t* b2 = st.isFigurine
+                ? (g_cfg.english ? L"SCALE: 1:1" : L"\x041C\x0410\x0421\x0428\x0422\x0410\x0411 1:1")
+                : (g_cfg.english ? L"SCALE: ~1m" : L"\x041C\x0410\x0421\x0428\x0422\x0410\x0411 ~1\x043C");
+            const wchar_t* b3 = g_cfg.english ? L"BACK  [B]" : L"\x041D\x0410\x0417\x0410\x0414 (B)";
+            CustomCharDrawPill(dc,   6, 8,  274, 112, false,         deckHov == 30, b0, 25, RGB(48, 205, 250), RGB(95, 240, 165));
+            CustomCharDrawPill(dc, 286, 8,  554, 112, false,         deckHov == 31, b1, 25, RGB(48, 205, 250), RGB(255, 195, 70));
+            CustomCharDrawPill(dc, 566, 8,  834, 112, !st.isFigurine,deckHov == 32, b2, 25, RGB(48, 205, 250), RGB(80, 235, 255));
+            CustomCharDrawPill(dc, 846, 8, 1114, 112, false,         deckHov == 33, b3, 25, RGB(240, 120, 70), RGB(255, 145, 85));
         });
     }
 
     // Re-resolve quad swapchain handles after possible lazy upload & push layers
     if (st.overview) {
-        qOverview.subImage.swapchain = s_overviewCard.sc;
-        pushCc(qOverview);
+        qArrowL.subImage.swapchain = s_arrowL.sc;
+        qArrowR.subImage.swapchain = s_arrowR.sc;
+        qOverDeck.subImage.swapchain = s_overviewDeck.sc;
+        pushCc(qArrowL);
+        pushCc(qArrowR);
+        pushCc(qOverDeck);
     } else {
         pushCc(qLeftWing);
         pushCc(qRightWing);
         qDeck.subImage.swapchain = s_editDeck.sc;
         pushCc(qDeck);
     }
-    if (st.overview) {
-        qArrowL.subImage.swapchain = s_arrowL.sc;
-        qArrowR.subImage.swapchain = s_arrowR.sc;
-        pushCc(qArrowL);
-        pushCc(qArrowR);
-    }
-    qBadge.subImage.swapchain = s_badge.sc;
-    pushCc(qBadge);
+    qClassBar.subImage.swapchain = s_classBar.sc;
+    pushCc(qClassBar);
 
     // Laser ray + hit dot
     if (!suppressed && haveAnyAim && s_rayBeam.sc) {

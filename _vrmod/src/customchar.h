@@ -52,6 +52,7 @@ void CustomCharTriggerBack();
 void CustomCharTriggerFaction();
 void CustomCharToggleScale();
 void CustomCharTriggerTransform();
+void CustomCharTriggerNextTab();
 
 void CustomCharNotifyPhysicalA();
 void CustomCharNotifyPhysicalB();

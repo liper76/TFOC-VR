@@ -31,6 +31,9 @@ struct SavedPawn {
     uintptr_t turnObj = 0;
     uint32_t origTurnWord = 0;
     bool hasOrigTurn = false;
+    uintptr_t meshRotComp = 0;
+    int origMeshRot[3] = {};
+    bool hasOrigMeshRot = false;
     char name[64] = {};
     char label[64] = {};
 };
@@ -72,6 +75,8 @@ struct Offsets {
     int attSz = 0;
     int compReattach = -1;
     uint32_t mCompReattach = 0;
+    int primRot = -1;
+    int customTargetForm = -1;
     int turnInPlace = -1;
     int turnEnabled = -1;
     uint32_t mTurnEnabled = 0;
@@ -79,6 +84,7 @@ struct Offsets {
     uintptr_t clsSkelComp = 0;
     uintptr_t clsTnPawn = 0;
     uintptr_t clsSkelActor = 0;
+    uintptr_t clsKActor = 0;
     void Init() {
         if (ready) return;
         movieInfo = PropOffset("GFxUI.GFxMoviePlayer.MovieInfo");
@@ -104,6 +110,10 @@ struct Offsets {
         uintptr_t attSt = FindObject("Engine.SkeletalMeshComponent.Attachment");
         attSz = attSt ? (int)(ReadU32(attSt + 0x34) & 0xFFFF) : 0;
         compReattach = PropOffset("Engine.ActorComponent.bNeedsReattach", &mCompReattach);
+        primRot = PropOffset("Engine.PrimitiveComponent.Rotation");
+        if (primRot <= 0) primRot = 0x19C;
+        customTargetForm = PropOffset("TransGame.TnCustomizationPawnBase._CustomizationTargetForm");
+        if (customTargetForm <= 0) customTargetForm = 0x9C8;
         turnInPlace = PropOffset("TransGame.TnPawn._LocomotionTurnInPlace");
         turnEnabled = PropOffset("TransGame.TnLocomotionTurnInPlace._Enabled", &mTurnEnabled);
         clsPrimComp = FindObject("Engine.PrimitiveComponent");
@@ -112,6 +122,7 @@ struct Offsets {
         if (!clsTnPawn) clsTnPawn = FindObject("TnPawn", FindObject("Class"));
         clsSkelActor = FindObject("Engine.SkeletalMeshActor");
         if (!clsSkelActor) clsSkelActor = FindObject("SkeletalMeshActor", FindObject("Class"));
+        clsKActor = FindObject("Engine.KActor");
         ready = (movieInfo > 0 && bMovieIsOpen > 0 && actorLoc > 0 && actorRot > 0);
     }
 } g_off;
@@ -175,6 +186,10 @@ float g_prevPinchDist = 0.0f;
 bool  g_pinchActive = false;
 
 std::vector<QueuedPulse> g_pulseQueue;
+std::vector<std::string> g_invokeQueue;
+int      g_pendingFocusSlot = -1;
+bool     g_toggleOverviewFormReq = false;
+DWORD    g_lastRespawnScanAt = 0;
 uint16_t g_curPulseMask = 0;
 DWORD    g_curPulseUntil = 0;
 DWORD    g_nextPulseAfter = 0;
@@ -342,6 +357,11 @@ static uintptr_t FindOpenCustomCharMovie(void** outView = nullptr)
     return 0;
 }
 
+static void SafeWriteU8(uintptr_t addr, uint8_t val)
+{
+    __try { *(volatile uint8_t*)addr = val; } __except (EXCEPTION_EXECUTE_HANDLER) {}
+}
+
 static void SafeWriteU32(uintptr_t addr, uint32_t val)
 {
     __try { *(volatile uint32_t*)addr = val; } __except (EXCEPTION_EXECUTE_HANDLER) {}
@@ -384,11 +404,11 @@ static void DeriveClassLabel(const char* actorName, int slotIdx, char out[64])
             snprintf(out, 64, en ? "Infiltrator" : "\xD0\xA0\xD0\xB0\xD0\xB7\xD0\xB2\xD0\xB5\xD0\xB4\xD1\x87\xD0\xB8\xD0\xBA");
             return;
         }
-        if (strstr(actorName, "Destroyer") || strstr(actorName, "Soldier") || strstr(actorName, "Megatron") || strstr(actorName, "Demolisher")) {
+        if (strstr(actorName, "Destroyer") || strstr(actorName, "Leader") || strstr(actorName, "Optimus") || strstr(actorName, "Megatron")) {
             snprintf(out, 64, en ? "Destroyer" : "\xD0\xA0\xD0\xB0\xD0\xB7\xD1\x80\xD1\x83\xD1\x88\xD0\xB8\xD1\x82\xD0\xB5\xD0\xBB\xD1\x8C");
             return;
         }
-        if (strstr(actorName, "Titan") || strstr(actorName, "Leader") || strstr(actorName, "Optimus") || strstr(actorName, "Grimlock")) {
+        if (strstr(actorName, "Titan") || strstr(actorName, "Soldier") || strstr(actorName, "Grimlock") || strstr(actorName, "Demolisher")) {
             snprintf(out, 64, en ? "Titan" : "\xD0\xA2\xD0\xB8\xD1\x82\xD0\xB0\xD0\xBD");
             return;
         }
@@ -398,12 +418,12 @@ static void DeriveClassLabel(const char* actorName, int slotIdx, char out[64])
         }
     }
     static const char* const kDefRu[4] = {
-        "\xD0\x9F\xD0\xB5\xD1\x80\xD1\x81\xD0\xBE\xD0\xBD\xD0\xB0\xD0\xB6 1",
-        "\xD0\x9F\xD0\xB5\xD1\x80\xD1\x81\xD0\xBE\xD0\xBD\xD0\xB0\xD0\xB6 2",
-        "\xD0\x9F\xD0\xB5\xD1\x80\xD1\x81\xD0\xBE\xD0\xBD\xD0\xB0\xD0\xB6 3",
-        "\xD0\x9F\xD0\xB5\xD1\x80\xD1\x81\xD0\xBE\xD0\xBD\xD0\xB0\xD0\xB6 4"
+        "\xD0\xA0\xD0\xB0\xD0\xB7\xD0\xB2\xD0\xB5\xD0\xB4\xD1\x87\xD0\xB8\xD0\xBA",
+        "\xD0\xA0\xD0\xB0\xD0\xB7\xD1\x80\xD1\x83\xD1\x88\xD0\xB8\xD1\x82\xD0\xB5\xD0\xBB\xD1\x8C",
+        "\xD0\xA2\xD0\xB8\xD1\x82\xD0\xB0\xD0\xBD",
+        "\xD0\xA3\xD1\x87\xD1\x91\xD0\xBD\xD1\x8B\xD0\xB9"
     };
-    static const char* const kDefEn[4] = { "Character 1", "Character 2", "Character 3", "Character 4" };
+    static const char* const kDefEn[4] = { "Infiltrator", "Destroyer", "Titan", "Scientist" };
     int idx = std::max(0, std::min(3, slotIdx));
     snprintf(out, 64, "%s", en ? kDefEn[idx] : kDefRu[idx]);
 }
@@ -489,11 +509,50 @@ static void SetPawnRenderHidden(SavedPawn& sp, bool hide)
     }
 }
 
+static void RestoreMeshRot(SavedPawn& sp)
+{
+    if (sp.hasOrigMeshRot && sp.meshRotComp && IsLiveObject(sp.meshRotComp) && g_off.primRot > 0) {
+        SafeWriteRot(sp.meshRotComp + g_off.primRot, sp.origMeshRot);
+        *(volatile uint32_t*)(sp.meshRotComp + 0x38) |= 0x04u;
+    }
+    sp.hasOrigMeshRot = false;
+    sp.meshRotComp = 0;
+}
+
+static void ApplyPawnMeshSpin(SavedPawn& sp, int spinYawUU)
+{
+    if (!sp.ptr || !IsLiveObject(sp.ptr) || g_off.primRot <= 0) return;
+    uintptr_t pm = 0;
+    if (g_off.curForm > 0 && g_off.formMesh > 0) {
+        uintptr_t cf = ReadU32(sp.ptr + g_off.curForm);
+        if (cf && IsLiveObject(cf)) pm = ReadU32(cf + g_off.formMesh);
+    }
+    if ((!pm || !IsLiveObject(pm)) && g_off.pawnMesh > 0) {
+        pm = ReadU32(sp.ptr + g_off.pawnMesh);
+    }
+    if (!pm || !IsLiveObject(pm)) return;
+    if (!sp.hasOrigMeshRot || sp.meshRotComp != pm) {
+        if (sp.hasOrigMeshRot && sp.meshRotComp && sp.meshRotComp != pm) RestoreMeshRot(sp);
+        sp.meshRotComp = pm;
+        ReadMem(pm + g_off.primRot, sp.origMeshRot, sizeof sp.origMeshRot);
+        sp.hasOrigMeshRot = true;
+    }
+    // Rotate PrimitiveComponent.Rotation.Yaw (NOT Actor.Rotation.Yaw) so TnLocomotionTurnInPlace never plays walk anims!
+    int mr[3] = {
+        sp.origMeshRot[0],
+        (sp.origMeshRot[1] - spinYawUU) & 0xFFFF,
+        sp.origMeshRot[2]
+    };
+    SafeWriteRot(pm + g_off.primRot, mr);
+    *(volatile uint32_t*)(pm + 0x38) |= 0x04u;
+}
+
 static void RestoreAllPawnsLocked()
 {
     for (auto& sp : g_pawns) {
         if (!sp.ptr || !IsLiveObject(sp.ptr)) continue;
         if (ReadU32(sp.ptr + 0x04) != sp.name04) continue;
+        RestoreMeshRot(sp);
         SetPawnRenderHidden(sp, false);
         SetPawnTurnDisabled(sp, false);
         SafeWriteVec3(sp.ptr + g_off.actorLoc, sp.origPos);
@@ -623,18 +682,23 @@ static void ScanHangarPawnsLocked(const float camPos[3], int camPitch, int camYa
     g_centerAnchorPos[0] = sx * invN;
     g_centerAnchorPos[1] = sy * invN;
     g_centerAnchorPos[2] = minOrigZ;
-    int refIdx = (g_pawns.size() >= 2) ? 1 : 0;
-    memcpy(g_centerAnchorRot, g_pawns[refIdx].origRot, sizeof g_centerAnchorRot);
+    // Face straight down the clear +X center aisle (frontYaw = 0 deg) so seated 1:1 head never sits inside side barrel KActor_3880
+    g_centerAnchorRot[0] = 0;
+    g_centerAnchorRot[1] = 0;
+    g_centerAnchorRot[2] = 0;
     g_hasCenterAnchor = true;
 
-    // Collect overhead hangar pistons (StaticInterpActor_3980/12067/8333/2813) so stray ribbed barrels don't clip the view
+    // Hide BOTH overhead hangar pistons (InterpActor) AND floor barrel/crate KActors (KActor_3880 barrel!) in UI_CustomCharacter_m
     g_hangarProps.clear();
     ForEachActor([](uintptr_t a, void* raw) -> bool {
         (void)raw;
-        if (!a || !IsLiveObject(a) || g_hangarProps.size() >= 12) return true;
+        if (!a || !IsLiveObject(a) || g_hangarProps.size() >= 32) return true;
         char cn[64] = "", path[192] = "";
         uintptr_t cls = ObjClass(a);
-        if (!cls || !ObjName(cls, cn, sizeof cn) || !strstr(cn, "InterpActor")) return true;
+        if (!cls || !ObjName(cls, cn, sizeof cn)) return true;
+        bool isProp = (strstr(cn, "InterpActor") != nullptr) || (strcmp(cn, "KActor") == 0) ||
+                      (g_off.clsKActor && IsA(a, g_off.clsKActor));
+        if (!isProp) return true;
         if (!ObjPath(a, path, sizeof path) || !strstr(path, "UI_CustomCharacter_m.")) return true;
         SavedHangarProp hp = {};
         hp.ptr = a;
@@ -692,6 +756,78 @@ static void SyncActiveSlotFromNativeCamLocked(const float camPos[3], int camPitc
     }
 }
 
+static int SlotFromFlashName(const char* s)
+{
+    if (!s || !s[0]) return -1;
+    if (strstr(s, "scout") || strstr(s, "Scout") || strstr(s, "Infiltrator")) return 0;
+    if (strstr(s, "leader") || strstr(s, "Leader") || strstr(s, "Destroyer")) return 1;
+    if (strstr(s, "soldier") || strstr(s, "Soldier") || strstr(s, "Titan")) return 2;
+    if (strstr(s, "scientist") || strstr(s, "Scientist")) return 3;
+    return -1;
+}
+
+static void RefreshRespawnedPawnsLocked()
+{
+    if (!g_off.ready || g_pawns.empty()) return;
+    static const float kPedestalY[4] = { 568.0f, 203.0f, -216.0f, -600.0f };
+    struct LiveScan {
+        std::vector<uintptr_t> live;
+    } ls;
+    ForEachActor([](uintptr_t a, void* raw) -> bool {
+        auto& s = *(LiveScan*)raw;
+        if (!a || !IsLiveObject(a)) return true;
+        char cn[64] = "";
+        uintptr_t cls = ObjClass(a);
+        if (!cls || !ObjName(cls, cn, sizeof cn) || strcmp(cn, "TnCustomizationPawn") != 0) return true;
+        char path[192] = "";
+        if (!ObjPath(a, path, sizeof path) || strstr(path, "Default__") || !strstr(path, "UI_CustomCharacter_m.")) return true;
+        s.live.push_back(a);
+        return true;
+    }, &ls);
+
+    for (uintptr_t a : ls.live) {
+        bool already = false;
+        for (const auto& sp : g_pawns) {
+            if (sp.ptr == a && ReadU32(a + 0x04) == sp.name04) { already = true; break; }
+        }
+        if (already) continue;
+        float pos[3] = {};
+        if (!ActorPos(a, pos)) continue;
+        // Classify respawned pawn by closest pedestal Y (or active slot if it spawned at center anchor)
+        int slot = g_activeSlot;
+        float bestDy = 1e9f;
+        for (int k = 0; k < (int)g_pawns.size() && k < 4; ++k) {
+            float dy = fabsf(pos[1] - kPedestalY[k]);
+            if (dy < bestDy) { bestDy = dy; slot = k; }
+        }
+        if (slot < 0 || slot >= (int)g_pawns.size()) continue;
+        auto& sp = g_pawns[slot];
+        SavedPawn np = sp;
+        np.ptr = a;
+        np.name04 = ReadU32(a + 0x04);
+        if (bestDy < 140.0f) {
+            memcpy(np.origPos, pos, sizeof pos);
+            ReadMem(a + g_off.actorRot, np.origRot, sizeof np.origRot);
+        }
+        np.origDrawScale = 1.0f;
+        if (g_off.actorDrawScale > 0) {
+            float ds = 1.0f;
+            if (ReadMem(a + g_off.actorDrawScale, &ds, 4) && isfinite(ds) && ds >= 0.5f && ds <= 5.0f)
+                np.origDrawScale = ds;
+        }
+        np.compHiddenApplied = false;
+        np.hasRenderHideState = false;
+        np.hasOrigMeshRot = false;
+        np.meshRotComp = 0;
+        np.hasOrigTurn = false;
+        np.turnObj = 0;
+        ObjName(a, np.name, sizeof np.name);
+        sp = np;
+        Log("customchar: adopted respawned pawn slot[%d] ptr=%08X name=%s pos=(%.0f,%.0f,%.0f)",
+            slot, (unsigned)a, np.name, pos[0], pos[1], pos[2]);
+    }
+}
+
 }  // namespace
 
 bool CustomCharActive()
@@ -730,24 +866,71 @@ bool CustomCharSuppressMovie(void* view)
 void CustomCharInspectFlash(void* view)
 {
     if (!CustomCharActive() || !CustomCharViewMatches(view)) return;
-    double frame = -1.0;
-    if (GfxMovieNumber(view, "_root._currentframe", frame)) {
+
+    // Hide residual native bottom button hints inside Flash
+    GfxMovieSetBool(view, "_root.staticButtonHints_mc._visible", false);
+    GfxMovieSetBool(view, "_global.currentMenu.buttonHints_mc._visible", false);
+    GfxMovieSetBool(view, "_root.lobby_mc.staticButtonHints_mc._visible", false);
+
+    // Execute queued Flash class-focus sync and AS2 invokes on the safe GFx thread
+    int focusReq = -1;
+    std::vector<std::string> pending;
+    {
         std::lock_guard<std::mutex> lock(g_ccMtx);
-        if (g_entryFrame < 0.0) {
-            g_entryFrame = frame;
-            Log("customchar: flash entry _currentframe=%.0f", frame);
-        } else if (fabs(frame - g_entryFrame) > 0.2) {
-            if (!g_editFrameSeen) {
-                g_editFrameSeen = true;
-                Log("customchar: flash frame changed %.0f -> %.0f (Edit)", g_entryFrame, frame);
+        focusReq = g_pendingFocusSlot;
+        g_pendingFocusSlot = -1;
+        pending.swap(g_invokeQueue);
+    }
+    if (focusReq >= 0 && focusReq < 4) {
+        static const char* const kFocusPaths[4] = {
+            "_global.currentMenu.scout_mc.buildList_mc.focused",
+            "_global.currentMenu.leader_mc.buildList_mc.focused",
+            "_global.currentMenu.soldier_mc.buildList_mc.focused",
+            "_global.currentMenu.scientist_mc.buildList_mc.focused"
+        };
+        for (int k = 0; k < 4; ++k) GfxMovieSetBool(view, kFocusPaths[k], k == focusReq);
+        Log("customchar: flash focus -> slot %d", focusReq);
+    }
+    for (const auto& fn : pending) {
+        bool ok = GfxMovieInvoke(view, fn.c_str());
+        Log("customchar: flash invoke %s -> %s", fn.c_str(), ok ? "OK" : "FAIL");
+    }
+
+    // Read real Flash menu state (_global.currentMenu._name)
+    char curMenu[64] = "";
+    if (GfxMovieText(view, "_global.currentMenu._name", curMenu, sizeof curMenu) && curMenu[0]) {
+        int wantMode = -1;
+        if (strcmp(curMenu, "selectCharacterMenu_mc") == 0) wantMode = kCCModeOverview;
+        else if (strcmp(curMenu, "modifyCharacterMenu_mc") == 0 || strcmp(curMenu, "subMenu_mc") == 0) wantMode = kCCModeEdit;
+        if (wantMode >= 0) {
+            int prev = g_subMode.load(std::memory_order_relaxed);
+            if (prev != wantMode) {
+                g_subMode.store(wantMode, std::memory_order_release);
+                Log("customchar: flash menu '%s' -> %s", curMenu, wantMode == kCCModeEdit ? "EDIT" : "OVERVIEW");
             }
-            if (g_subMode.load(std::memory_order_relaxed) != kCCModeEdit)
-                g_subMode.store(kCCModeEdit, std::memory_order_release);
-        } else if (g_editFrameSeen && fabs(frame - g_entryFrame) < 0.2) {
-            if (g_subMode.load(std::memory_order_relaxed) != kCCModeOverview)
-                g_subMode.store(kCCModeOverview, std::memory_order_release);
         }
     }
+
+    // Sync real Flash selected class slot (so VR selection and native Flash NEVER desync!)
+    char focusName[64] = "", previewPawn[64] = "";
+    int flashSlot = -1;
+    if (GfxMovieText(view, "_global.currentMenu.currentFocus._parent._name", focusName, sizeof focusName))
+        flashSlot = SlotFromFlashName(focusName);
+    if (flashSlot < 0 && GfxMovieText(view, "_global.hms.data.CharacterData.SelectedCharacter.previewPawn", previewPawn, sizeof previewPawn))
+        flashSlot = SlotFromFlashName(previewPawn);
+
+    if (flashSlot >= 0) {
+        std::lock_guard<std::mutex> lock(g_ccMtx);
+        if (flashSlot < (int)g_pawns.size()) {
+            g_nativeSlot = flashSlot;
+            if (g_pendingFocusSlot < 0 && g_curPulseMask == 0 && g_pulseQueue.empty() && g_activeSlot != flashSlot) {
+                g_activeSlot = flashSlot;
+                snprintf(g_classLabel, sizeof g_classLabel, "%s", g_pawns[flashSlot].label);
+                Log("customchar: flash synced active slot -> %d (%s)", flashSlot, g_classLabel);
+            }
+        }
+    }
+
     char txt[96] = "";
     if (GfxMovieText(view, "_root.className_txt.text", txt, sizeof txt) ||
         GfxMovieText(view, "_root.m_classText.text", txt, sizeof txt)) {
@@ -777,6 +960,9 @@ void CustomCharDeactivate(const char* reason)
     g_prevGripL = g_prevGripR = false;
     g_pinchActive = false;
     g_pulseQueue.clear();
+    g_invokeQueue.clear();
+    g_pendingFocusSlot = -1;
+    g_toggleOverviewFormReq = false;
     g_curPulseMask = 0;
     g_haptics.clear();
     g_rayOnRightWing = false;
@@ -838,9 +1024,7 @@ void CustomCharTickGame(uintptr_t cam, const float rawCamPos[3], int rawPitch, i
         g_lastRawCamYaw = rawYaw;
         g_haveRawCam = true;
         ScanHangarPawnsLocked(rawCamPos, rawPitch, rawYaw);
-        // Home native Flash cursor deterministically to slot 0 (Infiltrator/Scout) so native Edit always matches VR selection
-        for (int k = 0; k < 3; ++k) QueuePulseLocked(XINPUT_GAMEPAD_DPAD_LEFT);
-        Log("customchar: ACTIVE (mov=%08X view=%p pawns=%d activeSlot=%d nativeHomed=0 figurine=1)",
+        Log("customchar: ACTIVE (mov=%08X view=%p pawns=%d activeSlot=%d figurine=1)",
             (unsigned)mov, view, (int)g_pawns.size(), g_activeSlot);
     } else if (view) {
         g_ccView.store(view, std::memory_order_release);
@@ -856,6 +1040,14 @@ void CustomCharTickGame(uintptr_t cam, const float rawCamPos[3], int rawPitch, i
     }
 
     if (g_pawns.empty()) return;
+
+    if (now - g_lastRespawnScanAt >= 120) {
+        g_lastRespawnScanAt = now;
+        RefreshRespawnedPawnsLocked();
+    }
+
+    // Clear unused Overview form toggle flag (Transform always uses safe Flash _global.togglePreviewForm)
+    g_toggleOverviewFormReq = false;
 
     // Smooth scale, spin-in, and turntable inertia
     g_curScale += (g_targetScale - g_curScale) * (1.0f - expf(-12.0f * dt));
@@ -902,32 +1094,53 @@ void CustomCharTickGame(uintptr_t cam, const float rawCamPos[3], int rawPitch, i
             }
         }
     }
+    const bool inEditMode = (g_subMode.load(std::memory_order_relaxed) == kCCModeEdit);
+    int displaySlot = g_activeSlot;
+    if (inEditMode && g_off.actorHidden > 0 && g_off.mHidden) {
+        // In Edit mode, Kismet HIDE_PreviewAll hides the 3 non-selected pawns: NEVER hide the Kismet-visible pawn!
+        bool activeHidden = (displaySlot >= 0 && displaySlot < (int)g_pawns.size() && g_pawns[displaySlot].ptr &&
+                             IsLiveObject(g_pawns[displaySlot].ptr) &&
+                             (ReadU32(g_pawns[displaySlot].ptr + g_off.actorHidden) & g_off.mHidden) != 0);
+        if (activeHidden) {
+            for (int k = 0; k < (int)g_pawns.size(); ++k) {
+                if (g_pawns[k].ptr && IsLiveObject(g_pawns[k].ptr) &&
+                    (ReadU32(g_pawns[k].ptr + g_off.actorHidden) & g_off.mHidden) == 0) {
+                    displaySlot = k;
+                    g_activeSlot = k;
+                    break;
+                }
+            }
+        }
+    }
     for (int i = 0; i < (int)g_pawns.size(); ++i) {
         auto& sp = g_pawns[i];
         if (!sp.ptr || !IsLiveObject(sp.ptr)) continue;
-        const bool isActive = (i == g_activeSlot);
+        const bool isActive = (i == displaySlot);
+        const bool kismetVisible = (g_off.actorHidden > 0 && g_off.mHidden) &&
+                                   ((ReadU32(sp.ptr + g_off.actorHidden) & g_off.mHidden) == 0);
         SetPawnTurnDisabled(sp, true);
-        SetPawnRenderHidden(sp, !isActive);
-        if (isActive && g_hasCenterAnchor) {
+        if (inEditMode) {
+            // Never fight Kismet visibility in Edit: unhide any Kismet-visible pawn so it can NEVER vanish
+            SetPawnRenderHidden(sp, !(isActive || kismetVisible));
+        } else {
+            SetPawnRenderHidden(sp, !isActive);
+        }
+        if ((isActive || (inEditMode && kismetVisible)) && kismetVisible && g_hasCenterAnchor) {
+            float fullZ = sp.origPos[2];
+            if (sp.feetOffZ > 95.0f) fullZ += (sp.feetOffZ - 95.0f) * 0.25f;
             float pos[3] = {
                 g_centerAnchorPos[0],
                 g_centerAnchorPos[1],
-                g_centerAnchorPos[2] + tFull * (sp.origPos[2] - g_centerAnchorPos[2])
-            };
-            int rot[3] = {
-                g_centerAnchorRot[0],
-                (g_centerAnchorRot[1] - spinYawUU) & 0xFFFF,
-                g_centerAnchorRot[2]
+                g_centerAnchorPos[2] + tFull * (fullZ - g_centerAnchorPos[2])
             };
             SafeWriteVec3(sp.ptr + g_off.actorLoc, pos);
-            SafeWriteRot(sp.ptr + g_off.actorRot, rot);
-            if (g_off.pawnMesh > 0) {
-                uintptr_t pm = ReadU32(sp.ptr + g_off.pawnMesh);
-                if (pm && IsLiveObject(pm)) *(volatile uint32_t*)(pm + 0x38) |= 0x04u;
-            }
+            // Keep Actor.Rotation fixed and spin PrimitiveComponent.Rotation.Yaw so TnLocomotionTurnInPlace never walks!
+            SafeWriteRot(sp.ptr + g_off.actorRot, g_centerAnchorRot);
+            ApplyPawnMeshSpin(sp, spinYawUU);
         }
         if (canDrawScale) {
-            float targetDs = isActive ? (sp.origDrawScale * g_curScale) : 0.0001f;
+            bool showScale = isActive || (inEditMode && kismetVisible);
+            float targetDs = showScale ? (sp.origDrawScale * g_curScale) : 0.0001f;
             SafeWriteFloat(sp.ptr + g_off.actorDrawScale, targetDs);
         }
     }
@@ -1089,14 +1302,12 @@ void CustomCharTriggerPrevNext(int dir)
     std::lock_guard<std::mutex> lock(g_ccMtx);
     int n = std::max(1, (int)g_pawns.size());
     int targetSlot = (g_activeSlot + (dir > 0 ? 1 : -1) + n) % n;
-    int diff = targetSlot - g_nativeSlot;
-    uint16_t mask = (diff > 0) ? XINPUT_GAMEPAD_DPAD_RIGHT : XINPUT_GAMEPAD_DPAD_LEFT;
-    for (int i = 0; i < abs(diff); ++i) QueuePulseLocked(mask);
     g_activeSlot = targetSlot;
     g_nativeSlot = targetSlot;
+    g_pendingFocusSlot = targetSlot;
     snprintf(g_classLabel, sizeof g_classLabel, "%s", g_pawns[g_activeSlot].label);
     QueueHapticLocked(1, 0.30f, 0.024f);
-    Log("customchar: switch %s -> slot %d (%s, nativeDiff=%d)", dir > 0 ? "NEXT" : "PREV", g_activeSlot, g_classLabel, diff);
+    Log("customchar: switch %s -> slot %d (%s)", dir > 0 ? "NEXT" : "PREV", g_activeSlot, g_classLabel);
 }
 
 void CustomCharSelectSlot(int slot)
@@ -1106,31 +1317,32 @@ void CustomCharSelectSlot(int slot)
     int n = std::max(1, (int)g_pawns.size());
     if (slot >= n) slot = n - 1;
     if (slot == g_activeSlot) {
-        QueuePulseLocked(XINPUT_GAMEPAD_A);
-        g_subMode.store(kCCModeEdit, std::memory_order_release);
+        g_pendingFocusSlot = slot;
+        if (g_ccView.load(std::memory_order_acquire)) {
+            g_invokeQueue.push_back("_global.currentMenu.modifyCharacter");
+        } else {
+            QueuePulseLocked(XINPUT_GAMEPAD_A);
+        }
         QueueHapticLocked(1, 0.35f, 0.025f);
-        Log("customchar: slot %d clicked again -> entering Edit", slot);
+        Log("customchar: slot %d clicked again -> entering Edit (_global.currentMenu.modifyCharacter)", slot);
         return;
     }
-    int diff = slot - g_nativeSlot;
-    int steps = abs(diff);
-    uint16_t mask = (diff >= 0) ? XINPUT_GAMEPAD_DPAD_RIGHT : XINPUT_GAMEPAD_DPAD_LEFT;
-    for (int i = 0; i < steps; ++i) QueuePulseLocked(mask);
     g_activeSlot = slot;
     g_nativeSlot = slot;
+    g_pendingFocusSlot = slot;
     snprintf(g_classLabel, sizeof g_classLabel, "%s", g_pawns[g_activeSlot].label);
     QueueHapticLocked(1, 0.30f, 0.024f);
-    Log("customchar: select slot -> %d (%s, nativeDiff=%d)", g_activeSlot, g_classLabel, diff);
+    Log("customchar: select slot -> %d (%s)", g_activeSlot, g_classLabel);
 }
 
 void CustomCharTriggerEdit()
 {
     if (!CustomCharActive()) return;
     std::lock_guard<std::mutex> lock(g_ccMtx);
+    g_pendingFocusSlot = g_activeSlot;
     QueuePulseLocked(XINPUT_GAMEPAD_A);
-    g_subMode.store(kCCModeEdit, std::memory_order_release);
     QueueHapticLocked(1, 0.36f, 0.028f);
-    Log("customchar: Edit triggered");
+    Log("customchar: Edit (A 180ms) triggered (slot=%d)", g_activeSlot);
 }
 
 void CustomCharTriggerBack()
@@ -1139,9 +1351,8 @@ void CustomCharTriggerBack()
     std::lock_guard<std::mutex> lock(g_ccMtx);
     QueuePulseLocked(XINPUT_GAMEPAD_B);
     InvalidatePawnCountCache();
-    if (g_subMode.load(std::memory_order_relaxed) == kCCModeEdit) {
-        g_subMode.store(kCCModeOverview, std::memory_order_release);
-    } else {
+    // In Edit mode, B may step back from subMenu_mc -> modifyCharacterMenu_mc; let CustomCharInspectFlash drive mode!
+    if (g_subMode.load(std::memory_order_relaxed) != kCCModeEdit) {
         g_backExitAt.store(GetTickCount() ? GetTickCount() : 1u, std::memory_order_release);
     }
     QueueHapticLocked(1, 0.28f, 0.022f);
@@ -1152,10 +1363,14 @@ void CustomCharTriggerFaction()
 {
     if (!CustomCharActive()) return;
     std::lock_guard<std::mutex> lock(g_ccMtx);
-    QueuePulseLocked(XINPUT_GAMEPAD_Y);
+    if (g_ccView.load(std::memory_order_acquire)) {
+        g_invokeQueue.push_back("_global.toggleFactionPreview");
+    } else {
+        QueuePulseLocked(XINPUT_GAMEPAD_X);
+    }
     g_spinRemDeg += 18.0f;
     QueueHapticLocked(1, 0.32f, 0.026f);
-    Log("customchar: Faction (Y) triggered");
+    Log("customchar: Faction (_global.toggleFactionPreview) triggered");
 }
 
 void CustomCharToggleScale()
@@ -1173,31 +1388,46 @@ void CustomCharTriggerTransform()
 {
     if (!CustomCharActive()) return;
     std::lock_guard<std::mutex> lock(g_ccMtx);
-    QueuePulseLocked(XINPUT_GAMEPAD_X);
+    if (g_subMode.load(std::memory_order_relaxed) != kCCModeEdit) {
+        Log("customchar: Transform ignored in Overview (enter Edit first)");
+        return;
+    }
+    if (g_ccView.load(std::memory_order_acquire)) {
+        g_invokeQueue.push_back("_global.togglePreviewForm");
+    } else {
+        QueuePulseLocked(XINPUT_GAMEPAD_LEFT_THUMB);
+    }
     // Teletraan transform hum across both controllers
     QueueHapticLocked(0, 0.42f, 0.22f);
     QueueHapticLocked(1, 0.42f, 0.22f);
-    Log("customchar: Transform triggered");
+    Log("customchar: Transform (_global.togglePreviewForm) triggered in Edit");
+}
+
+void CustomCharTriggerNextTab()
+{
+    if (!CustomCharActive()) return;
+    std::lock_guard<std::mutex> lock(g_ccMtx);
+    if (g_ccView.load(std::memory_order_acquire)) {
+        g_invokeQueue.push_back("_global.modifyCharacterNavRight");
+    } else {
+        QueuePulseLocked(XINPUT_GAMEPAD_RIGHT_SHOULDER);
+    }
+    QueueHapticLocked(1, 0.26f, 0.020f);
+    Log("customchar: NextTab (_global.modifyCharacterNavRight) triggered");
 }
 
 void CustomCharNotifyPhysicalA()
 {
     if (!CustomCharActive() || CustomCharIsModal()) return;
-    std::lock_guard<std::mutex> lock(g_ccMtx);
-    if (g_subMode.load(std::memory_order_relaxed) == kCCModeOverview && !g_curPulseMask && g_pulseQueue.empty()) {
-        g_subMode.store(kCCModeEdit, std::memory_order_release);
-        Log("customchar: physical A -> Edit (slot=%d)", g_activeSlot);
-    }
+    // Flash _global.currentMenu._name drives kCCModeOverview -> kCCModeEdit reliably
 }
 
 void CustomCharNotifyPhysicalB()
 {
     if (!CustomCharActive() || CustomCharIsModal()) return;
     InvalidatePawnCountCache();
-    if (g_subMode.load(std::memory_order_relaxed) == kCCModeEdit) {
-        g_subMode.store(kCCModeOverview, std::memory_order_release);
-        Log("customchar: physical B -> Overview");
-    } else {
+    // Never blindly flip Edit -> Overview on physical B (nested subMenu_mc -> modifyCharacterMenu_mc is still Edit!)
+    if (g_subMode.load(std::memory_order_relaxed) != kCCModeEdit) {
         g_backExitAt.store(GetTickCount() ? GetTickCount() : 1u, std::memory_order_release);
     }
 }
@@ -1231,10 +1461,7 @@ void CustomCharPollGamePad(uint16_t& wButtons)
     if (!g_pulseQueue.empty() && (int)(now - g_nextPulseAfter) >= 0) {
         g_curPulseMask = g_pulseQueue.front().mask;
         g_pulseQueue.erase(g_pulseQueue.begin());
-        g_curPulseUntil = now + 80;
-        if (g_curPulseMask == XINPUT_GAMEPAD_A && g_subMode.load(std::memory_order_relaxed) == kCCModeOverview && !CustomCharIsModal()) {
-            g_subMode.store(kCCModeEdit, std::memory_order_release);
-        }
+        g_curPulseUntil = now + 180;
         wButtons |= g_curPulseMask;
     }
 }
@@ -1357,5 +1584,6 @@ bool CustomCharDebugCommand(const char* cmd)
     if (!_stricmp(cmd, "cc back")) { CustomCharTriggerBack(); return true; }
     if (!_stricmp(cmd, "cc xform")) { CustomCharTriggerTransform(); return true; }
     if (!_stricmp(cmd, "cc faction")) { CustomCharTriggerFaction(); return true; }
+    if (!_stricmp(cmd, "cc tab")) { CustomCharTriggerNextTab(); return true; }
     return false;
 }

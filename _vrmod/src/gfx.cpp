@@ -923,6 +923,24 @@ bool GfxMovieText(void* view, const char* path, char* outBuf, int maxLen)
     return ok;
 }
 
+bool GfxMovieInvoke(void* view, const char* method)
+{
+    if (!view || !method || !method[0]) return false;
+    GFxValue r = {};
+    bool ok = CallInvoke(view, method, &r, nullptr, 0);
+    Release(r);
+    return ok;
+}
+
+bool GfxMovieSetBool(void* view, const char* path, bool val)
+{
+    if (!view || !path || !path[0]) return false;
+    GFxValue v = {};
+    v.type = 2; // VT_Boolean
+    v.b = val ? 1 : 0;
+    return CallSet(view, path, &v);
+}
+
 void InstallValue2ASValueHook();
 void InstallGFxTranslateHook();
 

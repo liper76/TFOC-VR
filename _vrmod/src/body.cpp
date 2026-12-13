@@ -481,7 +481,7 @@ static void BodyCompFrameNow(uintptr_t comp, float l2w[16], bool updateDiag = tr
     int yaw;
     if (updateDiag) g_foresight = !g_drawnFrame.ok ? 1 : comp != g_drawnFrame.comp ? 2 : 3;
     if (!g_drawnFrame.ok || comp != g_drawnFrame.comp || !ReadPawnPlace(CameraFirstPersonPawn(), loc, &yaw)) goto done;
-    if (comp == g_robotComp && WeaponsRobotForm() && !WeaponsTransforming() && !CameraSpecialMove()) {
+    if (comp == g_robotComp && WeaponsRobotForm() && !WeaponsTransforming() && !CameraSpecialMove() && !CameraSceneOn() && !CameraPawnIsProne()) {
         const float dxy = hypotf(l2w[12] - loc[0], l2w[13] - loc[1]);
         if (dxy > 25.0f) {
             l2w[12] = loc[0];
@@ -1640,6 +1640,7 @@ Vec3 DirToComp(const CompFrame& c, Vec3 d) { return Mul(Tr(c.rot), d); }
 bool g_armSolved[2];
 bool g_armFitOn[2];   // ArmFit this frame: the arm solved at g_armFit times the robot's length (SizeLimbs sizes it so)
 float g_armFit[2];
+float g_armFitBase[2] = { 1.0f, 1.0f };
 float g_bodyTurn;  // ApplyVRBodyFrame's turn of the skeleton this frame (world yaw, UU)
 
 // Singularity-free VRIK 2-bone solver using the bend-plane normal and wrist-continuity elbow pole so turning the
@@ -3981,6 +3982,7 @@ void ArmsIK(uintptr_t comp, float* a, int n, bool liveDrawRefresh = false)
             float want = fmaxf(armM * ws - palm, 0.2f * ws);
             float f = L > 1e-3f ? fminf(fmaxf(want / (L * cf.scale), 0.30f), 1.65f) : 1.0f;
             g_armFit[s] = f;
+            g_armFitBase[s] = f;
             g_armFitOn[s] = true;
             static DWORD told[2];
             static float toldArm[2];
@@ -4007,12 +4009,13 @@ void ArmsIK(uintptr_t comp, float* a, int n, bool liveDrawRefresh = false)
                     MoveSubtree(a, n, A.clav, Mul(cRot, BoneRot(a + A.clav * 8)), clavP);
                 }
             }
-            // the bones' lengths follow the calibrated arm (f) only: ArmWidth / UpperArmWidth are the limbs' thickness
-            // (SizeLimbs), never their length - as at 23:07 (the 00:33 change scaled the lengths by them: stubby
-            // forearms, ballooning upper arms; headset 2026-11-27)
+            // Scale BOTH arm length and thickness proportionally with UpperArmWidth / ArmWidth so slim arms
+            // shrink uniformly without flattening or segment gaps; SolveVRArm's stretch smoothly reaches if outstretched.
+            const float upperPref = fminf(fmaxf(g_cfg.upperArmWidth, 0.55f), 1.35f);
+            const float forePref  = fminf(fmaxf(g_cfg.armWidth, 0.55f), 1.35f);
             float stretch = 1.0f;
-            SolveVRArm(a, n, s, handWant, handPos, bodyFwd, up, Scl(right, s ? 1.0f : -1.0f), rawCtrl.col(0), rawCtrl.col(2), f, f, stretch);
-            g_armFit[s] *= stretch;
+            SolveVRArm(a, n, s, handWant, handPos, bodyFwd, up, Scl(right, s ? 1.0f : -1.0f), rawCtrl.col(0), rawCtrl.col(2), f * upperPref, f * forePref, stretch);
+            g_armFit[s] = f * forePref * stretch;
         } else {
             float k2 = fminf(fmaxf(g_cfg.armSize, 0.1f), 2.0f), k1 = k2 * fminf(fmaxf(g_cfg.limbThickness, 0.1f), 2.0f);
             if (g_cfg.armJoin != 1) k1 = k2 = 1.0f;
@@ -5001,21 +5004,22 @@ void SizeLimbs(float* a, int n)
         if (g_armFitOn[s] && g_armSolved[s]) {
             usedArmFit = true;
             const float f = g_armFit[s];
-            // The arm sizing of 2026-11-26 23:07 (headset 2026-11-27: the later per-segment-ratio rewrite made almost
-            // every character's arms worse): segment length from the solve, width per bone, clamped so plates
-            // never crush into each other or pull the joints apart.
+            const float fBase = (g_armFitBase[s] > 0.05f) ? g_armFitBase[s] : f;
+            // Uniform proportional segment scale (uLenS / fLenS already includes UpperArmWidth / ArmWidth);
+            // apply only the residual radial pinch when outstretched so bent slim arms stay 100% proportional.
             const float uLenS = (A.bindOk && A.l1Ref > 1.0f) ? (Len(Sub(E, S)) / A.l1Ref) : f;
             const float fLenS = (A.bindOk && A.l2Ref > 1.0f) ? (Len(Sub(wrist, E)) / A.l2Ref) : f;
             const float handEff = hand * (g_isBruticus ? fLenS : 1.0f);
             const float baseW = fminf(fmaxf(g_cfg.armWidth, 0.15f), 1.8f);
             const float upperW = fminf(fmaxf(g_cfg.upperArmWidth, 0.15f), 1.8f);
-            float wUpper = uLenS * upperW;
-            if (show < 2) wUpper = fminf(wUpper, uLenS * 1.15f);
+            const float effUpperW = (show < 2) ? fminf(upperW, 1.15f) : upperW;
+            const float resUpperPinch = fminf(fmaxf((fBase * effUpperW) / fmaxf(uLenS, 0.05f), 0.72f), 1.25f);
+            const float resForePinch  = fminf(fmaxf((fBase * baseW) / fmaxf(fLenS, 0.05f), 0.72f), 1.25f);
+            float wUpper = uLenS * resUpperPinch;
             Vec3 ax1 = Nrm(Sub(E, S)), ax2 = Nrm(Sub(wrist, E));
-            const float upperPinchW = (show < 2) ? fminf(upperW, 1.15f) : upperW;
             if (g_anisoHookOn) {
-                localSeg[s * 2 + 1] = MakeRadialPinchSeg(S, ax1, upperPinchW);
-                localSeg[s * 2 + 2] = MakeRadialPinchSeg(E, ax2, baseW);
+                localSeg[s * 2 + 1] = MakeRadialPinchSeg(S, ax1, resUpperPinch);
+                localSeg[s * 2 + 2] = MakeRadialPinchSeg(E, ax2, resForePinch);
             }
             int top = A.clav >= 0 && IsUnder(A.shoulder, A.clav) ? A.clav : A.shoulder;
             for (int i = top; i < n; i++) {
@@ -5943,7 +5947,7 @@ void NoteHead(uintptr_t comp, const float* a, int n)
         for (int i = 0; i < 16; i++) { uint32_t u = ReadU32(comp + l2wOff + i * 4); memcpy(&m[i], &u, 4); }
     }
     BodyCompFrameNow(comp, m);   // (the frame it will be drawn with: walking, the last one is a step behind)
-    if (comp == g_robotComp && WeaponsRobotForm() && !WeaponsTransforming() && !CameraSpecialMove()) {
+    if (comp == g_robotComp && WeaponsRobotForm() && !WeaponsTransforming() && !CameraSpecialMove() && !CameraSceneOn() && !CameraPawnIsProne()) {
         float pLoc[3] = {};
         int pYaw = 0;
         if (ReadPawnPlace(CameraFirstPersonPawn(), pLoc, &pYaw)) {
@@ -6234,7 +6238,7 @@ static float MeshYaw(uintptr_t comp)
 volatile DWORD g_puppetWantTick;
 volatile uintptr_t g_puppetUsed;     // the puppet the eyes are in: its head is hidden (fresh: g_puppetUsedTick)
 volatile DWORD g_puppetUsedTick;
-struct Puppet { uintptr_t comp; float head[3]; float yaw; float boneYaw; DWORD tick; float eye[3], face[3]; float headRot[9]; bool headRotOk; bool playerTag; };
+struct Puppet { uintptr_t comp; float head[3]; float yaw; float boneYaw; DWORD tick; float eye[3], face[3]; float headRot[9]; bool headRotOk; bool playerTag; bool isDmg; };
 
 // The yaw (UU) of a bone's X axis in its component (FBoneAtom quat xyzw at a[b*8]): a turn the animation makes
 // inside the component (root motion left in the bones) - the component's own yaw does not show it.
@@ -6269,7 +6273,7 @@ static void ApplyVRBodyFrame(uintptr_t comp, float* a, int n, bool liveDrawRefre
     g_bodyTurn = 0.0f;
     uintptr_t pawn = CameraFirstPersonPawn();
     float head = 0.0f;
-    if (!g_cfg.bodyFacesHead || !pawn || CameraSceneOn() || BodyExecutionAnimActive(pawn) ||
+    if (!g_cfg.bodyFacesHead || !pawn || CameraSceneOn() || CameraPawnIsProne() || BodyExecutionAnimActive(pawn) ||
         (CameraSpecialMove() && !CameraGrappleAirborne() && !LeverInteractionActive()) ||
         WeaponsMountedTurret(pawn) || !CameraHeadYaw(&head)) {
         if (!liveDrawRefresh) {
@@ -6554,10 +6558,11 @@ Puppet g_puppets[kMaxPuppets];
 CRITICAL_SECTION g_puppetLock;
 bool g_puppetLockInit;
 
-static bool IsPlayerPuppet(uintptr_t comp, bool* outPlayerTag = nullptr)
+static bool IsPlayerPuppet(uintptr_t comp, bool* outPlayerTag = nullptr, bool* outIsDmg = nullptr)
 {
     if (outPlayerTag) *outPlayerTag = false;
-    static struct { uintptr_t comp, actor; bool ok, playerTag; } seen[64];
+    if (outIsDmg) *outIsDmg = false;
+    static struct { uintptr_t comp, actor; bool ok, playerTag, isDmg; } seen[64];
     static int n, next;
     static uintptr_t pkgAt;
     static int setOff = -2, hidOff = -2;
@@ -6576,7 +6581,7 @@ static bool IsPlayerPuppet(uintptr_t comp, bool* outPlayerTag = nullptr)
     int i = 0;
     for (; i < n; i++) if (seen[i].comp == comp && seen[i].actor == actor) break;
     if (i == n) {
-        bool ok = false, ptag = false;
+        bool ok = false, ptag = false, dmg = false;
         if (pkgAt && IsObject(actor) && IsA(actor, cls)) {
             uintptr_t set = ReadU32(actor + setOff);
             ok = IsObject(set) && Outermost(set) == pkgAt;
@@ -6589,13 +6594,15 @@ static bool IsPlayerPuppet(uintptr_t comp, bool* outPlayerTag = nullptr)
                 if (ch[0] && ContainsCI(sn, ch)) ok = true;
             }
             ptag = (strstr(an, "Player") != nullptr) || (strstr(sn, "Player") != nullptr);
-            Log("body: cinematic puppet %s (%s)%s", an, sn, ok ? " - the player's" : "");
+            dmg = ContainsCI(sn, "DMG_") || ContainsCI(sn, "_DMG");
+            Log("body: cinematic puppet %s (%s)%s%s", an, sn, ok ? " - the player's" : "", dmg ? " [DMG]" : "");
         }
         if (n < 64) i = n++;
         else i = next++ % 64;
-        seen[i].comp = comp; seen[i].actor = actor; seen[i].ok = ok; seen[i].playerTag = ptag;
+        seen[i].comp = comp; seen[i].actor = actor; seen[i].ok = ok; seen[i].playerTag = ptag; seen[i].isDmg = dmg;
     }
     if (outPlayerTag) *outPlayerTag = seen[i].playerTag;
+    if (outIsDmg) *outIsDmg = seen[i].isDmg;
     return seen[i].ok && !(ReadU32(actor + hidOff) & hidMask);
 }
 
@@ -6605,8 +6612,8 @@ static void NotePuppet(uintptr_t comp, float* a, int n)
     static int l2wOff = -2;
     if (l2wOff == -2) l2wOff = PropOffset("Engine.PrimitiveComponent.LocalToWorld");
     int h = g_sk.head;
-    bool playerTag = false;
-    if (l2wOff <= 0 || h < 0 || h >= n || n != g_sk.n || !IsPlayerPuppet(comp, &playerTag)) return;
+    bool playerTag = false, isDmg = false;
+    if (l2wOff <= 0 || h < 0 || h >= n || n != g_sk.n || !IsPlayerPuppet(comp, &playerTag, &isDmg)) return;
     float m[16] = {};
     if (!ReadMem(comp + l2wOff, m, sizeof m)) {
         for (int i = 0; i < 16; i++) { uint32_t u = ReadU32(comp + l2wOff + i * 4); memcpy(&m[i], &u, 4); }
@@ -6620,6 +6627,7 @@ static void NotePuppet(uintptr_t comp, float* a, int n)
     if (!FaceWorld(a, n, m, q.eye, q.face)) memset(q.face, 0, sizeof q.face);
     q.headRotOk = HeadRotWorld(a, n, m, q.headRot);
     q.playerTag = playerTag;
+    q.isDmg = isDmg;
     q.tick = GetTickCount();
     if (!g_puppetLockInit) return;
     EnterCriticalSection(&g_puppetLock);
@@ -8181,7 +8189,7 @@ static void RunRobotVRIK(uintptr_t comp, float* a, int n, bool liveDrawRefresh)
             SetEmptyHandWeaponHidden(0, false);
             UpdateBruticusShield(ObjOuter(comp), false);
         }
-        if (!vrik3p && (CameraSceneOn() || WeaponsTransforming() || xEnv > 0.01f)) {
+        if (!vrik3p && (CameraFirstPersonPawn() != 0 || CameraSceneOn() || WeaponsTransforming() || xEnv > 0.01f)) {
             if (g_cfg.transformMode == 1 && !CameraSceneOn()) {
                 FindArms(g_sk.mesh);
                 HideRobotTorsoKeepLimbs(a, n);
@@ -11890,6 +11898,28 @@ int BodyPlayerPuppetCount()
     }
     LeaveCriticalSection(&g_puppetLock);
     return cnt;
+}
+
+bool BodyDamagedPlayerPuppetActive()
+{
+    if (!g_puppetLockInit) return false;
+    DWORD now = GetTickCount();
+    bool found = false;
+    EnterCriticalSection(&g_puppetLock);
+    for (int i = 0; i < kMaxPuppets; i++) {
+        if (g_puppets[i].comp && g_puppets[i].isDmg && now - g_puppets[i].tick <= 250 && IsPlayerPuppet(g_puppets[i].comp)) {
+            found = true;
+            break;
+        }
+    }
+    LeaveCriticalSection(&g_puppetLock);
+    return found;
+}
+
+void BodyClearPuppetUsed()
+{
+    g_puppetUsed = 0;
+    g_puppetUsedTick = 0;
 }
 
 bool BodyHeadWorld(float out[3])

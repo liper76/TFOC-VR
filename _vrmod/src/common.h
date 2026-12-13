@@ -214,8 +214,6 @@ struct Config {
     int   chaseAutoFirstPerson = 1; // ... and goes to the driver's seat while it is pulled in under 40% of its distance
     int   vehicleHeadAim = 0;       // (no longer used: in vehicle form the head steers, the right controller shoots)
     float boostSteerLead = 0.25f;   // vehicle boost: seconds of the vehicle's own turn counted ahead when it steers to the arrow
-    float vehicleViewFollow = 0.30f; // vehicle form: seconds to ease view heading toward vehicle yaw (0 = off)
-    float vehicleViewReturn = 2.5f;  // vehicle form: seconds after right-stick look-aside before easing back to heading
     float vehicleEyeHeight = 154.6557f;  // vehicle form: eye height above the pawn origin
     float vehicleEyeForward = 20.9122f; // vehicle form: eye offset forward (negative = behind)
     int   cameraMode = 1;       // 0 = third person (game camera), 1 = first person (at the pawn's eyes)
@@ -517,6 +515,8 @@ float BodyCurrentVRBodyYaw();
 bool BodyNoVrMelee();
 bool BodyPawnNativeCrouching(uintptr_t pawn);
 int  BodyPlayerPuppetCount();
+bool BodyDamagedPlayerPuppetActive();
+void BodyClearPuppetUsed();
 bool BodyGrimlockDashOrBashAttack(float& outDamage, uintptr_t& outDamageType, float& outMomentum);
 bool BodyNativeMeleeBusy(float& progress01);
 void BodyTriggerNativeKick();
@@ -680,6 +680,8 @@ void* GfxMovieView(uintptr_t player);
 bool GfxMovieNumber(void* view, const char* path, double& outVal);
 bool GfxMovieBool(void* view, const char* path, bool& outVal);
 bool GfxMovieText(void* view, const char* path, char* outBuf, int maxLen);
+bool GfxMovieInvoke(void* view, const char* method);
+bool GfxMovieSetBool(void* view, const char* path, bool val);
 bool CameraIsL01BridgeLookAround();
 bool CameraIsL01ControlConfirmContext();
 bool GfxStoreBuyNode();                // gfx.cpp: buys the selected upgrade node if it can be bought (game thread)
