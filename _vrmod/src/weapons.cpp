@@ -723,12 +723,35 @@ static void FlashScan(uintptr_t pawn, bool robot, uintptr_t formObj)
     static int loggedN = 0;
     static uintptr_t cachedComps[32];
     static int cachedN = 0;
-    // Keep EVERY previously discovered pooled muzzle flash component pinned to the barrel tip on EVERY frame!
+    static uintptr_t s_lastCachePawn = 0;
+    if (pawn != s_lastCachePawn) {
+        s_lastCachePawn = pawn;
+        cachedN = 0;
+        loggedN = 0;
+    }
+    auto isFlashTemplate = [&](const char* name) -> bool {
+        bool fl = (strstr(name, "Muzzle") || strstr(name, "Flash")) &&
+                  !strstr(name, "Tracer") && !strstr(name, "Hit") && !strstr(name, "Impact") && !strstr(name, "Explosion");
+        if (!fl && !robot)
+            fl = strstr(name, "Turret") || strstr(name, "Tracer") || strstr(name, "Auto") ||
+                 strstr(name, "Cannon") || strstr(name, "Fire");
+        return fl;
+    };
+    // Keep EVERY previously discovered pooled muzzle flash component pinned to the barrel tip on EVERY frame,
+    // while evicting recycled HmParticleEffectManagerComponent slots immediately if their Template/Outer changed!
+    int wr = 0;
     for (int ci = 0; ci < cachedN; ci++) {
         uintptr_t o = cachedComps[ci];
         if (!o || !IsLiveObject(o) || ObjClass(o) != cls) continue;
+        uintptr_t outer = ObjOuter(o);
+        if (outer != pawn && (!curWep || outer != curWep) && (!formObj || outer != formObj)) continue;
+        uintptr_t t = ReadU32(o + tmplOff);
+        char tmplNm[128] = "";
+        if (!t || !IsLiveObject(t) || !ObjName(t, tmplNm, sizeof tmplNm) || !isFlashTemplate(tmplNm)) continue;
+        cachedComps[wr++] = o;
         pinFlashComp(o, false);
     }
+    cachedN = wr;
 
     const bool wantScan = !robot || WeaponsAnimActive() || (s_scanUntil && (int)(s_scanUntil - now) > 0) || cachedN == 0;
     if (!wantScan) return;
@@ -742,12 +765,7 @@ static void FlashScan(uintptr_t pawn, bool robot, uintptr_t formObj)
         uintptr_t t = ReadU32(o + tmplOff);
         char name[128] = "";
         if (!t || !ObjName(t, name, sizeof name)) continue;
-        bool isFlash = (strstr(name, "Muzzle") || strstr(name, "Flash")) &&
-                       !strstr(name, "Tracer") && !strstr(name, "Hit") && !strstr(name, "Impact") && !strstr(name, "Explosion");
-        if (!isFlash && !robot)
-            isFlash = strstr(name, "Turret") || strstr(name, "Tracer") || strstr(name, "Auto") ||
-                      strstr(name, "Cannon") || strstr(name, "Fire");
-        if (!isFlash) continue;
+        if (!isFlashTemplate(name)) continue;
         bool known = false;
         for (int ci = 0; ci < cachedN; ci++) if (cachedComps[ci] == o) { known = true; break; }
         if (!known && cachedN < 32) cachedComps[cachedN++] = o;

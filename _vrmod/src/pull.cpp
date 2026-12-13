@@ -127,7 +127,21 @@ uintptr_t World()
 
 bool InitOffsets()
 {
-    if (g_off.ready) return true;
+    if (g_off.ready) {
+        if (g_off.baseMesh < 0 || g_off.pickupEffect < 0 || g_off.customPickupEffect < 0 || g_off.reattach < 0) {
+            static DWORD s_lastLazyTry = 0;
+            DWORD now = GetTickCount();
+            if (!s_lastLazyTry || now - s_lastLazyTry >= 500u) {
+                s_lastLazyTry = now ? now : 1u;
+                if (g_off.baseMesh < 0) g_off.baseMesh = PropOffset("TransGame.TnPickupFactory.OptionalBaseMesh");
+                if (g_off.baseMesh < 0) g_off.baseMesh = PropOffset("Engine.PickupFactory.BaseMesh");
+                if (g_off.pickupEffect < 0) g_off.pickupEffect = PropOffset("TransGame.TnPickupFactory.PickupEffect");
+                if (g_off.customPickupEffect < 0) g_off.customPickupEffect = PropOffset("TransGame.TnPickupFactory.CustomPickupEffect");
+                if (g_off.reattach < 0) g_off.reattach = PropOffset("Engine.ActorComponent.bNeedsReattach", &g_off.reattachMask);
+            }
+        }
+        return true;
+    }
     if (g_off.failed) return false;
     g_exe = (uintptr_t)GetModuleHandleW(nullptr);
     g_off.location = PropOffset("Engine.Actor.Location");
@@ -447,7 +461,8 @@ int BrutKindOf(uintptr_t actor)
                      strstr(cn, "FracturedStaticMeshPart") ||
                      strstr(cn, "TnThrowable") || strstr(cn, "RigidBody") || strstr(cn, "RB_") ||
                      strstr(cn, "Ragdoll") || strstr(cn, "KAsset")) k = kBrutChunk;
-            else if (strstr(cn, "DestructibleActor") || strstr(cn, "FracturedStaticMeshActor")) k = kBrutDestruct;
+            else if (strstr(cn, "DestructibleActor") || strstr(cn, "FracturedStaticMeshActor") ||
+                     (strstr(cn, "Objective") && !strstr(cn, "Pickup") && !strstr(cn, "Marker"))) k = kBrutDestruct;
         }
         g_brutClsById[id] = c;
         g_brutKindById[id] = (int8_t)k;
@@ -518,12 +533,13 @@ Vec3f DrawnOffset(uintptr_t a, float* radius = nullptr)
     uint32_t comps[32];
     int n = std::min((int)arr[1], 32);
     if (!Read(arr[0], comps, n * 4)) return { 0, 0, 0 };
+    uintptr_t bm = (g_off.baseMesh >= 0) ? ReadU32(a + g_off.baseMesh) : 0;
     Vec3f bestOff = { 0, 0, 0 };
     float bestRad = 30.0f, bestScore = -1e9f;
     bool found = false;
     for (int i = 0; i < n; i++) {
         char cn[96];
-        if (!comps[i] || !ClassName(comps[i], cn, sizeof cn) || !strstr(cn, "MeshComponent")) continue;
+        if (!comps[i] || (bm && comps[i] == bm) || !ClassName(comps[i], cn, sizeof cn) || !strstr(cn, "MeshComponent")) continue;
         bool ok = false;
         if (g_off.hidden >= 0 && (ReadU32(comps[i] + g_off.hidden, &ok) & g_off.hiddenMask)) continue;
         float b[7];   // FBoxSphereBounds (world): origin, extent, radius
@@ -626,6 +642,12 @@ struct Flight {
     float compScale0;
     Vec3f compScale3D0;
     int meshRot0[3], worldRot0[3];
+    uint32_t peAbsT0, peAbsR0, peAbsS0;
+    Vec3f peTrans0, peOffset, peWorldScale0;
+    float peCompScale0;
+    Vec3f peCompScale3D0;
+    int peRot0[3], peWorldRot0[3];
+    bool peMoved;
     uintptr_t baseMeshes[8];
     int nBase;
     bool meshDetached, rbWasDyn;
@@ -792,61 +814,69 @@ void WritePickupMeshPos(uintptr_t comp, const Vec3f& p, const int rot[3] = nullp
         *(volatile uint32_t*)(comp + g_off.needsUpdXform) = ReadU32(comp + g_off.needsUpdXform) | g_off.needsUpdXformMask;
 }
 
+static void RestoreDetachedCompState(uintptr_t comp, uint32_t absT0, uint32_t absR0, uint32_t absS0,
+                                     const Vec3f& trans0, const int rot0[3], float compScale0, const Vec3f& compScale3D0)
+{
+    if (!comp || !IsLiveObject(comp) || !ObjClass(comp) || g_off.absT < 0 || !g_off.absTMask || g_off.translation < 0) return;
+    *(volatile uint32_t*)(comp + g_off.absT) = (ReadU32(comp + g_off.absT) & ~g_off.absTMask) | (absT0 & g_off.absTMask);
+    memcpy((void*)(comp + g_off.translation), &trans0, sizeof trans0);
+    if (g_off.absR >= 0 && g_off.absRMask && g_off.compRot >= 0) {
+        *(volatile uint32_t*)(comp + g_off.absR) = (ReadU32(comp + g_off.absR) & ~g_off.absRMask) | (absR0 & g_off.absRMask);
+        memcpy((void*)(comp + g_off.compRot), rot0, 12);
+    }
+    if (g_off.absS >= 0 && g_off.absSMask) {
+        *(volatile uint32_t*)(comp + g_off.absS) = (ReadU32(comp + g_off.absS) & ~g_off.absSMask) | (absS0 & g_off.absSMask);
+        if (g_off.compScale >= 0) memcpy((void*)(comp + g_off.compScale), &compScale0, sizeof compScale0);
+        if (g_off.compScale3D >= 0) memcpy((void*)(comp + g_off.compScale3D), &compScale3D0, sizeof compScale3D0);
+    }
+    if (g_off.needsUpdXform >= 0 && g_off.needsUpdXformMask)
+        *(volatile uint32_t*)(comp + g_off.needsUpdXform) = ReadU32(comp + g_off.needsUpdXform) | g_off.needsUpdXformMask;
+    if (g_off.reattach >= 0 && g_off.reattachMask)
+        *(volatile uint32_t*)(comp + g_off.reattach) = ReadU32(comp + g_off.reattach) | g_off.reattachMask;
+}
+
+static void SetCompHiddenReattach(uintptr_t comp, bool hide)
+{
+    if (!comp || !IsLiveObject(comp) || !ObjClass(comp) || g_off.hidden < 0 || !g_off.hiddenMask) return;
+    if (hide) *(volatile uint32_t*)(comp + g_off.hidden) |= g_off.hiddenMask;
+    else      *(volatile uint32_t*)(comp + g_off.hidden) &= ~g_off.hiddenMask;
+    if (g_off.reattach >= 0 && g_off.reattachMask)
+        *(volatile uint32_t*)(comp + g_off.reattach) |= g_off.reattachMask;
+}
+
 void RestorePickupMeshState(uintptr_t actor, uintptr_t pm, bool detached, const Vec3f& home,
                             uint32_t absT0, uint32_t absR0, uint32_t absS0,
                             const Vec3f& meshTrans0, const int meshRot0[3], float compScale0, const Vec3f& compScale3D0,
                             const uintptr_t baseMeshes[8], int nBase)
 {
     if (nBase > 0 && g_off.hidden >= 0 && g_off.hiddenMask) {
-        for (int i = 0; i < nBase; i++) {
-            uintptr_t c = baseMeshes[i];
-            if (c && IsLiveObject(c) && ObjClass(c)) {
-                *(volatile uint32_t*)(c + g_off.hidden) &= ~g_off.hiddenMask;
-                if (g_off.reattach >= 0 && g_off.reattachMask)
-                    *(volatile uint32_t*)(c + g_off.reattach) |= g_off.reattachMask;
-            }
-        }
+        for (int i = 0; i < nBase; i++) SetCompHiddenReattach(baseMeshes[i], false);
     }
     if (!detached) return;
     if (actor && Alive(actor)) {
-        if (pm && IsLiveObject(pm) && ObjClass(pm) && g_off.absT >= 0 && g_off.absTMask && g_off.translation >= 0) {
-            *(volatile uint32_t*)(pm + g_off.absT) = (ReadU32(pm + g_off.absT) & ~g_off.absTMask) | (absT0 & g_off.absTMask);
-            memcpy((void*)(pm + g_off.translation), &meshTrans0, sizeof meshTrans0);
-            if (g_off.absR >= 0 && g_off.absRMask && g_off.compRot >= 0) {
-                *(volatile uint32_t*)(pm + g_off.absR) = (ReadU32(pm + g_off.absR) & ~g_off.absRMask) | (absR0 & g_off.absRMask);
-                memcpy((void*)(pm + g_off.compRot), meshRot0, 12);
-            }
-            if (g_off.absS >= 0 && g_off.absSMask) {
-                *(volatile uint32_t*)(pm + g_off.absS) = (ReadU32(pm + g_off.absS) & ~g_off.absSMask) | (absS0 & g_off.absSMask);
-                if (g_off.compScale >= 0) memcpy((void*)(pm + g_off.compScale), &compScale0, sizeof compScale0);
-                if (g_off.compScale3D >= 0) memcpy((void*)(pm + g_off.compScale3D), &compScale3D0, sizeof compScale3D0);
-            }
-            if (g_off.needsUpdXform >= 0 && g_off.needsUpdXformMask)
-                *(volatile uint32_t*)(pm + g_off.needsUpdXform) = ReadU32(pm + g_off.needsUpdXform) | g_off.needsUpdXformMask;
-            if (g_off.reattach >= 0 && g_off.reattachMask)
-                *(volatile uint32_t*)(pm + g_off.reattach) = ReadU32(pm + g_off.reattach) | g_off.reattachMask;
-        }
+        RestoreDetachedCompState(pm, absT0, absR0, absS0, meshTrans0, meshRot0, compScale0, compScale3D0);
         MoveActor(actor, home, true);
     }
 }
 
 void RestorePickupMesh(Flight& f)
 {
-    if (f.pickupEffect && IsLiveObject(f.pickupEffect) && ObjClass(f.pickupEffect) && g_off.hidden >= 0 && g_off.hiddenMask)
-        *(volatile uint32_t*)(f.pickupEffect + g_off.hidden) &= ~g_off.hiddenMask;
+    SetCompHiddenReattach(f.pickupEffect, false);
+    if (f.meshDetached && f.peMoved && f.pickupEffect) {
+        RestoreDetachedCompState(f.pickupEffect, f.peAbsT0, f.peAbsR0, f.peAbsS0,
+                                 f.peTrans0, f.peRot0, f.peCompScale0, f.peCompScale3D0);
+    }
     RestorePickupMeshState(f.actor, f.pickupMesh, f.meshDetached, f.home, f.absT0, f.absR0, f.absS0,
                            f.meshTrans0, f.meshRot0, f.compScale0, f.compScale3D0, f.baseMeshes, f.nBase);
     f.nBase = 0;
     f.meshDetached = false;
+    f.peMoved = false;
 }
 
 void TouchFactoryAt(Flight& f, uintptr_t pawn, const Vec3f& to)
 {
-    for (int i = 0; i < f.nBase; i++)
-        if (f.baseMeshes[i] && IsLiveObject(f.baseMeshes[i]) && g_off.hidden >= 0 && g_off.hiddenMask)
-            *(volatile uint32_t*)(f.baseMeshes[i] + g_off.hidden) |= g_off.hiddenMask;
-    if (f.pickupEffect && IsLiveObject(f.pickupEffect) && g_off.hidden >= 0 && g_off.hiddenMask)
-        *(volatile uint32_t*)(f.pickupEffect + g_off.hidden) |= g_off.hiddenMask;
+    for (int i = 0; i < f.nBase; i++) SetCompHiddenReattach(f.baseMeshes[i], true);
+    SetCompHiddenReattach(f.pickupEffect, true);
     MoveActor(f.actor, to, true);
     MoveActor(pawn, to, false);
     Vec3f pawnAfter;
@@ -855,11 +885,8 @@ void TouchFactoryAt(Flight& f, uintptr_t pawn, const Vec3f& to)
         if (dx * dx + dy * dy + dz * dz > 4.0f) MoveActor(pawn, to, true);
     }
     MoveActor(f.actor, f.home, true);
-    if (f.pickupEffect && IsLiveObject(f.pickupEffect) && g_off.hidden >= 0 && g_off.hiddenMask)
-        *(volatile uint32_t*)(f.pickupEffect + g_off.hidden) &= ~g_off.hiddenMask;
-    for (int i = 0; i < f.nBase; i++)
-        if (f.baseMeshes[i] && IsLiveObject(f.baseMeshes[i]) && g_off.hidden >= 0 && g_off.hiddenMask)
-            *(volatile uint32_t*)(f.baseMeshes[i] + g_off.hidden) &= ~g_off.hiddenMask;
+    SetCompHiddenReattach(f.pickupEffect, false);
+    for (int i = 0; i < f.nBase; i++) SetCompHiddenReattach(f.baseMeshes[i], false);
 }
 
 // a hand in the world: position and pointing direction; rel = offset from the pawn (world axes)
@@ -899,6 +926,11 @@ struct PickupProp {
     Vec3f meshTrans0, meshBoundsOff, compScale3D0, worldScale0;
     float compScale0;
     int meshRot0[3];
+    uint32_t peAbsT0, peAbsR0, peAbsS0;
+    Vec3f peTrans0, peOffset, peCompScale3D0, peWorldScale0;
+    float peCompScale0;
+    int peRot0[3];
+    bool peMoved;
     uintptr_t baseMeshes[8];
     int nBase;
     Vec3f drawn;
@@ -948,6 +980,22 @@ static bool PickupWorldCenter(uintptr_t actor, const Vec3f& loc, Vec3f& outCente
             if (Read(pm + g_off.bounds, b, sizeof b) && b[6] > 1.0f && isfinite(b[0]) && isfinite(b[1]) && isfinite(b[2])) {
                 outCenter = { b[0], b[1], b[2] };
                 if (outRadius) *outRadius = fminf(b[6], 150.0f);
+                return true;
+            }
+        }
+        uintptr_t pe = (g_off.pickupEffect >= 0) ? ReadU32(actor + g_off.pickupEffect) : 0;
+        if (pe && IsLiveObject(pe) && ObjClass(pe)) {
+            float b[7];
+            if (Read(pe + g_off.bounds, b, sizeof b) && b[6] > 1.0f && isfinite(b[0]) && isfinite(b[1]) && isfinite(b[2])) {
+                outCenter = { b[0], b[1], b[2] };
+                if (outRadius) *outRadius = fminf(b[6], 150.0f);
+                return true;
+            }
+            Vec3f wp = {}, ws0 = {};
+            int wr0[3] = {};
+            if (ExtractCompWorldTransform(pe, wp, wr0, ws0) && (wp.x * wp.x + wp.y * wp.y + wp.z * wp.z) > 1.0f) {
+                outCenter = wp;
+                if (outRadius) *outRadius = 30.0f;
                 return true;
             }
         }
@@ -1065,6 +1113,11 @@ static void ReleasePickupPropSlot(PickupProp& pp, bool moveFactoryHome)
 {
     if (!pp.actor) return;
     if (PickupPropValid(pp)) {
+        SetCompHiddenReattach(pp.pickupEffect, false);
+        if (pp.meshMode && pp.peMoved && pp.pickupEffect) {
+            RestoreDetachedCompState(pp.pickupEffect, pp.peAbsT0, pp.peAbsR0, pp.peAbsS0,
+                                     pp.peTrans0, pp.peRot0, pp.peCompScale0, pp.peCompScale3D0);
+        }
         RestorePickupMeshState(pp.actor, pp.pickupMesh, pp.meshMode, pp.home, pp.absT0, pp.absR0, pp.absS0,
                                pp.meshTrans0, pp.meshRot0, pp.compScale0, pp.compScale3D0, pp.baseMeshes, pp.nBase);
         if (moveFactoryHome && pp.factory && !pp.meshMode) MoveActor(pp.actor, pp.home, true);
@@ -1072,6 +1125,15 @@ static void ReleasePickupPropSlot(PickupProp& pp, bool moveFactoryHome)
                          pp.factory ? kVrPropFactory : 0, true);
     }
     pp = {};
+}
+
+static void WritePickupPairPos(uintptr_t pm, uintptr_t pe, bool peMoved, const Vec3f& pos,
+                               const Vec3f& meshBoundsOff, const Vec3f& peOffset,
+                               const int rot[3], const Vec3f& worldScale, const Vec3f& peWorldScale)
+{
+    WritePickupMeshPos(pm, { pos.x - meshBoundsOff.x, pos.y - meshBoundsOff.y, pos.z - meshBoundsOff.z }, rot, &worldScale);
+    if (peMoved && pe && pe != pm)
+        WritePickupMeshPos(pe, { pos.x - peOffset.x, pos.y - peOffset.y, pos.z - peOffset.z }, rot, &peWorldScale);
 }
 
 void StartFlight(int i)
@@ -1113,6 +1175,17 @@ void StartFlight(int i)
         g_fly.worldScale0 = existing->worldScale0;
         memcpy(g_fly.meshRot0, existing->meshRot0, sizeof g_fly.meshRot0);
         memcpy(g_fly.worldRot0, existing->rot, sizeof g_fly.worldRot0);
+        g_fly.peAbsT0 = existing->peAbsT0;
+        g_fly.peAbsR0 = existing->peAbsR0;
+        g_fly.peAbsS0 = existing->peAbsS0;
+        g_fly.peTrans0 = existing->peTrans0;
+        g_fly.peOffset = existing->peOffset;
+        g_fly.peCompScale0 = existing->peCompScale0;
+        g_fly.peCompScale3D0 = existing->peCompScale3D0;
+        g_fly.peWorldScale0 = existing->peWorldScale0;
+        memcpy(g_fly.peRot0, existing->peRot0, sizeof g_fly.peRot0);
+        memcpy(g_fly.peWorldRot0, existing->rot, sizeof g_fly.peWorldRot0);
+        g_fly.peMoved = existing->peMoved;
         g_fly.nBase = existing->nBase;
         for (int k = 0; k < existing->nBase && k < 8; k++) g_fly.baseMeshes[k] = existing->baseMeshes[k];
         if (existing->meshMode && existing->pickupMesh && IsLiveObject(existing->pickupMesh)) {
@@ -1125,18 +1198,20 @@ void StartFlight(int i)
         *existing = {};   // ownership returned cleanly to g_fly without restoring back to pedestal!
     } else if (p.factory && g_off.pickupMesh >= 0 && g_off.absT >= 0 && g_off.absTMask && g_off.translation >= 0) {
         // For PickupFactory actors with a dedicated PickupMesh (health cubes / ammo crates / weapons on pedestals),
-        // detach ONLY PickupMesh via AbsoluteTranslation|Rotation|Scale so the pedestal platform stays 100% anchored at home!
+        // detach ONLY PickupMesh (+ PickupEffect when present) so the pedestal platform stays 100% anchored at home!
         uintptr_t pm = ReadU32(p.actor + g_off.pickupMesh);
         uintptr_t bm = (g_off.baseMesh >= 0) ? ReadU32(p.actor + g_off.baseMesh) : 0;
         if (bm && (!IsLiveObject(bm) || !ObjClass(bm))) bm = 0;
+        uintptr_t pe = (g_off.pickupEffect >= 0) ? ReadU32(p.actor + g_off.pickupEffect) : 0;
+        if (pe && (!IsLiveObject(pe) || !ObjClass(pe))) pe = 0;
         uint32_t comps[64] = {};
         int nc = 0;
         auto appendCompsFrom = [&](int off) {
             if (off < 0) return;
             uint32_t a2[2] = {};
-            if (Read(p.actor + off, a2, 8) && a2[0] && a2[1] <= 64) {
-                uint32_t tmp[64] = {};
-                int n2 = std::min((int)a2[1], 64);
+            if (Read(p.actor + off, a2, 8) && a2[0] && a2[1] <= 256) {
+                uint32_t tmp[256] = {};
+                int n2 = std::min((int)a2[1], 256);
                 if (Read(a2[0], tmp, n2 * 4)) {
                     for (int k = 0; k < n2 && nc < 64; ++k) {
                         if (!tmp[k]) continue;
@@ -1153,8 +1228,8 @@ void StartFlight(int i)
             for (int probe = 0x34; probe <= 0x78; probe += 4) {
                 if (probe == g_off.comps) continue;
                 uint32_t a3[3] = {};
-                if (Read(p.actor + probe, a3, 12) && a3[0] >= 0x10000 && a3[1] >= (uint32_t)nc && a3[1] <= a3[2] && a3[2] <= 64) {
-                    uint32_t tmp[64] = {};
+                if (Read(p.actor + probe, a3, 12) && a3[0] >= 0x10000 && a3[1] >= (uint32_t)nc && a3[1] <= a3[2] && a3[2] <= 256) {
+                    uint32_t tmp[256] = {};
                     if (Read(a3[0], tmp, a3[1] * 4)) {
                         bool hasFirst = false;
                         for (uint32_t k = 0; k < a3[1]; ++k) if (tmp[k] == comps[0]) { hasFirst = true; break; }
@@ -1172,6 +1247,11 @@ void StartFlight(int i)
             bool dup = false;
             for (int j = 0; j < nc; ++j) if (comps[j] == bm) { dup = true; break; }
             if (!dup && nc < 64) comps[nc++] = (uint32_t)bm;
+        }
+        if (pe) {
+            bool dup = false;
+            for (int j = 0; j < nc; ++j) if (comps[j] == pe) { dup = true; break; }
+            if (!dup && nc < 64) comps[nc++] = (uint32_t)pe;
         }
         auto pmHidden = [&](uintptr_t c) -> bool {
             return g_off.hidden >= 0 && g_off.hiddenMask && (ReadU32(c + g_off.hidden) & g_off.hiddenMask);
@@ -1213,6 +1293,9 @@ void StartFlight(int i)
             }
             if ((visMeshes >= 2 || bm) && bestMesh) pm = bestMesh;
         }
+        if ((!pm || !IsLiveObject(pm) || !ObjClass(pm)) && pe && !pmHidden(pe)) {
+            pm = pe;
+        }
         if (pm && IsLiveObject(pm) && ObjClass(pm)) {
             bool hiddenPm = pmHidden(pm);
             float b[7] = {};
@@ -1229,12 +1312,12 @@ void StartFlight(int i)
             if (g_off.hidden >= 0 && g_off.hiddenMask && nc > 0) {
                 for (int k = 0; k < nc && tmpNBase < 8; k++) {
                     uintptr_t c = comps[k];
-                    if (!c || c == pm || c == bm || !ClassName(c, cn, sizeof cn) || !strstr(cn, "MeshComponent")) continue;
+                    if (!c || c == pm || c == bm || (pe && c == pe) || !ClassName(c, cn, sizeof cn) || !strstr(cn, "MeshComponent")) continue;
                     if (ReadU32(c + g_off.hidden) & g_off.hiddenMask) continue;
                     tmpBase[tmpNBase++] = c;
                 }
             }
-            if (!hiddenPm && tmpNBase > 0 && (validBounds || inComps || hasL2W)) {
+            if (!hiddenPm && tmpNBase > 0 && (validBounds || inComps || hasL2W || bm != 0)) {
                 g_fly.pickupMesh = pm;
                 g_fly.absT0 = ReadU32(pm + g_off.absT);
                 ReadVec(pm + g_off.translation, g_fly.meshTrans0);
@@ -1266,9 +1349,37 @@ void StartFlight(int i)
                         if (bo.x * bo.x + bo.y * bo.y + bo.z * bo.z < 600.0f * 600.0f) g_fly.meshBoundsOff = bo;
                     }
                 }
-                if (g_off.pickupEffect >= 0) {
-                    uintptr_t pe = ReadU32(p.actor + g_off.pickupEffect);
-                    if (pe && IsLiveObject(pe) && pe != pm) g_fly.pickupEffect = pe;
+                if (pe && pe != pm) {
+                    g_fly.pickupEffect = pe;
+                    g_fly.peMoved = true;
+                    g_fly.peAbsT0 = ReadU32(pe + g_off.absT);
+                    ReadVec(pe + g_off.translation, g_fly.peTrans0);
+                    if (g_off.absR >= 0 && g_off.compRot >= 0) {
+                        g_fly.peAbsR0 = ReadU32(pe + g_off.absR);
+                        Read(pe + g_off.compRot, g_fly.peRot0, sizeof g_fly.peRot0);
+                    }
+                    g_fly.peCompScale0 = (g_off.compScale >= 0) ? *(float*)(pe + g_off.compScale) : 1.0f;
+                    if (!(g_fly.peCompScale0 > 1e-4f && g_fly.peCompScale0 < 1000.0f)) g_fly.peCompScale0 = 1.0f;
+                    if (g_off.absS >= 0) g_fly.peAbsS0 = ReadU32(pe + g_off.absS);
+                    if (g_off.compScale3D >= 0) ReadVec(pe + g_off.compScale3D, g_fly.peCompScale3D0);
+                    else g_fly.peCompScale3D0 = { 1, 1, 1 };
+                    if (!(g_fly.peCompScale3D0.x > 1e-4f && g_fly.peCompScale3D0.y > 1e-4f && g_fly.peCompScale3D0.z > 1e-4f))
+                        g_fly.peCompScale3D0 = { 1, 1, 1 };
+                    Vec3f peWPos = {};
+                    if (!ExtractCompWorldTransform(pe, peWPos, g_fly.peWorldRot0, g_fly.peWorldScale0)) {
+                        memcpy(g_fly.peWorldRot0, g_fly.peRot0, sizeof g_fly.peWorldRot0);
+                        g_fly.peWorldScale0 = { g_fly.peCompScale0 * g_fly.peCompScale3D0.x,
+                                                g_fly.peCompScale0 * g_fly.peCompScale3D0.y,
+                                                g_fly.peCompScale0 * g_fly.peCompScale3D0.z };
+                    }
+                    Vec3f pmPiv = { g_fly.meshFrom.x - g_fly.meshBoundsOff.x, g_fly.meshFrom.y - g_fly.meshBoundsOff.y, g_fly.meshFrom.z - g_fly.meshBoundsOff.z };
+                    Vec3f peDelta = { peWPos.x - pmPiv.x, peWPos.y - pmPiv.y, peWPos.z - pmPiv.z };
+                    if ((peWPos.x * peWPos.x + peWPos.y * peWPos.y + peWPos.z * peWPos.z) > 1.0f &&
+                        peDelta.x * peDelta.x + peDelta.y * peDelta.y + peDelta.z * peDelta.z < 120.0f * 120.0f) {
+                        g_fly.peOffset = { g_fly.meshBoundsOff.x - peDelta.x, g_fly.meshBoundsOff.y - peDelta.y, g_fly.meshBoundsOff.z - peDelta.z };
+                    } else {
+                        g_fly.peOffset = g_fly.meshBoundsOff;
+                    }
                 }
                 if (g_off.customPickupEffect >= 0) {
                     uintptr_t cpe = ReadU32(p.actor + g_off.customPickupEffect);
@@ -1341,6 +1452,16 @@ static void PromoteFlightToPickupProp(const Flight& f, uintptr_t pawn, DWORD now
     pp.compScale3D0 = f.compScale3D0;
     pp.worldScale0 = f.worldScale0;
     memcpy(pp.meshRot0, f.meshRot0, sizeof pp.meshRot0);
+    pp.peAbsT0 = f.peAbsT0;
+    pp.peAbsR0 = f.peAbsR0;
+    pp.peAbsS0 = f.peAbsS0;
+    pp.peTrans0 = f.peTrans0;
+    pp.peOffset = f.peOffset;
+    pp.peCompScale0 = f.peCompScale0;
+    pp.peCompScale3D0 = f.peCompScale3D0;
+    pp.peWorldScale0 = f.peWorldScale0;
+    memcpy(pp.peRot0, f.peRot0, sizeof pp.peRot0);
+    pp.peMoved = f.peMoved;
     pp.nBase = f.nBase;
     for (int i = 0; i < f.nBase && i < 8; i++) pp.baseMeshes[i] = f.baseMeshes[i];
     pp.drawn = pp.meshMode ? Vec3f{ 0, 0, 0 } : f.drawn;
@@ -1396,7 +1517,7 @@ static void PromoteFlightToPickupProp(const Flight& f, uintptr_t pawn, DWORD now
     pp.angVel = { 1.4f, 2.2f, 1.0f };
     if (pp.meshMode) {
         memcpy(pp.rot, f.worldRot0, sizeof pp.rot);
-        WritePickupMeshPos(pp.pickupMesh, { pp.pos.x - pp.meshBoundsOff.x, pp.pos.y - pp.meshBoundsOff.y, pp.pos.z - pp.meshBoundsOff.z }, pp.rot, &pp.worldScale0);
+        WritePickupPairPos(pp.pickupMesh, pp.pickupEffect, pp.peMoved, pp.pos, pp.meshBoundsOff, pp.peOffset, pp.rot, pp.worldScale0, pp.peWorldScale0);
         RefreshDetachedMeshTransform(pp.actor, pp.home);
     } else {
         static int s_rotOff = -2;
@@ -1465,11 +1586,8 @@ static void UpdatePickupProps(uintptr_t pawn, float dt, DWORD now)
     }
 
     auto touchPropFactory = [&](PickupProp& pp, const Vec3f& to) {
-        for (int i = 0; i < pp.nBase; i++)
-            if (pp.baseMeshes[i] && IsLiveObject(pp.baseMeshes[i]) && g_off.hidden >= 0 && g_off.hiddenMask)
-                *(volatile uint32_t*)(pp.baseMeshes[i] + g_off.hidden) |= g_off.hiddenMask;
-        if (pp.pickupEffect && IsLiveObject(pp.pickupEffect) && g_off.hidden >= 0 && g_off.hiddenMask)
-            *(volatile uint32_t*)(pp.pickupEffect + g_off.hidden) |= g_off.hiddenMask;
+        for (int i = 0; i < pp.nBase; i++) SetCompHiddenReattach(pp.baseMeshes[i], true);
+        SetCompHiddenReattach(pp.pickupEffect, true);
         MoveActor(pp.actor, to, true);
         MoveActor(pawn, to, false);
         Vec3f pawnAfter;
@@ -1478,11 +1596,8 @@ static void UpdatePickupProps(uintptr_t pawn, float dt, DWORD now)
             if (dx * dx + dy * dy + dz * dz > 4.0f) MoveActor(pawn, to, true);
         }
         MoveActor(pp.actor, pp.home, true);
-        if (pp.pickupEffect && IsLiveObject(pp.pickupEffect) && g_off.hidden >= 0 && g_off.hiddenMask)
-            *(volatile uint32_t*)(pp.pickupEffect + g_off.hidden) &= ~g_off.hiddenMask;
-        for (int i = 0; i < pp.nBase; i++)
-            if (pp.baseMeshes[i] && IsLiveObject(pp.baseMeshes[i]) && g_off.hidden >= 0 && g_off.hiddenMask)
-                *(volatile uint32_t*)(pp.baseMeshes[i] + g_off.hidden) &= ~g_off.hiddenMask;
+        SetCompHiddenReattach(pp.pickupEffect, false);
+        for (int i = 0; i < pp.nBase; i++) SetCompHiddenReattach(pp.baseMeshes[i], false);
     };
 
     for (int pi = 0; pi < kMaxPickupProps; ++pi) {
@@ -1506,7 +1621,7 @@ static void UpdatePickupProps(uintptr_t pawn, float dt, DWORD now)
                         ReleasePickupPropSlot(pp, true);
                         continue;
                     }
-                    WritePickupMeshPos(pp.pickupMesh, { pp.pos.x - pp.meshBoundsOff.x, pp.pos.y - pp.meshBoundsOff.y, pp.pos.z - pp.meshBoundsOff.z }, pp.rot, &pp.worldScale0);
+                    WritePickupPairPos(pp.pickupMesh, pp.pickupEffect, pp.peMoved, pp.pos, pp.meshBoundsOff, pp.peOffset, pp.rot, pp.worldScale0, pp.peWorldScale0);
                     RefreshDetachedMeshTransform(pp.actor, pp.home);
                 }
             }
@@ -1533,7 +1648,7 @@ static void UpdatePickupProps(uintptr_t pawn, float dt, DWORD now)
                                    shP[1] + shN[1] * 1.5f - pp.drawn.y,
                                    shP[2] + shN[2] * 1.5f - pp.drawn.z };
                         if (pp.meshMode) {
-                            WritePickupMeshPos(pp.pickupMesh, { pp.pos.x - pp.meshBoundsOff.x, pp.pos.y - pp.meshBoundsOff.y, pp.pos.z - pp.meshBoundsOff.z }, pp.rot, &pp.worldScale0);
+                            WritePickupPairPos(pp.pickupMesh, pp.pickupEffect, pp.peMoved, pp.pos, pp.meshBoundsOff, pp.peOffset, pp.rot, pp.worldScale0, pp.peWorldScale0);
                             RefreshDetachedMeshTransform(pp.actor, pp.home);
                         } else {
                             MoveActor(pp.actor, pp.pos, true);
@@ -1586,7 +1701,7 @@ static void UpdatePickupProps(uintptr_t pawn, float dt, DWORD now)
                 pp.prevValid = true;
                 pp.pos = palm;
                 if (pp.meshMode) {
-                    WritePickupMeshPos(pp.pickupMesh, { pp.pos.x - pp.meshBoundsOff.x, pp.pos.y - pp.meshBoundsOff.y, pp.pos.z - pp.meshBoundsOff.z }, pp.rot, &pp.worldScale0);
+                    WritePickupPairPos(pp.pickupMesh, pp.pickupEffect, pp.peMoved, pp.pos, pp.meshBoundsOff, pp.peOffset, pp.rot, pp.worldScale0, pp.peWorldScale0);
                     RefreshDetachedMeshTransform(pp.actor, pp.home);
                 } else {
                     MoveActor(pp.actor, pp.pos, true);
@@ -1602,7 +1717,7 @@ static void UpdatePickupProps(uintptr_t pawn, float dt, DWORD now)
                         else { MoveActor(pp.actor, pawnLoc, true); MoveActor(pawn, pawnLoc, false); MoveActor(pawn, pawnLoc, true); }
                         if (PickupPropValid(pp) && (!pp.factory || !FactoryEmpty(pp.actor))) {
                             if (pp.meshMode) {
-                                WritePickupMeshPos(pp.pickupMesh, { pp.pos.x - pp.meshBoundsOff.x, pp.pos.y - pp.meshBoundsOff.y, pp.pos.z - pp.meshBoundsOff.z }, pp.rot, &pp.worldScale0);
+                                WritePickupPairPos(pp.pickupMesh, pp.pickupEffect, pp.peMoved, pp.pos, pp.meshBoundsOff, pp.peOffset, pp.rot, pp.worldScale0, pp.peWorldScale0);
                                 RefreshDetachedMeshTransform(pp.actor, pp.home);
                             } else {
                                 MoveActor(pp.actor, pp.pos, true);
@@ -1757,7 +1872,7 @@ static void UpdatePickupProps(uintptr_t pawn, float dt, DWORD now)
             }
         }
         if (pp.meshMode) {
-            WritePickupMeshPos(pp.pickupMesh, { pp.pos.x - pp.meshBoundsOff.x, pp.pos.y - pp.meshBoundsOff.y, pp.pos.z - pp.meshBoundsOff.z }, pp.rot, &pp.worldScale0);
+            WritePickupPairPos(pp.pickupMesh, pp.pickupEffect, pp.peMoved, pp.pos, pp.meshBoundsOff, pp.peOffset, pp.rot, pp.worldScale0, pp.peWorldScale0);
             RefreshDetachedMeshTransform(pp.actor, pp.home);
         } else {
             if (s_rotOff >= 0) memcpy((void*)(pp.actor + s_rotOff), pp.rot, 12);
@@ -1842,6 +1957,10 @@ void Fly(uintptr_t pawn, float dt, DWORD now)
                 g_fly.meshDetached = true;
                 WritePickupMeshPos(g_fly.pickupMesh, { p.x - g_fly.meshBoundsOff.x, p.y - g_fly.meshBoundsOff.y, p.z - g_fly.meshBoundsOff.z },
                                    g_fly.worldRot0, &g_fly.worldScale0);
+                if (g_fly.peMoved && g_fly.pickupEffect && g_fly.pickupEffect != g_fly.pickupMesh) {
+                    WritePickupMeshPos(g_fly.pickupEffect, { p.x - g_fly.peOffset.x, p.y - g_fly.peOffset.y, p.z - g_fly.peOffset.z },
+                                       g_fly.peWorldRot0, &g_fly.peWorldScale0);
+                }
                 RefreshDetachedMeshTransform(g_fly.actor, g_fly.home);
             } else {
                 if (g_fly.rbWasDyn && g_fly.rbComp && IsLiveObject(g_fly.rbComp) && EngineRBIsDynamic(g_fly.rbComp)) {
@@ -1860,11 +1979,8 @@ void Fly(uintptr_t pawn, float dt, DWORD now)
             if (g_fly.requiresInteract) {
                 // Weapons & T.E.C.H. active pickups need X / PullWantInteract overlap while actor remains at pawn (do NOT yank back to home on tick 1!).
                 if (meshMode) {
-                    for (int i = 0; i < g_fly.nBase; i++)
-                        if (g_fly.baseMeshes[i] && IsLiveObject(g_fly.baseMeshes[i]) && g_off.hidden >= 0 && g_off.hiddenMask)
-                            *(volatile uint32_t*)(g_fly.baseMeshes[i] + g_off.hidden) |= g_off.hiddenMask;
-                    if (g_fly.pickupEffect && IsLiveObject(g_fly.pickupEffect) && g_off.hidden >= 0 && g_off.hiddenMask)
-                        *(volatile uint32_t*)(g_fly.pickupEffect + g_off.hidden) |= g_off.hiddenMask;
+                    for (int i = 0; i < g_fly.nBase; i++) SetCompHiddenReattach(g_fly.baseMeshes[i], true);
+                    SetCompHiddenReattach(g_fly.pickupEffect, true);
                 }
                 MoveActor(g_fly.actor, to, true);
                 MoveActor(pawn, to, false);
@@ -1927,6 +2043,10 @@ void Fly(uintptr_t pawn, float dt, DWORD now)
                         g_fly.meshDetached = true;
                         WritePickupMeshPos(g_fly.pickupMesh, { palm.x - g_fly.meshBoundsOff.x, palm.y - g_fly.meshBoundsOff.y, palm.z - g_fly.meshBoundsOff.z },
                                            g_fly.worldRot0, &g_fly.worldScale0);
+                        if (g_fly.peMoved && g_fly.pickupEffect && g_fly.pickupEffect != g_fly.pickupMesh) {
+                            WritePickupMeshPos(g_fly.pickupEffect, { palm.x - g_fly.peOffset.x, palm.y - g_fly.peOffset.y, palm.z - g_fly.peOffset.z },
+                                               g_fly.peWorldRot0, &g_fly.peWorldScale0);
+                        }
                         RefreshDetachedMeshTransform(g_fly.actor, g_fly.requiresInteract ? to : g_fly.home);
                     } else if (!g_fly.requiresInteract) {
                         if (g_fly.rbWasDyn && g_fly.rbComp && IsLiveObject(g_fly.rbComp) && EngineRBIsDynamic(g_fly.rbComp)) {
@@ -2443,7 +2563,14 @@ static bool g_brutNearDirty = true;
 static void RefreshBrutNear(uintptr_t pawn, float ws, bool force, bool fullRange)
 {
     DWORD now = GetTickCount();
-    DWORD period = fullRange ? 240u : 300u;
+    static bool s_wasHoldingThrow = false;
+    const bool holdingThrow = g_cfg.throwAssist && (PullHoldingProp(0) || PullHoldingProp(1));
+    if (holdingThrow != s_wasHoldingThrow) {
+        s_wasHoldingThrow = holdingThrow;
+        g_brutNearDirty = true;
+    }
+    const bool throwScan = fullRange || holdingThrow;
+    DWORD period = throwScan ? 240u : 300u;
     if (!force && !g_brutScanInProg && !g_brutNearDirty && now - g_brutNearAt < period) return;
     Vec3f p = {};
     uintptr_t world = World();
@@ -2466,6 +2593,8 @@ static void RefreshBrutNear(uintptr_t pawn, float ws, bool force, bool fullRange
     const LONGLONG qLimit = (!force && qFreq) ? (qFreq / 1400) : 0;   // ~0.71 ms max/frame
     const float maxR = fullRange ? fmaxf(14.0f * ws, 2600.0f) : fmaxf(6.5f * ws, 650.0f);
     const float maxR2 = maxR * maxR;
+    const float throwR = fmaxf(32.0f * ws, 4500.0f);
+    const float throwR2 = throwR * throwR;
     static std::vector<uint32_t> actors;
     const uint32_t chunkMax = force ? 200000u : 512u;
     int chunkCount = 0;
@@ -2505,12 +2634,11 @@ static void RefreshBrutNear(uintptr_t pawn, float ws, bool force, bool fullRange
                 Vec3f loc = {};
                 if (!ActorLocationLive(a, loc)) continue;
                 float dx = loc.x - p.x, dy = loc.y - p.y, dz = loc.z - p.z;
-                float lim2 = (fullRange && k == kBrutDestruct) ? (maxR2 * 2.25f) : maxR2;
+                float lim2 = (throwScan && (k == kBrutEnemy || k == kBrutDestruct)) ? throwR2 : maxR2;
                 if (dx * dx + dy * dy + dz * dz > lim2) continue;
                 Vec3f bo, be; float br; bool vis = false;
                 ActorWorldBounds(a, bo, be, br, vis);
                 if ((k == kBrutDestruct || k == kBrutChunk) && !vis) continue;
-                if (!fullRange && k == kBrutDestruct && br > 0.85f * ws) continue;
                 if (k == kBrutChunk) chunkCount++;
                 BrutTarget& t = g_brutNearBuild[g_brutNearBuildN++];
                 t = { a, k, isRag, loc, bo, be, br };
@@ -2938,10 +3066,13 @@ static bool IsThrowableCanisterActor(uintptr_t actor);
 static bool IsActorAttachedToPawn(uintptr_t actor, uintptr_t pawn)
 {
     if (!actor || !pawn || !Alive(actor)) return false;
-    static int oAtt = -2, oBase = -2, oGrabber = -2;
+    static int oAtt = -2, oBase = -2, oOwner = -2, oWep = -2, oCtrl = -2, oGrabber = -2;
     if (oAtt == -2) {
         oAtt = PropOffset("TransGame.TnDestructibleActor._AttachedPawn");
         oBase = PropOffset("Engine.Actor.Base");
+        oOwner = PropOffset("Engine.Actor.Owner");
+        oWep = PropOffset("Engine.Pawn.weapon");
+        oCtrl = PropOffset("Engine.Pawn.Controller");
         oGrabber = PropOffset("TransGame.TnThrowableDestructibleActor._Grabber");
         if (oGrabber < 0) oGrabber = PropOffset("TransGame.TnExplodeAfterGrabSpawnedChunk._Grabber");
     }
@@ -2958,7 +3089,22 @@ static bool IsActorAttachedToPawn(uintptr_t actor, uintptr_t pawn)
         }
     }
     bool ok = false;
-    if (oBase > 0 && ReadU32(actor + oBase, &ok) == pawn && ok) return true;
+    uintptr_t wep = (oWep > 0) ? ReadU32(pawn + oWep) : 0;
+    uintptr_t ctrl = (oCtrl > 0) ? ReadU32(pawn + oCtrl) : 0;
+    auto matchesSelf = [&](uintptr_t p) {
+        return p != 0 && (p == pawn || (wep && p == wep) || (ctrl && p == ctrl));
+    };
+    uintptr_t curB = actor, curO = actor;
+    for (int hop = 0; hop < 3; ++hop) {
+        uintptr_t b = (oBase > 0 && curB) ? ReadU32(curB + oBase, &ok) : 0;
+        if (!ok) b = 0;
+        uintptr_t o = (oOwner > 0 && curO) ? ReadU32(curO + oOwner, &ok) : 0;
+        if (!ok) o = 0;
+        if (matchesSelf(b) || matchesSelf(o)) return true;
+        curB = (b && IsLiveObject(b)) ? b : 0;
+        curO = (o && IsLiveObject(o)) ? o : 0;
+        if (!curB && !curO) break;
+    }
     if (oAtt > 0 && s_destCls && IsA(actor, s_destCls) && ReadU32(actor + oAtt, &ok) == pawn && ok) return true;
     if (oGrabber > 0 && IsThrowableCanisterActor(actor) && ReadU32(actor + oGrabber, &ok) == pawn && ok) return true;
     return false;
@@ -4139,7 +4285,7 @@ static void ComputeThrowVel(int h, const Vec3f& offW, Vec3f& outLin, Vec3f& outA
     const float gravUU = gravOverride > 0.0f ? gravOverride : ThrowFlightGravity(ws, isRB);   // RegisterThrown's flight gravity
 
     // Throw assist (menu "Throw aim assist" = [Input] ThrowAssist): a throw at an enemy or destructible objective
-    // you look at locks smoothly onto the exact ballistic arc that hits it (85% heading, elevation, and landing speed).
+    // you look at nudges gently toward the ballistic arc that hits it (<55% heading, elevation, and landing speed).
     bool assistLocked = false;
     if (g_cfg.throwAssist && haveHead && vRealM >= 1.10f) {
         const float D2R = 0.0174533f;
@@ -4162,6 +4308,7 @@ static void ComputeThrowVel(int h, const Vec3f& offW, Vec3f& outLin, Vec3f& outA
                 const float cos26 = cosf(26.0f * D2R);
                 float bestCosOf[2] = { cos26, cos26 };          // [0] enemies, [1] destructibles/objectives
                 const BrutTarget* bestOf[2] = { nullptr, nullptr };
+                Vec3f bestAimOf[2] = {};
                 int seen = 0, badArc = 0, offLine = 0, blocked = 0, pastHand = 0;
                 char eDbg[400] = "";
                 size_t eDbgLen = 0;
@@ -4198,10 +4345,14 @@ static void ComputeThrowVel(int h, const Vec3f& offW, Vec3f& outLin, Vec3f& outA
                     if (cH <= cos26) { offLine++; note("heading"); continue; }
                     const int k = bt.kind == kBrutEnemy ? 0 : 1;
                     if (cH <= bestCosOf[k]) { note("another is nearer the heading"); continue; }
+                    Vec3f aimPt = bt.bOrig;
                     bool clear = LineClear(pawn, handW, bt.bOrig, bt.actor);
                     if (!clear && bt.bExt.z > 10.0f) {
                         const Vec3f topAim = { bt.bOrig.x, bt.bOrig.y, bt.bOrig.z + bt.bExt.z * 0.45f };
-                        clear = LineClear(pawn, handW, topAim, bt.actor);
+                        if (LineClear(pawn, handW, topAim, bt.actor)) {
+                            clear = true;
+                            aimPt = topAim;
+                        }
                     }
                     if (!clear) {
                         const float s = 1.2f * ws / sqrtf(tH * tH + toT.z * toT.z);
@@ -4211,14 +4362,15 @@ static void ComputeThrowVel(int h, const Vec3f& offW, Vec3f& outLin, Vec3f& outA
                     }
                     if (!clear) { blocked++; note("blocked"); continue; }
                     note("ok");
-                    bestCosOf[k] = cH; bestOf[k] = &bt;
+                    bestCosOf[k] = cH; bestOf[k] = &bt; bestAimOf[k] = aimPt;
                 }
-                const int bk = bestOf[0] ? 0 : 1;
+                const int bk = (bestOf[0] && (!bestOf[1] || bestCosOf[0] + 0.025f >= bestCosOf[1])) ? 0 : 1;
                 const BrutTarget* best = bestOf[bk];
                 const float bestCos = bestCosOf[bk];
                 if (best) {
                     assistLocked = true;
-                    const Vec3f toT = { best->bOrig.x - handW.x, best->bOrig.y - handW.y, best->bOrig.z - handW.z };
+                    const Vec3f tgt = bestAimOf[bk];
+                    const Vec3f toT = { tgt.x - handW.x, tgt.y - handW.y, tgt.z - handW.z };
                     const float tH = sqrtf(toT.x * toT.x + toT.y * toT.y);
                     const float g = gravUU;
                     const float spd0 = outSpd;
@@ -4229,11 +4381,12 @@ static void ComputeThrowVel(int h, const Vec3f& offW, Vec3f& outLin, Vec3f& outA
                     if (hl > 1e-4f) { hx /= hl; hy /= hl; } else { hx = toT.x / tH; hy = toT.y / tH; }
                     // elevation: subtle 48% toward the ballistic arc that lands on the target
                     float e = throwPitch, eArc = throwPitch;
-                    float V2 = outSpd * outSpd;
+                    float arcSpd = spd0;
+                    float V2 = arcSpd * arcSpd;
                     float disc = V2 * V2 - g * (g * tH * tH + 2.0f * toT.z * V2);
-                    if (disc < 0.0f && outSpd < vReach) {
-                        outSpd = vReach;
-                        V2 = outSpd * outSpd;
+                    if (disc < 0.0f && arcSpd < vReach) {
+                        arcSpd = vReach;
+                        V2 = arcSpd * arcSpd;
                         disc = V2 * V2 - g * (g * tH * tH + 2.0f * toT.z * V2);
                     }
                     if (disc >= 0.0f) {
@@ -4242,12 +4395,14 @@ static void ComputeThrowVel(int h, const Vec3f& offW, Vec3f& outLin, Vec3f& outA
                         eArc = fabsf(eLo - throwPitch) <= fabsf(eHi - throwPitch) ? eLo : eHi;
                         e = throwPitch + 0.48f * (eArc - throwPitch);
                     }
-                    // speed: 55% toward exact landing speed along that elevation
+                    // speed: 55% toward exact landing speed along that elevation (never an unblended 100% jump to vReach)
                     const float ce = cosf(e), se = sinf(e);
                     const float den = 2.0f * ce * ce * (tH * (se / fmaxf(ce, 1e-3f)) - toT.z);
                     const float need = den > 1e-3f ? sqrtf(g * tH * tH / den) : 0.0f;
-                    if (need > 0.55f * outSpd && need < 1.60f * outSpd)
-                        outSpd = fminf(outSpd + 0.55f * (need - outSpd), maxSpd);
+                    if (need > 0.55f * spd0 && need < 1.60f * spd0)
+                        outSpd = fminf(spd0 + 0.55f * (need - spd0), maxSpd);
+                    else if (arcSpd > spd0)
+                        outSpd = fminf(spd0 + 0.55f * (arcSpd - spd0), maxSpd);
                     dir = { hx * ce, hy * ce, se };
                     Log("pull: throw assist -> %s %08X %.1f ws out, %.1f ws up: heading %.1f deg off, elevation %.1f -> %.1f "
                         "deg (its arc %s%.1f), speed %.0f -> %.0f uu/s (lands at %.0f; g %.0f; %d in view, %d traced past the hand)",
@@ -5338,6 +5493,7 @@ static void BruticusAndKickUpdate(uintptr_t pawn, float dt)
             // The sword hand carrying an impaled enemy does not strike: its swings fling or pull the enemy off (2b below).
             const bool bladeLoaded = (h == 1 && g_impale.actor != 0);
             if (!handBusyGrab && !handBusyExec && !handBusyShield && !brutFlameRight && !turnTeleGuarded && !bladeLoaded && (now >= g_brutHands.smashAt[h])) {
+                const float gateSpd = stdMelee ? 1.75f : minSpd;
                 if (smashOnCd || !mpSwingOk) {
                     if (effSpdM >= minSpd && smashOnCd) {
                         DWORD prevEarly = g_meleeEarlyAt[h].load(std::memory_order_relaxed);
@@ -5345,7 +5501,7 @@ static void BruticusAndKickUpdate(uintptr_t pawn, float dt)
                             g_meleeEarlyAt[h].store(now, std::memory_order_relaxed);
                         }
                     }
-                } else if (effSpdM >= minSpd) {
+                } else if (effSpdM >= gateSpd) {
                     const float effSpdUU = sqrtf(effVelUU.x * effVelUU.x + effVelUU.y * effVelUU.y + effVelUU.z * effVelUU.z);
                     Vec3f vDir = { effVelUU.x / fmaxf(effSpdUU, 1.0f), effVelUU.y / fmaxf(effSpdUU, 1.0f), effVelUU.z / fmaxf(effSpdUU, 1.0f) };
                     float reachMul = swordBlade ? 0.35f : grimShield ? 0.24f : isBrut ? 0.10f : (h == 1 && !rightEmpty) ? 0.46f : 0.42f;
@@ -5475,13 +5631,19 @@ static void BruticusAndKickUpdate(uintptr_t pawn, float dt)
                             (!isBrut && !WeaponsSwordDuel() && targetRecentlyHit(hitActor)))) {
                             hit = false;
                         }
+                        if (hit && stdMelee && hkCheck == kBrutEnemy && effSpdM < minSpd) {
+                            hit = false;
+                        }
                         if (hit && !isGiant && (hkCheck == kBrutDestruct || hkCheck == kBrutChunk) && effSpdM < 1.75f) {
                             hit = false;
                         }
-                        if (hit && isBrut && hkCheck == kBrutDestruct && !gripped && effSpdM < 2.65f) {
+                        if (hit && isBrut && (hkCheck == kBrutDestruct || hkCheck == kBrutChunk) && !gripped && spdM < 3.20f) {
                             hit = false;
                         }
-                        if (hit && gripped && effSpdM < 3.8f) {
+                        if (hit && isBrut && (hkCheck == kBrutDestruct || hkCheck == kBrutChunk) && gripped && spdM < 2.40f) {
+                            hit = false;
+                        }
+                        if (hit && !isBrut && gripped && effSpdM < 3.8f) {
                             hit = false;
                         }
                     }
@@ -5504,6 +5666,11 @@ static void BruticusAndKickUpdate(uintptr_t pawn, float dt)
                         g_meleeCdStart[h].store(now, std::memory_order_relaxed);
                         g_meleeCdDur[h].store(smashCdMs, std::memory_order_relaxed);
                         g_meleeEarlyAt[h].store(0, std::memory_order_relaxed);
+                        if (stdMelee) {
+                            g_meleeCdStart[1 - h].store(now, std::memory_order_relaxed);
+                            g_meleeCdDur[1 - h].store(smashCdMs, std::memory_order_relaxed);
+                            g_meleeEarlyAt[1 - h].store(0, std::memory_order_relaxed);
+                        }
                         int hk = BrutKindOf(hitActor);
                         float rad = isBrut ? ((hk == kBrutDestruct) ? (1.20f * ws) : (1.00f * ws))
                                   : swordBlade ? (0.75f * ws)
@@ -6558,6 +6725,13 @@ static void BruticusAndKickUpdate(uintptr_t pawn, float dt)
                 gr.vel.y += (inst.y - gr.vel.y) * a;
                 gr.vel.z += (inst.z - gr.vel.z) * a;
             }
+            float pVelLin[3] = {};
+            static int oPawnVelPull = -2;
+            if (oPawnVelPull == -2) oPawnVelPull = PropOffset("Engine.Actor.Velocity");
+            if (oPawnVelPull > 0 && pawn) Read(pawn + oPawnVelPull, pVelLin, sizeof pVelLin);
+            Vec3f relHandVel = { gr.vel.x - pVelLin[0], gr.vel.y - pVelLin[1], gr.vel.z - pVelLin[2] };
+            const float relSpdUU = sqrtf(relHandVel.x * relHandVel.x + relHandVel.y * relHandVel.y + relHandVel.z * relHandVel.z);
+            const float relSpdM = relSpdUU / fmaxf(ws, 1.0f);
             Vec3f prevHeldP = gr.prevValid ? gr.prevHand : rawTargetP;
             gr.prevHand = rawTargetP;
             gr.prevValid = true;
@@ -6843,7 +7017,7 @@ static void BruticusAndKickUpdate(uintptr_t pawn, float dt)
                             }
                         }
                     }
-                } else if (gr.kind != kBrutEnemy && !gr.isRagdoll && heldSpdM > (isGiant ? 0.65f : 1.65f) && now - s_heldBashAt[h] >= 220) {
+                } else if (gr.kind != kBrutEnemy && !gr.isRagdoll && relSpdM > (isGiant ? 2.20f : 1.65f) && now - s_heldBashAt[h] >= 220) {
                     uintptr_t bashTarget = 0;
                     float hitP[3] = {};
                     float ba[3] = { prevHeldP.x + gr.boundsOff.x, prevHeldP.y + gr.boundsOff.y, prevHeldP.z + gr.boundsOff.z };
@@ -8143,6 +8317,11 @@ struct RemotePropBind {
     uint8_t searchFailCount = 0;
     DWORD lastSearchAt = 0;
     DWORD settledAt = 0;
+    uintptr_t pm = 0, pe = 0;
+    bool pmDetached = false, peDetached = false;
+    uint32_t pmAbsT0 = 0, pmAbsR0 = 0, peAbsT0 = 0, peAbsR0 = 0;
+    Vec3f pmTrans0 = {}, peTrans0 = {};
+    int pmRot0[3] = {}, peRot0[3] = {};
 };
 constexpr int kMaxRemotePropBinds = 32;
 RemotePropBind g_remotePropBinds[kMaxRemotePropBinds];
@@ -8242,7 +8421,15 @@ void RestoreRemotePropBind(RemotePropBind& b, bool moveHome)
             if (b.hasSavedRate && rrOff >= 0) {
                 WriteProcessMemory(GetCurrentProcess(), (LPVOID)(b.actor + rrOff), b.savedRate, 12, nullptr);
             }
-            if (moveHome && b.isFactory) MoveActor(b.actor, b.home, true);
+            if (moveHome && b.isFactory) {
+                if (b.pmDetached && b.pm) {
+                    RestoreDetachedCompState(b.pm, b.pmAbsT0, b.pmAbsR0, 0, b.pmTrans0, b.pmRot0, 1.0f, { 1, 1, 1 });
+                }
+                if (b.peDetached && b.pe) {
+                    RestoreDetachedCompState(b.pe, b.peAbsT0, b.peAbsR0, 0, b.peTrans0, b.peRot0, 1.0f, { 1, 1, 1 });
+                }
+                MoveActor(b.actor, b.home, true);
+            }
             if (b.loggedSync) {
                 Log("pullnet: reset remote prop %08X (id=%08X) to home %.0f %.0f %.0f",
                     (unsigned)b.actor, b.propId, b.home.x, b.home.y, b.home.z);
@@ -8480,8 +8667,44 @@ void PullApplyRemoteProps()
                                  (curLoc.z - tgtPos.z) * (curLoc.z - tgtPos.z);
                 const bool sameRot = ((curRot[0] & 0xFFFF) == rot32[0] && (curRot[1] & 0xFFFF) == rot32[1] && (curRot[2] & 0xFFFF) == rot32[2]);
                 if (pkt.state != kVrPropSettled || d2 > 0.25f || !sameRot) {
-                    WriteActorRot(b.actor, rot32);
-                    MoveActor(b.actor, tgtPos, true);
+                    uintptr_t bm = (b.isFactory && g_off.baseMesh >= 0) ? ReadU32(b.actor + g_off.baseMesh) : 0;
+                    if (bm && (!IsLiveObject(bm) || !ObjClass(bm))) bm = 0;
+                    if (b.isFactory && bm) {
+                        uintptr_t pm = (g_off.pickupMesh >= 0) ? ReadU32(b.actor + g_off.pickupMesh) : 0;
+                        uintptr_t pe = (g_off.pickupEffect >= 0) ? ReadU32(b.actor + g_off.pickupEffect) : 0;
+                        if (pm && (!IsLiveObject(pm) || !ObjClass(pm))) pm = 0;
+                        if (pe && (!IsLiveObject(pe) || !ObjClass(pe))) pe = 0;
+                        if (!pm && pe) pm = pe;
+                        if (pm && !b.pmDetached && g_off.absT >= 0 && g_off.translation >= 0) {
+                            b.pm = pm; b.pmDetached = true;
+                            b.pmAbsT0 = ReadU32(pm + g_off.absT);
+                            ReadVec(pm + g_off.translation, b.pmTrans0);
+                            if (g_off.absR >= 0 && g_off.compRot >= 0) {
+                                b.pmAbsR0 = ReadU32(pm + g_off.absR);
+                                Read(pm + g_off.compRot, b.pmRot0, sizeof b.pmRot0);
+                            }
+                        }
+                        if (pe && pe != pm && !b.peDetached && g_off.absT >= 0 && g_off.translation >= 0) {
+                            b.pe = pe; b.peDetached = true;
+                            b.peAbsT0 = ReadU32(pe + g_off.absT);
+                            ReadVec(pe + g_off.translation, b.peTrans0);
+                            if (g_off.absR >= 0 && g_off.compRot >= 0) {
+                                b.peAbsR0 = ReadU32(pe + g_off.absR);
+                                Read(pe + g_off.compRot, b.peRot0, sizeof b.peRot0);
+                            }
+                        }
+                        if (b.pmDetached || b.peDetached) {
+                            if (b.pmDetached) WritePickupMeshPos(b.pm, tgtPos, rot32);
+                            if (b.peDetached) WritePickupMeshPos(b.pe, tgtPos, rot32);
+                            RefreshDetachedMeshTransform(b.actor, b.home);
+                        } else {
+                            WriteActorRot(b.actor, rot32);
+                            MoveActor(b.actor, tgtPos, true);
+                        }
+                    } else {
+                        WriteActorRot(b.actor, rot32);
+                        MoveActor(b.actor, tgtPos, true);
+                    }
                 }
             }
 

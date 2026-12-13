@@ -2087,9 +2087,10 @@ static PFN_ExitProcess g_origExitProcess;
 static VOID WINAPI ExitProcessHook(UINT code)
 {
     char at[MAX_PATH + 16];
-    Log("exit: the game ends its process (code %u), called from %s", code, ModuleAt(_ReturnAddress(), at, sizeof(at)));
+    Log("exit: ExitProcess(%u) called from %s", code, ModuleAt(_ReturnAddress(), at, sizeof(at)));
     LogMemory("at the exit");
     NetShutdown();
+    TerminateProcess(GetCurrentProcess(), code);
     g_origExitProcess(code);
 }
 

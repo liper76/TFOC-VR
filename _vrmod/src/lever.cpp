@@ -872,18 +872,36 @@ struct LeverTouchDistSave {
     uintptr_t actor, cls;
     uint32_t n0, n1;
     float origDist;
-} g_touchDistSave;
+    bool rearmDone;
+} g_touchDistSaves[4];
 
-static void RestoreLeverTouchDist()
+static LeverTouchDistSave* FindTouchDistSave(uintptr_t actor)
+{
+    for (auto& s : g_touchDistSaves) if (s.actor == actor) return &s;
+    return nullptr;
+}
+
+static void RestoreTouchDistSlot(LeverTouchDistSave& s)
 {
     static int oTd = -2;
     if (oTd == -2) oTd = PropOffset("TransGame.TnInteractBase.TouchDistance");
-    if (g_touchDistSave.actor && oTd >= 0 &&
-        SameUObj(g_touchDistSave.actor, g_touchDistSave.cls, g_touchDistSave.n0, g_touchDistSave.n1) &&
-        ActorAlive(g_touchDistSave.actor)) {
-        WriteProcessMemory(GetCurrentProcess(), (void*)(g_touchDistSave.actor + oTd), &g_touchDistSave.origDist, 4, nullptr);
+    if (s.actor && oTd >= 0 && SameUObj(s.actor, s.cls, s.n0, s.n1) && ActorAlive(s.actor)) {
+        WriteProcessMemory(GetCurrentProcess(), (void*)(s.actor + oTd), &s.origDist, 4, nullptr);
     }
-    g_touchDistSave = {};
+    s = {};
+}
+
+static void PruneLeverTouchDists(const float* pawnPos, float maxDist)
+{
+    for (auto& s : g_touchDistSaves) {
+        if (!s.actor) continue;
+        if (!SameUObj(s.actor, s.cls, s.n0, s.n1) || !ActorAlive(s.actor)) { s = {}; continue; }
+        if (!pawnPos) { RestoreTouchDistSlot(s); continue; }
+        float lp[3] = {};
+        if (!ActorPos(s.actor, lp)) { RestoreTouchDistSlot(s); continue; }
+        float dx = lp[0] - pawnPos[0], dy = lp[1] - pawnPos[1], dz = lp[2] - pawnPos[2];
+        if (dx * dx + dy * dy + dz * dz > maxDist * maxDist) RestoreTouchDistSlot(s);
+    }
 }
 
 // Keep lever handle visibly extended while the player stands near an uncompleted lever (fixes handle retracting
@@ -893,55 +911,6 @@ static void EnsureLeverExtended(Lever& lever, const Bar& bar, const float pawnPo
 {
     static uintptr_t s_actor = 0;
     static DWORD s_lastEngagedAt = 0, s_lastRetryAt = 0, s_clearedTouchAt = 0;
-    if (lever.actor != s_actor) {
-        RestoreLeverTouchDist();
-        s_actor = lever.actor;
-        s_lastEngagedAt = 0;
-        s_lastRetryAt = 0;
-        s_clearedTouchAt = 0;
-    }
-    if (userCount > 0 || engaged) {
-        s_lastEngagedAt = now;
-        s_clearedTouchAt = 0;
-        return;
-    }
-    static uintptr_t s_rearmedActor = 0;
-    static bool s_rearmDone = false;
-    static float s_barAtRearm[3] = {};
-    if (!lever.actor || lever.actor != s_rearmedActor) {
-        if (!lever.actor || s_rearmedActor != lever.actor) {
-            s_rearmedActor = 0;
-            s_rearmDone = false;
-            s_clearedTouchAt = 0;
-        }
-    }
-    if (s_rearmDone && s_rearmedActor == lever.actor) return;
-    if (LeverDone(lever.actor) || LeverDisabled(lever.actor)) return;
-    if (s_lastEngagedAt && (now - s_lastEngagedAt) < 180u) return;
-
-    float restBar[3] = {};
-    BarAt(bar, 0.0f, 0.0f, restBar);
-    float rx = bar.bar[0] - restBar[0], ry = bar.bar[1] - restBar[1], rz = bar.bar[2] - restBar[2];
-    if (rx * rx + ry * ry + rz * rz <= 25.0f * 25.0f) {
-        s_rearmedActor = lever.actor;
-        s_rearmDone = true;
-        s_clearedTouchAt = 0;
-        return; // already visibly extended
-    }
-
-    // If we already re-armed HandleTouching once on this approach, check whether the bar moved (natively extended!).
-    if (s_rearmedActor == lever.actor && s_clearedTouchAt) {
-        float mx = bar.bar[0] - s_barAtRearm[0], my = bar.bar[1] - s_barAtRearm[1], mz = bar.bar[2] - s_barAtRearm[2];
-        if (mx * mx + my * my + mz * mz >= 6.0f * 6.0f) {
-            s_rearmDone = true;
-            return; // handle moved/extended natively -> never re-arm again on this approach!
-        }
-        if ((now - s_clearedTouchAt) < 400u) return;
-    } else if (s_lastRetryAt && (now - s_lastRetryAt) < 500u) {
-        return;
-    }
-    s_lastRetryAt = now;
-
     static int oInterActs = -2, oSeqActs = -1, oHadTouch = -1, oTouchDist = -1;
     static int oTrigEvt = -1, oAnimName = -1, oSlotName = -1, oPlayRate = -1, oBlendTime = -1, oLooping = -1;
     static uint32_t mHadTouch = 0, mLooping = 0;
@@ -957,24 +926,75 @@ static void EnsureLeverExtended(Lever& lever, const Bar& bar, const float pawnPo
         oBlendTime = PropOffset("TransGame.TnInteractActionPlayAnimationOnInteract.BlendTime");
         oLooping   = PropOffset("TransGame.TnInteractActionPlayAnimationOnInteract.Looping", &mLooping);
     }
-    if (oInterActs < 0) return;
-
-    // Ensure TouchDistance covers where the player is standing so UE3's native HandleTouching fires Touch cleanly
-    if (oTouchDist >= 0) {
+    PruneLeverTouchDists(pawnPos, fmaxf(g_cfg.leverNear + 0.5f, 4.0f) * CameraWorldScale());
+    // Continuously ensure TouchDistance covers where the player is standing (with hysteresis) BEFORE rearmDone early-out!
+    if (lever.actor && oTouchDist >= 0 && !LeverDone(lever.actor) && !LeverDisabled(lever.actor)) {
         float lp[3] = {};
         if (ActorPos(lever.actor, lp)) {
             float d = sqrtf((lp[0] - pawnPos[0]) * (lp[0] - pawnPos[0]) + (lp[1] - pawnPos[1]) * (lp[1] - pawnPos[1]));
             float curTd = 0.0f;
-            if (ReadFloats(lever.actor + oTouchDist, &curTd, 1) && curTd < d + 60.0f) {
-                if (g_touchDistSave.actor != lever.actor) {
-                    RestoreLeverTouchDist();
-                    g_touchDistSave = { lever.actor, ObjClass(lever.actor), ReadU32(lever.actor + 0x04), ReadU32(lever.actor + 0x18), curTd };
+            if (ReadFloats(lever.actor + oTouchDist, &curTd, 1) && curTd < d + 90.0f) {
+                LeverTouchDistSave* slot = FindTouchDistSave(lever.actor);
+                if (!slot) {
+                    for (auto& s : g_touchDistSaves) if (!s.actor) { slot = &s; break; }
+                    if (!slot) { RestoreTouchDistSlot(g_touchDistSaves[0]); slot = &g_touchDistSaves[0]; }
+                    *slot = { lever.actor, ObjClass(lever.actor), ReadU32(lever.actor + 0x04), ReadU32(lever.actor + 0x18), curTd, false };
                 }
-                float newTd = d + 60.0f;
+                float newTd = fmaxf(curTd, d + 90.0f);
                 WriteProcessMemory(GetCurrentProcess(), (void*)(lever.actor + oTouchDist), &newTd, 4, nullptr);
             }
         }
     }
+    if (lever.actor != s_actor) {
+        s_actor = lever.actor;
+        s_lastEngagedAt = 0;
+        s_lastRetryAt = 0;
+        s_clearedTouchAt = 0;
+    }
+    if (userCount > 0 || engaged) {
+        s_lastEngagedAt = now;
+        s_clearedTouchAt = 0;
+        return;
+    }
+    LeverTouchDistSave* slot = FindTouchDistSave(lever.actor);
+    if (slot && slot->rearmDone) return;
+    if (LeverDone(lever.actor) || LeverDisabled(lever.actor)) return;
+    if (s_lastEngagedAt && (now - s_lastEngagedAt) < 180u) return;
+
+    float restBar[3] = {};
+    BarAt(bar, 0.0f, 0.0f, restBar);
+    float rx = bar.bar[0] - restBar[0], ry = bar.bar[1] - restBar[1], rz = bar.bar[2] - restBar[2];
+    auto markRearmDone = [&]() {
+        LeverTouchDistSave* sl = FindTouchDistSave(lever.actor);
+        if (!sl && lever.actor) {
+            for (auto& s : g_touchDistSaves) if (!s.actor) { sl = &s; break; }
+            if (sl) {
+                float curTd = 0.0f;
+                if (oTouchDist >= 0) ReadFloats(lever.actor + oTouchDist, &curTd, 1);
+                *sl = { lever.actor, ObjClass(lever.actor), ReadU32(lever.actor + 0x04), ReadU32(lever.actor + 0x18), curTd, true };
+            }
+        } else if (sl) sl->rearmDone = true;
+    };
+    if (rx * rx + ry * ry + rz * rz <= 25.0f * 25.0f) {
+        markRearmDone();
+        s_clearedTouchAt = 0;
+        return; // already visibly extended
+    }
+
+    static float s_barAtRearm[3] = {};
+    static uintptr_t s_rearmedActor = 0;
+    if (s_rearmedActor == lever.actor && s_clearedTouchAt) {
+        float mx = bar.bar[0] - s_barAtRearm[0], my = bar.bar[1] - s_barAtRearm[1], mz = bar.bar[2] - s_barAtRearm[2];
+        if (mx * mx + my * my + mz * mz >= 6.0f * 6.0f) {
+            markRearmDone();
+            return; // handle moved/extended natively -> never re-arm again on this approach!
+        }
+        if ((now - s_clearedTouchAt) < 400u) return;
+    } else if (s_lastRetryAt && (now - s_lastRetryAt) < 500u) {
+        return;
+    }
+    s_lastRetryAt = now;
+    if (oInterActs < 0) return;
 
     uintptr_t touchAnimAct = 0;
     bool clearedAny = false;
@@ -1037,9 +1057,9 @@ static void EnsureLeverExtended(Lever& lever, const Bar& bar, const float pawnPo
             Log("lever: played Touch extend anim on %08X slot %08X", (unsigned)lever.actor, (unsigned)slot);
         }
         s_rearmedActor = lever.actor;
-        s_rearmDone = true;
+        markRearmDone();
     } else if (s_rearmedActor == lever.actor && s_clearedTouchAt && (now - s_clearedTouchAt) >= 400u) {
-        s_rearmDone = true;
+        markRearmDone();
     }
 }
 
@@ -1445,6 +1465,8 @@ void LeverUpdate(uintptr_t pawn)
         SetLeverConditions(0);
         SetLeverCollider(0);
         NeutralizeWalkActions(0);
+        float pp[3] = {};
+        PruneLeverTouchDists((pawn && ActorPos(pawn, pp)) ? pp : nullptr, fmaxf(g_cfg.leverNear + 0.5f, 4.0f) * CameraWorldScale());
         SpotRestore();
     }
 }

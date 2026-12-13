@@ -940,15 +940,19 @@ static void SyncWeaponMuzzleSockets(uintptr_t weapon, int gunSide, const float* 
     }
     if (!pickedSkel) return;
 
-    uint32_t prefNames[8] = {};
+    uint32_t prefNames[16] = {};
     int prefN = 0;
     if (pickedWm && oMuzzleSocks > 0 && oFmSocks >= 0 && fmStructSz >= 12 && fmStructSz <= 128) {
         uint32_t msData = ReadU32(pickedWm + oMuzzleSocks), msNum = ReadU32(pickedWm + oMuzzleSocks + 4);
-        if (msData >= 0x10000 && msNum > 0 && msNum <= 8) {
-            uint32_t fnData = ReadU32(msData + oFmSocks), fnNum = ReadU32(msData + oFmSocks + 4);
-            for (uint32_t k = 0; fnData >= 0x10000 && k < fnNum && prefN < 8; ++k) {
-                uint32_t fn = ReadU32(fnData + k * 8);
-                if (fn) prefNames[prefN++] = fn;
+        for (uint32_t fm = 0; msData >= 0x10000 && fm < msNum && fm < 8; ++fm) {
+            uintptr_t fmBase = msData + fm * (uint32_t)fmStructSz;
+            uint32_t fnData = ReadU32(fmBase + oFmSocks), fnNum = ReadU32(fmBase + oFmSocks + 4);
+            for (uint32_t k = 0; fnData >= 0x10000 && k < fnNum && k < 16 && prefN < 16; ++k) {
+                uint32_t fn = ReadU32(fnData + k * 4);
+                if (!fn) continue;
+                bool dup = false;
+                for (int d = 0; d < prefN; ++d) if (prefNames[d] == fn) { dup = true; break; }
+                if (!dup) prefNames[prefN++] = fn;
             }
         }
     }
@@ -1062,16 +1066,26 @@ static bool ResolveWeaponSocketMap(uintptr_t weapon, int gunSide, int wpnBone, i
     }
     if (!pickedSkel) return false;
 
-    // Collect preferred FireMode 0 muzzle socket FNames from TnWeaponMesh.MuzzleSockets if present
-    uint32_t prefNames[8] = {};
+    // Collect preferred FireMode muzzle socket FNames from TnWeaponMesh.MuzzleSockets (4-byte FName stride)
+    uint32_t prefNames[16] = {};
     int prefN = 0;
     if (pickedWm && oMuzzleSocks > 0 && oFmSocks >= 0 && fmStructSz >= 12 && fmStructSz <= 128) {
         uint32_t msData = ReadU32(pickedWm + oMuzzleSocks), msNum = ReadU32(pickedWm + oMuzzleSocks + 4);
         if (msData >= 0x10000 && msNum > 0 && msNum <= 8) {
             uint32_t fnData = ReadU32(msData + oFmSocks), fnNum = ReadU32(msData + oFmSocks + 4);
-            for (uint32_t k = 0; fnData >= 0x10000 && k < fnNum && prefN < 8; ++k) {
-                uint32_t fn = ReadU32(fnData + k * 8);
+            for (uint32_t k = 0; fnData >= 0x10000 && k < fnNum && k < 16 && prefN < 16; ++k) {
+                uint32_t fn = ReadU32(fnData + k * 4);
                 if (fn) prefNames[prefN++] = fn;
+            }
+            if (prefN == 0) {
+                for (uint32_t fm = 1; fm < msNum && fm < 8; ++fm) {
+                    uintptr_t fmBase = msData + fm * (uint32_t)fmStructSz;
+                    uint32_t fd2 = ReadU32(fmBase + oFmSocks), fn2 = ReadU32(fmBase + oFmSocks + 4);
+                    for (uint32_t k = 0; fd2 >= 0x10000 && k < fn2 && k < 16 && prefN < 16; ++k) {
+                        uint32_t fn = ReadU32(fd2 + k * 4);
+                        if (fn) prefNames[prefN++] = fn;
+                    }
+                }
             }
         }
     }
@@ -1183,7 +1197,8 @@ static bool ResolveWeaponSocketMap(uintptr_t weapon, int gunSide, int wpnBone, i
     Vec3 canonFwd = (gunSide == 0) ? Vec3{ -cr0.x, -cr0.y, -cr0.z } : cr0;
     Vec3 canonUp  = (gunSide == 0) ? Vec3{ -cr2.x, -cr2.y, -cr2.z } : cr2;
     float canonDot = Dot(fwd, canonFwd);
-    if (canonDot < 0.50f) {
+    const float minCanon = useFrozen ? 0.50f : 0.78f;
+    if (canonDot < minCanon) {
         char wn[64] = "?";
         ObjName(ObjClass(weapon), wn, sizeof wn);
         Log("body: skipped socket auto-align for %s (%c, %s): canonDot=%.2f (using canonical fallback)",
@@ -1970,7 +1985,7 @@ static struct GunShapeKept {
 static int g_gunShapeKeptN, g_gunShapeKeptAt = -1;
 
 static void FreezeGunShape(bool fine, uint32_t weapon, int side, bool moving,
-                           bool nativeAnimNow, bool wepAnimActive, bool animPlayed)
+                           bool nativeAnimNow, bool wepAnimActive, bool animPlayed, bool restoreKeptOnly = false)
 {
     DWORD now = GetTickCount();
     if (g_gunShapeWeapon != weapon || g_gunShapeSide != side) {
@@ -2014,6 +2029,7 @@ static void FreezeGunShape(bool fine, uint32_t weapon, int side, bool moving,
             return;
         }
     }
+    if (restoreKeptOnly) return;
     if (nativeAnimNow) {
         g_gunShapeSince = now;
         return;
@@ -2167,11 +2183,12 @@ void PlaceGunPieces(float* a, int elbow, int weapon, float k, bool nativeAnim = 
             }
             return;
         }
-        // When drawing/switching to a weapon (!holstering), ALWAYS use the live animated `g_gunPiece`
-        // directly in `wr`/`wp` (the aligned VR hand weapon frame) so TFOC's Cybertronian arm-to-gun unfold
-        // animation plays smoothly on EVERY switch with ZERO teleport!
+        // When drawing/switching to a weapon (!holstering): if settled g_gunShape is already cached, lock to
+        // g_gunShape[j] directly in wr/wp (aligned VR hand frame) for an instant Frame-0 equip with ZERO snap when
+        // _IsPlayingAnimation finishes; otherwise unfold live animated g_gunPiece[j] in wr/wp.
+        const GunPiece* src = haveRest ? g_gunShape : g_gunPiece;
         for (int j = 0; j < g_gunPieceN; ++j) {
-            const GunPiece& g = g_gunPiece[j];
+            const GunPiece& g = src[j];
             float* b = a + g.bone * 8;
             SetBoneRot(b, Mul(wr, g.rot));
             Vec3 gunPos = Add(wp, Scl(Mul(wr, g.pos), k));
@@ -2369,18 +2386,24 @@ static void SyncWeaponAttachedFX(uintptr_t comp, uintptr_t weapon, int gunSide, 
             uintptr_t tmpl = ReadU32(psc + s_tmplOff);
             char tn[96] = "";
             if (tmpl && IsLiveObject(tmpl)) ObjName(tmpl, tn, sizeof tn);
-            // NEVER modify Beam, Tracer, Laser, Lightning, Shell, Reload, Steam, or Impact PSCs!
-            // Energy beam weapons (e.g. TnWeaponChainBeam TechvoltEmitter_MuzzleFlashAndTracer_FX) rely on
-            // UE3's native world-space beam source/target + SyncWeaponMuzzleSockets.
+            // Filter transient/one-shot non-barrel FX first (keep combined beam/muzzle PSCs like
+            // TechvoltEmitter_MuzzleFlashAndTracer_FX, Pink_Laser_Muzzleflash_FX, Tracer_RepairBeam_FX, DeathBeam,
+            // plus Gear Shredder SawBlade_Weapon_FX).
             if (!tn[0] ||
-                ContainsCI(tn, "Tracer") || ContainsCI(tn, "Beam") || ContainsCI(tn, "Laser") ||
-                ContainsCI(tn, "Lightning") || ContainsCI(tn, "Shell") || ContainsCI(tn, "Casing") ||
+                ContainsCI(tn, "Shell") || ContainsCI(tn, "Casing") || ContainsCI(tn, "Eject") ||
                 ContainsCI(tn, "Reload") || ContainsCI(tn, "Steam") || ContainsCI(tn, "Hit") ||
-                ContainsCI(tn, "Impact") || ContainsCI(tn, "Explosion")) {
+                ContainsCI(tn, "Impact") || ContainsCI(tn, "Explosion") || ContainsCI(tn, "Trail")) {
                 continue;
             }
-            bool isMuz = ContainsCI(tn, "Muzzle") || ContainsCI(tn, "Flash");
-            bool isGlow = ContainsCI(tn, "Idle") || ContainsCI(tn, "Charge") || ContainsCI(tn, "Glow");
+            bool isMuz = ContainsCI(tn, "Muzzle") || ContainsCI(tn, "Flash") ||
+                         ContainsCI(tn, "RepairBeam") || ContainsCI(tn, "DeathBeam");
+            if (!isMuz && (ContainsCI(tn, "Tracer") || ContainsCI(tn, "Beam") ||
+                           ContainsCI(tn, "Laser") || ContainsCI(tn, "Lightning"))) {
+                continue;
+            }
+            bool isGlow = !isMuz && (ContainsCI(tn, "Idle") || ContainsCI(tn, "Charge") ||
+                                     ContainsCI(tn, "Glow") || ContainsCI(tn, "Weapon_FX") ||
+                                     ContainsCI(tn, "SawBlade"));
             if (!isMuz && !isGlow) continue;
 
             uintptr_t pCls = ObjClass(psc);
@@ -2394,6 +2417,8 @@ static void SyncWeaponAttachedFX(uintptr_t comp, uintptr_t weapon, int gunSide, 
                 }
             }
             if (!ce) {
+                // Skip PSCs where UE3 natively locked world-space AbsoluteTranslation=1 (e.g. ChainBeam_MainBeam_FX)
+                if (s_absTOff > 0 && s_absTMask && (ReadU32(psc + s_absTOff) & s_absTMask)) continue;
                 float origLoc[3] = {};
                 int origRot[3] = {};
                 if (!ReadMem(entry + 0x0C, origLoc, sizeof origLoc) || !ReadMem(entry + 0x18, origRot, sizeof origRot)) continue;
@@ -2643,6 +2668,40 @@ static bool IsWeaponCustomSlotReloading(uintptr_t comp)
     return false;
 }
 
+// Detects active X-button native interactions (e.g. Grimlock TnInteractDoorRipOpen) that use dedicated
+// full-body / arm animations outside levers & grapple.
+static bool PawnInNativeNonLeverInteract(uintptr_t pawn)
+{
+    if (!pawn || LeverInteractionActive() || CameraGrappleActive()) return false;
+    static int oIntState = -2, oUseable = -1;
+    if (oIntState == -2) {
+        oIntState = PropOffset("TransGame.TnPawn.CurrentInteractState");
+        oUseable  = PropOffset("TransGame.TnPawn._UseableInteract");
+    }
+    uintptr_t u = (oUseable > 0) ? ReadU32(pawn + oUseable) : 0;
+    if (u && IsLiveObject(u)) {
+        uintptr_t uc = ObjClass(u);
+        char cn[96] = "";
+        if (uc && ObjName(uc, cn, sizeof cn)) {
+            if (!strstr(cn, "InteractLever") && !strstr(cn, "InteractStore") &&
+                !strstr(cn, "InteractDetpack") && !strstr(cn, "InteractFuseBox")) {
+                uintptr_t uData = ReadU32(u + 0x308);
+                uint32_t uNum = ReadU32(u + 0x308 + 4);
+                if (uData >= 0x10000 && uNum > 0 && uNum <= 8) {
+                    for (uint32_t i = 0; i < uNum; ++i) {
+                        if (ReadU32(uData + i * 4) == pawn) return true;
+                    }
+                }
+                if (oIntState > 0 && *(uint8_t*)(pawn + oIntState) != 0 &&
+                    (strstr(cn, "Door") || strstr(cn, "Rip") || strstr(cn, "Pry"))) {
+                    return true;
+                }
+            }
+        }
+    }
+    return false;
+}
+
 // Detects native Grimlock/robot execution custom animations (Grapple_Execution, Grapple_Execution_Robo,
 // Grapple_Execution_RoboHeavy, Assassinate, Finisher) playing on ANY TnRobotAnimator.Players AnimNodeSlot,
 // so VR arms yield cleanly on frame 0 and the native execution plays with animated robot arms.
@@ -2655,6 +2714,10 @@ static bool ExecutionAnimActiveImpl(uintptr_t pawn)
     s_execFrame = g_bodyGameFrame;
     s_execPawn = pawn;
     s_execCached = false;
+    if (PawnInNativeNonLeverInteract(pawn)) {
+        s_execCached = true;
+        return true;
+    }
     uintptr_t comp = g_robotComp;
     if (!pawn || !comp || !IsLiveObject(comp)) return false;
     static int s_formAnimOff = -2, s_playersOff = -2, s_pSlotOff = -2, s_playingOff = -2;
@@ -2721,7 +2784,13 @@ static bool ExecutionAnimActiveImpl(uintptr_t pawn)
                     bool match = ContainsCI(seqNm, "Execution") || ContainsCI(seqNm, "Assassinate") ||
                                  ContainsCI(seqNm, "Finisher") || ContainsCI(seqNm, "Grapple_Exec");
                     if (!match && !LeverInteractionActive() && _stricmp(seqNm, "None") != 0) {
-                        const bool isExcluded = ContainsCI(seqNm, "Idle") || ContainsCI(seqNm, "Walk") ||
+                        const bool isDoorKeyword = ContainsCI(seqNm, "Door") || ContainsCI(seqNm, "Gate") ||
+                                                   ContainsCI(seqNm, "Pry") || ContainsCI(seqNm, "Rip") ||
+                                                   ContainsCI(seqNm, "Breach") || ContainsCI(seqNm, "Mash") ||
+                                                   ContainsCI(seqNm, "Struggle") || ContainsCI(seqNm, "ForceOpen") ||
+                                                   ContainsCI(seqNm, "Open_") || ContainsCI(seqNm, "_Open");
+                        const bool isExcluded = !isDoorKeyword && (
+                                                ContainsCI(seqNm, "Idle") || ContainsCI(seqNm, "Walk") ||
                                                 ContainsCI(seqNm, "Jog") || ContainsCI(seqNm, "Run") ||
                                                 ContainsCI(seqNm, "Equip") || ContainsCI(seqNm, "Unequip") ||
                                                 ContainsCI(seqNm, "Reload") || ContainsCI(seqNm, "Fire") ||
@@ -2732,20 +2801,18 @@ static bool ExecutionAnimActiveImpl(uintptr_t pawn)
                                                 ContainsCI(seqNm, "Combo") || ContainsCI(seqNm, "Jump") ||
                                                 ContainsCI(seqNm, "Land") || ContainsCI(seqNm, "Fall") ||
                                                 ContainsCI(seqNm, "Transform") || ContainsCI(seqNm, "Dash") ||
-                                                ContainsCI(seqNm, "Stomp") || ContainsCI(seqNm, "Slam");
+                                                ContainsCI(seqNm, "Stomp") || ContainsCI(seqNm, "Slam"));
                         if (!isExcluded) {
                             char slNm[64] = "";
                             ObjName(sl, slNm, sizeof slNm);
                             const bool isFullBodySlot = ContainsCI(slNm, "FullBody");
-                            if (isFullBodySlot ||
-                                ContainsCI(seqNm, "Door") || ContainsCI(seqNm, "Gate") || ContainsCI(seqNm, "Pry") ||
-                                ContainsCI(seqNm, "Interact") || ContainsCI(seqNm, "ForceOpen") ||
-                                ContainsCI(seqNm, "Open_") || ContainsCI(seqNm, "_Open") ||
+                            if (isFullBodySlot || isDoorKeyword ||
+                                ContainsCI(seqNm, "Interact") ||
                                 ContainsCI(seqNm, "Push_") || ContainsCI(seqNm, "_Push") ||
                                 ContainsCI(seqNm, "Pull_") || ContainsCI(seqNm, "_Pull") ||
                                 ContainsCI(seqNm, "Lift") || ContainsCI(seqNm, "Console") ||
                                 ContainsCI(seqNm, "Switch") || ContainsCI(seqNm, "Hack") ||
-                                ContainsCI(seqNm, "Tear") || ContainsCI(seqNm, "Rip")) {
+                                ContainsCI(seqNm, "Tear")) {
                                 match = true;
                             }
                         }
@@ -3143,6 +3210,7 @@ static struct { float dir[3]; float len; DWORD at; } g_grimBlade;
 static float g_rawComposeBases[kMaxBones * 8];
 static uintptr_t g_rawComposeComp = 0;
 static uintptr_t g_rawComposeMesh = 0;
+static uintptr_t g_rawComposeWeapon = 0;
 static int g_rawComposeN = 0;
 static DWORD g_rawComposeTick = 0;
 
@@ -3361,7 +3429,7 @@ void ArmsIK(uintptr_t comp, float* a, int n, bool liveDrawRefresh = false)
     const bool execNow = BodyExecutionAnimActive(pawn) ||
                          (CameraSpecialMove() && !CameraGrappleActive() && !LeverInteractionActive());
     if (g_isGrimlock && !WeaponsTRexForm()) {
-        const bool holdOut = execNow || CameraSceneOn() || !VRRightEmpty();
+        const bool holdOut = (execNow && !PawnInNativeNonLeverInteract(pawn)) || CameraSceneOn() || !VRRightEmpty();
         const float targetG = holdOut ? 1.0f : 0.0f;
         if (!liveDrawRefresh) {
             if (holdOut && !s_prevGrimHoldOut && !execNow && !CameraSceneOn()) {
@@ -3442,6 +3510,7 @@ void ArmsIK(uintptr_t comp, float* a, int n, bool liveDrawRefresh = false)
     static Mat3 s_sockMap = {};
     static Vec3 s_sockMuzzle = {};
     static Vec3 s_autoShift = {};
+    static Vec3 s_appliedShift = {};
     static bool s_sockOk = false;
     static bool s_sockFrozen = false;
     static uint32_t s_sockGen = 0;
@@ -3452,11 +3521,9 @@ void ArmsIK(uintptr_t comp, float* a, int n, bool liveDrawRefresh = false)
         if (G.elbow >= 0) {
             Vec3 upComp = { cf.rot.m[2][0], cf.rot.m[2][1], cf.rot.m[2][2] };
             TakeGunPieces(a, n, G.elbow, G.hand, G.weapon, upComp);
-            if (!liveDrawRefresh) {
-                FreezeGunShape(fine, weapon, gunSide, PawnMoving(pawn), nativeAnimNow && !s_nativeAnimTimedOut,
-                               wepAnimActive, s_nativeAnimPlayed);
-                GunShapeDiag(fine);
-            }
+            FreezeGunShape(fine, weapon, gunSide, PawnMoving(pawn), nativeAnimNow && !s_nativeAnimTimedOut,
+                           wepAnimActive, s_nativeAnimPlayed, liveDrawRefresh);
+            if (!liveDrawRefresh) GunShapeDiag(fine);
         }
         int pitch, yaw;
         if (useAutoAlign) {
@@ -3467,7 +3534,21 @@ void ArmsIK(uintptr_t comp, float* a, int n, bool liveDrawRefresh = false)
                 s_sockFrozen = false;
                 s_sockGen = 0;
                 s_autoShift = { 0, 0, 0 };
+                s_appliedShift = { 0, 0, 0 };
                 g_autoMuzzleValid.store(false, std::memory_order_release);
+                for (int ki = 0; ki < g_gunShapeKeptN; ++ki) {
+                    const GunShapeKept& keptA = g_gunShapeKept[ki];
+                    char k2[200];
+                    GunKey(weapon, k2, sizeof k2);
+                    if (keptA.mesh == g_sk.mesh && keptA.side == gunSide && keptA.hasAlign && !strncmp(keptA.key, k2, sizeof keptA.key - 1)) {
+                        s_sockMap = keptA.sockMap;
+                        s_sockMuzzle = keptA.sockMuzzle;
+                        s_autoShift = keptA.autoShift;
+                        s_appliedShift = keptA.autoShift;
+                        s_sockOk = true;
+                        break;
+                    }
+                }
             }
             const bool hasFrozen = (g_gunShapeN > 0 && g_gunShapeWeapon == weapon && g_gunShapeSide == gunSide);
             if (hasFrozen && !s_sockFrozen && g_gunShapeKeptAt >= 0 && g_gunShapeKept[g_gunShapeKeptAt].hasAlign) {
@@ -3475,6 +3556,7 @@ void ArmsIK(uintptr_t comp, float* a, int n, bool liveDrawRefresh = false)
                 s_sockMap = keptA.sockMap;
                 s_sockMuzzle = keptA.sockMuzzle;
                 s_autoShift = keptA.autoShift;
+                s_appliedShift = keptA.autoShift;
                 s_sockOk = true;
                 s_sockFrozen = true;
                 s_sockGen = g_gunShapeGen;
@@ -3502,7 +3584,14 @@ void ArmsIK(uintptr_t comp, float* a, int n, bool liveDrawRefresh = false)
                 const float wsNow = fmaxf(CameraWorldScale(), 50.0f);
                 const float wWorldScale = fminf(fmaxf(g_cfg.weaponScale, 0.1f), 2.0f);
                 Vec3 cMin = {}, cMax = {}, mAim = {};
-                s_autoShift = ComputeWeaponAutoShift(effMap, s_sockOk, s_sockMuzzle, srcP, srcN, wWorldScale, wsNow, resolveFrozen, &cMin, &cMax, &mAim);
+                if (resolveFrozen) {
+                    s_autoShift = ComputeWeaponAutoShift(effMap, s_sockOk, s_sockMuzzle, srcP, srcN, wWorldScale, wsNow, true, &cMin, &cMax, &mAim);
+                    if (g_gunShapeKeptAt >= 0 && g_gunShapeKept[g_gunShapeKeptAt].hasAlign) {
+                        s_appliedShift = s_autoShift;
+                    }
+                } else {
+                    s_autoShift = { 0, 0, 0 };
+                }
                 if (resolveFrozen && s_sockOk && g_gunShapeKeptAt >= 0) {
                     GunShapeKept& keptA = g_gunShapeKept[g_gunShapeKeptAt];
                     keptA.sockMap = s_sockMap;
@@ -3521,12 +3610,16 @@ void ArmsIK(uintptr_t comp, float* a, int n, bool liveDrawRefresh = false)
                     finalMuz.x * cmScale, finalMuz.y * cmScale, finalMuz.z * cmScale,
                     (cMin.x + s_autoShift.x) * cmScale, (cMax.x + s_autoShift.x) * cmScale);
             }
+            if (!liveDrawRefresh) {
+                const float sa = morphDt > 0.0f ? (1.0f - expf(-morphDt / 0.05f)) : 1.0f;
+                s_appliedShift = Add(s_appliedShift, Scl(Sub(s_autoShift, s_appliedShift), sa));
+            }
             if (s_sockOk) {
                 g_weaponMap = s_sockMap;
                 g_weaponMapOk = true;
                 float wsNow = fmaxf(CameraWorldScale(), 50.0f);
                 float wWorldScale = fminf(fmaxf(g_cfg.weaponScale, 0.1f), 2.0f);
-                Vec3 finalMuz = Add(Scl(Mul(g_weaponMap, s_sockMuzzle), wWorldScale), s_autoShift);
+                Vec3 finalMuz = Add(Scl(Mul(g_weaponMap, s_sockMuzzle), wWorldScale), s_appliedShift);
                 g_autoMuzzleR.store(finalMuz.y / wsNow, std::memory_order_relaxed);
                 g_autoMuzzleU.store(finalMuz.z / wsNow, std::memory_order_relaxed);
                 g_autoMuzzleF.store(fmaxf(finalMuz.x, 0.0f) / wsNow, std::memory_order_relaxed);
@@ -3536,6 +3629,7 @@ void ArmsIK(uintptr_t comp, float* a, int n, bool liveDrawRefresh = false)
             }
         } else {
             s_autoShift = { 0, 0, 0 };
+            s_appliedShift = { 0, 0, 0 };
             g_autoMuzzleValid.store(false, std::memory_order_release);
         }
         if (!g_weaponMapOk) {
@@ -3631,6 +3725,17 @@ void ArmsIK(uintptr_t comp, float* a, int n, bool liveDrawRefresh = false)
                 holdOk = true;
                 if (GetTickCount() - stillFrom >= 400) keep("held still 0.4 s");
             }
+        } else if (!holdSettled && !inHand && !holdOk) {
+            // Seed immediate Frame-0 wrist-local grip pose during the first ~16 ticks while the game weapon unfolds
+            // so weapon bones never hang un-IK'd / unscaled in world space before snapping into the hand!
+            if (g_sk.parent[G.weapon] == G.hand && Len(RefPos(G.weapon)) > 2.0f && Len(RefPos(G.weapon)) < 45.0f) {
+                holdRot = RefRot(G.weapon);
+                holdPos = RefPos(G.weapon);
+            } else {
+                holdRot = lr;
+                holdPos = { -25.9f, gunSide ? 18.7f : -18.7f, 14.0f };
+            }
+            holdOk = true;
         }
     }
 
@@ -3723,6 +3828,7 @@ void ArmsIK(uintptr_t comp, float* a, int n, bool liveDrawRefresh = false)
         bool wallConform = false;
         float wallPressM = 0.0f;
         if (weapon && s == gunSide && !gunHand) {
+            memset(g_gunBone, 0, sizeof g_gunBone);
             static DWORD told;
             if (GetTickCount() - told > 5000) {
                 told = GetTickCount();
@@ -3887,7 +3993,7 @@ void ArmsIK(uintptr_t comp, float* a, int n, bool liveDrawRefresh = false)
         // the gun exactly on the calibrated controller, the hand/forearm on the real controller
         if (gunHand) {
             float wScale = fminf(fmaxf(g_cfg.weaponScale, 0.1f), 2.0f) / fmaxf(cf.scale, 0.05f);
-            Vec3 autoShiftComp = useAutoAlign ? Scl(s_autoShift, 1.0f / fmaxf(cf.scale, 0.05f)) : Vec3{ 0, 0, 0 };
+            Vec3 autoShiftComp = useAutoAlign ? Scl(s_appliedShift, 1.0f / fmaxf(cf.scale, 0.05f)) : Vec3{ 0, 0, 0 };
             Vec3 gunGrip = Add(grip, Mul(ctrl, autoShiftComp));
             MoveSubtree(a, n, A.weapon, gunRot, gunGrip);
             a[A.weapon * 8 + 7] = wScale;
@@ -3941,7 +4047,7 @@ void ArmsIK(uintptr_t comp, float* a, int n, bool liveDrawRefresh = false)
                 const float pieceScale = wScale * fmaxf(cf.scale, 0.05f);
                 for (int j = 0; j < g_gunPieceN; ++j) {
                     Vec3 gp = Scl(Mul(aimT, g_gunPiece[j].pos), pieceScale);
-                    if (useAutoAlign) gp = Add(gp, s_autoShift);
+                    if (useAutoAlign) gp = Add(gp, s_appliedShift);
                     const float pad = fminf(fmaxf(3.2f * pieceScale, 1.8f), 6.5f);
                     minP.x = fminf(minP.x, gp.x - pad); maxP.x = fmaxf(maxP.x, gp.x + pad);
                     minP.y = fminf(minP.y, gp.y - pad); maxP.y = fmaxf(maxP.y, gp.y + pad);
@@ -4567,7 +4673,9 @@ void Crouch(uintptr_t comp, float* a, int n, bool liveDrawRefresh = false)
             return;
 
     uintptr_t pawn = CameraFirstPersonPawn();
-    if (!pawn || CameraSceneOn() || (CameraSpecialMove() && !CameraGrappleAirborne()) || WeaponsMountedTurret(pawn) || WeaponsVehicleForm() || WeaponsTRexForm()) {
+    if (!pawn || CameraSceneOn() || BodyExecutionAnimActive(pawn) ||
+        (CameraSpecialMove() && !CameraGrappleAirborne() && !LeverInteractionActive()) ||
+        WeaponsMountedTurret(pawn) || WeaponsVehicleForm() || WeaponsTRexForm()) {
         if (!liveDrawRefresh) {
             g_foot[0].valid = g_foot[1].valid = false;
             g_ikLastT.QuadPart = 0;
@@ -5472,7 +5580,8 @@ static void ApplyVRBodyFrame(uintptr_t comp, float* a, int n, bool liveDrawRefre
     g_bodyTurn = 0.0f;
     uintptr_t pawn = CameraFirstPersonPawn();
     float head = 0.0f;
-    if (!g_cfg.bodyFacesHead || !pawn || CameraSceneOn() || (CameraSpecialMove() && !CameraGrappleAirborne()) ||
+    if (!g_cfg.bodyFacesHead || !pawn || CameraSceneOn() || BodyExecutionAnimActive(pawn) ||
+        (CameraSpecialMove() && !CameraGrappleAirborne() && !LeverInteractionActive()) ||
         WeaponsMountedTurret(pawn) || !CameraHeadYaw(&head)) {
         if (!liveDrawRefresh) {
             lastT.QuadPart = 0;
@@ -5529,6 +5638,37 @@ static void ApplyVRBodyFrame(uintptr_t comp, float* a, int n, bool liveDrawRefre
         bodyYaw = fmodf(head - off + 65536.0f, 65536.0f);
         g_vrBodyYaw = bodyYaw;
         g_vrBodyYawTick = now;
+    }
+
+    // Disable native TnLocomotionTurnInPlace while standing in 1P VR robot mode so head/hand rotation never triggers
+    // phantom Nav_IdlePivot90 footstep sounds or leg shuffles while standing still!
+    if (!liveDrawRefresh) {
+        static int s_tipTried = 0, oTipEn = -1;
+        static uint32_t mTipEn = 0;
+        static uintptr_t s_tipCls = 0, s_tipPawn = 0, s_tipObj = 0;
+        if (!s_tipTried) {
+            s_tipTried = 1;
+            s_tipCls = FindObject("TransGame.TnLocomotionTurnInPlace");
+            oTipEn = PropOffset("TransGame.TnLocomotionTurnInPlace._Enabled", &mTipEn);
+        }
+        if (s_tipCls && oTipEn > 0 && mTipEn) {
+            if (pawn != s_tipPawn || (s_tipObj && !IsLiveObject(s_tipObj))) {
+                s_tipPawn = pawn;
+                s_tipObj = 0;
+                uintptr_t containers[2] = { pawn, ObjOuter(comp) };
+                for (int ci = 0; ci < 2 && !s_tipObj; ++ci) {
+                    if (!containers[ci] || !IsLiveObject(containers[ci])) continue;
+                    for (int o = 0x40; o < 0x900; o += 4) {
+                        uintptr_t p = ReadU32(containers[ci] + o);
+                        if (IsLiveObject(p) && IsA(p, s_tipCls)) { s_tipObj = p; break; }
+                    }
+                }
+            }
+            if (s_tipObj && IsLiveObject(s_tipObj)) {
+                uint32_t v = ReadU32(s_tipObj + oTipEn);
+                if (v & mTipEn) *(volatile uint32_t*)(s_tipObj + oTipEn) = v & ~mTipEn;
+            }
+        }
     }
 
     // While standing still on foot, keep UE3's Pawn.Rotation.Yaw aligned to headset bodyYaw so
@@ -6127,7 +6267,8 @@ static void CacheGiantKickNotifies(uintptr_t comp)
                         if (nfObj && IsObject(nfObj)) {
                             uintptr_t nfC = ObjClass(nfObj);
                             ObjName(nfC, nfCls, sizeof nfCls);
-                            isSweep = (sweepCls && IsA(nfObj, sweepCls)) || ContainsCI(nfCls, "ImpactDamageSweep");
+                            isSweep = (sweepCls && IsA(nfObj, sweepCls)) || ContainsCI(nfCls, "DamageSweep") ||
+                                      ContainsCI(nfCls, "HitRadius") || ContainsCI(nfCls, "ImpactDamageSweep");
                             if (isSweep && sweepSockOff > 0) FNameStr(ReadU32(nfObj + sweepSockOff), sockN, sizeof sockN);
                         }
                         if (isSpwSeq) {
@@ -10073,6 +10214,7 @@ void __fastcall HookCompose(void* comp, void* edx, float arg)
     }
     uintptr_t mesh = ReadU32((uintptr_t)comp + g_off.skelMesh);
     if (!mesh || !ResolveSkeleton(mesh)) return;
+    if (g_sk.isBruticus || g_sk.isGrimlock) CacheGiantKickNotifies((uintptr_t)comp);
     robotMesh = mesh;
     float* a = (float*)ReadU32((uintptr_t)comp + g_off.spaceBases);
     int n = (int)ReadU32((uintptr_t)comp + g_off.spaceBases + 4);
@@ -10138,8 +10280,17 @@ void __fastcall HookCompose(void* comp, void* edx, float arg)
         g_rawComposeMesh = mesh;
         g_rawComposeN = n;
         g_rawComposeTick = GetTickCount();
+        static int s_rcAamOff = -2, s_rcCurOff = -1;
+        if (s_rcAamOff == -2) {
+            s_rcAamOff = PropOffset("TransGame.TnRobotForm._ArmAttachmentManager");
+            s_rcCurOff = PropOffset("TransGame.TnArmAttachmentManager._CurrentWeapon");
+        }
+        uintptr_t rcForm = ObjOuter((uintptr_t)comp);
+        uintptr_t rcAam = (s_rcAamOff > 0 && rcForm) ? ReadU32(rcForm + s_rcAamOff) : 0;
+        g_rawComposeWeapon = (rcAam && s_rcCurOff > 0) ? ReadU32(rcAam + s_rcCurOff) : 0;
     } else {
         g_rawComposeComp = 0;
+        g_rawComposeWeapon = 0;
     }
     RunRobotVRIK((uintptr_t)comp, a, n, false);
     if (localGrabbed) {
@@ -10350,6 +10501,12 @@ bool BodyGetBruticusPlateWorldPos(int plateIdx, int tier, float outWorldPos[3], 
 }
 
 bool BodyExecutionAnimActive(uintptr_t pawn) { return ExecutionAnimActiveImpl(pawn); }
+float BodyCurrentVRBodyYaw()
+{
+    if (GetTickCount() - g_vrBodyYawTick < 500u) return g_vrBodyYaw;
+    float h = 0.0f;
+    return CameraHeadYaw(&h) ? h : 0.0f;
+}
 void BodyTriggerSwordHitStop(float durationSec, float drag01) { TriggerSwordHitStopImpl(durationSec, drag01); }
 
 // [VR] VehicleSeatOnMesh: the seat's move with the vehicle (world axes, uu) - camera.cpp adds it to the seat
@@ -10482,6 +10639,7 @@ void BodyResetOnMeshLost()
     g_wepSlotObj = 0;
     g_rawComposeComp = 0;
     g_rawComposeMesh = 0;
+    g_rawComposeWeapon = 0;
     g_rawComposeN = 0;
     g_drawnFrame.ok = false;
 }
@@ -10597,6 +10755,9 @@ static void RefreshSkelAttachments(uintptr_t skelComp, uintptr_t rootComp, uintp
                     CallUpdateTransformSafe(utAddr, skelComp);
                 }
             }
+            bool rootAlreadyFlushed = false;
+            for (int fi = 0; fi < flushedN; ++fi) if (flushed[fi] == skelComp) { rootAlreadyFlushed = true; break; }
+            if (!rootAlreadyFlushed && FlushSkelMeshObject(skelComp) && flushedN < 64) flushed[flushedN++] = skelComp;
         }
     }
 
@@ -10672,14 +10833,10 @@ void BodyRefreshDrawnPose(uintptr_t pawn)
     int n = (int)ReadU32(comp + g_off.spaceBases + 4);
     if (!a || n != g_rawComposeN) return;
 
-    memcpy(a, g_rawComposeBases, (size_t)n * 8 * sizeof(float));
-    RunRobotVRIK(comp, a, n, true);
-
-    FlushSkelMeshObject(comp);
-
     static int oSmcResolved = 0;
     static uintptr_t s_smcCls = 0;
-    static int s_hidOff = -1, s_meshAttOff = -1, s_aamOff = -1, s_rAttOff = -1, s_lAttOff = -1, s_attMeshesOff = -1, s_pawnWepOff = -1;
+    static int s_hidOff = -1, s_meshAttOff = -1, s_aamOff = -1, s_curWepOff = -1, s_handOff = -1;
+    static int s_rAttOff = -1, s_lAttOff = -1, s_attMeshesOff = -1, s_pawnWepOff = -1;
     static uint32_t s_hidMask = 0;
     if (!oSmcResolved) {
         oSmcResolved = 1;
@@ -10687,11 +10844,49 @@ void BodyRefreshDrawnPose(uintptr_t pawn)
         s_hidOff = PropOffset("Engine.PrimitiveComponent.HiddenGame", &s_hidMask);
         s_meshAttOff = PropOffset("TransGame.TnTransformerForm._MeshAttachments");
         s_aamOff = PropOffset("TransGame.TnRobotForm._ArmAttachmentManager");
+        s_curWepOff = PropOffset("TransGame.TnArmAttachmentManager._CurrentWeapon");
+        s_handOff = PropOffset("TransGame.TnArmAttachmentManager._CurrentHandedness");
         s_rAttOff = PropOffset("TransGame.TnArmAttachmentManager._RightArmAttachments");
         s_lAttOff = PropOffset("TransGame.TnArmAttachmentManager._LeftArmAttachments");
         s_attMeshesOff = PropOffset("TransGame.TnArmAttachmentManager.TnArmAttachmentContainer.Meshes");
         s_pawnWepOff = PropOffset("Engine.Pawn.weapon");
     }
+
+    // If WeaponsUpdate equipped an uncached weapon mid-frame AFTER HookCompose, keep its mesh hidden
+    // for this single pre-compose draw frame so stale g_rawComposeBases never flashes it in the wrong place!
+    const uintptr_t form = ObjOuter(comp);
+    if (!g_isBruticus && !(g_isGrimlock && !WeaponsTRexForm()) && form && IsLiveObject(form) && s_aamOff > 0 && s_curWepOff > 0) {
+        uintptr_t raAam = ReadU32(form + s_aamOff);
+        uintptr_t curAamWep = (raAam && IsLiveObject(raAam)) ? ReadU32(raAam + s_curWepOff) : 0;
+        if (curAamWep && IsLiveObject(curAamWep) && curAamWep != g_rawComposeWeapon && s_hidOff > 0 && s_hidMask) {
+            int curAamSide = (s_handOff > 0 && (ReadU32(raAam + s_handOff) & 0xFF) == 1) ? 0 : 1;
+            char key[200] = {};
+            GunKey(curAamWep, key, sizeof key);
+            bool haveCachedShape = false;
+            for (int ki = 0; ki < g_gunShapeKeptN; ++ki) {
+                if (g_gunShapeKept[ki].mesh == g_sk.mesh && g_gunShapeKept[ki].side == curAamSide &&
+                    g_gunShapeKept[ki].n >= 8 && !strncmp(g_gunShapeKept[ki].key, key, sizeof g_gunShapeKept[ki].key - 1)) {
+                    haveCachedShape = true;
+                    break;
+                }
+            }
+            if (!haveCachedShape) {
+                uintptr_t hidComps[16] = {};
+                int nhc = GunMeshComps(curAamWep, hidComps, 16);
+                for (int hi = 0; hi < nhc; ++hi) {
+                    if (hidComps[hi] && IsLiveObject(hidComps[hi])) {
+                        uint32_t hv = ReadU32(hidComps[hi] + s_hidOff);
+                        if (!(hv & s_hidMask)) *(volatile uint32_t*)(hidComps[hi] + s_hidOff) = hv | s_hidMask;
+                    }
+                }
+            }
+        }
+    }
+
+    memcpy(a, g_rawComposeBases, (size_t)n * 8 * sizeof(float));
+    RunRobotVRIK(comp, a, n, true);
+
+    FlushSkelMeshObject(comp);
     if (!s_smcCls || !IsLiveObject(s_smcCls)) s_smcCls = FindObject("Engine.SkeletalMeshComponent");
     static uintptr_t s_flushCache[32] = {};
     static int s_flushCacheN = 0;
@@ -10699,7 +10894,6 @@ void BodyRefreshDrawnPose(uintptr_t pawn)
     static int s_wepRootN = 0;
     static uintptr_t s_fcComp = 0, s_fcWep = 0, s_fcBrutWep = 0, s_fcForm = 0;
     static DWORD s_fcAt = 0;
-    const uintptr_t form = ObjOuter(comp);
     const uintptr_t brutWep = ((g_isBruticus || g_isGrimlock) && s_pawnWepOff > 0) ? (uintptr_t)ReadU32(pawn + s_pawnWepOff) : 0;
     const DWORD nowFc = GetTickCount();
     if (s_fcComp != comp || s_fcWep != g_poseWeapon || s_fcBrutWep != brutWep || s_fcForm != form || (nowFc - s_fcAt) >= 500) {
@@ -10762,11 +10956,6 @@ void BodyRefreshDrawnPose(uintptr_t pawn)
     }
     uintptr_t flushed[64] = { comp };
     int flushedN = 1;
-    for (int ci = 0; ci < s_flushCacheN; ++ci) {
-        uintptr_t fc = s_flushCache[ci];
-        FlushSkelMeshObject(fc);
-        if (flushedN < 64) flushed[flushedN++] = fc;
-    }
     if (g_exe) {
         static int s_uaChecked = 0;
         static uintptr_t s_uaAddr = 0, s_utAddr = 0;
@@ -10795,6 +10984,14 @@ void BodyRefreshDrawnPose(uintptr_t pawn)
         for (int wi = 0; wi < s_wepRootN; ++wi) {
             RefreshSkelAttachments(s_wepRoots[wi], comp, visited, visitedN, 0, s_uaAddr, s_utAddr, flushed, flushedN);
         }
+    }
+    for (int ci = 0; ci < s_flushCacheN; ++ci) {
+        uintptr_t fc = s_flushCache[ci];
+        bool already = false;
+        for (int fi = 0; fi < flushedN; ++fi) if (flushed[fi] == fc) { already = true; break; }
+        if (already) continue;
+        FlushSkelMeshObject(fc);
+        if (flushedN < 64) flushed[flushedN++] = fc;
     }
 }
 

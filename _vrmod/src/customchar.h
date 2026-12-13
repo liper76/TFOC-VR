@@ -29,6 +29,7 @@ bool      CustomCharTakeBack();
 // Called from ui.cpp / gfx.cpp on game thread when CustomCharacter_GFX or another menu is open & active.
 void CustomCharSetMovieActive(bool active);
 void CustomCharSetMovieState(bool customCharOpen, bool otherMenuOpen);
+void CustomCharDeactivate(const char* reason);
 
 // Called from camera.cpp (game thread, menu camera path) every tick.
 // Returns true when stereo hangar rendering should be active for UI_CustomCharacter_m.

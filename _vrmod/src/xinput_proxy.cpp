@@ -82,9 +82,9 @@ static void RouteTurning(XINPUT_GAMEPAD& g)
         float x = g.sThumbLX, y = g.sThumbLY, c = cosf(d), s = sinf(d);
         float rx = x * c + y * s;
         float ry = y * c - x * s;
-        float maxAbs = fmaxf(fabsf(rx), fabsf(ry));
-        if (maxAbs > 32767.0f) {
-            float sc = 32767.0f / maxAbs;
+        float mag = hypotf(rx, ry);
+        if (mag > 32767.0f) {
+            float sc = 32767.0f / mag;
             rx *= sc;
             ry *= sc;
         }
@@ -109,7 +109,9 @@ static DWORD Merged(PFN_GetState fn, DWORD user, XINPUT_STATE* st)
 {
     DWORD r = ERROR_DEVICE_NOT_CONNECTED;
     if (fn) {
-        if (user == 0 && VRIsRunning()) {
+        if (user == 0 && VRIsRunning() && g_cfg.vrControllers) {
+            r = ERROR_DEVICE_NOT_CONNECTED;
+        } else if (user == 0 && VRIsRunning()) {
             static bool s_realDisc = false;
             static DWORD s_nextProbeMs = 0;
             DWORD now = GetTickCount();

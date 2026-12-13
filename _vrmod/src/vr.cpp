@@ -1218,11 +1218,13 @@ static struct PadLogic {
     bool afterMenu = false;  // the settings menu closed: A and the right trigger stay out of the game until let go
     WORD logged = 0;         // buttons last logged
 } g_in;
+static std::atomic<bool> g_wristAimingDock{ false };
 
 bool VRGetPad(XINPUT_GAMEPAD& out)
 {
     std::lock_guard<std::mutex> lock(g_padMutex);
-    if (!g_padTick || GetTickCount() - g_padTick > 200) return false;
+    const DWORD maxAge = xr.running ? 1500u : 200u;
+    if (!g_padTick || GetTickCount() - g_padTick > maxAge) return false;
     out = g_pad;
     return true;
 }
@@ -1303,6 +1305,21 @@ static XrVector2f GetStick(XrAction a)
     gi.action = a;
     XrActionStateVector2f s = { XR_TYPE_ACTION_STATE_VECTOR2F };
     xrGetActionStateVector2f(xr.session, &gi, &s);
+    struct StickHold { XrAction act; XrVector2f val; DWORD at; };
+    static StickHold s_holds[4] = {};
+    const DWORD now = GetTickCount();
+    for (auto& h : s_holds) {
+        if (h.act == a) {
+            if (s.isActive) { h.val = s.currentState; h.at = now; return s.currentState; }
+            if (xr.state == XR_SESSION_STATE_FOCUSED && h.at && now - h.at <= 45u) return h.val;
+            return XrVector2f{ 0, 0 };
+        }
+        if (!h.act) {
+            h.act = a;
+            if (s.isActive) { h.val = s.currentState; h.at = now; return s.currentState; }
+            return XrVector2f{ 0, 0 };
+        }
+    }
     return s.isActive ? s.currentState : XrVector2f{ 0, 0 };
 }
 
@@ -1325,13 +1342,10 @@ static void StickToShorts(XrVector2f s, SHORT& outX, SHORT& outY, bool antiDeadz
     float t = std::min((r - dz) / (outer - dz), 1.0f);
     float ux = s.x / r, uy = s.y / r;
     if (antiDeadzone) {
-        // C1-continuous radial + smooth diagonal anti-deadzone for TFOC's 0.25 radial deadzone:
-        // zero axis-crossing discontinuity and full diagonal speed on circular VR thumbsticks.
-        const float rad = 0.26f + 0.74f * t;
-        const float maxAxis = fmaxf(fabsf(ux), fabsf(uy));
-        const float diagBoost = (maxAxis > 1e-4f) ? (1.0f + 0.25f * fminf(fabsf(ux), fabsf(uy)) / maxAxis) : 1.0f;
-        const float ox = std::min(std::max(ux * rad * diagBoost, -1.0f), 1.0f);
-        const float oy = std::min(std::max(uy * rad * diagBoost, -1.0f), 1.0f);
+        // Pure Euclidean radial anti-deadzone matching TFOC's 0.25 UHmPlayerInput radial deadzone (zero diagonal overdrive).
+        const float rad = 0.255f + 0.745f * t;
+        const float ox = std::min(std::max(ux * rad, -1.0f), 1.0f);
+        const float oy = std::min(std::max(uy * rad, -1.0f), 1.0f);
         outX = (SHORT)std::min(std::max((int)lroundf(ox * 32767.0f), -32767), 32767);
         outY = (SHORT)std::min(std::max((int)lroundf(oy * 32767.0f), -32767), 32767);
         return;
@@ -3317,7 +3331,7 @@ static void UpdateInput()
     // The VR settings menu opens directly from the real in-game Pause Menu / Main Menu (docked "НАСТРОЙКИ VR" button
     // via laser+trigger, or Y hotkey), or via Menu+A in gameplay; Menu / B / cutscene closes it cleanly.
     // While it is open the game gets an empty pad so clicks never leak into the Pause/Main menu behind it.
-    const bool pauseMenu = CameraHeldPair() && !StoreInUse() && !MovieAnyPlaying();
+    const bool pauseMenu = (CameraHeldPair() || (CameraInGameplay() && UIMenuCapturesInput())) && !StoreInUse() && !MovieAnyPlaying();
     const bool mainMenu  = (!StereoActive() || CameraLiveMenuRoomActive()) && !CameraInGameplay() && !MovieAnyPlaying();
     const bool customCharMenu = CustomCharIsActive() && !CameraInGameplay() && !MovieAnyPlaying();
     const bool loadingMenu = !CameraInGameplay() && !MoviePlaying();
@@ -3414,10 +3428,14 @@ static void UpdateInput()
     p.bRightTrigger = (BYTE)(std::min(GetFloat(xr.trigger[1]), 1.0f) * 255.0f);
     const bool hoveringVrBtn = (gameMenu || customCharMenu) && g_menuVrBtnHover.load();
     const bool menuPtrHit = pointerMenu && !SettingsIsOpen() && (g_menuRayOnPanel.load() || hoveringVrBtn);
+    const bool wristAimNow = g_wristAimingDock.load(std::memory_order_relaxed) && !pointerMenu && !gameMenu && !SettingsIsOpen();
     if (menuPtrHit) {
         if (g_menuHand.load() == 0) p.bLeftTrigger = 0;
         else p.bRightTrigger = 0;
         if (pauseMenu && (GetFloat(xr.trigger[g_menuHand.load()]) > 0.5f)) g_in.afterMenu = true;
+    } else if (wristAimNow) {
+        if (!VRHandsSwapped()) p.bRightTrigger = 0;
+        else p.bLeftTrigger = 0;
     }
     // Right stick Y scrolls native Scaleform menus smoothly while laser points at screen
     if (pointerMenu && !SettingsIsOpen() && !hoveringVrBtn && g_menuRayOnPanel.load() && fabsf(rs.y) > 0.35f) {
@@ -3432,7 +3450,7 @@ static void UpdateInput()
         if (GetBool(xr.btn[kA]) || bBtnNow || yBtnNow || p.bRightTrigger > 76) p.bRightTrigger = 0;
         else g_in.afterMenu = false;
     }
-    if (GetBool(xr.btn[kA]) && !g_in.afterMenu && !hoveringVrBtn) p.wButtons |= XINPUT_GAMEPAD_A;
+    if (GetBool(xr.btn[kA]) && !g_in.afterMenu && !hoveringVrBtn && !wristAimNow) p.wButtons |= XINPUT_GAMEPAD_A;
     if (GetBool(xr.btn[kX])) p.wButtons |= XINPUT_GAMEPAD_X;
     bool b = bBtnNow && !(g_in.afterMenu && gameMenu), y = yBtnNow && (!gameMenu || ServerBrowserIsOpen());
     bool lClick = GetBool(xr.btn[kLClick]), rClick = GetBool(xr.btn[kRClick]);
@@ -3525,6 +3543,7 @@ static void UpdateInput()
             extern std::atomic<bool> g_ccConsoleGrabbed;
             CustomCharUpdateGestures(ccDt, hp, hq, gp, gValid, gv, g_ccConsoleGrabbed.load(), g_menuRayOnPanel.load());
             CustomCharAddStickYaw(rs.x, ccDt);
+            p.sThumbRX = 0;
             if (!g_menuRayOnPanel.load()) {
                 CustomCharAddStickHeight(rs.y, ccDt);
                 p.sThumbRY = 0;
@@ -4046,14 +4065,18 @@ static void UpdateInput()
                     "its call on (RB): the left trigger calls the strike there, let go cancels it" : "not ready yet");
             }
         }
-        // Menu + right stick click = melee (RS). (Menu + left stick equipment combo removed: use Left-Hand Wrist Dock only.)
+        // Menu + right stick click = melee (RS) with 950 ms MP anti-spam cooldown.
         if (menuBtn && !g_in.menuCombo) {
+            static DWORD s_comboMeleeAt = 0;
             if (rClick && !g_in.rClickWas && (!BodyNoVrMelee() || CameraInCutscene())) {
-                g_in.meleePulse = 10;
-                g_in.bruticusMeleePulse = 10;
-                g_in.meleeAt = g_in.punchAt = now;
-                VRHaptic(1, 0.5f, 0.05f);
-                Log("vr: Menu + right stick click -> melee");
+                if (CameraInCutscene() || !s_comboMeleeAt || now - s_comboMeleeAt >= 950u) {
+                    if (!CameraInCutscene()) s_comboMeleeAt = now;
+                    g_in.meleePulse = 10;
+                    g_in.bruticusMeleePulse = 10;
+                    g_in.meleeAt = g_in.punchAt = now;
+                    VRHaptic(1, 0.5f, 0.05f);
+                    Log("vr: Menu + right stick click -> melee");
+                }
                 g_in.menuCombo = true;
             }
         } else {
@@ -4181,33 +4204,6 @@ static void UpdateInput()
             p.bLeftTrigger = 0;
         }
         if (turretX) p.wButtons |= XINPUT_GAMEPAD_X;
-        if (g_in.equipHeld) p.bLeftTrigger = 0;   // (no fine aim with the equipment in the hand)
-        // TechArm: the left trigger arms the item in the hand (red, a pulsing red ring, a rising double beep, a buzz;
-        // then a beep and a tick every half second) and disarms it (back to its colour, a falling double beep)
-        if (g_in.equipHeld && g_cfg.techArm) {
-            float lt = GetFloat(xr.trigger[0]);
-            bool down = g_tech.trigWas ? lt > 0.35f : lt > 0.6f;
-            if (down && !g_tech.trigWas) {
-                g_tech.armed = !g_tech.armed;
-                if (g_tech.armed) {
-                    g_tech.armedAt = TechClock();
-                    g_tech.beepAt = now;
-                    VRSound(kSndArm);
-                    VRHaptic(0, 0.5f, 0.05f);
-                } else {
-                    VRSound(kSndDisarm);
-                    VRHaptic(0, 0.25f, 0.03f);
-                }
-                Log("vr: T.E.C.H. %s (%s) %s", TechName(g_tech.kind), g_in.equipSlot ? "defensive" : "offensive",
-                    g_tech.armed ? "armed (the left trigger): let go or thrown it is used" : "disarmed (the left trigger)");
-            }
-            g_tech.trigWas = down;
-            if (g_tech.armed && now - g_tech.beepAt >= 500) {
-                g_tech.beepAt = now;
-                VRSound(kSndBeep);
-                VRHaptic(0, 0.12f, 0.015f);
-            }
-        }
         // the designator in the hand: the left trigger is the game's A (the strike where it points) while its call is
         // on, else the call on (RB) if it is ready; let go - back on the hip (DesigBack)
         if (g_desigHeld) {
@@ -4264,30 +4260,7 @@ static void UpdateInput()
         }
         if (g_in.aPulse > 0 && g_in.aPulse < 5 && !DesignatorOn()) g_in.aPulse = 0;   // the strike called: A no longer held
         if (g_in.aPulse > 0) { p.wButtons |= XINPUT_GAMEPAD_A; g_in.aPulse--; }
-        if (!gripDown && g_in.equipHeld) {
-            g_in.equipHeld = false;
-            float at[3], moved = 0.0f;
-            if (g_cfg.grenadeGrab && LeftFromHead(at))
-                moved = sqrtf((at[0] - g_in.equipAt[0]) * (at[0] - g_in.equipAt[0]) + (at[1] - g_in.equipAt[1]) * (at[1] - g_in.equipAt[1]) +
-                              (at[2] - g_in.equipAt[2]) * (at[2] - g_in.equipAt[2]));
-            // TechArm: let go armed = used (thrown or dropped), unarmed = back to its pocket; TechArm=0: brought away
-            // from where it was taken (or thrown forward) = used
-            const bool armed = g_tech.armed;
-            if (g_cfg.techArm ? armed : moved > 0.25f || LeftThrow()) {
-                (g_in.equipSlot ? g_in.defPulse : g_in.equipPulse) = 10;
-                g_in.meleeAt = now;   // (the throw is no punch)
-                VRHaptic(0, 0.7f, 0.06f);
-                const int kind = g_tech.kind;
-                float speed = 0.0f;
-                TechThrow(speed);
-                Log("vr: %s equipment used: the %s %s (hand moved %.2f m, %.1f m/s) - flying, then gone", g_in.equipSlot ?
-                    "defensive" : "offensive", TechName(kind), g_cfg.techArm ? "let go armed" : "thrown", moved, speed);
-            } else {
-                VRHaptic(0, 0.2f, 0.03f);
-                TechBack();
-                Log("vr: equipment put back%s", g_cfg.techArm ? " (let go not armed: back into its pocket)" : "");
-            }
-        }
+        g_in.equipHeld = false;
         g_in.gripWas = gripDown;
         if (g_in.equipPulse > 0) { p.wButtons |= XINPUT_GAMEPAD_DPAD_LEFT; g_in.equipPulse--; }
         // a swing of the gun hand is the game's melee attack (RS); not in vehicle form. A scripted third-person
@@ -4423,8 +4396,8 @@ static void UpdateInput()
         // Export live stick/jump/ADS state & compute Boneworks/Bonelab progressive sprint (0..1)
         g_leftStickX.store(menuBtn ? 0.0f : ls.x, std::memory_order_relaxed);
         g_leftStickY.store(menuBtn ? 0.0f : ls.y, std::memory_order_relaxed);
-        const bool adsHeld = (p.bLeftTrigger > 90) && !isBrut && !isDuel && !isGrim && !isTRex && !WeaponsVehicleForm() && !mountedTurret;
-        const bool fireHeld = (p.bRightTrigger > 45) && !isBrut && !isDuel && !isGrim && !isTRex && !WeaponsVehicleForm() && !mountedTurret;
+        const bool adsHeld = (p.bLeftTrigger > 30) && !isBrut && !isDuel && !isGrim && !isTRex && !WeaponsVehicleForm() && !mountedTurret;
+        const bool fireHeld = (p.bRightTrigger > 30) && !isBrut && !isDuel && !isGrim && !isTRex && !WeaponsVehicleForm() && !mountedTurret;
         g_adsHeld.store(adsHeld, std::memory_order_relaxed);
         // Vanilla TFOC slows movement during LT FineAim (0.5x) and HeavyMG/ChainBeam firing natively via
         // ATnPawn::SpeedModifiers, and does NOT slow normal hip-fire shooting (RT). Never add an artificial 0.76x slowdown.
@@ -4436,20 +4409,27 @@ static void UpdateInput()
             s_sprintTick = now;
 
             // Automatic forward sprint speed (no weapon-lowering LB animation on robot form!).
-            // Activates immediately when pushing left stick forward without aiming (LT) or firing (RT),
-            // and drops immediately to normal speed the moment you start firing or aiming.
+            // Activates smoothly from unit direction uy = ls.y / r without firing or aiming, and drops on shoot/aim.
             const bool canAutoSprint = (WeaponsRobotForm() || isTRex) &&
                                        !WeaponsVehicleForm() && !mountedTurret && !onTurret && !CameraSceneOn() &&
                                        !CameraSpecialMove() && !WheelIsOpen() && !menuBtn && !CameraIsClimbing() &&
                                        !adsHeld && !fireHeld;
             if (canAutoSprint) {
                 const float mag = sqrtf(ls.x * ls.x + ls.y * ls.y);
-                const bool fwdPush = (ls.y > 0.30f && mag > 0.45f);
-                const float fwdFrac = fwdPush ? std::max(0.0f, std::min(1.0f, (ls.y - 0.20f) / 0.45f)) : 0.0f;
+                const float dzS = 0.20f;
+                const float uy = (mag > 1e-4f) ? (ls.y / mag) : 0.0f;
+                const bool fwdPush = (mag > dzS && uy > 0.10f);
+                float fwdFrac = 0.0f;
+                if (fwdPush) {
+                    const float magT = std::min(std::max((mag - dzS) / (0.65f - dzS), 0.0f), 1.0f);
+                    const float wRaw = std::min(std::max((uy - 0.10f) / 0.45f, 0.0f), 1.0f);
+                    const float fwdW = wRaw * wRaw * (3.0f - 2.0f * wRaw);
+                    fwdFrac = fwdW * magT;
+                }
                 const float rate = fwdFrac > s_sprintVal ? (dtS / 0.14f) : (dtS / 0.08f);
                 if (s_sprintVal < fwdFrac) s_sprintVal = std::min(fwdFrac, s_sprintVal + rate);
                 else s_sprintVal = std::max(fwdFrac, s_sprintVal - rate);
-                if (isTRex && fwdPush) {
+                if (isTRex && fwdPush && uy > 0.35f) {
                     p.wButtons |= XINPUT_GAMEPAD_LEFT_SHOULDER;
                 }
             } else {
@@ -4482,7 +4462,6 @@ static void UpdateInput()
         static int transformPulse;
         if (!isBrut && !isDuel && !onTurret && !WheelIsOpen() && !CameraIsClimbing() && TransformGesture(gripDown && !fuseGrip, grip1Down && !fuseGrip)) {
             transformPulse = 8;
-            if (g_in.equipHeld) { g_in.equipHeld = false; TechBack(); Log("vr: the equipment put back (transforming)"); }
             DesigBack(now, "transforming");
             g_twoHand = false;
         }
@@ -4853,7 +4832,7 @@ static void StorePairEye(ID3D11Texture2D* bb, int eye)
     const EyeFrame& f = g_pairEyes[eye];
     Chain& c = g_eyes[eye];
     g_lastStereoTick = GetTickCount();
-    const float latBlur = (CustomCharIsActive() && CustomCharIsOverview() && !CustomCharIsTryOn1P()) ? 1.0f : 0.0f;
+    const float latBlur = (!CameraInGameplay() && !CameraHeldPair() && CustomCharIsActive() && CustomCharIsOverview() && !CustomCharIsTryOn1P()) ? 1.0f : 0.0f;
     if (!CopyToChain(c, bb, nullptr, 0, nullptr, latBlur)) return;
     if (eye == 1) UpdateScope(bb, f.pose, f.fov);
     XrCompositionLayerProjectionView& v = g_eyeViews[eye];
@@ -4876,7 +4855,7 @@ static void TakeEyeImage(ID3D11Texture2D* bb)
         g_pending.pop_front();
     }
     Chain& c = g_eyes[f.eye];
-    const float latBlur = (CustomCharIsActive() && CustomCharIsOverview() && !CustomCharIsTryOn1P()) ? 1.0f : 0.0f;
+    const float latBlur = (!CameraInGameplay() && !CameraHeldPair() && CustomCharIsActive() && CustomCharIsOverview() && !CustomCharIsTryOn1P()) ? 1.0f : 0.0f;
     if (!CopyToChain(c, bb, nullptr, 0, nullptr, latBlur)) return;
     if (f.eye == 1) UpdateScope(bb, f.pose, f.fov);
     XrCompositionLayerProjectionView& v = g_eyeViews[f.eye];
@@ -5000,7 +4979,7 @@ static void AnalyzeCustomCharHud(ID3D11DeviceContext* imm, ID3D11ShaderResourceV
                     }
                 }
             }
-            if (maxX > minX + 4) {
+            if (maxX > minX + 4 && (maxX - minX) <= 32) {
                 selU0 = std::max(0.02f, (float)(minX - 1) / (float)AW);
                 selU1 = std::min(0.98f, (float)(maxX + 2) / (float)AW);
                 float midU = 0.5f * (selU0 + selU1);
@@ -5050,7 +5029,7 @@ static bool CopyHud(ID3D11ShaderResourceView* srv, ID3D11ShaderResourceView* sub
             BlitServerBrowserIntoTarget(xr.device, imm, g_hudChain.rtvs[idx], w, h, drawBezel ? bezelRect : nullptr, xr.linearize);
         }
     }
-    if (subs) {
+    if (subs && !CustomCharIsActive() && !CameraHeldPair() && !CameraLiveMenuRoomActive() && !UIMenuCapturesInput()) {
         // the viewport may reach past the image: D3D11 clips to it. Anchor: the bottom centre, at the HUD bars' top - the
         // subtitle line (at 0.895 of the height) rises to ~0.86 at x2, between the button hints (0.78) and the bars
         MeasureSubtitles(imm, subs);
@@ -5563,32 +5542,19 @@ static XrVector3f DesignatorAt(const XrPosef& head)
 // the offensive one anywhere (but at the designator).
 static int LeftHipItem()
 {
-    const unsigned slots = WeaponsEquipmentSlots();
-    const bool desig = DesignatorShown();
-    if (!g_cfg.grenadeGrab && !desig) return slots & 1 ? 0 : -1;
+    if (!DesignatorShown()) return -1;
     XrPosef hand, head;
     float speed, along;
     if (!LeftHandMotion(hand, head, speed, along)) return -1;
-    int item = -1;
-    float nearest = 1e9f;
-    auto check = [&](XrVector3f at, float r, int id) {
-        float dx = hand.position.x - at.x, dy = hand.position.y - at.y, dz = hand.position.z - at.z;
-        float d = dx * dx + dy * dy + dz * dz;
-        if (d < r * r && d < nearest) { nearest = d; item = id; }
-    };
-    if (g_cfg.grenadeGrab)
-        for (int slot = 0; slot < 2; slot++)
-            if (slots & (1u << slot)) check(PocketAt(head, slot), 0.2f, slot);
-    if (desig) check(DesignatorAt(head), 0.15f, 2);
-    if (item < 0 && !g_cfg.grenadeGrab && (slots & 1)) item = 0;
-    return item;
+    XrVector3f at = DesignatorAt(head);
+    float dx = hand.position.x - at.x, dy = hand.position.y - at.y, dz = hand.position.z - at.z;
+    return (dx * dx + dy * dy + dz * dz < 0.15f * 0.15f) ? 2 : -1;
 }
 
-// The pocket the left hand is at (LeftHipItem): 0 / 1, -1 none
+// Legacy belt T.E.C.H. pockets removed: Left-Hand Wrist Dock is the sole T.E.C.H. activation UI.
 static int LeftPocket()
 {
-    const int item = LeftHipItem();
-    return item == 0 || item == 1 ? item : -1;
+    return -1;
 }
 
 // The left hand thrown forward (ThrowSpeed, m/s, mostly where the head looks).
@@ -6391,7 +6357,7 @@ static int GrapplePull(float& stickY)
         return -1;
     }
     lastValid = now;
-    if (!heldMove) {
+    if (heldMove != move) {
         start = grip.position;
         axis = { start.x - target[0], start.y - target[1], start.z - target[2] };
         float len = sqrtf(axis.x * axis.x + axis.y * axis.y + axis.z * axis.z);
@@ -9280,48 +9246,7 @@ static int BuildEquipmentMarks(const XrPosef& head, XrTime time, XrCompositionLa
         return XrVector3f{ a.x + (b.x - a.x) * u, a.y + (b.y - a.y) * u, a.z + (b.z - a.z) * u };
     };
     const bool holo3d = g_cfg.tech3DHolo != 0;
-    // the pockets: a ring + floating 3D hologram (or 2D icon when Tech3DHolo=0); hand over one -> grows & materializes
-    if (g_cfg.grenadeGrab) {
-        for (int slot = 0; slot < 2; slot++) {
-            const bool has = (slots >> slot) & 1;
-            float& grow = g_tech.grow[slot];
-            grow = has && g_tech.hover == slot && g_tech.held < 0 ? std::min(grow + dt / 0.2f, 1.0f) : std::max(grow - dt / 0.15f, 0.0f);
-            if (!has || g_tech.held == slot || g_tech.backSlot == slot) continue;
-            const XrVector3f at = PocketAt(head, slot);
-            const float e = grow * grow * (3.0f - 2.0f * grow), ring = 0.075f + 0.075f * e;   // (a ring 6 cm across, 12 open)
-            add(&g_techPocket[slot], 128, at, ring, 0.0f);
-            if (holo3d) {
-                const int kind = WeaponsEquipmentKind(slot);
-                const float bob = 0.004f * sinf(tt * 2.4f + slot * 2.1f);
-                const XrVector3f hp = { at.x, at.y + bob, at.z };
-                const float mat = e > 0.02f ? (0.30f + 0.70f * e) : 1.0f;
-                const float alpha = 0.56f + 0.44f * e;
-                const float sz = ring * (0.66f + 0.18f * e);
-                const Chain* hc = RenderTechHolo3D(slot, kind, slot, head, hp, tt, tt * (0.95f + 0.85f * e) + slot * 1.57f, 0.0f, mat, alpha, 0.0f);
-                add(hc, (int)kHoloPx, hp, sz, 0.0f);
-                if (e > 0.02f) { g_tech.shown[slot] = at; g_tech.shownAt[slot] = t; }
-            } else if (e > 0.02f) {
-                const auto look = TechLook(slot, WeaponsEquipmentKind(slot), slot);
-                if (look.first == &g_techGame[slot]) add(&g_techBack, 128, at, ring, 0.0f);
-                add(look.first, look.second, at, ring * 0.68f * e, 0.0f);
-                g_tech.shown[slot] = at;
-                g_tech.shownAt[slot] = t;
-            }
-        }
-    }
-    // let go unarmed: back into its pocket (0.25 s)
-    if (g_tech.backSlot >= 0 && g_cfg.grenadeGrab) {
-        float u = std::min((float)((t - g_tech.backAt) / 0.25), 1.0f);
-        u = u * u * (3.0f - 2.0f * u);
-        const XrVector3f p = lerp(g_tech.backFrom, PocketAt(head, g_tech.backSlot), u);
-        if (holo3d) {
-            const Chain* hc = RenderTechHolo3D(2, g_tech.backKind, g_tech.backSlot, head, p, tt, tt * 3.0f, 0.0f, 1.0f - 0.5f * u, 1.0f - 0.3f * u, 0.0f);
-            add(hc, (int)kHoloPx, p, 0.095f - 0.055f * u, 0.0f);
-        } else {
-            const auto look = TechLook(g_tech.backSlot, g_tech.backKind, g_tech.backSlot);
-            add(look.first, look.second, p, 0.075f - 0.05f * u, 0.0f);
-        }
-    }
+    // Belt pocket T.E.C.H. holograms & rings removed: Left-Hand Wrist Dock is the sole T.E.C.H. activation UI.
     // the designator (g_desig above UpdateInput): a ring on the left hip, green ready / grey not yet; the free hand at
     // it, the ring grows and shows it; taken, in the palm (from where it had risen, 0.12 s), a pulsing green ring while
     // its call is on; let go, back to the hip, shrinking (0.25 s)
@@ -9837,33 +9762,35 @@ static int BuildWristDock(const XrPosef& head, XrTime time, XrCompositionLayerQu
         }
         g_wrist.hover = -1;
         g_wrist.tileWasTouch = false;
+        g_wristAimingDock.store(false, std::memory_order_relaxed);
     };
-    if (!g_cfg.wristMenu || BodyIsBruticus() || BodyIsGrimlock() || BodyNoVrMelee() || WeaponsSwordDuel() || !WeaponsRobotForm() || !CameraOwnsTurning() || CameraSceneOn() ||
+    if (BodyIsBruticus() || BodyIsGrimlock() || BodyNoVrMelee() || WeaponsSwordDuel() || !WeaponsRobotForm() || !CameraOwnsTurning() || CameraSceneOn() ||
         CameraSpecialMove() || UIMenuCapturesInput() || StoreInUse() || SettingsIsOpen() || WheelIsOpen()) {
         if (WheelIsOpen() && PullHoldingProp(1)) {
             g_wrist.hover = -1;
             g_wrist.tileWasTouch = false;
+            g_wristAimingDock.store(false, std::memory_order_relaxed);
             return 0;
         }
         resetWatch(true);
         return 0;
     }
-    const int freeH = VRHandsSwapped() ? 1 : 0;
-    const int actH  = 1 - freeH;
+    const int leftIdx  = VRHandsSwapped() ? 1 : 0;   // physical LEFT hand (after ApplyHandSwap)
+    const int rightIdx = 1 - leftIdx;                // physical RIGHT hand
     XrPosef gFree, gAct;
-    if (!time || !xr.gripSpace[freeH] || !xr.aimSpace[actH] ||
-        !LocateSpace(xr.gripSpace[freeH], time, gFree) || !LocateSpace(xr.aimSpace[actH], time, gAct)) {
+    if (!time || !xr.gripSpace[leftIdx] || !xr.aimSpace[rightIdx] ||
+        !LocateSpace(xr.gripSpace[leftIdx], time, gFree) || !LocateSpace(xr.aimSpace[rightIdx], time, gAct)) {
         resetWatch();
         return 0;
     }
-    // Align the wristwatch 0.00 deg dead-parallel to the actual solved robot forearm bone (elbow -> wrist) from body.cpp,
+    // Align the wristwatch 0.00 deg dead-parallel to the actual solved left robot forearm bone (elbow -> wrist),
     // anchored directly on live zero-latency gFree.position so it never tilts against the forearm armor or drifts off-edge!
-    const float backSign = (freeH == 0) ? -1.0f : 1.0f;
+    const float backSign = -1.0f;
     XrVector3f wAxis = {}, wN = {};
     bool haveForearm = false;
     {
         float axW[3] = {}, nW[3] = {}, axL[3] = {}, nL[3] = {};
-        if (g_cfg.showBody > 0 && BodyWristWatchFrame(freeH, axW, nW) &&
+        if (g_cfg.showBody > 0 && BodyWristWatchFrame(0, axW, nW) &&
             CameraWorldDirToVR(axW, axL) && CameraWorldDirToVR(nW, nL)) {
             wAxis = { axL[0], axL[1], axL[2] };   // elbow -> wrist along robot forearm
             wN    = { nL[0],  nL[1],  nL[2]  };   // dorsal outward normal perpendicular to forearm
@@ -9937,11 +9864,14 @@ static int BuildWristDock(const XrPosef& head, XrTime time, XrCompositionLayerQu
     }
 
     // Automatically holster/retract the right-hand gun into an empty hand when approaching the watch to tap an icon
-    // with clean dwell hysteresis (zero rapid 10 ms flickering on the boundary!).
+    // with clean dwell hysteresis (zero rapid 10 ms flickering on the boundary!). Only active when gun is on right hand.
     s_watchMissAt = 0;
     static DWORD s_watchNearSince = 0, s_watchFarSince = 0;
     const DWORD nowH = GetTickCount();
-    if (!g_wristEmptyRight.load()) {
+    if (VRHandsSwapped()) {
+        s_watchNearSince = s_watchFarSince = 0;
+        if (g_wristEmptyRight.exchange(false)) Log("vr: wrist watch holster off (swapped hands)");
+    } else if (!g_wristEmptyRight.load()) {
         s_watchFarSince = 0;
         if (handToWatch < 0.19f) {
             if (!s_watchNearSince) s_watchNearSince = nowH ? nowH : 1;
@@ -9970,7 +9900,7 @@ static int BuildWristDock(const XrPosef& head, XrTime time, XrCompositionLayerQu
     // Flush along exact robot forearm axis: +wR parallel to forearm, +wN straight out of dorsal forearm armor,
     // +wU = wN x wR. Guarantee right-side-up relative to headUp by rolling 180 deg around wN whenever wU points down!
     XrVector3f headUp = QRot(head.orientation, { 0.0f, 1.0f, 0.0f });
-    XrVector3f wR = (freeH == 0) ? wAxis : XrVector3f{ -wAxis.x, -wAxis.y, -wAxis.z };
+    XrVector3f wR = wAxis;
     XrVector3f wU = { wN.y * wR.z - wN.z * wR.y, wN.z * wR.x - wN.x * wR.z, wN.x * wR.y - wN.y * wR.x };
     float wul = sqrtf(wU.x * wU.x + wU.y * wU.y + wU.z * wU.z);
     if (wul > 1e-4f) wU = { wU.x / wul, wU.y / wul, wU.z / wul };
@@ -10024,13 +9954,13 @@ static int BuildWristDock(const XrPosef& head, XrTime time, XrCompositionLayerQu
     if (hov != g_wrist.hover) {
         g_wrist.hover = hov;
         if (hov >= 0) {
-            VRHaptic(actH, 0.22f, 0.024f);
-            VRHaptic(freeH, 0.12f, 0.018f);
+            VRHaptic(rightIdx, 0.22f, 0.024f);
+            VRHaptic(leftIdx, 0.12f, 0.018f);
         }
     }
     static int s_lastFireSlot = -1;
     static bool s_wristTrigWas = false, s_wristAWas = false;
-    const bool wTrig = GetFloat(xr.trigger[actH]) > 0.65f;
+    const bool wTrig = GetFloat(xr.trigger[rightIdx]) > 0.65f;
     const bool wA = GetBool(xr.btn[kA]);
     const bool rayPress = rayHit && ((wTrig && !s_wristTrigWas) || (wA && !s_wristAWas));
     s_wristTrigWas = wTrig; s_wristAWas = wA;
@@ -10040,9 +9970,10 @@ static int BuildWristDock(const XrPosef& head, XrTime time, XrCompositionLayerQu
         s_lastFireSlot = hov;
         if (hov == 0 && has0) { g_in.equipPulse = 10; Log("vr: wrist watch -> offensive T.E.C.H."); }
         else if (hov == 1 && has1) { g_in.defPulse = 10; Log("vr: wrist watch -> defensive T.E.C.H."); }
-        VRHaptic(actH, 0.70f, 0.050f);
-        VRHaptic(freeH, 0.45f, 0.035f);
+        VRHaptic(rightIdx, 0.70f, 0.050f);
+        VRHaptic(leftIdx, 0.45f, 0.035f);
     }
+    g_wristAimingDock.store(hov >= 0 || (g_wrist.fireAt && now - g_wrist.fireAt < 250u), std::memory_order_relaxed);
     g_wrist.tileWasTouch = tileTouch;
 
     const float flashElapsed = (float)(now - g_wrist.fireAt);
@@ -11146,7 +11077,6 @@ static const SettingItem kSettings[] = {
     { 4, L"Input", L"MeleeGesture", L"\x0423\x0434\x0430\x0440 \x0432\x0437\x043C\x0430\x0445\x043E\x043C \x0440\x0443\x043A\x0438", L"Melee by hand swing", 1, 1, 0, 1 },
     { 4, L"Input", L"MeleeSpeed", L"\x0423\x0434\x0430\x0440: \x0441\x043A\x043E\x0440\x043E\x0441\x0442\x044C \x0432\x0437\x043C\x0430\x0445\x0430 (\x043C/\x0441)", L"Melee swing speed (m/s)", 3, 0.25f, 1, 8 },
     { 4, nullptr, L"#", L"T.E.C.H. \x0438 \x0441\x043F\x043E\x0441\x043E\x0431\x043D\x043E\x0441\x0442\x0438", L"T.E.C.H. & abilities", 0, 0, 0, 0 },   // -- T.E.C.H. и способности
-    { 4, L"Input", L"GrenadeGrab", L"\x041A\x0430\x0440\x043C\x0430\x043D\x044B T.E.C.H. \x043D\x0430 \x043F\x043E\x044F\x0441\x0435", L"T.E.C.H. belt pockets", 1, 1, 0, 1 },
     { 4, L"Input", L"TechArm", L"T.E.C.H.: \x0432\x0437\x0432\x043E\x0434 \x043B\x0435\x0432\x044B\x043C \x043A\x0443\x0440\x043A\x043E\x043C", L"T.E.C.H.: arm on trigger", 1, 1, 0, 1 },
     { 4, L"Input", L"ThrowGesture", L"\x0411\x0440\x043E\x0441\x043E\x043A \x0441\x043D\x0430\x0440\x044F\x0436\x0435\x043D\x0438\x044F \x0436\x0435\x0441\x0442\x043E\x043C", L"Throw gesture", 1, 1, 0, 1 },
     { 4, L"Input", L"ThrowSpeed", L"\x0411\x0440\x043E\x0441\x043E\x043A: \x0441\x043A\x043E\x0440\x043E\x0441\x0442\x044C (\x043C/\x0441)", L"Throw speed (m/s)", 2.5f, 0.25f, 1, 8 },
@@ -13614,6 +13544,13 @@ static int BuildCustomCharCockpit(const XrPosef& headPose, MenuSurface (&outSurf
         g_ccCockpit.yaw += dyaw * a;
     }
 
+    if (GfxIsModalPromptDrawn() && g_hudHasImage) {
+        XrPosef modalPose = CockpitLocalToWorld(0.0f, 0.0f, -1.20f, 0.0f, 0.0f);
+        InitSubCropSurface(outSurfs[0], g_hudChain.sc, g_hudChain.width, g_hudChain.height,
+                           modalPose, 1.32f, 0.02f, 0.03f, 0.98f, 0.96f);
+        return outSurfs[0].valid ? 1 : 0;
+    }
+
     // Class Overview: DO NOT display TFOC's native Overview Flash panel (our custom VR card replaces it -> zero hover ping-pong!)
     if (CustomCharIsOverview()) return 0;
     if (!g_hudHasImage) return 0;
@@ -13623,9 +13560,9 @@ static int BuildCustomCharCockpit(const XrPosef& headPose, MenuSurface (&outSurf
     XrPosef leftPose  = CockpitLocalToWorld(-0.68f, -0.02f, -1.22f,  ang, 0.0f);
     XrPosef rightPose = CockpitLocalToWorld( 0.75f,  0.00f, -1.22f, -ang, 0.0f);
     InitSubCropSurface(outSurfs[0], g_hudChain.sc, g_hudChain.width, g_hudChain.height,
-                       leftPose,  0.64f, 0.02f, 0.14f, 0.34f, 0.92f);
+                       leftPose,  0.66f, 0.00f, 0.03f, 0.35f, 0.96f);
     InitSubCropSurface(outSurfs[1], g_hudChain.sc, g_hudChain.width, g_hudChain.height,
-                       rightPose, 0.78f, 0.56f, 0.03f, 0.98f, 0.92f);
+                       rightPose, 0.80f, 0.54f, 0.03f, 0.995f, 0.96f);
     return (outSurfs[0].valid && outSurfs[1].valid) ? 2 : 0;
 }
 
@@ -14856,13 +14793,21 @@ static void PresentFrame(ID3D11Texture2D* bb)
             bool suppressPtr = SettingsIsOpen() || VrKeyboardIsOpen() || g_menuVrBtnHover.load();
             const MenuSurface* ptrSurf = &menuSurf;
             if (customChar && ccWingCount == 2 && !suppressPtr) {
-                // Pick whichever wing (Left or Right) the active laser ray hits!
+                // Pick whichever wing (Left or Right) the active laser ray hits (with inactive-hand fallback).
                 XrPosef aimP = {};
                 float uT = 0, vT = 0, dT = 0;
                 XrVector3f hpT = {}; XrQuaternionf hoT = {};
                 int ah = g_menuHand.load();
-                if (xr.aimSpace[ah] && LocateSpace(xr.aimSpace[ah], fs.predictedDisplayTime, aimP)) {
-                    if (IntersectMenuSurface(ccWings[1], aimP, uT, vT, hpT, hoT, dT)) ptrSurf = &ccWings[1];
+                bool hitActive = xr.aimSpace[ah] && LocateSpace(xr.aimSpace[ah], fs.predictedDisplayTime, aimP);
+                if (hitActive && IntersectMenuSurface(ccWings[1], aimP, uT, vT, hpT, hoT, dT)) {
+                    ptrSurf = &ccWings[1];
+                } else if (!hitActive || !IntersectMenuSurface(ccWings[0], aimP, uT, vT, hpT, hoT, dT)) {
+                    int alt = ah ^ 1;
+                    XrPosef altP = {};
+                    if (xr.aimSpace[alt] && LocateSpace(xr.aimSpace[alt], fs.predictedDisplayTime, altP) &&
+                        IntersectMenuSurface(ccWings[1], altP, uT, vT, hpT, hoT, dT)) {
+                        ptrSurf = &ccWings[1];
+                    }
                 }
             }
             for (int i = 0, k = BuildMenuPointerLayers(head, *ptrSurf, fs.predictedDisplayTime, suppressPtr, menuPtr); i < k; ++i)
@@ -14963,6 +14908,9 @@ static void PresentFrame(ID3D11Texture2D* bb)
     }
 
     g_pausePanel.placed = false;
+    g_ccCockpit.placed = false;
+    g_ccConsoleGrabbed = false;
+    g_ccToolbarHover = false;
     D3D11_TEXTURE2D_DESC tbd = {};
     bb->GetDesc(&tbd);
     float bezelRect[4] = {};
@@ -15126,6 +15074,7 @@ void VRCloseOverlaysOnTravel()
     g_set.open = false;
     g_set.ptr = false;
     ServerBrowserSetOpen(false);
+    CustomCharDeactivate("travel");
     FocusReleaseClipCursor();
 }
 

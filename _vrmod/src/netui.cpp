@@ -737,6 +737,7 @@ volatile DWORD g_watchUntil = 0;   // != 0: look for the lobby game until then (
 DWORD g_nextWatch = 0;
 uintptr_t g_lobbyGame = 0;
 uintptr_t g_lobbyCls = 0;
+uintptr_t g_idleSkippedGame = 0;
 char g_lobbyState[64] = "";
 bool g_partyAnswered = false;
 bool g_refreshedInLobby = false;
@@ -750,6 +751,7 @@ void WatchLobby(int kind, DWORD forMs)
     GameViewReset();
     g_lobbyKind = kind;
     g_lobbyGame = 0;
+    g_idleSkippedGame = 0;
     g_lobbyState[0] = 0;
     g_partyAnswered = false;
     g_refreshedInLobby = false;
@@ -1075,6 +1077,7 @@ void LobbyWatch()
     if (g_lobbyGame && (!IsLiveObject(g_lobbyGame) || ObjClass(g_lobbyGame) != g_lobbyCls)) {
         Log("netui: lobby game gone");
         g_lobbyGame = 0;
+        g_idleSkippedGame = 0;
         g_watchUntil = 0;   // left the lobby map
         if (!ServerBrowserIsDemoMode()) ServerBrowserSetOpen(false);
         GameViewReset();
@@ -1112,9 +1115,9 @@ void LobbyWatch()
         return;
     }
     if (_stricmp(sn, "PartyHost") != 0) g_nextWatch = now + 50;
-    static uintptr_t s_idleSkippedGame = 0;
-    if (!_stricmp(sn, "WaitingForTasksToIdle") && s_idleSkippedGame != g_lobbyGame) {
-        s_idleSkippedGame = g_lobbyGame;
+    if (!_stricmp(sn, "WaitingForTasksToIdle") && g_idleSkippedGame != g_lobbyGame &&
+        !g_partyAnswered && !g_gameView && !g_hostWaitUntil && g_countLeft < 0) {
+        g_idleSkippedGame = g_lobbyGame;
         uintptr_t fnGoto = FuncOnClass(ObjClass(g_lobbyGame), "GotoState");
         uintptr_t stObj = FindObject("TransContent.TnLobbyGame.CreatingPartySessions");
         if (!stObj) stObj = FindObject("CreatingPartySessions");
@@ -2858,6 +2861,7 @@ bool PauseMenuHook(void* obj, void* func, void* parms, void* result)
 {
     if (SettingsMenuHook(obj, func, parms, result)) return true;
     if (StrArg(kFnReadValue, parms) != kPauseTitle) return false;
+    PauseView(obj);
     const uintptr_t pc = CameraPlayerController();
     const int nm = NetModeOf(pc);
     if (nm != 2 && nm != 3 && !g_pmInserted) return false;
@@ -3204,6 +3208,44 @@ bool NativeUiProcessEvent(void* obj, void* func, void* parms, void* result)
 {
     const uintptr_t f = (uintptr_t)func;
     if (!f) return false;
+    if (GetCurrentThreadId() == g_gameTid && obj) {
+        static uintptr_t s_mpCls = 0;
+        static DWORD s_mpTryAt = 0;
+        if (!s_mpCls) {
+            DWORD nowM = GetTickCount();
+            if (!s_mpTryAt || nowM - s_mpTryAt >= 2000u) {
+                s_mpTryAt = nowM ? nowM : 1u;
+                s_mpCls = ClassNamed("GFxUI.GFxMoviePlayer");
+            }
+        }
+        if (s_mpCls) {
+            static uintptr_t s_notedObjs[16] = {};
+            static uintptr_t s_notedCls[16] = {};
+            static int s_notedIdx = 0;
+            static uintptr_t s_nonMpCls[32] = {};
+            static int s_nonMpIdx = 0;
+            const uintptr_t cand[2] = { (uintptr_t)obj, ObjOuter((uintptr_t)obj) };
+            for (uintptr_t co : cand) {
+                if (!co || co < 0x10000u) continue;
+                uintptr_t cc = ObjClass(co);
+                if (!cc) continue;
+                bool skip = false;
+                for (int k = 0; k < 32; ++k) if (s_nonMpCls[k] == cc) { skip = true; break; }
+                if (skip) continue;
+                for (int k = 0; k < 16; ++k) if (s_notedObjs[k] == co && s_notedCls[k] == cc) { skip = true; break; }
+                if (skip) continue;
+                if (IsA(co, s_mpCls)) {
+                    UINoteMoviePlayer(co);
+                    s_notedObjs[s_notedIdx] = co;
+                    s_notedCls[s_notedIdx] = cc;
+                    s_notedIdx = (s_notedIdx + 1) & 15;
+                } else {
+                    s_nonMpCls[s_nonMpIdx] = cc;
+                    s_nonMpIdx = (s_nonMpIdx + 1) & 31;
+                }
+            }
+        }
+    }
     if (f == g_kickedFn && (uintptr_t)obj == g_kickedPc && GetCurrentThreadId() == g_gameTid) {
         // this client kicked off its server (AccessControl.KickPlayer): the note for Find Game, the front end
         const DWORD now = GetTickCount();

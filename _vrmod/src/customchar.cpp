@@ -193,9 +193,30 @@ static uintptr_t FindActiveCustomPawn(const float rawPos[3], int rawYaw, int raw
     }
     for (int k = 0; k < 3; ++k) outGroupCenter[k] /= (float)outVisCount;
 
-    // When multiple pawns are visible (Overview or Edit), lock directly onto the UI-selected class index!
+    // When multiple pawns are visible (Overview or Edit), lock onto the UI-selected class index,
+    // or in Edit mode / close camera zoom sync to the pawn the native camera moved onto.
     if (outVisCount >= 2) {
+        const bool editNow = g_uiEditMode.load(std::memory_order_acquire);
+        float yr = (float)(rawYaw & 0xFFFF) * (2.0f * kPi / 65536.0f);
+        float pr = (float)(short)(uint16_t)rawPitch * (2.0f * kPi / 65536.0f);
+        float fx = cosf(pr) * cosf(yr), fy = cosf(pr) * sinf(yr), fz = sinf(pr);
+        float minDist = 1e30f, bestScore = 1e30f;
+        int bestIdx = 0;
+        for (int ci = 0; ci < outVisCount; ++ci) {
+            const PawnCandidate& cand = ctx.list[ci];
+            float dx = cand.loc[0] - rawPos[0], dy = cand.loc[1] - rawPos[1], dz = cand.loc[2] - rawPos[2];
+            float dist = sqrtf(dx * dx + dy * dy + dz * dz);
+            float invD = dist > 1.0f ? (1.0f / dist) : 1.0f;
+            float dot = ClampF((dx * fx + dy * fy + dz * fz) * invD, -1.0f, 1.0f);
+            float score = dist * (1.25f - 0.65f * dot);
+            if (dist < minDist) minDist = dist;
+            if (score < bestScore) { bestScore = score; bestIdx = ci; }
+        }
         int idx = std::min(std::max(g_selClassIdx.load(std::memory_order_relaxed), 0), outVisCount - 1);
+        if (editNow || minDist < 1050.0f) {
+            idx = bestIdx;
+            g_selClassIdx.store(bestIdx, std::memory_order_relaxed);
+        }
         const PawnCandidate& sel = ctx.list[idx];
         float dx = sel.loc[0] - rawPos[0], dy = sel.loc[1] - rawPos[1], dz = sel.loc[2] - rawPos[2];
         outBestDist = sqrtf(dx * dx + dy * dy + dz * dz);
@@ -278,6 +299,8 @@ DWORD     g_lastTickMs = 0;
 
 void ResetAllState()
 {
+    g_uiEditMode.store(false, std::memory_order_release);
+    g_isOverview.store(true, std::memory_order_release);
     g_tryOn1P.store(false, std::memory_order_relaxed);
     g_focusOn.store(false, std::memory_order_relaxed);
     g_targetScaleFactor.store(kFigurineScaleFactor, std::memory_order_relaxed);
@@ -334,7 +357,7 @@ void CustomCharQueueNavDir(int dir)
         int cur = g_selClassIdx.load(std::memory_order_relaxed);
         int next = (cur + (dir < 0 ? -1 : 1) + 4) % 4;
         g_selClassIdx.store(next, std::memory_order_relaxed);
-        g_navLockUntilMs.store(GetTickCount() + 260u, std::memory_order_relaxed);
+        g_navLockUntilMs.store(GetTickCount() + 450u, std::memory_order_relaxed);
     }
 }
 int  CustomCharTakeNavDir()              { return g_navDirReq.exchange(0, std::memory_order_acq_rel); }
@@ -353,6 +376,34 @@ void CustomCharSetMovieState(bool customCharOpen, bool otherMenuOpen)
 {
     g_movieActive.store(customCharOpen, std::memory_order_release);
     g_otherMenuOpen.store(otherMenuOpen, std::memory_order_release);
+}
+
+static void DeactivateInternal(const char* reason)
+{
+    if (g_wasActive || g_active.load(std::memory_order_acquire)) {
+        Log("customchar: deactivated (%s)", reason ? reason : "?");
+        g_wasActive = false;
+        g_active.store(false, std::memory_order_release);
+        g_isOverview.store(false, std::memory_order_release);
+        g_uiEditMode.store(false, std::memory_order_release);
+        g_tryOn1P.store(false, std::memory_order_release);
+        g_activePawn.store(0, std::memory_order_release);
+        g_activeMeshComp.store(0, std::memory_order_release);
+        g_movieActive.store(false, std::memory_order_release);
+        g_navDirReq.store(0, std::memory_order_release);
+        g_slotOpenReq.store(-1, std::memory_order_release);
+        g_factionReq.store(false, std::memory_order_release);
+        g_backReq.store(false, std::memory_order_release);
+        g_lastPawn = 0;
+        g_centerInit = false;
+        g_glideActive = false;
+        g_glideT = 1.0f;
+    }
+}
+
+void CustomCharDeactivate(const char* reason)
+{
+    DeactivateInternal(reason);
 }
 
 bool CustomCharConsumeConsoleReset()
@@ -522,20 +573,7 @@ bool CustomCharUpdateCamera(const float rawPos[3], int rawPitch, int rawYaw, int
                             float outBase[3], float& outBodyYaw, float& outWorldScale)
 {
     auto deactivate = [&](const char* reason) {
-        if (g_wasActive) {
-            Log("customchar: deactivated (%s)", reason);
-            g_wasActive = false;
-            g_active.store(false, std::memory_order_release);
-            g_isOverview.store(false, std::memory_order_release);
-            g_uiEditMode.store(false, std::memory_order_release);
-            g_tryOn1P.store(false, std::memory_order_release);
-            g_activePawn.store(0, std::memory_order_release);
-            g_activeMeshComp.store(0, std::memory_order_release);
-            g_lastPawn = 0;
-            g_centerInit = false;
-            g_glideActive = false;
-            g_glideT = 1.0f;
-        }
+        DeactivateInternal(reason);
     };
 
     const bool mapOk = CameraIsLobbyOrCustomMap();
@@ -546,6 +584,10 @@ bool CustomCharUpdateCamera(const float rawPos[3], int rawPitch, int rawYaw, int
 
     const bool forced = g_forceMovie.load(std::memory_order_relaxed);
     const bool movieOn = g_movieActive.load(std::memory_order_acquire);
+    if (GfxIsNonCCMenuDrawnWithoutCC() && !forced) {
+        deactivate("CustomTransformers_GFX closed");
+        return false;
+    }
 
     // Throttle actor scan to 120 ms when inactive so lobby screen has zero overhead;
     // the exact millisecond TFOC Kismet fires UNHIDE_PreviewAll / UNHIDE_Preview*, pawn != 0 -> instant 0 ms activation!

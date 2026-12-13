@@ -60,20 +60,22 @@ void RefreshLiveCaptureState()
         }
         bool ok = false;
         uint32_t f = ReadU32(e.ptr + flagsOff, &ok);
-        if (ok && (f & 0xFFFF0000u) == 0 && (f & 0x401u) == 0x401u) {
+        if (ok && (f & 0xFFFF0000u) == 0 && (f & 0x1u) != 0) {
             char mn[128] = "";
             if (s_movieInfoOff > 0) {
                 uintptr_t mi = ReadU32(e.ptr + s_movieInfoOff);
                 if (mi && IsLiveObject(mi) && ObjName(mi, mn, sizeof mn)) {
-                    if (strstr(mn, "Custom") || strstr(mn, "Customize") || strstr(mn, "Loadout")) {
+                    if (strstr(mn, "CustomTransformers") || strstr(mn, "CustomChar")) {
                         customCharOpen = true;
-                    } else if (!_stricmp(mn, "MPLobby_GFX") || strstr(mn, "Lobby") ||
-                               strstr(mn, "FrontEnd") || strstr(mn, "MainMenu") || strstr(mn, "Escalation")) {
+                    } else if ((f & 0x400u) && (strstr(mn, "Custom") || strstr(mn, "Customize") || strstr(mn, "Loadout"))) {
+                        customCharOpen = true;
+                    } else if ((f & 0x400u) && (!_stricmp(mn, "MPLobby_GFX") || strstr(mn, "Lobby") ||
+                               strstr(mn, "FrontEnd") || strstr(mn, "MainMenu") || strstr(mn, "Escalation"))) {
                         otherMenuOpen = true;
                     }
                 }
             }
-            if (!capPtr) {
+            if ((f & 0x401u) == 0x401u && !capPtr) {
                 capPtr = e.ptr;
                 capFlags = f;
                 strncpy_s(capMovieName, mn, sizeof(capMovieName) - 1);
@@ -228,7 +230,7 @@ void UIScanStep()
                     else {
                         auto it = g_isMovieClass.find(c);
                         if (it == g_isMovieClass.end()) {
-                            if (!built && !g_parent.count(c)) {
+                            if (!g_parent.count(c)) {
                                 if (!StepBuildParents(freq, start, budget)) {
                                     // Resume parent table next tick without losing this class ID
                                     idRound[id] = 0;
@@ -236,6 +238,10 @@ void UIScanStep()
                                     return;
                                 }
                                 built = true;
+                                for (auto mit = g_isMovieClass.begin(); mit != g_isMovieClass.end(); ) {
+                                    if (!mit->second) mit = g_isMovieClass.erase(mit);
+                                    else ++mit;
+                                }
                             }
                             it = g_isMovieClass.emplace(c, DerivesFrom(c, base)).first;
                         }

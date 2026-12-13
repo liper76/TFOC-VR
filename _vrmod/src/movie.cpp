@@ -15,7 +15,7 @@ static BinkCloseFn g_origClose;
 
 static const int kBinkFrames = 0x08, kBinkFrameNum = 0x0C;   // BINK: Width, Height, Frames, FrameNum (Bink 1.x)
 static const int kMaxMovies = 8;
-static struct { void* bink; char name[64]; bool skippable; } g_mv[kMaxMovies];
+static struct { void* bink; char name[64]; bool skippable; bool fullscreen; } g_mv[kMaxMovies];
 static CRITICAL_SECTION g_cs;
 static volatile DWORD g_movieTick;      // a skippable movie decoded a frame then
 static volatile DWORD g_anyMovieTick;   // any movie (a loading screen's too)
@@ -56,6 +56,7 @@ static void* __stdcall HookOpen(const char* name, unsigned flags)
     g_mv[i].bink = b;
     strcpy_s(g_mv[i].name, base);
     g_mv[i].skippable = Skippable(base);
+    g_mv[i].fullscreen = base[0] && _strnicmp(base, "BG_", 3) != 0 && _stricmp(base, "Blank") != 0;
     LeaveCriticalSection(&g_cs);
     Log("movie: %s opened, %u frames%s", base[0] ? base : "(no file name)", *(unsigned*)((char*)b + kBinkFrames),
         Skippable(base) ? "" : " (not skippable)");
@@ -65,13 +66,14 @@ static void* __stdcall HookOpen(const char* name, unsigned flags)
 static int __stdcall HookDoFrame(void* bink)
 {
     DWORD now = GetTickCount();
-    g_anyMovieTick = now;
     EnterCriticalSection(&g_cs);
     int i = Find(bink);
     bool skippable = i >= 0 && g_mv[i].skippable;
+    bool fullscreen = i >= 0 && g_mv[i].fullscreen;
     char mvName[64] = "";
     if (i >= 0) strcpy_s(mvName, g_mv[i].name);
     LeaveCriticalSection(&g_cs);
+    if (fullscreen) g_anyMovieTick = now;
     if (skippable) g_movieTick = now;
     int r = g_origDoFrame(bink);
     // the skip: the frame just decoded counts as the last one - the game's player sees the movie at its end and
@@ -89,8 +91,22 @@ static void __stdcall HookClose(void* bink)
 {
     EnterCriticalSection(&g_cs);
     int i = Find(bink);
-    if (i >= 0) { Log("movie: %s closed", g_mv[i].name); g_mv[i].bink = nullptr; }
+    if (i >= 0) {
+        Log("movie: %s closed", g_mv[i].name);
+        g_mv[i].bink = nullptr;
+        g_mv[i].skippable = false;
+        g_mv[i].fullscreen = false;
+    }
+    bool anyFull = false, anySkip = false;
+    for (int j = 0; j < kMaxMovies; ++j) {
+        if (g_mv[j].bink) {
+            if (g_mv[j].fullscreen) anyFull = true;
+            if (g_mv[j].skippable) anySkip = true;
+        }
+    }
     LeaveCriticalSection(&g_cs);
+    if (!anyFull) g_anyMovieTick = 0;
+    if (!anySkip) g_movieTick = 0;
     g_origClose(bink);
 }
 

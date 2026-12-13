@@ -507,7 +507,7 @@ bool RequiredClip(int i)
 bool FindClips(void* view)
 {
     if (view == g_clipsView) return true;
-    if (g_clipsFailedAt && GetTickCount() - g_clipsFailedAt < 2000) return false;
+    if (g_clipsFailedAt && GetTickCount() - g_clipsFailedAt < 150) return false;
     std::string path[kClips];
     for (int i = 0; i < kClips; i++) {
         const std::string parent = kClipDef[i].parent < 0 ? "_root" : path[kClipDef[i].parent];
@@ -540,17 +540,22 @@ struct DrawnEntry {
     uint32_t frameSeq;
     uint32_t drawOrder;
     uint8_t kind;
+    uint8_t menuTag;
 };
 DrawnEntry g_drawn[16];
 uint32_t g_gfxFrameSeq = 1;
 uint32_t g_gfxLastOrderSeq = 0;
 uint32_t g_gfxDrawOrder = 0;
+std::atomic<uint32_t> g_ccDrawnSeq{ 0 };
+std::atomic<uint32_t> g_lobbyDrawnSeq{ 0 };
+std::atomic<uint32_t> g_modalDrawnSeq{ 0 };
 std::atomic<bool> g_menuPtrActive{ false };
 std::atomic<bool> g_gfxMenuHover{ false };
 bool g_loggedCursorHide = false;
 
-uint8_t ClassifyDrawnView(void* view)
+uint8_t ClassifyDrawnView(void* view, uint8_t* outMenuTag = nullptr)
 {
+    if (outMenuTag) *outMenuTag = 0;
     if (!view) return kViewSkip;
     if (view == ViewOf(HudPlayer())) return kViewHud;
     char n[128] = "";
@@ -559,9 +564,15 @@ uint8_t ClassifyDrawnView(void* view)
         if (ViewOf(m) != view) continue;
         uintptr_t info = ReadU32(m + kPlayerInfo);
         if (info && IsLiveObject(info) && ObjName(info, n, sizeof n)) {
+            if (outMenuTag) {
+                if (strstr(n, "CustomTransformers") || strstr(n, "CustomChar")) *outMenuTag = 1;
+                else if (strstr(n, "MPLobby") || strstr(n, "FrontEnd") || strstr(n, "MainMenu")) *outMenuTag = 2;
+                else if (strstr(n, "MessagePrompt") || strstr(n, "TextPrompt")) *outMenuTag = 3;
+            }
             if (strstr(n, "Cursor") || !_stricmp(n, "NewCursor")) return kViewCursor;
-            if (strstr(n, "Saving") || strstr(n, "Loading") || strstr(n, "Fade") ||
-                strstr(n, "Notifies") || !_stricmp(n, "Hud_GFX"))
+            if (strstr(n, "Saving") || strstr(n, "Loading") || strstr(n, "LoadScreen") ||
+                strstr(n, "MovieLoader") || strstr(n, "Fade") || strstr(n, "Notifies") ||
+                strstr(n, "Notify") || strstr(n, "SafeFrame") || !_stricmp(n, "Hud_GFX"))
                 return strstr(n, "Hud") ? kViewHud : kViewSkip;
         }
         break;
@@ -594,18 +605,21 @@ DrawnEntry& NoteDrawn(void* view)
     if (slot < 0) {
         slot = oldest;
         g_drawn[slot].view = view;
-        g_drawn[slot].kind = ClassifyDrawnView(view);
+        g_drawn[slot].kind = ClassifyDrawnView(view, &g_drawn[slot].menuTag);
         g_drawn[slot].classifiedAt = now;
     } else {
         const bool gapRestart = (now - g_drawn[slot].at > 200u);
         const bool recheckInteractive = (g_drawn[slot].kind == kViewInteractive && now - g_drawn[slot].classifiedAt > 250u);
         if (gapRestart || recheckInteractive) {
-            g_drawn[slot].kind = ClassifyDrawnView(view);
+            g_drawn[slot].kind = ClassifyDrawnView(view, &g_drawn[slot].menuTag);
             g_drawn[slot].classifiedAt = now;
         } else if (g_drawn[slot].kind == kViewInteractive && view == ViewOf(HudPlayer())) {
             g_drawn[slot].kind = kViewHud;
         }
     }
+    if (g_drawn[slot].menuTag == 1) g_ccDrawnSeq.store(g_gfxFrameSeq, std::memory_order_relaxed);
+    else if (g_drawn[slot].menuTag == 2) g_lobbyDrawnSeq.store(g_gfxFrameSeq, std::memory_order_relaxed);
+    else if (g_drawn[slot].menuTag == 3) g_modalDrawnSeq.store(g_gfxFrameSeq, std::memory_order_relaxed);
     g_drawn[slot].at = now;
     g_drawn[slot].frameSeq = g_gfxFrameSeq;
     g_drawn[slot].drawOrder = order;
@@ -642,6 +656,7 @@ void __fastcall HookDisplay(void* view, void* edx)
         if (!g_loggedCursorHide) { g_loggedCursorHide = true; Log("gfx: hiding native flash mouse cursor while VR laser or overlay is active"); }
         return;
     }
+    HoldHudPostProcessOff();
     if (g_rtTrace > 0)
         Log("gfx: display %p (the HUD's %p, kind %u, order %u) eye %d, split %d",
             view, ViewOf(HudPlayer()), (unsigned)entry.kind, entry.drawOrder, VRDrawEye(), (int)HudSplitActive());
@@ -792,6 +807,24 @@ bool GfxMenuPointerHover()
     return g_gfxMenuHover.load();
 }
 
+bool GfxIsCustomCharMovieDrawn()
+{
+    uint32_t s = g_ccDrawnSeq.load(std::memory_order_relaxed);
+    return s != 0 && (g_gfxFrameSeq - s) <= 2u;
+}
+
+bool GfxIsModalPromptDrawn()
+{
+    uint32_t s = g_modalDrawnSeq.load(std::memory_order_relaxed);
+    return s != 0 && (g_gfxFrameSeq - s) <= 2u;
+}
+
+bool GfxIsNonCCMenuDrawnWithoutCC()
+{
+    uint32_t lb = g_lobbyDrawnSeq.load(std::memory_order_relaxed);
+    return lb != 0 && (g_gfxFrameSeq - lb) <= 2u && !GfxIsCustomCharMovieDrawn() && !GfxIsModalPromptDrawn();
+}
+
 void InstallValue2ASValueHook();
 void InstallGFxTranslateHook();
 
@@ -802,7 +835,6 @@ void GfxInstall()
     done = true;
     InstallValue2ASValueHook();
     InstallGFxTranslateHook();
-    if (!g_cfg.vrHud) return;
     // push ebp; mov ebp, esp; sub esp, 0x1A8
     static const uint8_t sig[] = { 0x55, 0x8B, 0xEC, 0x81, 0xEC, 0xA8, 0x01, 0x00, 0x00 };
     uint8_t* fn = (uint8_t*)GetModuleHandleW(nullptr) + kRvaDisplay;

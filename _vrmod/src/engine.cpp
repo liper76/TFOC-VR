@@ -6,6 +6,7 @@
 #include "common.h"
 #include "net.h"
 #include "bossmode.h"
+#include "customchar.h"
 #include "MinHook.h"
 #include <stdio.h>
 #include <vector>
@@ -2491,7 +2492,8 @@ bool EngineRefSkeleton(uintptr_t skelMesh, uintptr_t& outRef, uint32_t& outCount
 static void __fastcall HookFn620930(void* comp, void*, uint32_t bWillReattach)
 {
     if (!comp || (uintptr_t)comp < 0x10000) return;
-    uintptr_t target = U32((uintptr_t)comp + 0x30);
+    uintptr_t c = (uintptr_t)comp;
+    uintptr_t target = U32(c + 0x30);
     uintptr_t vt0 = target >= 0x10000 ? U32(target) : 0;
     uintptr_t vt10 = target >= 0x10000 ? U32(target + 0x10) : 0;
     if (!target || !InExeImg(vt0) || !InExeImg(vt10)) {
@@ -2502,6 +2504,9 @@ static void __fastcall HookFn620930(void* comp, void*, uint32_t bWillReattach)
             Log("engine: guarded freed/stale detach target %08X (vt0=%08X vt10=%08X) at +0x620930",
                 (unsigned)target, (unsigned)vt0, (unsigned)vt10);
         }
+        *(volatile uint32_t*)(c + 0x30) = 0;
+        *(volatile uint32_t*)(c + 0x3C) = 0;
+        *(volatile uint32_t*)(c + 0x38) &= ~1u;
         return;
     }
     g_origFn620930(comp, nullptr, bWillReattach);
@@ -2526,7 +2531,7 @@ static void __fastcall HookFn851CF0(void* self, void*, void* a1, void* a2)
 static void __fastcall HookFn4D1710(void* self, void*, void* inScene, void* inOwner, void* l2w)
 {
     uintptr_t obj = (uintptr_t)self;
-    if (!obj || obj < 0x10000u || (obj & 3u) != 0) {
+    if (!obj || obj < 0x10000u || (obj & 3u) != 0 || !IsObj(obj)) {
         static DWORD s_lastLog = 0;
         DWORD now = GetTickCount();
         if (now - s_lastLog > 500) {
@@ -2537,7 +2542,8 @@ static void __fastcall HookFn4D1710(void* self, void*, void* inScene, void* inOw
         return;
     }
     uintptr_t vt = U32(obj);
-    if (!InExeImg(vt)) {
+    if (!InExeImg(vt) || !InExeImg(U32(vt + 0x14C)) || !InExeImg(U32(vt + 0x150)) ||
+        !InExeImg(U32(vt + 0x15C)) || !InExeImg(U32(vt + 0x164))) {
         static DWORD s_lastLog = 0;
         DWORD now = GetTickCount();
         if (now - s_lastLog > 500) {
@@ -2546,6 +2552,31 @@ static void __fastcall HookFn4D1710(void* self, void*, void* inScene, void* inOw
                 (unsigned)obj, (unsigned)vt, (unsigned)(uintptr_t)inOwner);
         }
         return;
+    }
+    uintptr_t sc = (uintptr_t)inScene;
+    uintptr_t ow = (uintptr_t)inOwner;
+    if ((sc && (sc < 0x10000u || !InExeImg(U32(sc)))) || (ow && !IsObj(ow))) {
+        static DWORD s_lastLog = 0;
+        DWORD now = GetTickCount();
+        if (now - s_lastLog > 500) {
+            s_lastLog = now;
+            Log("engine: guarded invalid ConditionalAttach args (obj=%08X, scene=%08X, owner=%08X) at +0x4D1710",
+                (unsigned)obj, (unsigned)sc, (unsigned)ow);
+        }
+        return;
+    }
+    uint32_t flags38 = U32(obj + 0x38);
+    if (flags38 & 1u) {
+        uintptr_t oldScene = U32(obj + 0x30);
+        uintptr_t oldOwner = U32(obj + 0x3C);
+        uintptr_t oldScVt = (oldScene >= 0x10000u) ? U32(oldScene) : 0;
+        if (!oldScene || !InExeImg(oldScVt) || (oldOwner && !IsObj(oldOwner))) {
+            *(volatile uint32_t*)(obj + 0x30) = 0;
+            *(volatile uint32_t*)(obj + 0x3C) = 0;
+            *(volatile uint32_t*)(obj + 0x38) = flags38 & ~1u;
+            Log("engine: scrubbed stale attachment on %08X before +0x4D1710 (oldScene=%08X oldOwner=%08X)",
+                (unsigned)obj, (unsigned)oldScene, (unsigned)oldOwner);
+        }
     }
     g_origFn4D1710(self, nullptr, inScene, inOwner, l2w);
 }
@@ -2693,6 +2724,7 @@ static void __fastcall HookUnloadOldWorld(void* self, void* edx, void* a1, void*
     BossModeOnWorldUnload();
     BodyOnWorldUnload();
     PullOnWorldUnload();
+    CustomCharDeactivate("world unload");
     PruneStaleWorldDelegates();
     {
         AcquireSRWLockExclusive(&g_parentLock);
@@ -5104,11 +5136,11 @@ bool EngineInjectStreamingLevel(uintptr_t worldInfo, const wchar_t* levelPkgName
     uintptr_t gMalloc = U32(gMallocPtr);
     if (!gError || !gMalloc) return false;
 
-    uintptr_t lsCls = FindObject("Engine.LevelStreamingAlwaysLoaded");
-    uintptr_t fnCtorAddr = base + 0x189060u;
+    uintptr_t lsCls = FindObject("Engine.LevelStreamingKismet");
+    uintptr_t fnCtorAddr = base + 0x1DBC30u;
     if (!lsCls || !IsObj(lsCls)) {
-        lsCls = FindObject("Engine.LevelStreamingKismet");
-        fnCtorAddr = base + 0x1DBC30u;
+        lsCls = FindObject("Engine.LevelStreamingAlwaysLoaded");
+        fnCtorAddr = base + 0x189060u;
     }
     if (!lsCls || !IsObj(lsCls)) return false;
 

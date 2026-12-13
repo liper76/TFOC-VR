@@ -489,7 +489,7 @@ void HudInstall(ID3D11Device* dev)
 {
     HudInstallSetRtHook();
     static bool done;
-    if (done || !g_cfg.vrHud) return;
+    if (done) return;
     done = true;
     g_dev = dev;
     dev->AddRef();

@@ -29,6 +29,9 @@
 #pragma intrinsic(_ReturnAddress)
 #pragma comment(lib, "ws2_32.lib")
 
+bool BodyIsBruticus();
+float VRKickPhase();
+
 namespace {
 
 // Verified in TFOC.exe (PE TimeDateStamp 1347326875):
@@ -1248,6 +1251,33 @@ void __fastcall HookProcessEvent(void* obj, void*, void* func, void* parms, void
 {
     NativeUiPump(obj, func);
     if (BossModeShouldSuppressServerMove((uintptr_t)obj, (uintptr_t)func)) return;
+    if (BodyIsBruticus() && VRKickPhase() <= 0.001f && obj && func && parms) {
+        static uintptr_t s_fnDestOnCol = 0, s_fnActorBump = 0, s_fnActorTouch = 0, s_clsDestBase = 0;
+        static int s_oColOther = 0;
+        static DWORD s_colAt = 0;
+        if (!s_clsDestBase || !IsLiveObject(s_clsDestBase)) {
+            DWORD nowC = GetTickCount();
+            if (!s_colAt || nowC - s_colAt > 3000u) {
+                s_colAt = nowC;
+                s_clsDestBase = FindObject("HM_Engine.HmDestructibleActorBase");
+                s_fnDestOnCol = FindObject("HM_Engine.HmDestructibleActorBase.OnCollision");
+                s_fnActorBump = FindObject("Engine.Actor.Bump");
+                s_fnActorTouch = FindObject("Engine.Actor.Touch");
+                if (s_fnDestOnCol) {
+                    int off = EngineFuncParamOffset(s_fnDestOnCol, "Other");
+                    if (off < 0) off = EngineFuncParamOffset(s_fnDestOnCol, "HitActor");
+                    s_oColOther = (off >= 0) ? off : 0;
+                }
+            }
+        }
+        uintptr_t f = (uintptr_t)func, o = (uintptr_t)obj;
+        if (s_clsDestBase &&
+            ((s_fnDestOnCol && f == s_fnDestOnCol) || ((f == s_fnActorBump || f == s_fnActorTouch) && IsA(o, s_clsDestBase)))) {
+            uintptr_t other = *(uintptr_t*)((uint8_t*)parms + (f == s_fnDestOnCol ? s_oColOther : 0));
+            uintptr_t fp = CameraPlayerPawn();
+            if (fp && other == fp) return;
+        }
+    }
     if (g_asTraceActive) {
         if (GetTickCount() > g_asTraceUntil) g_asTraceActive = false;
         else if (AsTraceCall(obj, func, parms, result)) return;
