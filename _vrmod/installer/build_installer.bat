@@ -32,8 +32,9 @@ copy /y "%GAME%BinariesVR\menu_rooms\ark_hangar.jpg" "%STAGE%\ark_hangar.jpg" >n
 copy /y "%GAME%BinariesVR\menu_rooms\ark_bridge.jpg" "%STAGE%\ark_bridge.jpg" >nul || exit /b 1
 copy /y "%GAME%BinariesVR\menu_rooms\cybertron_deck.jpg" "%STAGE%\cybertron_deck.jpg" >nul || exit /b 1
 
-rem Stage VR/MP button icon pack (vr_icons)
+rem Stage VR/MP button icon pack (vr_icons) and progression-safe Cosmetic Mod + DLC Unlocker
 powershell -NoProfile -Command "if (Test-Path '%STAGE%\vr_icons.zip') { Remove-Item '%STAGE%\vr_icons.zip' -Force }; Compress-Archive -Path '%HERE%..\assets\vr_icons\*' -DestinationPath '%STAGE%\vr_icons.zip' -Force" || exit /b 1
+powershell -NoProfile -Command "if (Test-Path '%STAGE%\cosmetic_dlc.zip') { Remove-Item '%STAGE%\cosmetic_dlc.zip' -Force }; Compress-Archive -Path '%HERE%files\cosmetic\*' -DestinationPath '%STAGE%\cosmetic_dlc.zip' -Force" || exit /b 1
 
 rem Stage launchers and guides
 copy /y "%HERE%files\Launch VR.bat" "%STAGE%\launch_en.bat" >nul || exit /b 1
@@ -46,13 +47,13 @@ copy /y "%HERE%files\readme_mp_ru.txt" "%STAGE%\readme_mp_ru.txt" >nul || exit /
 
 rem 1) Full VR + Multiplayer Installer
 set R_VR=
-for %%f in (xinput1_3.dll openxr_loader.dll D3D9.dll dgVoodoo.conf tfocvr_steam_bridge.exe Steam_api.dll steam_bridge_appid.txt ark_hangar.jpg ark_bridge.jpg cybertron_deck.jpg vr_icons.zip launch_en.bat launch_ru.bat readme_en.txt readme_ru.txt) do call set R_VR=%%R_VR%% /resource:"%STAGE%\%%f",%%f
+for %%f in (xinput1_3.dll openxr_loader.dll D3D9.dll dgVoodoo.conf tfocvr_steam_bridge.exe Steam_api.dll steam_bridge_appid.txt ark_hangar.jpg ark_bridge.jpg cybertron_deck.jpg vr_icons.zip cosmetic_dlc.zip launch_en.bat launch_ru.bat readme_en.txt readme_ru.txt) do call set R_VR=%%R_VR%% /resource:"%STAGE%\%%f",%%f
 set R_VR=%R_VR% /resource:"%HERE%..\docs\controls_en.png",controls_en.png /resource:"%HERE%..\docs\controls_ru.png",controls_ru.png
 "%CSC%" /nologo /codepage:65001 /target:winexe /optimize+ /r:System.Windows.Forms.dll /r:System.Drawing.dll /r:System.IO.Compression.dll /r:System.IO.Compression.FileSystem.dll %R_VR% /out:"%HERE%..\dist\TFOC-VR-Setup.exe" "%HERE%Installer.cs" || exit /b 1
 
 rem 2) Multiplayer Companion (Flatscreen Non-VR PC) Installer
 set R_MP=
-for %%f in (xinput1_3.dll openxr_loader.dll D3D9.dll dgVoodoo_mp.conf tfocvr_mp.ini tfocvr_steam_bridge.exe Steam_api.dll steam_bridge_appid.txt vr_icons.zip launch_mp.bat readme_mp_en.txt readme_mp_ru.txt) do call set R_MP=%%R_MP%% /resource:"%STAGE%\%%f",%%f
+for %%f in (xinput1_3.dll openxr_loader.dll D3D9.dll dgVoodoo_mp.conf tfocvr_mp.ini tfocvr_steam_bridge.exe Steam_api.dll steam_bridge_appid.txt vr_icons.zip cosmetic_dlc.zip launch_mp.bat readme_mp_en.txt readme_mp_ru.txt) do call set R_MP=%%R_MP%% /resource:"%STAGE%\%%f",%%f
 "%CSC%" /nologo /codepage:65001 /target:winexe /optimize+ /define:MP_ONLY /r:System.Windows.Forms.dll /r:System.Drawing.dll /r:System.IO.Compression.dll /r:System.IO.Compression.FileSystem.dll %R_MP% /out:"%HERE%..\dist\TFOC-VR-Multiplayer-Setup.exe" "%HERE%Installer.cs" || exit /b 1
 
 echo SETUP OK: _vrmod\dist\TFOC-VR-Setup.exe

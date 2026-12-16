@@ -108,7 +108,7 @@ static class Setup
     public static bool Ru;
     public static string T(string en, string ru) { return Ru ? ru : en; }
 
-    // Silent mode: <Setup>.exe /install|/uninstall "<game folder>" [/reset] [/shortcut] [/log:<file>]
+    // Silent mode: <Setup>.exe /install|/uninstall "<game folder>" [/reset] [/shortcut] [/nocosmetic] [/log:<file>]
     // (exit code 0 = done, 1 = failed)
     [STAThread]
     static int Main(string[] args)
@@ -124,7 +124,7 @@ static class Setup
             try {
                 string game = Path.GetFullPath(args[1]);
                 if (!IsGameDir(game)) throw new DirectoryNotFoundException("no Binaries\\TFOC.exe in " + game);
-                if (args[0] == "/install") Install(game, Array.IndexOf(args, "/reset") >= 0, Array.IndexOf(args, "/shortcut") >= 0, log);
+                if (args[0] == "/install") Install(game, Array.IndexOf(args, "/reset") >= 0, Array.IndexOf(args, "/shortcut") >= 0, Array.IndexOf(args, "/nocosmetic") < 0, log);
                 else Uninstall(game, log);
             } catch (Exception e) { log("ERROR: " + e.Message); rc = 1; }
             if (logFile != null) File.WriteAllText(logFile, sb.ToString(), Encoding.UTF8);
@@ -247,7 +247,19 @@ static class Setup
         } catch { return false; }
     }
 
-    public static void Install(string game, bool resetSettings, bool shortcut, Action<string> log)
+    static readonly string[] CosmeticRelPaths = {
+        @"TransGame\Config\PC\Cooked\Coalesced.ini",
+        @"TransGame\Localization\Cooked\PC\Coalesced.int",
+    };
+
+    static string CosmeticRelForEntry(string entryName)
+    {
+        if (string.Equals(entryName, "Coalesced.ini", StringComparison.OrdinalIgnoreCase)) return CosmeticRelPaths[0];
+        if (string.Equals(entryName, "Coalesced.int", StringComparison.OrdinalIgnoreCase)) return CosmeticRelPaths[1];
+        return null;
+    }
+
+    public static void Install(string game, bool resetSettings, bool shortcut, bool installCosmetic, Action<string> log)
     {
         string bin = Path.Combine(game, "Binaries"), dstDir = Path.Combine(game, TargetDirName);
         Directory.CreateDirectory(dstDir);
@@ -355,6 +367,30 @@ static class Setup
             }
         }
 #endif
+        if (installCosmetic) {
+            var cosmZip = Res("cosmetic_dlc.zip");
+            if (cosmZip != null) {
+                using (var ms = new MemoryStream(cosmZip))
+                using (var za = new ZipArchive(ms, ZipArchiveMode.Read)) {
+                    foreach (var entry in za.Entries) {
+                        string rel = CosmeticRelForEntry(entry.Name);
+                        if (rel == null) continue;
+                        string dst = Path.Combine(game, rel);
+                        string dstParent = Path.GetDirectoryName(dst);
+                        if (!string.IsNullOrEmpty(dstParent)) Directory.CreateDirectory(dstParent);
+                        string bak = dst + ".orig.bak";
+                        if (File.Exists(dst) && !File.Exists(bak)) {
+                            File.Copy(dst, bak, false);
+                            log("backup -> " + rel + ".orig.bak");
+                        }
+                        using (var es = entry.Open())
+                        using (var fs = File.Create(dst))
+                            es.CopyTo(fs);
+                        log(rel + " (Cosmetic Mod + DLC Unlocker)");
+                    }
+                }
+            }
+        }
         if (shortcut) {
             CreateShortcut(ShortcutPath(), exe, dstDir, ShortcutArgs, ShortcutDesc);
             log(T("Desktop shortcut created", "\u042f\u0440\u043b\u044b\u043a \u043d\u0430 \u0440\u0430\u0431\u043e\u0447\u0435\u043c \u0441\u0442\u043e\u043b\u0435 \u0441\u043e\u0437\u0434\u0430\u043d"));
@@ -389,6 +425,19 @@ static class Setup
         TryDeleteEmptyDir(Path.Combine(dstDir, "steam_bridge"));
         TryDeleteEmptyDir(Path.Combine(dstDir, "menu_rooms"));
         TryDeleteEmptyDir(dstDir);
+        string siblingDir = TargetDirName == "BinariesVR" ? "BinariesMP" : "BinariesVR";
+        bool siblingInstalled = File.Exists(Path.Combine(game, siblingDir + @"\xinput1_3.dll"));
+        if (!siblingInstalled) {
+            foreach (var rel in CosmeticRelPaths) {
+                string dst = Path.Combine(game, rel);
+                string bak = dst + ".orig.bak";
+                if (File.Exists(bak)) {
+                    File.Copy(bak, dst, true);
+                    File.Delete(bak);
+                    log(T("restored ", "\u0432\u043e\u0441\u0441\u0442\u0430\u043d\u043e\u0432\u043b\u0435\u043d ") + rel);
+                }
+            }
+        }
         if (File.Exists(ShortcutPath())) { File.Delete(ShortcutPath()); log(T("Desktop shortcut deleted", "\u042f\u0440\u043b\u044b\u043a \u0443\u0434\u0430\u043b\u0451\u043d")); }
     }
 
@@ -424,7 +473,7 @@ static class Setup
 class SetupForm : Form
 {
     TextBox path = new TextBox(), logBox = new TextBox();
-    CheckBox reset = new CheckBox(), shortcut = new CheckBox();
+    CheckBox reset = new CheckBox(), shortcut = new CheckBox(), cosmetic = new CheckBox();
     Button install = new Button(), remove = new Button(), browse = new Button();
 
     static string T(string en, string ru) { return Setup.T(en, ru); }
@@ -461,7 +510,7 @@ class SetupForm : Form
         string removeText = T("Uninstall mod", "\u0423\u0434\u0430\u043b\u0438\u0442\u044c \u043c\u043e\u0434");
 #endif
         Font = new Font("Segoe UI", 9f);
-        ClientSize = new Size(640, 444);
+        ClientSize = new Size(640, 468);
         FormBorderStyle = FormBorderStyle.FixedDialog; MaximizeBox = false;
         StartPosition = FormStartPosition.CenterScreen;
         try { Icon = Icon.ExtractAssociatedIcon(Application.ExecutablePath); } catch { }
@@ -474,10 +523,14 @@ class SetupForm : Form
         reset.SetBounds(12, 150, 616, 22); reset.Text = resetText;
         shortcut.SetBounds(12, 174, 616, 22); shortcut.Text = shortcutText;
         shortcut.Checked = true;
-        install.SetBounds(12, 204, 150, 32); install.Text = T("Install", "\u0423\u0441\u0442\u0430\u043d\u043e\u0432\u0438\u0442\u044c");
-        remove.SetBounds(170, 204, 150, 32); remove.Text = removeText;
-        logBox.SetBounds(12, 246, 616, 186); logBox.Multiline = true; logBox.ReadOnly = true; logBox.ScrollBars = ScrollBars.Vertical;
-        Controls.AddRange(new Control[] { title, info, pl, path, browse, reset, shortcut, install, remove, logBox });
+        cosmetic.SetBounds(12, 198, 616, 22);
+        cosmetic.Text = T("Install Cosmetic Mod + All DLC Unlocker (keeps MP progression; backs up originals)",
+            "\u0423\u0441\u0442\u0430\u043d\u043e\u0432\u0438\u0442\u044c Cosmetic Mod + \u0440\u0430\u0437\u0431\u043b\u043e\u043a\u0438\u0440\u043e\u0432\u043a\u0443 \u0432\u0441\u0435\u0445 DLC (\u043f\u0440\u043e\u0433\u0440\u0435\u0441\u0441\u0438\u044f \u0441\u043e\u0445\u0440\u0430\u043d\u044f\u0435\u0442\u0441\u044f, \u0431\u044d\u043a\u0430\u043f \u043e\u0440\u0438\u0433\u0438\u043d\u0430\u043b\u043e\u0432)");
+        cosmetic.Checked = true;
+        install.SetBounds(12, 228, 150, 32); install.Text = T("Install", "\u0423\u0441\u0442\u0430\u043d\u043e\u0432\u0438\u0442\u044c");
+        remove.SetBounds(170, 228, 150, 32); remove.Text = removeText;
+        logBox.SetBounds(12, 270, 616, 186); logBox.Multiline = true; logBox.ReadOnly = true; logBox.ScrollBars = ScrollBars.Vertical;
+        Controls.AddRange(new Control[] { title, info, pl, path, browse, reset, shortcut, cosmetic, install, remove, logBox });
 
         browse.Click += delegate {
             using (var d = new FolderBrowserDialog { Description = pl.Text, SelectedPath = path.Text })
@@ -526,7 +579,7 @@ class SetupForm : Form
         Cursor = Cursors.WaitCursor;
         try {
             if (doInstall) {
-                Setup.Install(game, reset.Checked, shortcut.Checked, Log);
+                Setup.Install(game, reset.Checked, shortcut.Checked, cosmetic.Checked, Log);
                 Log("");
 #if MP_ONLY
                 Log(T("Done. Keep Steam open and start \"Launch Multiplayer.bat\" (or Desktop shortcut).",
