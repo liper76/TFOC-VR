@@ -211,6 +211,8 @@ static const char kDefaultIni[] =
     "ImmersiveTiltAngle=25\n"
     "; 0 = disable UE3 screen-space motion blur in VR for sharper stereo & lower GPU cost; 1 = game default\n"
     "MotionBlur=0\n"
+    "; 0 = disable UE3 Depth-of-Field (DOF) selective/cutscene blur in VR; 1 = game default\n"
+    "DepthOfField=0\n"
     "; Grimlock T-Rex form: 1 = 1st-person dino VR (default), 0 = 3rd-person diorama\n"
     "TRexFirstPerson=1\n"
     "; VR transformation style: 0 = Classic (head hidden), 1 = 1P Limbs (arms & legs transform visibly, torso hidden until chassis deploys),\n"

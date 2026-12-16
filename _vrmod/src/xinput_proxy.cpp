@@ -80,6 +80,7 @@ static void RouteTurning(XINPUT_GAMEPAD& g)
         float sx, sy;
         if (CameraSceneStick(sx, sy)) { g.sThumbRX = (SHORT)(sx * 32767.0f); g.sThumbRY = (SHORT)(sy * 32767.0f); }
     }
+    CameraNotifyDashButton((g.wButtons & XINPUT_GAMEPAD_LEFT_SHOULDER) != 0);
     float d = LeverInteractionActive() ? 0.0f : CameraMoveYawDelta();
     if (d != 0.0f && (g.sThumbLX || g.sThumbLY)) {
         float x = g.sThumbLX, y = g.sThumbLY, c = cosf(d), s = sinf(d);

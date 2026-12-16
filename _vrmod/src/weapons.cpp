@@ -1643,17 +1643,17 @@ bool WeaponsTurretSeat(uintptr_t pawn, float outEyePos[3], int& outPitch, int& o
 
     const float ws = CameraWorldScale();
     const float extraUp = (g_cfg.turretEyeUp - 0.35f) * ws;
-    float backDist = fromScreen ? 95.0f : 45.0f;
-    float upDist = fromScreen ? (65.0f + extraUp) : (190.0f + extraUp);
-    outEyePos[0] = anchor[0] - aimFwd[0] * backDist;
-    outEyePos[1] = anchor[1] - aimFwd[1] * backDist;
-    outEyePos[2] = anchor[2] - aimFwd[2] * backDist + upDist;
+    float backDist = fromScreen ? 75.0f : 40.0f;
+    float upDist = fromScreen ? (135.0f + extraUp) : (240.0f + extraUp);
+    outEyePos[0] = anchor[0] - cy * backDist;
+    outEyePos[1] = anchor[1] - sy * backDist;
+    outEyePos[2] = anchor[2] + upDist;
 
-    // Guarantee clear sightline above screen/barrels regardless of character skeleton height
+    // Guarantee clear sightline above screen/barrels regardless of character skeleton height or pitch
     float muzW[3] = {};
-    float clearZ = anchor[2] + 38.0f;
-    if (WeaponsTurretMuzzle(pawn, muzW) && muzW[2] + 38.0f > clearZ) clearZ = muzW[2] + 38.0f;
-    if (fromScreen && outEyePos[2] < clearZ) outEyePos[2] = clearZ;
+    float clearZ = anchor[2] + 105.0f + extraUp;
+    if (WeaponsTurretMuzzle(pawn, muzW) && muzW[2] + 85.0f + extraUp > clearZ) clearZ = muzW[2] + 85.0f + extraUp;
+    if (outEyePos[2] < clearZ) outEyePos[2] = clearZ;
     return isfinite(outEyePos[0]) && isfinite(outEyePos[1]) && isfinite(outEyePos[2]);
 }
 // An actor the aim's trace met is the mounted turret itself: the turret, its gun, or any other mountable / mounted piece.

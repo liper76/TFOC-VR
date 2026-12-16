@@ -96,6 +96,7 @@ static DWORD WINAPI InitThread(LPVOID)
     CameraStart();
     DebugInstallExitGuards();
     EngineInstallTravelGuards();
+    EngineInstallPostProcessHooks();
     BodyStart();
     InputBlockInstall();
     NetStart();

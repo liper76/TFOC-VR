@@ -3435,8 +3435,8 @@ static void UpdateInput()
     if (ccActiveInteractive) {
         CustomCharVRState ccSt = {};
         CustomCharGetVRState(ccSt);
-        CustomCharAdjustCamera(rs.x, rs.y, ccSt.rayOnRightWing, ccDt);
-        if (ccSt.rayOnRightWing && fabsf(rs.y) > 0.35f) {
+        CustomCharAdjustCamera(rs.x, rs.y, ccSt.rayOnWing, ccDt);
+        if (ccSt.rayOnWing && fabsf(rs.y) > 0.35f) {
             static DWORD s_ccWheelAt = 0;
             if (now - s_ccWheelAt >= 90) {
                 s_ccWheelAt = now;
@@ -3490,11 +3490,14 @@ static void UpdateInput()
         }
         if (!gL) g_in.menuGripLock[0] = false;
         if (!gR) g_in.menuGripLock[1] = false;
+        static DWORD s_ccGripGraceUntil = 0;
+        if (ccMode) s_ccGripGraceUntil = now + 450u;
+        const bool ccBlockGrips = ccMode || ((int)(s_ccGripGraceUntil - now) > 0);
         bool menuUp = UIMenuCapturesInput() || StoreInUse() || ServerBrowserIsOpen();
         if (b && (menuUp || !CameraCutsceneSkipBlocked())) p.wButtons |= XINPUT_GAMEPAD_B;
-        if (y) p.wButtons |= XINPUT_GAMEPAD_Y;
-        if (menuUp && !ccActiveInteractive && gL && !g_in.menuGripLock[0]) p.wButtons |= XINPUT_GAMEPAD_LEFT_SHOULDER;
-        if (menuUp && !ccActiveInteractive && gR && !g_in.menuGripLock[1]) p.wButtons |= XINPUT_GAMEPAD_RIGHT_SHOULDER;
+        if (y && !ccActiveInteractive) p.wButtons |= XINPUT_GAMEPAD_Y;
+        if (menuUp && !ccBlockGrips && gL && !g_in.menuGripLock[0]) p.wButtons |= XINPUT_GAMEPAD_LEFT_SHOULDER;
+        if (menuUp && !ccBlockGrips && gR && !g_in.menuGripLock[1]) p.wButtons |= XINPUT_GAMEPAD_RIGHT_SHOULDER;
         if (ccActiveInteractive) {
             XrPosef pL = {}, pR = {}, pHead = {};
             float lp[3] = {}, rp[3] = {}, hr[3] = { 1.0f, 0.0f, 0.0f };
@@ -3509,12 +3512,14 @@ static void UpdateInput()
             if (okL) { lp[0] = pL.position.x; lp[1] = pL.position.y; lp[2] = pL.position.z; }
             if (okR) { rp[0] = pR.position.x; rp[1] = pR.position.y; rp[2] = pR.position.z; }
             CustomCharApplyTurntable(gL && okL && !g_in.menuGripLock[0], gR && okR && !g_in.menuGripLock[1], lp, rp, ccDt, hr);
-            static bool s_ccWasA = false, s_ccWasB = false, s_ccWasY = false;
+            static bool s_ccWasA = false, s_ccWasB = false, s_ccWasX = false, s_ccWasR3 = false;
             bool aDown = GetBool(xr.btn[kA]) && !hoveringVrBtn && !g_in.afterMenu;
+            bool xDown = GetBool(xr.btn[kX]);
             if (aDown && !s_ccWasA) CustomCharNotifyPhysicalA();
             if (b && !s_ccWasB) CustomCharNotifyPhysicalB();
-            if (y && !s_ccWasY) CustomCharNotifyPhysicalY();
-            s_ccWasA = aDown; s_ccWasB = b; s_ccWasY = y;
+            if (xDown && !s_ccWasX) CustomCharNotifyPhysicalX();
+            if (rClick && !s_ccWasR3) g_menuRecenterReq = true;
+            s_ccWasA = aDown; s_ccWasB = b; s_ccWasX = xDown; s_ccWasR3 = rClick;
             CustomCharPollGamePad(p.wButtons);
             for (int hh = 0; hh < 2; ++hh) {
                 float hAmp = 0.0f, hSec = 0.0f;
@@ -3524,7 +3529,7 @@ static void UpdateInput()
             float z3[3] = {};
             CustomCharApplyTurntable(false, false, z3, z3, ccDt);
         }
-        if (lClick) p.wButtons |= XINPUT_GAMEPAD_LEFT_THUMB;
+        if (lClick && !(ccActiveInteractive && CustomCharIsOverview())) p.wButtons |= XINPUT_GAMEPAD_LEFT_THUMB;
         static int s_cutXformPulse = 0;
         if (!movie && !menuUp && CameraInCutscene() && TransformGesture(gL && !g_in.menuGripLock[0], gR && !g_in.menuGripLock[1]))
             s_cutXformPulse = 8;
@@ -4296,7 +4301,7 @@ static void UpdateInput()
         static bool s_kickBtnWas;
         static DWORD s_kickDenySndAt;
         const bool stickMovingKick = (ls.x * ls.x + ls.y * ls.y) > (0.25f * 0.25f);
-        if ((CameraInCutscene() || cine) && !menuBtn && !WheelIsOpen() &&
+        if ((CameraSceneOn() || CameraCinematic() || cine) && !menuBtn && !WheelIsOpen() &&
             !WeaponsMountedTurret(CameraPlayerPawn()) && !WeaponsTurretMounting(CameraPlayerPawn()) &&
             (ls.y > 0.65f && ls.y > fabsf(ls.x))) {
             p.wButtons |= XINPUT_GAMEPAD_LEFT_SHOULDER;
@@ -11030,6 +11035,7 @@ static const SettingItem kSettings[] = {
     { 5, L"VR", L"RenderScale", L"\x0420\x0430\x0437\x0440\x0435\x0448\x0435\x043D\x0438\x0435 (\x043F\x043E\x0441\x043B\x0435 \x043F\x0435\x0440\x0435\x0437\x0430\x043F\x0443\x0441\x043A\x0430)", L"Resolution (after restart)", 1, 0.05f, 0, 2 },
     { 5, L"VR", L"NearClip", L"\x0411\x043B\x0438\x0436\x043D\x044F\x044F \x0433\x0440\x0430\x043D\x0438\x0446\x0430 \x0432\x0438\x0434\x0438\x043C\x043E\x0441\x0442\x0438", L"Near clipping distance", 4, 2, 1, 100 },
     { 5, L"VR", L"MotionBlur", L"\x0420\x0430\x0437\x043C\x044B\x0442\x0438\x0435 \x0432 \x0434\x0432\x0438\x0436\x0435\x043D\x0438\x0438 (Motion Blur)", L"Motion Blur (off = sharper VR)", 0, 1, 0, 1 },
+    { 5, L"VR", L"DepthOfField", L"\x0413\x043B\x0443\x0431\x0438\x043D\x0430 \x0440\x0435\x0437\x043A\x043E\x0441\x0442\x0438 (DOF / \x0431\x043B\x044E\x0440 \x0441\x0446\x0435\x043D)", L"Depth of Field blur (off = crisp VR)", 0, 1, 0, 1 },
     { 5, L"VR", L"DamageVignette", L"\x041F\x043E\x043A\x0440\x0430\x0441\x043D\x0435\x043D\x0438\x0435 \x0432 \x0433\x043B\x0430\x0437\x0430\x0445 (\x0443\x0440\x043E\x043D / HP)", L"Damage vignette in eyes", 1, 1, 0, 1 },
     { 5, nullptr, L"#", L"HUD", L"HUD", 0, 0, 0, 0 },   // -- HUD
     { 5, L"HUD", L"FloatingHud", L"\x041F\x043B\x0430\x0432\x0430\x044E\x0449\x0430\x044F \x043F\x0430\x043D\x0435\x043B\x044C HUD", L"Floating HUD panel", 1, 1, 0, 1 },
@@ -13578,71 +13584,24 @@ static int BuildMenuPointerLayers(const XrPosef& head, const MenuSurface& surf, 
 static bool g_ccCockpitPlaced = false;
 static XrVector3f g_ccAnchorPos = { 0.0f, 0.0f, 0.0f };
 static float g_ccAnchorYaw = 0.0f;
+static bool g_ccArmed[2] = {};
+static bool g_ccTrigWas[2] = {};
+static bool g_ccAWas = false;
+static bool g_ccPrevOverview = false;
+static int  g_ccPrevBtnHoverId = 0;
 
 static void ResetCustomCharVRState()
 {
     g_ccCockpitPlaced = false;
     g_ccVrBtnHover = false;
-    CustomCharSetLaserRightWing(false);
+    g_ccArmed[0] = g_ccArmed[1] = false;
+    g_ccTrigWas[0] = g_ccTrigWas[1] = false;
+    g_ccAWas = false;
+    g_ccPrevOverview = false;
+    g_ccPrevBtnHoverId = 0;
+    CustomCharSetLaserOnWing(false);
 }
 void ResetCustomCharVRStateRef() { ResetCustomCharVRState(); }
-
-static void CustomCharDrawPill(HDC dc, int x0, int y0, int x1, int y1, bool active, bool hov,
-                               const wchar_t* text, int fontPx, COLORREF idleBrd, COLORREF actBrd)
-{
-    const int c = 14;
-    POINT pts[8] = { {x0 + c, y0}, {x1 - c, y0}, {x1, y0 + c}, {x1, y1 - c},
-                     {x1 - c, y1}, {x0 + c, y1}, {x0, y1 - c}, {x0, y0 + c} };
-    COLORREF bg = hov ? RGB(28, 108, 146) : (active ? RGB(18, 72, 108) : RGB(8, 22, 34));
-    COLORREF brd = hov ? RGB(255, 185, 62) : (active ? actBrd : idleBrd);
-    HBRUSH br = CreateSolidBrush(bg);
-    HPEN pn = CreatePen(PS_SOLID, hov ? 4 : (active ? 3 : 2), brd);
-    HGDIOBJ ob = SelectObject(dc, br), op = SelectObject(dc, pn);
-    Polygon(dc, pts, 8);
-    SelectObject(dc, op); SelectObject(dc, ob);
-    DeleteObject(br); DeleteObject(pn);
-    if (text && text[0]) {
-        HFONT fn = CreateFontW(-fontPx, 0, 0, 0, FW_BOLD, 0, 0, 0, DEFAULT_CHARSET, 0, 0, ANTIALIASED_QUALITY, 0, L"Bahnschrift SemiBold Condensed");
-        HGDIOBJ of = SelectObject(dc, fn);
-        SetBkMode(dc, TRANSPARENT);
-        SetTextColor(dc, hov ? RGB(255, 250, 224) : (active ? RGB(220, 250, 255) : RGB(175, 224, 245)));
-        RECT rc = { x0 + 12, y0 + 2, x1 - 12, y1 - 2 };
-        DrawTextW(dc, text, -1, &rc, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
-        SelectObject(dc, of);
-        DeleteObject(fn);
-    }
-}
-
-template <typename Fn>
-static void UploadGdiSwapchain(Chain& ch, UINT W, UINT H, Fn drawFn, float alphaMul = 0.90f)
-{
-    BITMAPINFO bi = {};
-    bi.bmiHeader = { sizeof(BITMAPINFOHEADER), (LONG)W, -(LONG)H, 1, 32, BI_RGB };
-    void* bits = nullptr;
-    HDC dc = CreateCompatibleDC(nullptr);
-    HBITMAP bmp = CreateDIBSection(dc, &bi, DIB_RGB_COLORS, &bits, nullptr, 0);
-    if (!bmp) { DeleteDC(dc); return; }
-    HGDIOBJ ob = SelectObject(dc, bmp);
-    memset(bits, 0, (size_t)W * H * 4);
-    drawFn(dc);
-    GdiFlush();
-    std::vector<uint32_t> px((size_t)W * H, 0);
-    const uint32_t* src = (const uint32_t*)bits;
-    const bool rgba = xr.format == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB || xr.format == DXGI_FORMAT_R8G8B8A8_UNORM;
-    for (UINT y = 0; y < H; ++y) {
-        float scan = (y & 2) ? 0.95f : 1.0f;
-        for (UINT x = 0; x < W; ++x) {
-            uint32_t col = src[y * W + x];
-            if ((col & 0x00FFFFFF) == 0) continue;
-            uint32_t r = (uint32_t)(((col >> 16) & 0xFF) * alphaMul * scan);
-            uint32_t g = (uint32_t)(((col >> 8) & 0xFF) * alphaMul * scan);
-            uint32_t b = (uint32_t)((col & 0xFF) * alphaMul * scan);
-            px[y * W + x] = (rgba ? (r | (g << 8) | (b << 16)) : (b | (g << 8) | (r << 16))) | ((uint32_t)(255 * alphaMul) << 24);
-        }
-    }
-    SelectObject(dc, ob); DeleteObject(bmp); DeleteDC(dc);
-    UploadRectChain(ch, W, H, px);
-}
 
 static std::wstring Utf8ToW(const char* s)
 {
@@ -13674,17 +13633,23 @@ static bool BuildCustomCharLayers(const XrPosef& head, XrTime time, bool suppres
         }
     };
 
-    if (!g_ccCockpitPlaced || g_menuRecenterReq.exchange(false)) {
-        XrPosef anchorPose = {};
-        PlaceAtCalibratedForward(head, 0.0f, 0.0f, anchorPose, g_ccAnchorYaw);
-        g_ccAnchorPos = anchorPose.position;
+    const bool recenterNow = g_menuRecenterReq.exchange(false);
+    if (!g_ccCockpitPlaced || recenterNow) {
+        XrVector3f fwd = QRot(head.orientation, { 0.0f, 0.0f, -1.0f });
+        float headYaw = atan2f(-fwd.x, -fwd.z);
+        g_ccAnchorPos = head.position;
+        g_ccAnchorYaw = headYaw;
         g_ccCockpitPlaced = true;
+        float hp[3] = { head.position.x, head.position.y, head.position.z };
+        if (recenterNow) CustomCharRecenter(headYaw, hp);
+        else             CustomCharSetInitialAnchor(headYaw, hp);
     }
 
-    auto yawQuat = [](float deg) -> XrQuaternionf {
+    auto yawQuatDeg = [](float deg) -> XrQuaternionf {
         float rad = deg * 0.0174532925f * 0.5f;
         return { 0.0f, sinf(rad), 0.0f, cosf(rad) };
     };
+    XrQuaternionf anchorQ = { 0.0f, sinf(g_ccAnchorYaw * 0.5f), 0.0f, cosf(g_ccAnchorYaw * 0.5f) };
     auto makeQuad = [&](XrSwapchain sc, XrRect2Di rect, float dx, float dy, float dz,
                         float yawDeg, float tiltDeg, float w, float h) -> XrCompositionLayerQuad {
         XrCompositionLayerQuad q = { XR_TYPE_COMPOSITION_LAYER_QUAD };
@@ -13693,15 +13658,16 @@ static bool BuildCustomCharLayers(const XrPosef& head, XrTime time, bool suppres
         q.eyeVisibility = XR_EYE_VISIBILITY_BOTH;
         q.subImage.swapchain = sc;
         q.subImage.imageRect = rect;
-        q.pose.position = { g_ccAnchorPos.x + dx, g_ccAnchorPos.y + dy, g_ccAnchorPos.z + dz };
+        XrVector3f off = QRot(anchorQ, { dx, dy, dz });
+        q.pose.position = { g_ccAnchorPos.x + off.x, g_ccAnchorPos.y + off.y, g_ccAnchorPos.z + off.z };
         float tRad = tiltDeg * 0.0174532925f * 0.5f;
         XrQuaternionf tiltQ = { sinf(tRad), 0.0f, 0.0f, cosf(tRad) };
-        q.pose.orientation = QMul(yawQuat(yawDeg), tiltQ);
+        q.pose.orientation = QMul(anchorQ, QMul(yawQuatDeg(yawDeg), tiltQ));
         q.size = { w, h };
         return q;
     };
 
-    static Chain s_arrowL, s_arrowR, s_classBar, s_overviewDeck, s_editDeck;
+    static Chain s_arrowL, s_arrowR, s_hdrOverview, s_hdrEdit, s_overviewDeck, s_editDeck;
     static Chain s_rayBeam, s_rayDot, s_rayDotAct;
     if (!s_rayBeam.sc) MakeLineChain(s_rayBeam, 0.22f, 0.86f, 1.0f);
     if (!s_rayDot.sc) MakeDotChain(s_rayDot, 0.25f, 0.88f, 1.0f);
@@ -13718,32 +13684,38 @@ static bool BuildCustomCharLayers(const XrPosef& head, XrTime time, bool suppres
     const bool haveEditHud = g_hudHasImage && (g_hudChain.sc != XR_NULL_HANDLE) && g_hudChain.width > 0 && g_hudChain.height > 0;
     XrRect2Di fullCrop = haveEditHud ? ComputeMenuCrop(g_hudChain.width, g_hudChain.height, nullptr, false) : XrRect2Di{ {0,0}, {1280,720} };
 
-    // Flanking arrows + top horizontal 4-class bar (directly clickable in Overview; status header in Edit)
-    XrCompositionLayerQuad qArrowL    = makeQuad(s_arrowL.sc,      { {0,0}, {160,190}  }, -0.44f, -0.04f, -1.16f, +12.0f, 0.0f, 0.17f, 0.20f);
-    XrCompositionLayerQuad qArrowR    = makeQuad(s_arrowR.sc,      { {0,0}, {160,190}  }, +0.44f, -0.04f, -1.16f, -12.0f, 0.0f, 0.17f, 0.20f);
-    XrCompositionLayerQuad qClassBar  = makeQuad(s_classBar.sc,    { {0,0}, {1040,104} },  0.00f, +0.46f, -1.24f,   0.0f, 0.0f, 1.04f, 0.104f);
-    XrCompositionLayerQuad qOverDeck  = makeQuad(s_overviewDeck.sc,{ {0,0}, {1120,120} },  0.00f, -0.47f, -1.06f,   0.0f, +16.0f, 1.08f, 0.115f);
+    // Cleanly framed Overview & Edit quads (zero overlap around 1.575 m figurine)
+    XrCompositionLayerQuad qArrowL   = makeQuad(s_arrowL.sc,      { {0,0}, {120,160}  }, -0.58f, -0.02f, -1.26f, +16.0f,  0.0f, 0.13f, 0.175f);
+    XrCompositionLayerQuad qArrowR   = makeQuad(s_arrowR.sc,      { {0,0}, {120,160}  }, +0.58f, -0.02f, -1.26f, -16.0f,  0.0f, 0.13f, 0.175f);
+    XrCompositionLayerQuad qHdrOver  = makeQuad(s_hdrOverview.sc, { {0,0}, {1080,148} },  0.00f, +0.52f, -1.32f,   0.0f, -6.0f, 1.08f, 0.148f);
+    XrCompositionLayerQuad qHdrEdit  = makeQuad(s_hdrEdit.sc,     { {0,0}, {1080,96}  },  0.00f, +0.53f, -1.34f,   0.0f, -6.0f, 1.08f, 0.096f);
+    XrCompositionLayerQuad qOverDeck = makeQuad(s_overviewDeck.sc,{ {0,0}, {1140,154} },  0.00f, -0.52f, -1.10f,   0.0f,+22.0f, 1.10f, 0.148f);
 
-    // Tighten Edit wings bottom crop to V=0.03..0.85 so residual native bottom button hints are 100% cropped out
+    // Edit Scaleform wings: V=0.02..0.845 crops out duplicate native bottom bar (V=0.86..0.93) while keeping all cards & tabs
+    constexpr float kWingV0 = 0.02f, kWingV1 = 0.845f;
+    constexpr float kLeftU0 = 0.00f, kLeftU1 = 0.36f;
+    constexpr float kRightU0 = 0.535f, kRightU1 = 1.00f;
     XrRect2Di leftRect = {
-        { fullCrop.offset.x, fullCrop.offset.y + lroundf(fullCrop.extent.height * 0.03f) },
-        { std::max(1, (int)lroundf(fullCrop.extent.width * 0.35f)), std::max(1, (int)lroundf(fullCrop.extent.height * 0.82f)) }
+        { fullCrop.offset.x + lroundf(fullCrop.extent.width * kLeftU0),
+          fullCrop.offset.y + lroundf(fullCrop.extent.height * kWingV0) },
+        { std::max(1, (int)lroundf(fullCrop.extent.width * (kLeftU1 - kLeftU0))),
+          std::max(1, (int)lroundf(fullCrop.extent.height * (kWingV1 - kWingV0))) }
     };
     XrRect2Di rightRect = {
-        { fullCrop.offset.x + lroundf(fullCrop.extent.width * 0.54f), leftRect.offset.y },
-        { std::max(1, (int)lroundf(fullCrop.extent.width * 0.455f)), leftRect.extent.height }
+        { fullCrop.offset.x + lroundf(fullCrop.extent.width * kRightU0), leftRect.offset.y },
+        { std::max(1, (int)lroundf(fullCrop.extent.width * (kRightU1 - kRightU0))), leftRect.extent.height }
     };
-    const float wingH = 1.12f;
+    const float wingH = 1.10f;
     const float leftWingW  = wingH * ((float)leftRect.extent.width  / (float)leftRect.extent.height);
     const float rightWingW = wingH * ((float)rightRect.extent.width / (float)rightRect.extent.height);
-    XrCompositionLayerQuad qLeftWing  = makeQuad(haveEditHud ? g_hudChain.sc : XR_NULL_HANDLE, leftRect,  -1.02f, -0.02f, -1.30f, +26.0f, 0.0f, leftWingW, wingH);
-    XrCompositionLayerQuad qRightWing = makeQuad(haveEditHud ? g_hudChain.sc : XR_NULL_HANDLE, rightRect, +1.06f, -0.02f, -1.30f, -26.0f, 0.0f, rightWingW, wingH);
-    XrCompositionLayerQuad qDeck      = makeQuad(s_editDeck.sc, { {0,0}, {1120,120} }, 0.00f, -0.49f, -1.06f, 0.0f, +16.0f, 1.08f, 0.115f);
+    XrCompositionLayerQuad qLeftWing  = makeQuad(haveEditHud ? g_hudChain.sc : XR_NULL_HANDLE, leftRect,  -1.04f, -0.01f, -1.32f, +26.0f, 0.0f, leftWingW, wingH);
+    XrCompositionLayerQuad qRightWing = makeQuad(haveEditHud ? g_hudChain.sc : XR_NULL_HANDLE, rightRect, +1.06f, -0.01f, -1.32f, -26.0f, 0.0f, rightWingW, wingH);
+    XrCompositionLayerQuad qDeck      = makeQuad(s_editDeck.sc, { {0,0}, {1220,154} }, 0.00f, -0.53f, -1.10f, 0.0f, +22.0f, 1.18f, 0.148f);
 
     if (st.overview) {
         targets.push_back({ 10, qArrowL });
         targets.push_back({ 11, qArrowR });
-        targets.push_back({ 20, qClassBar });
+        targets.push_back({ 20, qHdrOver });
         targets.push_back({ 25, qOverDeck });
     } else {
         if (haveEditHud) {
@@ -13753,19 +13725,13 @@ static bool BuildCustomCharLayers(const XrPosef& head, XrTime time, bool suppres
         targets.push_back({ 30, qDeck });
     }
 
-    // Dual-hand laser raycast
-    static bool s_ccArmed[2] = {};
-    static bool s_ccTrigWas[2] = {};
-    static bool s_ccAWas = false;
-    static bool s_prevOverview = false;
-    static int  s_prevBtnHoverId = 0;
-    if (st.overview != s_prevOverview) {
-        s_ccArmed[0] = s_ccArmed[1] = false;
-        s_prevOverview = st.overview;
+    if (st.overview != g_ccPrevOverview) {
+        g_ccArmed[0] = g_ccArmed[1] = false;
+        g_ccPrevOverview = st.overview;
     }
 
     int hitTargetId = 0;
-    int hitSubId = 0;   // 10=ArrowL, 11=ArrowR, 20..27=Overview rows, 30..32=Deck buttons
+    int hitSubId = 0;   // 10=ArrowL, 11=ArrowR, 20..23=Classes, 24..27=OverDeck, 30..34=EditDeck
     float hitU = 0.5f, hitV = 0.5f, hitDist = 99.0f;
     XrVector3f bestHitPos = {};
     XrQuaternionf bestHitOri = { 0, 0, 0, 1 };
@@ -13819,35 +13785,35 @@ static bool BuildCustomCharLayers(const XrPosef& head, XrTime time, bool suppres
         }
     }
 
-    // Resolve logical VR button sub-ID
+    // Pixel-exact VR button hit-testing (gaps and margins return -1)
     if (hitTargetId == 10 || hitTargetId == 11) {
         hitSubId = hitTargetId;
     } else if (hitTargetId == 20) {
-        int col = (int)floorf(hitU * 4.0f);
+        int col = CustomCharHitTestClassBar(hitU, hitV, st.overview);
         if (col >= 0 && col < 4) hitSubId = 20 + col;
     } else if (hitTargetId == 25) {
-        int col = (int)floorf(hitU * 4.0f);
+        int col = CustomCharHitTestOverviewDeck(hitU, hitV);
         if (col >= 0 && col < 4) hitSubId = 24 + col; // 24=Edit, 25=Faction, 26=Scale, 27=Back
     } else if (hitTargetId == 30) {
-        int col = (int)floorf(hitU * 4.0f);
-        if (col >= 0 && col < 4) hitSubId = 30 + col; // 30=NextTab, 31=Transform, 32=Scale, 33=Back
+        int col = CustomCharHitTestEditDeck(hitU, hitV);
+        if (col >= 0 && col < 5) hitSubId = 30 + col; // 30=PrevTab, 31=NextTab, 32=Transform, 33=Scale, 34=Back
     }
 
     g_ccVrBtnHover = (hitSubId >= 10);
     g_menuRayOnPanel = (hitTargetId == 1 || hitTargetId == 2);
-    CustomCharSetLaserRightWing(hitTargetId == 2);
+    CustomCharSetLaserOnWing(hitTargetId == 1 || hitTargetId == 2);
 
-    if (hitSubId >= 10 && hitSubId != s_prevBtnHoverId) VRHaptic(hitHand, 0.18f, 0.015f);
-    s_prevBtnHoverId = hitSubId;
+    if (hitSubId >= 10 && hitSubId != g_ccPrevBtnHoverId) VRHaptic(hitHand, 0.18f, 0.015f);
+    g_ccPrevBtnHoverId = hitSubId;
 
     bool trig0 = !suppressed ? (GetFloat(xr.trigger[0]) > 0.55f) : false;
     bool trig1 = !suppressed ? (GetFloat(xr.trigger[1]) > 0.55f) : false;
     bool trigDown = (hitHand == 0) ? trig0 : trig1;
     bool aBtnNow = (!suppressed) ? GetBool(xr.btn[kA]) : false;
-    if (!trig0) s_ccArmed[0] = true;
-    if (!trig1) s_ccArmed[1] = true;
+    if (!trig0) g_ccArmed[0] = true;
+    if (!trig1) g_ccArmed[1] = true;
 
-    if (hitSubId >= 10 && ((trigDown && !s_ccTrigWas[hitHand] && s_ccArmed[hitHand]) || (aBtnNow && !s_ccAWas))) {
+    if (hitSubId >= 10 && ((trigDown && !g_ccTrigWas[hitHand] && g_ccArmed[hitHand]) || (aBtnNow && !g_ccAWas))) {
         g_in.afterMenu = true; // prevent 1-frame A leak into XInput on VR button click
         if (hitSubId == 10) CustomCharTriggerPrevNext(-1);
         else if (hitSubId == 11) CustomCharTriggerPrevNext(+1);
@@ -13856,109 +13822,90 @@ static bool BuildCustomCharLayers(const XrPosef& head, XrTime time, bool suppres
         else if (hitSubId == 25) CustomCharTriggerFaction();
         else if (hitSubId == 26) CustomCharToggleScale();
         else if (hitSubId == 27) CustomCharTriggerBack();
-        else if (hitSubId == 30) CustomCharTriggerNextTab();
-        else if (hitSubId == 31) CustomCharTriggerTransform();
-        else if (hitSubId == 32) CustomCharToggleScale();
-        else if (hitSubId == 33) CustomCharTriggerBack();
+        else if (hitSubId == 30) CustomCharTriggerPrevTab();
+        else if (hitSubId == 31) CustomCharTriggerNextTab();
+        else if (hitSubId == 32) CustomCharTriggerTransform();
+        else if (hitSubId == 33) CustomCharToggleScale();
+        else if (hitSubId == 34) CustomCharTriggerBack();
         MenuPointer(-1.0f, -1.0f, false, 0.0f, false);
     } else if (haveEditHud && (hitTargetId == 1 || hitTargetId == 2)) {
-        float cropU0 = (hitTargetId == 1) ? 0.00f : 0.54f;
-        float cropU1 = (hitTargetId == 1) ? 0.35f : 0.995f;
-        float cropV0 = 0.03f, cropV1 = 0.85f;
+        float cropU0 = (hitTargetId == 1) ? kLeftU0 : kRightU0;
+        float cropU1 = (hitTargetId == 1) ? kLeftU1 : kRightU1;
         float uMenu = cropU0 + hitU * (cropU1 - cropU0);
-        float vMenu = cropV0 + hitV * (cropV1 - cropV0);
+        float vMenu = kWingV0 + hitV * (kWingV1 - kWingV0);
         float uFull = ((float)fullCrop.offset.x + uMenu * (float)fullCrop.extent.width) / (float)g_hudChain.width;
         float vFull = ((float)fullCrop.offset.y + vMenu * (float)fullCrop.extent.height) / (float)g_hudChain.height;
-        MenuPointer(uFull, vFull, s_ccArmed[hitHand] && trigDown, TakeMenuWheelDelta(), true);
+        MenuPointer(uFull, vFull, g_ccArmed[hitHand] && trigDown, TakeMenuWheelDelta(), true);
     } else {
         MenuPointer(-1.0f, -1.0f, false, 0.0f, haveAnyAim);
     }
-    s_ccTrigWas[0] = trig0;
-    s_ccTrigWas[1] = trig1;
-    s_ccAWas = aBtnNow;
+    g_ccTrigWas[0] = trig0;
+    g_ccTrigWas[1] = trig1;
+    g_ccAWas = aBtnNow;
 
-    // Redraw dynamic VR textures on state, hover, or language change
+    // Redraw native TFOC-styled VR textures on state, hover, faction, level, or language change
+    const bool rgbaFmt = (xr.format == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB || xr.format == DXGI_FORMAT_R8G8B8A8_UNORM);
+    const bool en = (g_cfg.english != 0);
     static int s_lastArrowHovL = -1, s_lastArrowHovR = -1;
-    static int s_lastBarSlot = -1, s_lastBarHov = -1, s_lastBarEdit = -1;
-    static int s_lastOverHov = -1, s_lastOverFig = -1;
+    static int s_lastHdrOverSlot = -1, s_lastHdrOverHov = -1, s_lastHdrOverFac = -9;
+    static int s_lastHdrEditSlot = -1, s_lastHdrEditFac = -9;
+    static char s_lastLvlOver[64] = "", s_lastLvlEdit[64] = "";
+    static int s_lastOverHov = -1, s_lastOverFig = -1, s_lastOverFac = -9;
     static int s_lastDeckHov = -1, s_lastDeckFig = -1;
     static int s_lastCcEng = -1;
     const bool langChanged = (s_lastCcEng != g_cfg.english);
     s_lastCcEng = g_cfg.english;
 
+    std::vector<uint32_t> px;
     if (!s_arrowL.sc || s_lastArrowHovL != (hitSubId == 10)) {
         s_lastArrowHovL = (hitSubId == 10);
-        UploadGdiSwapchain(s_arrowL, 160, 190, [&](HDC dc) {
-            CustomCharDrawPill(dc, 6, 6, 154, 184, false, s_lastArrowHovL != 0, L"\x25C0", 72, RGB(48, 205, 250), RGB(80, 230, 255));
-        });
+        CustomCharRenderArrow(px, 120, 160, false, s_lastArrowHovL != 0, rgbaFmt);
+        UploadRectChain(s_arrowL, 120, 160, px);
     }
     if (!s_arrowR.sc || s_lastArrowHovR != (hitSubId == 11)) {
         s_lastArrowHovR = (hitSubId == 11);
-        UploadGdiSwapchain(s_arrowR, 160, 190, [&](HDC dc) {
-            CustomCharDrawPill(dc, 6, 6, 154, 184, false, s_lastArrowHovR != 0, L"\x25B6", 72, RGB(48, 205, 250), RGB(80, 230, 255));
-        });
+        CustomCharRenderArrow(px, 120, 160, true, s_lastArrowHovR != 0, rgbaFmt);
+        UploadRectChain(s_arrowR, 120, 160, px);
     }
 
-    int barHov = (hitSubId >= 20 && hitSubId <= 23) ? hitSubId : 0;
-    if (!s_classBar.sc || langChanged || s_lastBarSlot != st.activeSlot || s_lastBarHov != barHov || s_lastBarEdit != (st.edit ? 1 : 0)) {
-        s_lastBarSlot = st.activeSlot;
-        s_lastBarHov = barHov;
-        s_lastBarEdit = st.edit ? 1 : 0;
-        UploadGdiSwapchain(s_classBar, 1040, 104, [&](HDC dc) {
-            for (int c = 0; c < 4; ++c) {
-                int x0 = 6 + c * 258;
-                int x1 = x0 + 248;
-                bool act = (c == st.activeSlot);
-                bool hov = st.overview && (barHov == 20 + c);
-                std::wstring lbl = Utf8ToW(st.slotLabels[c]);
-                COLORREF brd = act ? RGB(95, 240, 180) : RGB(54, 195, 245);
-                CustomCharDrawPill(dc, x0, 8, x1, 96, act, hov, lbl.c_str(), 28, RGB(44, 165, 215), brd);
-            }
-        }, 0.88f);
+    int barHov = (hitSubId >= 20 && hitSubId <= 23) ? (hitSubId - 20) : -1;
+    if (st.overview) {
+        if (!s_hdrOverview.sc || langChanged || s_lastHdrOverSlot != st.activeSlot ||
+            s_lastHdrOverHov != barHov || s_lastHdrOverFac != st.factionId || strcmp(s_lastLvlOver, st.levelLabel) != 0) {
+            s_lastHdrOverSlot = st.activeSlot;
+            s_lastHdrOverHov = barHov;
+            s_lastHdrOverFac = st.factionId;
+            snprintf(s_lastLvlOver, sizeof s_lastLvlOver, "%s", st.levelLabel);
+            CustomCharRenderHeader(px, 1080, 148, st, barHov, en, rgbaFmt);
+            UploadRectChain(s_hdrOverview, 1080, 148, px);
+        }
+    } else {
+        if (!s_hdrEdit.sc || langChanged || s_lastHdrEditSlot != st.activeSlot ||
+            s_lastHdrEditFac != st.factionId || strcmp(s_lastLvlEdit, st.levelLabel) != 0) {
+            s_lastHdrEditSlot = st.activeSlot;
+            s_lastHdrEditFac = st.factionId;
+            snprintf(s_lastLvlEdit, sizeof s_lastLvlEdit, "%s", st.levelLabel);
+            CustomCharRenderHeader(px, 1080, 96, st, -1, en, rgbaFmt);
+            UploadRectChain(s_hdrEdit, 1080, 96, px);
+        }
     }
 
-    int overHov = (hitSubId >= 24 && hitSubId <= 27) ? hitSubId : 0;
-    if (st.overview && (!s_overviewDeck.sc || langChanged || s_lastOverHov != overHov || s_lastOverFig != (st.isFigurine ? 1 : 0))) {
+    int overHov = (hitSubId >= 24 && hitSubId <= 27) ? (hitSubId - 24) : -1;
+    if (st.overview && (!s_overviewDeck.sc || langChanged || s_lastOverHov != overHov ||
+                        s_lastOverFig != (st.isFigurine ? 1 : 0) || s_lastOverFac != st.factionId)) {
         s_lastOverHov = overHov;
         s_lastOverFig = st.isFigurine ? 1 : 0;
-        UploadGdiSwapchain(s_overviewDeck, 1120, 120, [&](HDC dc) {
-            const wchar_t* btns[4] = {
-                g_cfg.english ? L"EDIT" : L"\x0420\x0415\x0414\x0410\x041A\x0422\x0418\x0420\x041E\x0412\x0410\x0422\x042C",
-                g_cfg.english ? L"FACTION" : L"\x0424\x0420\x0410\x041A\x0426\x0418\x042F",
-                st.isFigurine
-                    ? (g_cfg.english ? L"SCALE: 1:1" : L"\x041C\x0410\x0421\x0428\x0422\x0410\x0411 1:1")
-                    : (g_cfg.english ? L"SCALE: ~1m" : L"\x041C\x0410\x0421\x0428\x0422\x0410\x0411 ~1\x043C"),
-                g_cfg.english ? L"BACK" : L"\x041D\x0410\x0417\x0410\x0414"
-            };
-            COLORREF brds[4] = {
-                RGB(95, 240, 165), RGB(80, 220, 255), RGB(80, 235, 255), RGB(255, 145, 85)
-            };
-            for (int c = 0; c < 4; ++c) {
-                int x0 = 6 + c * 278;
-                int x1 = x0 + 270;
-                bool act = (c == 0) || (c == 2 && !st.isFigurine);
-                bool hov = (overHov == 24 + c);
-                CustomCharDrawPill(dc, x0, 8, x1, 112, act, hov, btns[c], 26, RGB(44, 165, 215), brds[c]);
-            }
-        });
+        s_lastOverFac = st.factionId;
+        CustomCharRenderOverviewDeck(px, 1140, 154, st, overHov, en, rgbaFmt);
+        UploadRectChain(s_overviewDeck, 1140, 154, px);
     }
 
-    int deckHov = (hitSubId >= 30 && hitSubId <= 33) ? hitSubId : 0;
+    int deckHov = (hitSubId >= 30 && hitSubId <= 34) ? (hitSubId - 30) : -1;
     if (st.edit && (!s_editDeck.sc || langChanged || s_lastDeckHov != deckHov || s_lastDeckFig != (st.isFigurine ? 1 : 0))) {
         s_lastDeckHov = deckHov;
         s_lastDeckFig = st.isFigurine ? 1 : 0;
-        UploadGdiSwapchain(s_editDeck, 1120, 120, [&](HDC dc) {
-            const wchar_t* b0 = g_cfg.english ? L"NEXT TAB" : L"\x0421\x041B\x0415\x0414. \x0412\x041A\x041B\x0410\x0414\x041A\x0410";
-            const wchar_t* b1 = g_cfg.english ? L"TRANSFORM" : L"\x0422\x0420\x0410\x041D\x0421\x0424\x041E\x0420\x041C\x0410\x0426\x0418\x042F";
-            const wchar_t* b2 = st.isFigurine
-                ? (g_cfg.english ? L"SCALE: 1:1" : L"\x041C\x0410\x0421\x0428\x0422\x0410\x0411 1:1")
-                : (g_cfg.english ? L"SCALE: ~1m" : L"\x041C\x0410\x0421\x0428\x0422\x0410\x0411 ~1\x043C");
-            const wchar_t* b3 = g_cfg.english ? L"BACK  [B]" : L"\x041D\x0410\x0417\x0410\x0414 (B)";
-            CustomCharDrawPill(dc,   6, 8,  274, 112, false,         deckHov == 30, b0, 25, RGB(48, 205, 250), RGB(95, 240, 165));
-            CustomCharDrawPill(dc, 286, 8,  554, 112, false,         deckHov == 31, b1, 25, RGB(48, 205, 250), RGB(255, 195, 70));
-            CustomCharDrawPill(dc, 566, 8,  834, 112, !st.isFigurine,deckHov == 32, b2, 25, RGB(48, 205, 250), RGB(80, 235, 255));
-            CustomCharDrawPill(dc, 846, 8, 1114, 112, false,         deckHov == 33, b3, 25, RGB(240, 120, 70), RGB(255, 145, 85));
-        });
+        CustomCharRenderEditDeck(px, 1220, 154, st, deckHov, en, rgbaFmt);
+        UploadRectChain(s_editDeck, 1220, 154, px);
     }
 
     // Re-resolve quad swapchain handles after possible lazy upload & push layers
@@ -13966,17 +13913,19 @@ static bool BuildCustomCharLayers(const XrPosef& head, XrTime time, bool suppres
         qArrowL.subImage.swapchain = s_arrowL.sc;
         qArrowR.subImage.swapchain = s_arrowR.sc;
         qOverDeck.subImage.swapchain = s_overviewDeck.sc;
+        qHdrOver.subImage.swapchain = s_hdrOverview.sc;
         pushCc(qArrowL);
         pushCc(qArrowR);
         pushCc(qOverDeck);
+        pushCc(qHdrOver);
     } else {
         pushCc(qLeftWing);
         pushCc(qRightWing);
         qDeck.subImage.swapchain = s_editDeck.sc;
+        qHdrEdit.subImage.swapchain = s_hdrEdit.sc;
         pushCc(qDeck);
+        pushCc(qHdrEdit);
     }
-    qClassBar.subImage.swapchain = s_classBar.sc;
-    pushCc(qClassBar);
 
     // Laser ray + hit dot
     if (!suppressed && haveAnyAim && s_rayBeam.sc) {
@@ -14014,12 +13963,12 @@ static bool BuildCustomCharLayers(const XrPosef& head, XrTime time, bool suppres
             }
         }
         if (hitTargetId > 0 && s_rayDot.sc) {
-            const float ds = (s_ccArmed[hitHand] && trigDown) ? 0.022f : 0.017f;
+            const float ds = (g_ccArmed[hitHand] && trigDown) ? 0.022f : 0.017f;
             XrCompositionLayerQuad dl = { XR_TYPE_COMPOSITION_LAYER_QUAD };
             dl.layerFlags = XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT;
             dl.space = xr.localSpace;
             dl.eyeVisibility = XR_EYE_VISIBILITY_BOTH;
-            dl.subImage.swapchain = (s_ccArmed[hitHand] && trigDown) ? s_rayDotAct.sc : s_rayDot.sc;
+            dl.subImage.swapchain = (g_ccArmed[hitHand] && trigDown) ? s_rayDotAct.sc : s_rayDot.sc;
             dl.subImage.imageRect = { { 0, 0 }, { 64, 64 } };
             dl.pose.position = bestHitPos;
             dl.pose.orientation = bestHitOri;

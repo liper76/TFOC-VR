@@ -120,6 +120,7 @@ struct Config {
     int   immersiveVehicle = 1;     // 1 = camera smoothly tilts pitch & roll with vehicle slopes/dives/banks; 0 = level horizon
     float immersiveTiltAngle = 25.0f; // minimum tilt angle (deg, 0..75) before immersive camera follows head/body tilt (ignores small head bob)
     int   motionBlur = 0;           // 0 = disable UE3 screen-space motion blur in VR for sharper stereo & lower GPU cost; 1 = game default
+    int   depthOfField = 0;         // 0 = disable UE3 Depth-of-Field (DOF) near & far blur in VR; 1 = game default
     int   grenadeBelt = 1;          // a grenade is seen on the belt (where they are taken from) while there are any
     float grenadeScale = 0.5f;      // size of the grenade on the belt and in the hand (1 = the game's thrown one)
     int   fingerPoses = 1;          // robot fingers follow yours on the controller (trigger, grip, thumb on the buttons)
@@ -273,6 +274,8 @@ std::wstring ModDir();            // folder of this DLL (BinariesVR\), with a tr
 // engine.cpp: finds the engine's global tables (the exe is ASLR-relocated, so nothing is at a fixed address)
 void EngineScanStart();
 void EngineInstallTravelGuards();
+void EngineInstallPostProcessHooks();
+void EnginePostProcessStats(long& dofProxyCalls, long& dofZeroed, long& mbBlocked, long& mbProxyBlocked);
 uint32_t ObjCount();
 uintptr_t ObjAt(uint32_t index);
 uintptr_t ObjClass(uintptr_t obj);
@@ -331,6 +334,7 @@ bool EngineRBSetPosition(uintptr_t primComp, const float posUU[3], uint32_t bone
 bool EngineRBSetRotation(uintptr_t primComp, const float quatXYZW[4], uint32_t boneName = 0);
 bool EngineRBSetLinearVelocity(uintptr_t primComp, const float velUU[3], uint32_t boneName = 0);
 bool EngineRBSetAngularVelocity(uintptr_t primComp, const float angVelRad[3], uint32_t boneName = 0);
+bool EngineRBGetVelocities(uintptr_t primComp, float linVelUU[3], float angVelRad[3], uint32_t boneName = 0);
 bool EngineRBSetAllBodiesVel(uintptr_t primComp, const float velUU[3], bool addToCurrent = false);
 bool EngineRBSetGravityFactor(uintptr_t primComp, float factor, bool allBodies = false);
 bool EngineRBGetBoneWorldPos(uintptr_t skelComp, uint32_t boneFName, float outPos[3]);
@@ -742,6 +746,8 @@ bool VRDesignatorOn();
 void CameraFaceYaw(int yaw);           // debug: turn the first-person body to this yaw (rotator units)
 float CameraBodyYawDeg();
 bool CameraSceneOn();
+bool CameraSceneShooting();
+void CameraNotifyDashButton(bool pressed);
 bool CameraInCutscene();
 bool CameraTurretGlideOutside();
 bool CameraRawHandVel(int hand, float linVelBodyM[3], float angVelBody[3]);

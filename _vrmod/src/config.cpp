@@ -264,6 +264,7 @@ static void LoadConfigInto(Config& cfg)
     cfg.immersiveVehicle = (int)IniFloat(ini, L"VR", L"ImmersiveVehicle", (float)kDef.immersiveVehicle);
     cfg.immersiveTiltAngle = IniFloat(ini, L"VR", L"ImmersiveTiltAngle", kDef.immersiveTiltAngle);
     cfg.motionBlur = (int)IniFloat(ini, L"VR", L"MotionBlur", (float)kDef.motionBlur);
+    cfg.depthOfField = (int)IniFloat(ini, L"VR", L"DepthOfField", (float)kDef.depthOfField);
     cfg.cutsceneFirstPerson = (int)IniFloat(ini, L"VR", L"CutsceneFirstPerson", (float)kDef.cutsceneFirstPerson);
     {
         // CutsceneGameCamera: package name starts (a comma list; empty = none); no line = the default (L04)

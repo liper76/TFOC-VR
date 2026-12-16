@@ -2047,6 +2047,32 @@ bool EngineRBSetAngularVelocity(uintptr_t primComp, const float angVelRad[3], ui
     return SehRbVec4(fnAddr, rb, w);
 }
 
+bool EngineRBGetVelocities(uintptr_t primComp, float linVelUU[3], float angVelRad[3], uint32_t boneName)
+{
+    if (!linVelUU && !angVelRad) return false;
+    uintptr_t rb = EngineRBGetBody(primComp, boneName);
+    if (!rb) return false;
+    uint8_t mtype = 5;
+    if (!Rd(rb + 0xE8, &mtype, 1) || mtype == 4 || mtype == 5) return false;
+    if (linVelUU) {
+        float v[3] = {};
+        if (!Rd(rb + 0x1B0, v, sizeof v)) return false;
+        if (!isfinite(v[0]) || !isfinite(v[1]) || !isfinite(v[2])) return false;
+        linVelUU[0] = v[0] * 100.0f;
+        linVelUU[1] = v[1] * 100.0f;
+        linVelUU[2] = v[2] * 100.0f;
+    }
+    if (angVelRad) {
+        float w[3] = {};
+        if (!Rd(rb + 0x1C0, w, sizeof w)) return false;
+        if (!isfinite(w[0]) || !isfinite(w[1]) || !isfinite(w[2])) return false;
+        angVelRad[0] = w[0];
+        angVelRad[1] = w[1];
+        angVelRad[2] = w[2];
+    }
+    return true;
+}
+
 // Direct Havok hkpRigidBody::m_motion.m_linearVelocity helper:
 // Verified by disassembly of TFOC.exe:
 //   - exe+A7F080 (hkpRigidBody::setLinearVelocity) calls [rb+0xE0]->vtable[+0x40](&rb+0xE0, newVel)
@@ -5226,4 +5252,130 @@ bool EngineInjectStreamingLevel(uintptr_t worldInfo, const wchar_t* levelPkgName
     Log("engine: injected LevelStreaming %08X for %ls into WorldInfo %08X (num=%u, fname=%08X)",
         (unsigned)ls, levelPkgName, (unsigned)worldInfo, num + 1u, pkgFName);
     return true;
+}
+
+// UE3 post-process hooks: strip Depth-of-Field (near & far blur) on FDOFAndBloomPostProcessSceneProxy (also base of all
+// FUberPostProcessSceneProxy variants) while leaving Bloom, Color Grading and Tonemapping intact, and block
+// UMotionBlurEffect across all PostProcessChains / volumes / cutscenes when disabled in VR.
+typedef void* (__fastcall* DOFAndBloomProxyCtorFn)(void* self, void* edx, const void* inEffect, const void* worldSettings);
+typedef int   (__fastcall* MotionBlurIsShownFn)(void* self, void* edx, const void* view);
+typedef void* (__fastcall* MotionBlurCreateProxyFn)(void* self, void* edx, const void* worldSettings, const void* arg2);
+
+static DOFAndBloomProxyCtorFn  g_origDOFAndBloomProxyCtor = nullptr;
+static MotionBlurIsShownFn     g_origMotionBlurIsShown = nullptr;
+static MotionBlurCreateProxyFn g_origMotionBlurCreateProxy = nullptr;
+
+static volatile long g_ppDofProxyCalls = 0;
+static volatile long g_ppDofZeroed = 0;
+static volatile long g_ppMbBlocked = 0;
+static volatile long g_ppMbProxyBlocked = 0;
+
+static void* __fastcall HookDOFAndBloomProxyCtor(void* self, void* edx, const void* inEffect, const void* worldSettings)
+{
+    void* proxy = g_origDOFAndBloomProxyCtor(self, edx, inEffect, worldSettings);
+    if (proxy) {
+        InterlockedIncrement(&g_ppDofProxyCalls);
+        if (g_cfg.vrEnabled && !g_cfg.depthOfField) {
+            volatile float* pNear = (volatile float*)((uint8_t*)proxy + 0x14);
+            volatile float* pFar  = (volatile float*)((uint8_t*)proxy + 0x18);
+            const float nearVal = *pNear;
+            const float farVal  = *pFar;
+            if (!isfinite(nearVal) || !isfinite(farVal) || nearVal != 0.0f || farVal != 0.0f) {
+                *pNear = 0.0f;
+                *pFar  = 0.0f;
+                long n = InterlockedIncrement(&g_ppDofZeroed);
+                if (n <= 5 || (n % 500 == 0)) {
+                    Log("engine: DOF blur stripped on proxy #%ld (near %.2f -> 0.00, far %.2f -> 0.00)",
+                        n, isfinite(nearVal) ? nearVal : -1.0f, isfinite(farVal) ? farVal : -1.0f);
+                }
+            }
+        }
+    }
+    return proxy;
+}
+
+static int __fastcall HookMotionBlurIsShown(void* self, void* edx, const void* view)
+{
+    if (g_cfg.vrEnabled && !g_cfg.motionBlur) {
+        if (InterlockedIncrement(&g_ppMbBlocked) == 1)
+            Log("engine: MotionBlurEffect::IsShown blocked (MotionBlur=0)");
+        return 0;
+    }
+    return g_origMotionBlurIsShown(self, edx, view);
+}
+
+static void* __fastcall HookMotionBlurCreateProxy(void* self, void* edx, const void* worldSettings, const void* arg2)
+{
+    if (g_cfg.vrEnabled && !g_cfg.motionBlur) {
+        if (InterlockedIncrement(&g_ppMbProxyBlocked) == 1)
+            Log("engine: MotionBlurEffect::CreateSceneProxy blocked (MotionBlur=0)");
+        return nullptr;
+    }
+    return g_origMotionBlurCreateProxy(self, edx, worldSettings, arg2);
+}
+
+void EnginePostProcessStats(long& dofProxyCalls, long& dofZeroed, long& mbBlocked, long& mbProxyBlocked)
+{
+    dofProxyCalls  = InterlockedCompareExchange(&g_ppDofProxyCalls, 0, 0);
+    dofZeroed      = InterlockedCompareExchange(&g_ppDofZeroed, 0, 0);
+    mbBlocked      = InterlockedCompareExchange(&g_ppMbBlocked, 0, 0);
+    mbProxyBlocked = InterlockedCompareExchange(&g_ppMbProxyBlocked, 0, 0);
+}
+
+void EngineInstallPostProcessHooks()
+{
+    static bool s_done = false;
+    if (s_done) return;
+    uint8_t* base = (uint8_t*)GetModuleHandleW(nullptr);
+    if (!base) return;
+    auto nt = (IMAGE_NT_HEADERS*)(base + ((IMAGE_DOS_HEADER*)base)->e_lfanew);
+    if (nt->FileHeader.TimeDateStamp != 1347326875u) return;
+    s_done = true;
+
+    constexpr uint32_t kRvaDofAndBloomCtor   = 0x88B2C0u;
+    constexpr uint32_t kRvaDofAndBloomSeh    = 0xD848E8u;
+    constexpr uint32_t kRvaMbIsShown         = 0x75BDC0u;
+    constexpr uint32_t kRvaMbCreateProxy     = 0x7FDB50u;
+    constexpr uint32_t kRvaMbCreateProxySeh  = 0xD6746Bu;
+
+    static const uint8_t kSigMbIsShown[14] = {
+        0x56, 0x57, 0x8B, 0x7C, 0x24, 0x0C, 0x8B, 0x47, 0x10, 0x8B, 0x40, 0x14, 0x8B, 0xF1
+    };
+
+    bool okDof = false, okMbShown = false, okMbProxy = false;
+
+    uint8_t gotDof[9] = {};
+    if (Rd((uintptr_t)(base + kRvaDofAndBloomCtor), gotDof, sizeof gotDof) &&
+        gotDof[0] == 0x6A && gotDof[1] == 0xFF && gotDof[2] == 0x68 && gotDof[7] == 0x64 && gotDof[8] == 0xA1) {
+        uint32_t seh = 0;
+        memcpy(&seh, gotDof + 3, 4);
+        if (seh == (uint32_t)(uintptr_t)(base + kRvaDofAndBloomSeh)) {
+            MH_STATUS s = MH_CreateHook(base + kRvaDofAndBloomCtor, (void*)HookDOFAndBloomProxyCtor, (void**)&g_origDOFAndBloomProxyCtor);
+            if (s == MH_OK) s = MH_EnableHook(base + kRvaDofAndBloomCtor);
+            okDof = (s == MH_OK);
+        }
+    }
+
+    uint8_t gotMbShown[14] = {};
+    if (Rd((uintptr_t)(base + kRvaMbIsShown), gotMbShown, sizeof gotMbShown) &&
+        !memcmp(gotMbShown, kSigMbIsShown, sizeof kSigMbIsShown)) {
+        MH_STATUS s = MH_CreateHook(base + kRvaMbIsShown, (void*)HookMotionBlurIsShown, (void**)&g_origMotionBlurIsShown);
+        if (s == MH_OK) s = MH_EnableHook(base + kRvaMbIsShown);
+        okMbShown = (s == MH_OK);
+    }
+
+    uint8_t gotMbProxy[9] = {};
+    if (Rd((uintptr_t)(base + kRvaMbCreateProxy), gotMbProxy, sizeof gotMbProxy) &&
+        gotMbProxy[0] == 0x6A && gotMbProxy[1] == 0xFF && gotMbProxy[2] == 0x68 && gotMbProxy[7] == 0x64 && gotMbProxy[8] == 0xA1) {
+        uint32_t seh = 0;
+        memcpy(&seh, gotMbProxy + 3, 4);
+        if (seh == (uint32_t)(uintptr_t)(base + kRvaMbCreateProxySeh)) {
+            MH_STATUS s = MH_CreateHook(base + kRvaMbCreateProxy, (void*)HookMotionBlurCreateProxy, (void**)&g_origMotionBlurCreateProxy);
+            if (s == MH_OK) s = MH_EnableHook(base + kRvaMbCreateProxy);
+            okMbProxy = (s == MH_OK);
+        }
+    }
+
+    Log("engine: post-process hooks installed (dofProxy=%d mbShown=%d mbProxy=%d)",
+        okDof ? 1 : 0, okMbShown ? 1 : 0, okMbProxy ? 1 : 0);
 }

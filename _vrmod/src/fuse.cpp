@@ -24,6 +24,12 @@ DWORD insertedAt;
 bool insertedNativeFuse;
 DWORD lastBuzzAt;
 uintptr_t loggedNativePinActor;
+std::atomic<bool> g_insertAccepted{ false };
+uintptr_t g_postInsertActor = 0;
+DWORD g_postInsertAt = 0;
+uintptr_t g_twistSkippedActor = 0;
+uintptr_t g_twistFinishedActor = 0;
+char g_twistSkippedSeq[64] = "";
 
 struct FuseNativePin {
     uintptr_t actor;
@@ -61,9 +67,9 @@ struct FuseHold {
 struct FuseOffsets {
     bool init;
     int candidate, rot, hotspot, desired, desiredRot, baseMesh, attached, comps, users, conds;
-    int disabled, condDis, hiddenGame, absT, absR, absS, translation, compRot, scale, l2w, bounds, reattach;
+    int disabled, condDis, hiddenGame, absT, absR, absS, translation, compRot, scale, l2w, bounds, reattach, attachedFlag;
     int skelMesh, spaceBases, sockets, sockName, sockBone, sockLoc, sockRot;
-    uint32_t disabledMask, condDisMask, hiddenMask, absTMask, absRMask, absSMask, reattachMask;
+    uint32_t disabledMask, condDisMask, hiddenMask, absTMask, absRMask, absSMask, reattachMask, attachedMask;
 } g_off;
 
 void InitOffsets()
@@ -92,6 +98,7 @@ void InitOffsets()
     g_off.l2w = PropOffset("Engine.PrimitiveComponent.LocalToWorld");
     g_off.bounds = PropOffset("Engine.PrimitiveComponent.Bounds");
     g_off.reattach = PropOffset("Engine.ActorComponent.bNeedsReattach", &g_off.reattachMask);
+    g_off.attachedFlag = PropOffset("Engine.ActorComponent.bAttached", &g_off.attachedMask);
     g_off.skelMesh = PropOffset("Engine.SkeletalMeshComponent.SkeletalMesh");
     g_off.spaceBases = PropOffset("Engine.SkeletalMeshComponent.SpaceBases");
     g_off.sockets = PropOffset("Engine.SkeletalMesh.Sockets");
@@ -119,9 +126,11 @@ Mat3 TransposeM(const Mat3& m)
     return r;
 }
 
-// Fast UClass-pointer-verified class-id cache: O(1) speed and 100% immune to classId reuse!
+// Fast UClass-pointer + FName-verified class-id cache: O(1) speed and 100% immune to BOTH classId reuse AND
+// UClass pool-address reuse across sublevel streaming/GC (e.g. TnInteractFuseBox unloaded -> TnInteractStore at same ptr!).
 static uintptr_t g_fuseCls[0x2000];
-static int8_t g_fuseCid[0x2000];
+static uint32_t  g_fuseClsName04[0x2000];
+static int8_t    g_fuseCid[0x2000];
 
 bool IsFuseBoxClassFast(uintptr_t actor)
 {
@@ -133,13 +142,115 @@ bool IsFuseBoxClassFast(uintptr_t actor)
     uintptr_t c = ClassByIdFast(cid);
     if (!c) c = ObjClass(actor);
     if (!c) return false;
-    if (g_fuseCls[cid] != c) {
+    bool okNm = false;
+    uint32_t cName04 = ReadU32(c + 0x04, &okNm);
+    if (!okNm) return false;
+    if (g_fuseCls[cid] != c || g_fuseClsName04[cid] != cName04) {
         char cls[64] = "";
         g_fuseCls[cid] = c;
-        g_fuseCid[cid] = (ObjName(c, cls, sizeof cls) &&
-                          (strcmp(cls, "TnInteractFuseBox") == 0 || strstr(cls, "FuseBox"))) ? 1 : 0;
+        g_fuseClsName04[cid] = cName04;
+        bool match = false;
+        if (ObjName(c, cls, sizeof cls) && cls[0]) {
+            const bool denied = StrContainsCI(cls, "Store") || StrContainsCI(cls, "Lever") ||
+                                StrContainsCI(cls, "Detpack") || StrContainsCI(cls, "Door") ||
+                                StrContainsCI(cls, "Button") || StrContainsCI(cls, "Switch") ||
+                                StrContainsCI(cls, "Console") || StrContainsCI(cls, "Terminal") ||
+                                StrContainsCI(cls, "Turret") || StrContainsCI(cls, "Pickup");
+            if (!denied && (strcmp(cls, "TnInteractFuseBox") == 0 || strstr(cls, "FuseBox") != nullptr))
+                match = true;
+        }
+        g_fuseCid[cid] = match ? 1 : 0;
     }
     return g_fuseCid[cid] > 0;
+}
+
+struct VerifiedFuseEntry { uintptr_t ptr; uint32_t name04; uint32_t idx18; int8_t ok; };
+static VerifiedFuseEntry g_verifiedFuse[32] = {};
+static int g_verifiedFuseNext = 0;
+
+// Structural verification on InteractActions: NEVER match stores (TnInteractActionSetStoreStatus / PlayGFxMovie),
+// levers, doors, terminals, or any interact lacking a real Fuse animation (FuseActivate / FuseStandby).
+bool IsVerifiedFuseBoxInteract(uintptr_t actor)
+{
+    if (!actor || !IsFuseBoxClassFast(actor) || !ActorAlive(actor)) return false;
+    const uint32_t n04 = ReadU32(actor + 0x04);
+    const uint32_t idx18 = ReadU32(actor + 0x18) & 0x3FFFFu;
+    for (int i = 0; i < 32; ++i) {
+        if (g_verifiedFuse[i].ptr == actor && g_verifiedFuse[i].name04 == n04 && g_verifiedFuse[i].idx18 == idx18)
+            return g_verifiedFuse[i].ok > 0;
+    }
+
+    static bool init = false;
+    static int offInterActs = -2, offSeqActs = -2, offAnimName = -2, offUserAnimName = -2;
+    if (!init) {
+        init = true;
+        offInterActs    = PropOffset("TransGame.TnInteractBase.InteractActions");
+        offSeqActs      = PropOffset("TransGame.TnInteractActionSequence.Actions");
+        offAnimName     = PropOffset("TransGame.TnInteractActionPlayAnimationOnInteract.AnimName");
+        offUserAnimName = PropOffset("TransGame.TnInteractActionPlayAnimationOnUser.animation");
+    }
+    if (offInterActs < 0) return false;
+
+    auto readArrItem = [](uintptr_t owner, int off, int idx, int lim) -> uintptr_t {
+        if (!owner || off < 0 || idx < 0) return 0;
+        uintptr_t data = ReadU32(owner + off);
+        uint32_t num = ReadU32(owner + off + 4);
+        if (data < 0x10000 || (uint32_t)idx >= num || (uint32_t)idx >= (uint32_t)lim) return 0;
+        return ReadU32(data + (uint32_t)idx * 4u);
+    };
+
+    uintptr_t visited[64] = {};
+    int visitedN = 0;
+    bool hasForbidden = false;
+    bool hasFuseAnim = false;
+
+    auto walk = [&](auto&& self, uintptr_t obj, int depth) -> void {
+        if (hasForbidden || !obj || !IsObjValid(obj) || depth > 4 || visitedN >= 64) return;
+        for (int i = 0; i < visitedN; ++i) if (visited[i] == obj) return;
+        visited[visitedN++] = obj;
+        char cname[96] = {};
+        uintptr_t cls = ObjClass(obj);
+        if (!cls || !ObjName(cls, cname, sizeof cname)) return;
+        if (StrContainsCI(cname, "Store") || StrContainsCI(cname, "GFxMovie") ||
+            StrContainsCI(cname, "Currency") || StrContainsCI(cname, "TogglePause") ||
+            StrContainsCI(cname, "AnimatedCamera") || StrContainsCI(cname, "Lever") ||
+            StrContainsCI(cname, "Detpack") || StrContainsCI(cname, "Door")) {
+            hasForbidden = true;
+            return;
+        }
+        if (!strcmp(cname, "TnInteractActionPlayAnimationOnInteract") && offAnimName >= 0) {
+            char aname[64] = "";
+            if (FNameStr(ReadU32(obj + offAnimName), aname, sizeof aname) && StrContainsCI(aname, "Fuse"))
+                hasFuseAnim = true;
+        } else if (!strcmp(cname, "TnInteractActionPlayAnimationOnUser") && offUserAnimName >= 0) {
+            char uan[64] = "";
+            if (FNameStr(ReadU32(obj + offUserAnimName), uan, sizeof uan) && StrContainsCI(uan, "Fuse"))
+                hasFuseAnim = true;
+        } else if (!strcmp(cname, "TnInteractActionSequence") && offSeqActs >= 0) {
+            for (int j = 0; j < 24 && !hasForbidden; ++j) {
+                uintptr_t sub = readArrItem(obj, offSeqActs, j, 32);
+                if (!sub) break;
+                self(self, sub, depth + 1);
+            }
+        }
+    };
+
+    for (int i = 0; i < 16 && !hasForbidden; ++i) {
+        uintptr_t act = readArrItem(actor, offInterActs, i, 32);
+        if (!act) break;
+        walk(walk, act, 0);
+    }
+
+    const bool ok = !hasForbidden && hasFuseAnim;
+    g_verifiedFuse[g_verifiedFuseNext] = { actor, n04, idx18, ok ? (int8_t)1 : (int8_t)0 };
+    g_verifiedFuseNext = (g_verifiedFuseNext + 1) & 31;
+    if (!ok) {
+        char clsNm[64] = "?";
+        ObjName(ObjClass(actor), clsNm, sizeof clsNm);
+        Log("fuse: rejected non-fuse interact %08X (cls='%s' forbidden=%d hasFuseAnim=%d)",
+            (unsigned)actor, clsNm, hasForbidden ? 1 : 0, hasFuseAnim ? 1 : 0);
+    }
+    return ok;
 }
 
 bool IsFuseBoxActor(uintptr_t actor)
@@ -147,7 +258,7 @@ bool IsFuseBoxActor(uintptr_t actor)
     if (!IsFuseBoxClassFast(actor) || !ActorAlive(actor)) return false;
     if (g_off.disabled >= 0 && g_off.disabledMask && (ReadU32(actor + g_off.disabled) & g_off.disabledMask))
         return false;
-    return true;
+    return IsVerifiedFuseBoxInteract(actor);
 }
 
 // Find the real 3D fuse mesh component attached to TnInteractFuseBox (AttachedMeshes[0..N])
@@ -372,8 +483,10 @@ bool ResolveRealFuseSlotWorld(uintptr_t actor, const float origin[3], const Mat3
         ReadField(actor + g_off.rot, ar, 12);
         ReadField(actor + g_off.hotspot, hs, 12);
         ReadField(actor + g_off.desired, ds, 12);
-        Log("fuse: inspect TnInteractFuseBox %08X origin=(%.1f %.1f %.1f) rotY=%.1f hotspotOff=(%.1f %.1f %.1f) desiredOff=(%.1f %.1f %.1f) hotspotW=(%.1f %.1f %.1f)",
-            (unsigned)actor, origin[0], origin[1], origin[2], (float)(short)(uint16_t)ar[1] * 360.0f / 65536.0f,
+        char clsNm[64] = "TnInteractFuseBox";
+        ObjName(ObjClass(actor), clsNm, sizeof clsNm);
+        Log("fuse: inspect %s %08X origin=(%.1f %.1f %.1f) rotY=%.1f hotspotOff=(%.1f %.1f %.1f) desiredOff=(%.1f %.1f %.1f) hotspotW=(%.1f %.1f %.1f)",
+            clsNm, (unsigned)actor, origin[0], origin[1], origin[2], (float)(short)(uint16_t)ar[1] * 360.0f / 65536.0f,
             hs[0], hs[1], hs[2], ds[0], ds[1], ds[2], hotspotWorld.x, hotspotWorld.y, hotspotWorld.z);
     }
 
@@ -518,6 +631,16 @@ bool ResolveRealFuseSlotWorld(uintptr_t actor, const float origin[3], const Mat3
     return false;
 }
 
+void MarkCompReattach(uintptr_t comp)
+{
+    if (!comp || !IsLiveObject(comp) || g_off.reattach < 0 || !g_off.reattachMask) return;
+    const bool attached = (g_off.attachedFlag >= 0 && g_off.attachedMask)
+        ? ((ReadU32(comp + g_off.attachedFlag) & g_off.attachedMask) != 0)
+        : ((ReadU32(comp + 0x38) & 1u) != 0);
+    if (!attached) return;
+    *(volatile uint32_t*)(comp + g_off.reattach) = ReadU32(comp + g_off.reattach) | g_off.reattachMask;
+}
+
 void RestoreFuseMesh()
 {
     if (!g_mesh.active) return;
@@ -529,8 +652,7 @@ void RestoreFuseMesh()
         if (g_off.translation >= 0) memcpy((void*)(g_mesh.comp + g_off.translation), g_mesh.trans, sizeof g_mesh.trans);
         if (g_off.compRot >= 0) memcpy((void*)(g_mesh.comp + g_off.compRot), g_mesh.rot, sizeof g_mesh.rot);
         if (g_off.scale >= 0 && g_mesh.scale0 > 0.01f) *(volatile float*)(g_mesh.comp + g_off.scale) = g_mesh.scale0;
-        if (g_off.reattach >= 0 && g_off.reattachMask)
-            *(volatile uint32_t*)(g_mesh.comp + g_off.reattach) = ReadU32(g_mesh.comp + g_off.reattach) | g_off.reattachMask;
+        MarkCompReattach(g_mesh.comp);
     }
     g_mesh = {};
 }
@@ -560,8 +682,7 @@ void UpdateFuseMeshInHand(uintptr_t actor, uintptr_t pawn, int heldHand, bool in
         g_mesh.active = true;
         if (g_off.hiddenGame >= 0 && g_off.hiddenMask)
             *(volatile uint32_t*)(comp + g_off.hiddenGame) = ReadU32(comp + g_off.hiddenGame) & ~g_off.hiddenMask;
-        if (g_off.reattach >= 0 && g_off.reattachMask)
-            *(volatile uint32_t*)(comp + g_off.reattach) = ReadU32(comp + g_off.reattach) | g_off.reattachMask;
+        MarkCompReattach(comp);
         Log("fuse: carrying real 3D fuse mesh %08X from TnInteractFuseBox %08X", (unsigned)comp, (unsigned)actor);
     }
 
@@ -605,8 +726,7 @@ void RestoreNativeFusePin()
                 (ReadU32(g_nativePin.comp + g_off.absT) & ~g_off.absTMask) | (g_nativePin.absT & g_off.absTMask);
         if (g_off.translation >= 0)
             memcpy((void*)(g_nativePin.comp + g_off.translation), g_nativePin.trans, sizeof g_nativePin.trans);
-        if (g_off.reattach >= 0 && g_off.reattachMask)
-            *(volatile uint32_t*)(g_nativePin.comp + g_off.reattach) = ReadU32(g_nativePin.comp + g_off.reattach) | g_off.reattachMask;
+        MarkCompReattach(g_nativePin.comp);
     }
     g_nativePin = {};
 }
@@ -617,9 +737,9 @@ static int g_seenFuseN = 0;
 
 void NeutralizeFuseInteractActions(uintptr_t actor)
 {
-    if (!actor || !ActorAlive(actor)) return;
+    if (!actor || !IsVerifiedFuseBoxInteract(actor)) return;
     uint32_t n04 = ReadU32(actor + 0x04);
-    uint32_t iIdx = ReadU32(actor + 0x18);
+    uint32_t iIdx = ReadU32(actor + 0x18) & 0x3FFFFu;
     for (int i = 0; i < g_seenFuseN; ++i) {
         if (g_seenFuse[i].ptr == actor && g_seenFuse[i].name04 == n04 && g_seenFuse[i].internalIdx == iIdx) return;
     }
@@ -628,11 +748,13 @@ void NeutralizeFuseInteractActions(uintptr_t actor)
 
     static bool init = false;
     static int offInterActs = -2, offSeqActs = -2;
-    static int offAdjDur = -2, offAdjZ = -2, offAdjSpd = -2, offWalkSpd = -2;
+    static int offAdjDur = -2, offAdjZ = -2, offAdjSpd = -2, offAdjNoCol = -2, offWalkSpd = -2;
     static int offWalkAdjZ = -2, offWalkAdjZH = -2, offWalkBlock = -2, offWalkNoCol = -2;
     static int offPlayRate = -2, offAnimName = -2, offBlendTime = -2, offLooping = -2;
-    static int offUserAnimLen = -2, offUserAnimBlend = -2, offUserAnimName = -2;
-    static uint32_t maskAdjZ = 0, maskWalkAdjZ = 0, maskWalkAdjZH = 0, maskWalkBlock = 0, maskWalkNoCol = 0, maskLooping = 0;
+    static int offUserAnimLen = -2, offUserAnimBlend = -2, offUserAnimName = -2, offUserAnimFail = -2;
+    static int offSetState = -2, offHolster = -2;
+    static uint32_t maskAdjZ = 0, maskAdjNoCol = 0, maskWalkAdjZ = 0, maskWalkAdjZH = 0, maskWalkBlock = 0, maskWalkNoCol = 0, maskLooping = 0;
+    static uint32_t maskUserAnimFail = 0, maskHolster = 0;
     if (!init) {
         init = true;
         offInterActs = PropOffset("TransGame.TnInteractBase.InteractActions");
@@ -640,6 +762,7 @@ void NeutralizeFuseInteractActions(uintptr_t actor)
         offAdjDur    = PropOffset("TransGame.TnInteractActionAdjustUserToInteractLocation.Duration");
         offAdjZ      = PropOffset("TransGame.TnInteractActionAdjustUserToInteractLocation.AdjustZ", &maskAdjZ);
         offAdjSpd    = PropOffset("TransGame.TnInteractActionAdjustUserToInteractLocation.DesiredSpeed");
+        offAdjNoCol  = PropOffset("TransGame.TnInteractActionAdjustUserToInteractLocation.DisableWorldCollision", &maskAdjNoCol);
         offWalkSpd   = PropOffset("TransGame.TnInteractActionWalkUserToInteractLocation.DesiredSpeed");
         offWalkAdjZ  = PropOffset("TransGame.TnInteractActionWalkUserToInteractLocation.AdjustZ", &maskWalkAdjZ);
         offWalkAdjZH = PropOffset("TransGame.TnInteractActionWalkUserToInteractLocation.AdjustZByUserHeight", &maskWalkAdjZH);
@@ -652,12 +775,15 @@ void NeutralizeFuseInteractActions(uintptr_t actor)
         offUserAnimLen   = PropOffset("TransGame.TnInteractActionPlayAnimationOnUser.Length");
         offUserAnimBlend = PropOffset("TransGame.TnInteractActionPlayAnimationOnUser.BlendTime");
         offUserAnimName  = PropOffset("TransGame.TnInteractActionPlayAnimationOnUser.animation");
+        offUserAnimFail  = PropOffset("TransGame.TnInteractActionPlayAnimationOnUser.ShouldFailActionOnAnimationFail", &maskUserAnimFail);
+        offSetState      = PropOffset("TransGame.TnInteractActionSetUserInteractState.DesiredState");
+        offHolster       = PropOffset("TransGame.TnInteractActionHolsterWeapon.HolsterWeapon", &maskHolster);
     }
     if (offInterActs < 0) return;
 
     uintptr_t visited[64] = {};
     int visitedN = 0;
-    unsigned patchedAdj = 0, patchedWalk = 0, patchedAnim = 0, patchedUserAnim = 0;
+    unsigned patchedAdj = 0, patchedWalk = 0, patchedAnim = 0, patchedUserAnim = 0, patchedState = 0, patchedHolster = 0;
     auto patchFloat = [](uintptr_t obj, int off, float val) {
         if (off < 0) return;
         *(volatile float*)(obj + off) = val;
@@ -679,9 +805,11 @@ void NeutralizeFuseInteractActions(uintptr_t actor)
         if (!strcmp(cname, "TnInteractActionAdjustUserToInteractLocation")) {
             patchFloat(obj, offAdjDur, 0.001f);
             patchFloat(obj, offAdjSpd, 0.0f);
+            if (offWalkBlock >= 0 && maskWalkBlock) *(volatile uint32_t*)(obj + offWalkBlock) = ReadU32(obj + offWalkBlock) & ~maskWalkBlock;
+            if (offAdjNoCol >= 0 && maskAdjNoCol) *(volatile uint32_t*)(obj + offAdjNoCol) = ReadU32(obj + offAdjNoCol) & ~maskAdjNoCol;
             if (offAdjZ >= 0 && maskAdjZ) *(volatile uint32_t*)(obj + offAdjZ) = ReadU32(obj + offAdjZ) & ~maskAdjZ;
             patchedAdj++;
-            Log("fuse:   InteractAction[%d] cls='%s' obj=%08X (neutralized)", depth, cname, (unsigned)obj);
+            Log("fuse:   InteractAction[%d] cls='%s' obj=%08X (neutralized, non-blocking, keep-collision)", depth, cname, (unsigned)obj);
         } else if (!strcmp(cname, "TnInteractActionWalkUserToInteractLocation")) {
             patchFloat(obj, offWalkSpd, 0.0f);
             if (offWalkBlock >= 0 && maskWalkBlock) *(volatile uint32_t*)(obj + offWalkBlock) = ReadU32(obj + offWalkBlock) & ~maskWalkBlock;
@@ -690,15 +818,32 @@ void NeutralizeFuseInteractActions(uintptr_t actor)
             if (offWalkAdjZH >= 0 && maskWalkAdjZH) *(volatile uint32_t*)(obj + offWalkAdjZH) = ReadU32(obj + offWalkAdjZH) & ~maskWalkAdjZH;
             patchedWalk++;
             Log("fuse:   InteractAction[%d] cls='%s' obj=%08X (speed=0, non-blocking, keep-collision)", depth, cname, (unsigned)obj);
+        } else if (!strcmp(cname, "TnInteractActionSetUserInteractState")) {
+            uint8_t oldSt = (offSetState >= 0) ? *(volatile uint8_t*)(obj + offSetState) : 0;
+            if (offSetState >= 0 && oldSt != 0) {
+                *(volatile uint8_t*)(obj + offSetState) = 0;
+                patchedState++;
+            }
+            Log("fuse:   InteractAction[%d] cls='%s' state=%u->0 obj=%08X", depth, cname, (unsigned)oldSt, (unsigned)obj);
+        } else if (!strcmp(cname, "TnInteractActionHolsterWeapon")) {
+            bool oldH = (offHolster >= 0 && maskHolster) ? ((ReadU32(obj + offHolster) & maskHolster) != 0) : false;
+            if (offHolster >= 0 && maskHolster && oldH) {
+                *(volatile uint32_t*)(obj + offHolster) = ReadU32(obj + offHolster) & ~maskHolster;
+                patchedHolster++;
+            }
+            Log("fuse:   InteractAction[%d] cls='%s' holster=%d->0 obj=%08X", depth, cname, oldH ? 1 : 0, (unsigned)obj);
         } else if (!strcmp(cname, "TnInteractActionPlayAnimationOnUser")) {
             char uan[64] = "-";
             if (offUserAnimName >= 0) FNameStr(ReadU32(obj + offUserAnimName), uan, sizeof uan);
             float len0 = -1.0f;
             if (offUserAnimLen >= 0) ReadField(obj + offUserAnimLen, &len0, 4);
-            patchFloat(obj, offUserAnimLen, 0.01f);
+            if (offWalkBlock >= 0 && maskWalkBlock) *(volatile uint32_t*)(obj + offWalkBlock) = ReadU32(obj + offWalkBlock) & ~maskWalkBlock;
+            if (offUserAnimFail >= 0 && maskUserAnimFail) *(volatile uint32_t*)(obj + offUserAnimFail) = ReadU32(obj + offUserAnimFail) & ~maskUserAnimFail;
+            if (offUserAnimName >= 0) *(volatile uint32_t*)(obj + offUserAnimName) = 0;
+            patchFloat(obj, offUserAnimLen, 0.0f);
             patchFloat(obj, offUserAnimBlend, 0.0f);
             patchedUserAnim++;
-            Log("fuse:   InteractAction[%d] cls='%s' anim='%s' len=%.2f->0.01 obj=%08X",
+            Log("fuse:   InteractAction[%d] cls='%s' anim='%s'->None len=%.2f->0.00 (no-fail, non-blocking) obj=%08X",
                 depth, cname, uan, len0, (unsigned)obj);
         } else if (!strcmp(cname, "TnInteractActionPlayAnimationOnInteract")) {
             char aname[64] = "-";
@@ -729,8 +874,8 @@ void NeutralizeFuseInteractActions(uintptr_t actor)
         if (!act) break;
         walk(walk, act, 0);
     }
-    Log("fuse: InteractActions on %08X patched (adj=%u walk=%u anim=%u userAnim=%u)",
-        (unsigned)actor, patchedAdj, patchedWalk, patchedAnim, patchedUserAnim);
+    Log("fuse: InteractActions on %08X patched (adj=%u walk=%u anim=%u userAnim=%u state=%u holster=%u)",
+        (unsigned)actor, patchedAdj, patchedWalk, patchedAnim, patchedUserAnim, patchedState, patchedHolster);
 }
 
 void UpdateSeatedNativeFusePin(uintptr_t actor)
@@ -758,8 +903,9 @@ void UpdateSeatedNativeFusePin(uintptr_t actor)
 
     static int oAnims = -2, oSeqName = -1, oSeqObj = -1, oCurTime = -1, oRate = -1;
     static int oPlaying = -1, oSeqLen = -1, oChildren = -1, oChildAnim = -1, childSz = 20;
-    static uint32_t mPlaying = 0;
-    static uintptr_t clsSeq = 0, clsBlend = 0;
+    static int oSlotPlaying = -1, oSlotCustomIdx = -1;
+    static uint32_t mPlaying = 0, mSlotPlaying = 0;
+    static uintptr_t clsSeq = 0, clsBlend = 0, clsSlot = 0;
     if (oAnims == -2) {
         oAnims = PropOffset("Engine.SkeletalMeshComponent.Animations");
         oSeqName = PropOffset("Engine.AnimNodeSequence.AnimSeqName");
@@ -770,31 +916,63 @@ void UpdateSeatedNativeFusePin(uintptr_t actor)
         oSeqLen = PropOffset("Engine.AnimSequence.SequenceLength");
         oChildren = PropOffset("Engine.AnimNodeBlendBase.Children");
         oChildAnim = PropOffset("Engine.AnimNodeBlendBase.AnimBlendChild.Anim");
+        oSlotPlaying = PropOffset("Engine.AnimNodeSlot.bIsPlayingCustomAnim", &mSlotPlaying);
+        oSlotCustomIdx = PropOffset("Engine.AnimNodeSlot.CustomChildIdx");
         uintptr_t st = FindObject("Engine.AnimNodeBlendBase.AnimBlendChild");
         int sz = st ? (int)(ReadU32(st + 0x34) & 0xFFFF) : 0;
         if (sz >= 8 && sz <= 64) childSz = sz;
         clsSeq = FindObject("AnimNodeSequence", FindObject("Class"));
         clsBlend = FindObject("Engine.AnimNodeBlendBase");
+        clsSlot = FindObject("Engine.AnimNodeSlot");
     }
 
-    auto findSeq = [&](auto&& self, uintptr_t node, int depth) -> uintptr_t {
-        if (!node || !IsObjValid(node) || depth > 2) return 0;
-        if (clsSeq && IsA(node, clsSeq)) return node;
+    auto scoreSeq = [&](uintptr_t node) -> int {
+        if (!node || !IsObjValid(node) || !clsSeq || !IsA(node, clsSeq)) return -1;
+        char sn[64] = "";
+        if (oSeqName >= 0) FNameStr(ReadU32(node + oSeqName), sn, sizeof sn);
+        uintptr_t aObj = (oSeqObj >= 0) ? ReadU32(node + oSeqObj) : 0;
+        bool playing = (oPlaying >= 0 && mPlaying) ? ((ReadU32(node + oPlaying) & mPlaying) != 0) : false;
+        int sc = 1;
+        if (aObj && IsObjValid(aObj)) sc += 10;
+        if (playing) sc += 20;
+        if (StrContainsCI(sn, "Activate") || StrContainsCI(sn, "Insert") || StrContainsCI(sn, "Fuse")) sc += 40;
+        if (StrContainsCI(sn, "Standby")) sc -= 15;
+        return sc;
+    };
+
+    uintptr_t bestSeq = 0;
+    int bestScore = -1;
+    auto findSeq = [&](auto&& self, uintptr_t node, int depth) -> void {
+        if (!node || !IsObjValid(node) || depth > 4) return;
+        if (clsSeq && IsA(node, clsSeq)) {
+            int sc = scoreSeq(node);
+            if (sc > bestScore) { bestScore = sc; bestSeq = node; }
+            return;
+        }
         if (clsBlend && IsA(node, clsBlend) && oChildren >= 0 && oChildAnim >= 0) {
             uintptr_t cData = ReadU32(node + oChildren);
             uint32_t cNum = ReadU32(node + oChildren + 4);
-            for (uint32_t i = 0; cData >= 0x10000 && i < cNum && i < 12; ++i) {
+            if (cData < 0x10000 || cNum == 0 || cNum > 16) return;
+            // For AnimNodeSlot, inspect custom slot children first (CustomChildIdx and indices >= 1)
+            if (clsSlot && IsA(node, clsSlot) && oSlotPlaying >= 0 && mSlotPlaying &&
+                (ReadU32(node + oSlotPlaying) & mSlotPlaying) != 0) {
+                int cIdx = (oSlotCustomIdx >= 0) ? (int)ReadU32(node + oSlotCustomIdx) : 1;
+                if (cIdx >= 0 && (uint32_t)cIdx < cNum) {
+                    uintptr_t ch = ReadU32(cData + (uint32_t)cIdx * childSz + oChildAnim);
+                    self(self, ch, depth + 1);
+                }
+            }
+            for (uint32_t i = 0; i < cNum; ++i) {
                 uintptr_t ch = ReadU32(cData + i * childSz + oChildAnim);
-                uintptr_t found = self(self, ch, depth + 1);
-                if (found) return found;
+                self(self, ch, depth + 1);
             }
         }
-        return 0;
     };
 
-    uintptr_t seqNode = (oAnims >= 0) ? findSeq(findSeq, ReadU32(targetComp + oAnims), 0) : 0;
+    if (oAnims >= 0) findSeq(findSeq, ReadU32(targetComp + oAnims), 0);
+    uintptr_t seqNode = bestSeq;
     char seq[64] = "-";
-    float oldCt = -1.0f, seqLen = -1.0f, endT = -1.0f;
+    float oldCt = -1.0f, seqLen = -1.0f;
     if (seqNode) {
         if (oSeqName >= 0) FNameStr(ReadU32(seqNode + oSeqName), seq, sizeof seq);
         if (oCurTime >= 0) ReadField(seqNode + oCurTime, &oldCt, 4);
@@ -802,19 +980,41 @@ void UpdateSeatedNativeFusePin(uintptr_t actor)
             uintptr_t animSeq = ReadU32(seqNode + oSeqObj);
             if (animSeq && IsObjValid(animSeq)) ReadField(animSeq + oSeqLen, &seqLen, 4);
         }
-        if (seqLen > 0.04f && isfinite(seqLen)) {
-            endT = seqLen - 0.02f;
-            if (oCurTime >= 0 && oldCt < endT - 0.05f) {
-                *(volatile float*)(seqNode + oCurTime) = endT;
-            }
-            if (oRate >= 0) *(volatile float*)(seqNode + oRate) = 0.0f;
-            if (oPlaying >= 0 && mPlaying) *(volatile uint32_t*)(seqNode + oPlaying) = ReadU32(seqNode + oPlaying) & ~mPlaying;
-        }
     }
 
     float lp[3] = {}, bp[3] = {};
     bool hid = false;
     ComputeCompWorldPoint(targetComp, lp, bp, &hid);
+
+    // Skip the bring/push-in travel phase of FuseActivate once so ONLY the in-socket 90-degree twist plays!
+    // Measured on L01 FuseActivate (5.03 s): seated at 0.32*len (1.61 s), pure 90-deg twist 0.32..0.40*len (1.61..1.99 s),
+    // static idle tail 0.40..1.00*len. Skip travel -> 0.32*len, then skip static tail after 0.46*len settle!
+    if (!hid && seqNode && seqLen > 0.25f && isfinite(seqLen) &&
+        StrContainsCI(seq, "Activate") && !StrContainsCI(seq, "Standby")) {
+        const float twistStart = seqLen * 0.32f;
+        const float twistSettleEnd = seqLen * 0.46f;
+        const bool alreadySkipped = (g_twistSkippedActor == actor && strcmp(g_twistSkippedSeq, seq) == 0);
+        if (!alreadySkipped && oCurTime >= 0 && oldCt >= 0.0f && oldCt < twistStart) {
+            *(volatile float*)(seqNode + oCurTime) = twistStart;
+            if (oRate >= 0) *(volatile float*)(seqNode + oRate) = 1.0f;
+            if (oPlaying >= 0 && mPlaying) *(volatile uint32_t*)(seqNode + oPlaying) = ReadU32(seqNode + oPlaying) | mPlaying;
+            g_twistSkippedActor = actor;
+            g_twistFinishedActor = 0;
+            strncpy_s(g_twistSkippedSeq, seq, _TRUNCATE);
+            Log("fuse: jumped native '%s' to twist start t=%.2f->%.2f/%.2f (in-socket 90-deg twist only)",
+                seq, oldCt, twistStart, seqLen);
+            oldCt = twistStart;
+        } else if (alreadySkipped && g_twistFinishedActor != actor && oCurTime >= 0 &&
+                   oldCt >= twistSettleEnd && oldCt < seqLen - 0.05f) {
+            const float endT = seqLen - 0.02f;
+            *(volatile float*)(seqNode + oCurTime) = endT;
+            g_twistFinishedActor = actor;
+            Log("fuse: native '%s' 90-deg twist finished t=%.2f->%.2f/%.2f (skipping idle tail)",
+                seq, oldCt, endT, seqLen);
+            oldCt = endT;
+        }
+    }
+
     static char s_loggedSeq[64] = "";
     static bool s_loggedHid = true;
     if (actor != loggedNativePinActor) {
@@ -834,14 +1034,93 @@ void UpdateSeatedNativeFusePin(uintptr_t actor)
 
 static DWORD g_collideGuardUntil = 0;
 
+static void ClearPawnInputLocks(uintptr_t pawn)
+{
+    if (!pawn || !IsLiveObject(pawn) || CameraSceneOn()) return;
+    static int oCtrl = -2, oIgnMove = -2, oIgnLook = -2, oCine = -2;
+    static uint32_t mCine = 0;
+    if (oCtrl == -2) {
+        oCtrl = PropOffset("Engine.Pawn.Controller");
+        oIgnMove = PropOffset("Engine.PlayerController.bIgnoreMoveInput");
+        if (oIgnMove < 0) oIgnMove = PropOffset("Engine.Controller.bIgnoreMoveInput");
+        oIgnLook = PropOffset("Engine.PlayerController.bIgnoreLookInput");
+        if (oIgnLook < 0) oIgnLook = PropOffset("Engine.Controller.bIgnoreLookInput");
+        oCine = PropOffset("Engine.PlayerController.bCinematicMode", &mCine);
+    }
+    if (oCtrl > 0) {
+        uintptr_t ctrl = ReadU32(pawn + oCtrl);
+        if (ctrl && IsObjValid(ctrl)) {
+            if (oIgnMove > 0 && *(volatile uint8_t*)(ctrl + oIgnMove) != 0)
+                *(volatile uint8_t*)(ctrl + oIgnMove) = 0;
+            if (oIgnLook > 0 && *(volatile uint8_t*)(ctrl + oIgnLook) != 0)
+                *(volatile uint8_t*)(ctrl + oIgnLook) = 0;
+            if (oCine > 0 && mCine && (ReadU32(ctrl + oCine) & mCine) != 0)
+                *(volatile uint32_t*)(ctrl + oCine) = ReadU32(ctrl + oCine) & ~mCine;
+        }
+    }
+}
+
+static void StopPawnFuseAnimSlots(uintptr_t pawn)
+{
+    if (!pawn || !IsLiveObject(pawn) || CameraSceneOn()) return;
+    static int oForm = -2, oAnim = -2, oPlayers = -2, oSlot = -2, oPlaying = -2;
+    static int oChildren = -2, oCustomIdx = -2, oAbcAnim = -2, abcSz = 0, oSeqName = -2;
+    static uint32_t mPlaying = 0;
+    static uintptr_t clsSeq = 0;
+    if (oForm == -2) {
+        oForm      = PropOffset("TransGame.TnPawn._RobotForm");
+        oAnim      = PropOffset("TransGame.TnRobotForm._Animator");
+        oPlayers   = PropOffset("TransGame.TnRobotAnimator.Players");
+        oSlot      = PropOffset("TransGame.TnCustomAnimationPlayer.Slot");
+        oPlaying   = PropOffset("Engine.AnimNodeSlot.bIsPlayingCustomAnim", &mPlaying);
+        oChildren  = PropOffset("Engine.AnimNodeBlendBase.Children");
+        oCustomIdx = PropOffset("Engine.AnimNodeSlot.CustomChildIdx");
+        oAbcAnim   = PropOffset("Engine.AnimNodeBlendBase.AnimBlendChild.Anim");
+        uintptr_t abcStruct = FindObject("Engine.AnimNodeBlendBase.AnimBlendChild");
+        abcSz = abcStruct ? (int)(ReadU32(abcStruct + 0x34) & 0xFFFF) : 0;
+        oSeqName = PropOffset("Engine.AnimNodeSequence.AnimSeqName");
+        clsSeq   = FindObject("Engine.AnimNodeSequence");
+    }
+    if (oForm < 0 || oAnim < 0 || oPlayers < 0 || oSlot < 0 || oPlaying < 0 || !mPlaying ||
+        oChildren < 0 || oAbcAnim < 0 || abcSz < 12 || abcSz > 64 || oSeqName < 0 || !clsSeq)
+        return;
+    uintptr_t form = ReadU32(pawn + oForm);
+    uintptr_t anim = (form && IsLiveObject(form)) ? ReadU32(form + oAnim) : 0;
+    if (!anim || !IsLiveObject(anim)) return;
+    uintptr_t pData = ReadU32(anim + oPlayers);
+    uint32_t pNum = ReadU32(anim + oPlayers + 4);
+    for (uint32_t pi = 0; pData >= 0x10000 && pi < pNum && pi < 16; ++pi) {
+        uintptr_t pl = ReadU32(pData + pi * 4);
+        if (!pl || !IsLiveObject(pl)) continue;
+        uintptr_t sl = ReadU32(pl + oSlot);
+        if (!sl || !IsLiveObject(sl)) continue;
+        if ((ReadU32(sl + oPlaying) & mPlaying) == 0) continue;
+        uintptr_t cData = ReadU32(sl + oChildren);
+        uint32_t cNum = ReadU32(sl + oChildren + 4);
+        if (cData < 0x10000 || cNum == 0 || cNum > 16) continue;
+        for (uint32_t ci = 1; ci < cNum; ++ci) {
+            uintptr_t ch = ReadU32(cData + ci * abcSz + oAbcAnim);
+            if (!ch || !IsLiveObject(ch) || !IsA(ch, clsSeq)) continue;
+            char seqNm[64] = "";
+            if (!FNameStr(ReadU32(ch + oSeqName), seqNm, sizeof seqNm) || !seqNm[0]) continue;
+            if (StrContainsCI(seqNm, "Fuse") || StrContainsCI(seqNm, "Interact")) {
+                EngineStopSlotAnim(sl, 0.0f);
+                Log("fuse: stopped stray pawn slot anim '%s' on slot %08X", seqNm, (unsigned)sl);
+                break;
+            }
+        }
+    }
+}
+
 static void EnsurePawnCollisionIntact(uintptr_t pawn)
 {
     if (!pawn || !IsLiveObject(pawn)) return;
-    static int oColW = -2, oColA = -2;
+    static int oColW = -2, oColA = -2, oPhys = -2;
     static uint32_t mColW = 0, mColA = 0;
     if (oColW == -2) {
         oColW = PropOffset("Engine.Actor.bCollideWorld", &mColW);
         oColA = PropOffset("Engine.Actor.bCollideActors", &mColA);
+        oPhys = PropOffset("Engine.Actor.Physics");
     }
     if (oColW >= 0 && mColW) {
         uint32_t v = ReadU32(pawn + oColW);
@@ -855,6 +1134,13 @@ static void EnsurePawnCollisionIntact(uintptr_t pawn)
         if ((v & mColA) == 0) {
             *(volatile uint32_t*)(pawn + oColA) = v | mColA;
             Log("fuse: restored pawn bCollideActors=1");
+        }
+    }
+    if (oPhys >= 0 && !CameraSceneOn()) {
+        uint8_t ph = *(volatile uint8_t*)(pawn + oPhys);
+        if (ph == 0 || ph == 7) {
+            *(volatile uint8_t*)(pawn + oPhys) = 1;
+            Log("fuse: restored pawn Physics %u->1 (PHYS_Walking)", (unsigned)ph);
         }
     }
 }
@@ -914,18 +1200,9 @@ void FuseHoldUpdate(uintptr_t actor, uintptr_t pawn)
         memcpy((void*)(actor + g_off.desired), d, sizeof d);
         *(volatile int*)(actor + g_off.desiredRot + 4) = (pRot[1] - aRot[1]) & 0xFFFF;
     }
-    if (insertedAt && GetTickCount() - insertedAt >= 150u && !CameraSceneOn()) {
-        static int oCtrl = -2, oIgnMove = -2;
-        if (oCtrl == -2) {
-            oCtrl = PropOffset("Engine.Pawn.Controller");
-            oIgnMove = PropOffset("Engine.PlayerController.bIgnoreMoveInput");
-            if (oIgnMove < 0) oIgnMove = PropOffset("Engine.Controller.bIgnoreMoveInput");
-        }
-        if (oCtrl > 0 && oIgnMove > 0) {
-            uintptr_t ctrl = ReadU32(pawn + oCtrl);
-            if (ctrl && IsObjValid(ctrl) && *(volatile uint8_t*)(ctrl + oIgnMove) != 0)
-                *(volatile uint8_t*)(ctrl + oIgnMove) = 0;
-        }
+    if (insertedAt && !CameraSceneOn()) {
+        ClearPawnInputLocks(pawn);
+        StopPawnFuseAnimSlots(pawn);
     }
 }
 
@@ -968,6 +1245,38 @@ void FuseUpdate(uintptr_t pawn)
     InitOffsets();
     if (pawn && g_collideGuardUntil && (int)(g_collideGuardUntil - GetTickCount()) > 0)
         EnsurePawnCollisionIntact(pawn);
+
+    bool pinUpdatedThisFrame = false;
+    // Keep post-insert fuse twist & player-freedom guards running even after TnInteractFuseBox sets _Disabled=1!
+    if (g_postInsertActor && g_postInsertAt) {
+        const DWORD postElapsed = GetTickCount() - g_postInsertAt;
+        if (postElapsed < 4500u && ActorAlive(g_postInsertActor)) {
+            if (pawn) {
+                EnsurePawnCollisionIntact(pawn);
+                if (postElapsed < 2000u && !CameraSceneOn()) {
+                    ClearPawnInputLocks(pawn);
+                    StopPawnFuseAnimSlots(pawn);
+                }
+            }
+            bool boxDisabled = (g_off.disabled >= 0 && g_off.disabledMask &&
+                                (ReadU32(g_postInsertActor + g_off.disabled) & g_off.disabledMask) != 0);
+            bool hasUsers = (g_off.users >= 0 && ReadU32(g_postInsertActor + g_off.users + 4) > 0);
+            if (boxDisabled || hasUsers || (insertedNativeFuse && !WeaponsHoldingFuse())) {
+                if (!g_insertAccepted.exchange(true, std::memory_order_acq_rel)) {
+                    Log("fuse: insert accepted in %u ms (disabled=%d users=%d holdingFuse=%d) -> player free",
+                        (unsigned)postElapsed, boxDisabled ? 1 : 0, hasUsers ? 1 : 0, WeaponsHoldingFuse() ? 1 : 0);
+                }
+            }
+            UpdateSeatedNativeFusePin(g_postInsertActor);
+            pinUpdatedThisFrame = true;
+        } else {
+            g_postInsertActor = 0;
+            g_postInsertAt = 0;
+            g_twistSkippedActor = 0;
+            g_twistFinishedActor = 0;
+            g_twistSkippedSeq[0] = 0;
+        }
+    }
     if (!pawn || !WeaponsRobotForm()) {
         SetSite(0);
         RestoreFuseMesh();
@@ -1075,10 +1384,10 @@ void FuseUpdate(uintptr_t pawn)
         FuseHoldUpdate(actor, pawn);
         UpdateFuseMeshInHand(actor, pawn, heldNow, insertingNow);
     } else if (nativeInsertActive || (WeaponsHoldingFuse() && insertingNow)) {
-        // Native fuse insertion: neutralize auto-walk AND scrub AttachedMeshes straight to seated end pose!
+        // Native fuse insertion: neutralize auto-walk AND jump AttachedMeshes straight to in-socket 90-deg twist!
         FuseHoldUpdate(actor, pawn);
         RestoreFuseMesh();
-        UpdateSeatedNativeFusePin(actor);
+        if (!pinUpdatedThisFrame) UpdateSeatedNativeFusePin(actor);
     } else if (WeaponsHoldingFuse()) {
         // Continuously track player stance & relax conditions BEFORE Use starts so WalkUser finishes in 0 ms at current spot!
         RestoreNativeFusePin();
@@ -1131,8 +1440,11 @@ bool FuseInput(bool eligible, const bool fresh[2], const bool down[2], const VRH
         return false;
     }
     if (insertedAt && now - insertedAt < 1200) {
-        use = true;
-        return true;
+        if (!g_insertAccepted.load(std::memory_order_acquire) && now - insertedAt < 500) {
+            use = true;
+            return true;
+        }
+        return false;
     }
     int held = holding.load(std::memory_order_acquire);
     if (held >= 0 && (!down[held] || !hands[held].valid)) {
@@ -1165,6 +1477,12 @@ bool FuseInput(bool eligible, const bool fresh[2], const bool down[2], const VRH
                 insertedAt = now;
                 insertedNativeFuse = true;
                 loggedNativePinActor = 0;
+                g_insertAccepted.store(false, std::memory_order_release);
+                g_postInsertActor = fuseSite;
+                g_postInsertAt = now;
+                g_twistSkippedActor = 0;
+                g_twistFinishedActor = 0;
+                g_twistSkippedSeq[0] = 0;
                 use = true;
                 Log("fuse: physically inserted held TnWeaponFuse with %s hand (prox), triggering native Use",
                     hand ? "right" : "left");
@@ -1209,6 +1527,12 @@ bool FuseInput(bool eligible, const bool fresh[2], const bool down[2], const VRH
         VRBuzz(held, 0.85f, 0.09f);
         holding.store(-1, std::memory_order_release);
         insertedAt = now;
+        g_insertAccepted.store(false, std::memory_order_release);
+        g_postInsertActor = fuseSite;
+        g_postInsertAt = now;
+        g_twistSkippedActor = 0;
+        g_twistFinishedActor = 0;
+        g_twistSkippedSeq[0] = 0;
         use = true;
         Log("fuse: physically inserted 3D fuse into socket (no auto-walk), triggering native Use");
     }
@@ -1227,9 +1551,20 @@ void FuseOnWorldUnload()
     g_dumpedBox = 0;
     g_scannedSite = 0;
     memset(g_fuseSites, 0, sizeof g_fuseSites);
+    memset(g_fuseCls, 0, sizeof g_fuseCls);
+    memset(g_fuseClsName04, 0, sizeof g_fuseClsName04);
+    memset(g_fuseCid, 0, sizeof g_fuseCid);
+    memset(g_verifiedFuse, 0, sizeof g_verifiedFuse);
+    g_verifiedFuseNext = 0;
     holding.store(-1, std::memory_order_release);
     std::lock_guard<std::mutex> lock(fuseMutex);
     insertedAt = 0;
     insertedNativeFuse = false;
     loggedNativePinActor = 0;
+    g_insertAccepted.store(false, std::memory_order_release);
+    g_postInsertActor = 0;
+    g_postInsertAt = 0;
+    g_twistSkippedActor = 0;
+    g_twistFinishedActor = 0;
+    g_twistSkippedSeq[0] = 0;
 }

@@ -185,6 +185,10 @@ void PerfEndFrame()
 
 static void StereoAuditDump()
 {
+    long dofCalls = 0, dofZeroed = 0, mbBlk = 0, mbProxyBlk = 0;
+    EnginePostProcessStats(dofCalls, dofZeroed, mbBlk, mbProxyBlk);
+    Log("stereoaudit: cfg MotionBlur=%d DepthOfField=%d | hooks dofCalls=%ld dofZeroed=%ld mbShownBlocked=%ld mbProxyBlocked=%ld",
+        g_cfg.motionBlur, g_cfg.depthOfField, dofCalls, dofZeroed, mbBlk, mbProxyBlk);
     uintptr_t lpCls = FindObject("Engine.LocalPlayer");
     int ppChainOff = PropOffset("Engine.LocalPlayer.PlayerPostProcess");
     int curPPOff = PropOffset("Engine.LocalPlayer.CurrentPPInfo");
@@ -1887,6 +1891,9 @@ static void RunLine(const char* line)
     } else if (sscanf_s(line, "motionblur %f", &v) == 1) {
         g_cfg.motionBlur = v != 0.0f ? 1 : 0;
         Log("debug: MotionBlur %d", g_cfg.motionBlur);
+    } else if (sscanf_s(line, "dof %f", &v) == 1) {
+        g_cfg.depthOfField = v != 0.0f ? 1 : 0;
+        Log("debug: DepthOfField %d", g_cfg.depthOfField);
     } else if (!strncmp(line, "perflog", 7)) {
         float secs = 5.0f;
         char csv[260] = "";
