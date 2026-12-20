@@ -4,7 +4,7 @@
 [![Платформа](https://img.shields.io/badge/platform-Windows%20PC%20%7C%20OpenXR-0078D6?style=flat-square)](https://github.com/liper76/TFOC-VR/releases/latest)
 [![Игра](https://img.shields.io/badge/game-Transformers%3A%20Fall%20of%20Cybertron-E65100?style=flat-square)](https://github.com/liper76/TFOC-VR)
 
-Полноценный **6-DoF PC VR-мод и кроссплей-мультиплеер** для **Transformers: Fall of Cybertron** (Steam, 2012). Изначально портирован с [TWFC-VR](https://github.com/liper76/TWFC-VR) и расширен физикой тела в духе Boneworks, боевыми механиками гигантов, живым 3D-ангаром меню и редактором персонажей, панелью T.E.C.H. на предплечье, мультиплеером через Steam Spacewar / LAN, 3D proximity голосовым чатом, синхронизацией `Remote VR IK` и режимом **«Босс 1v4»**.
+Полноценный **6-DoF PC VR-мод и кроссплей-мультиплеер** для **Transformers: Fall of Cybertron** (Steam, 2012). 
 
 **[Скачать последний релиз (v0.4.0)](https://github.com/liper76/TFOC-VR/releases/latest)** · **[English version](README.md)**
 
