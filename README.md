@@ -118,8 +118,9 @@ Neither installer modifies your original `Binaries\TFOC.exe` — your stock flat
 | `_vrmod\src\` | Mod C++ sources (`xinput1_3.dll`, `tfocvr_steam_bridge.exe`, `tfocvr_xrprobe.exe`, MSVC x86) |
 | `_vrmod\build.bat` | Compiles DLL, Steam bridge & OpenXR probe and deploys to `BinariesVR\` |
 | `_vrmod\installer\` | Builds both `TFOC-VR-Setup.exe` & `TFOC-VR-Multiplayer-Setup.exe` into `_vrmod\dist\` |
-| `_vrmod\docs\` | Controller render, domain map (`DOMAINS.md`), and generated `controls_en.png` / `controls_ru.png` |
-| `_vrmod\tools\` | MockXR test scripts, off-screen runner, memory inspection utilities |
+| `_vrmod\assets\vr_icons\` | Runtime VR controller & action icon PNGs |
+| `_vrmod\docs\` | Controller diagram assets (`controllers_photo.png`, `controls_en.png`, `controls_ru.png`) |
+| `_vrmod\sdk\` | Multiplayer Modding SDK (Blender add-on, CLI packer, example mods) |
 | `BinariesVR\dgVoodoo.conf` | Pre-tuned dgVoodoo configuration used by VR mode |
 
 ## Building from Source

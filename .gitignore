@@ -12,11 +12,22 @@
 /BinariesVR/*
 !/BinariesVR/dgVoodoo.conf
 
-# mod sources, tools and notes
+# mod sources, assets, installer and SDK
 !/_vrmod/
 /_vrmod/backup/
 /_vrmod/build/
 /_vrmod/dist/
+
+# internal dev notes, agent skills, MockXR tests & tools (kept local only)
+/_vrmod/HANDOFF.md
+/_vrmod/ROADMAP.md
+/_vrmod/TAKEOVER_*.md
+/_vrmod/VR_DESIGN.md
+/_vrmod/build_log.bat
+/_vrmod/docs/DOMAINS.md
+/_vrmod/skills/
+/_vrmod/tests/
+/_vrmod/tools/
 
 # build outputs and run artefacts
 *.dll

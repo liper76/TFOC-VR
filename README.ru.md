@@ -118,8 +118,9 @@
 | `_vrmod\src\` | Исходники мода на C++ (`xinput1_3.dll`, `tfocvr_steam_bridge.exe`, `tfocvr_xrprobe.exe`, MSVC x86) |
 | `_vrmod\build.bat` | Сборка DLL, Steam-моста и OpenXR-пробы с копированием в `BinariesVR\` |
 | `_vrmod\installer\` | Сборка обоих установщиков (`TFOC-VR-Setup.exe` и `TFOC-VR-Multiplayer-Setup.exe`) в `_vrmod\dist\` |
-| `_vrmod\docs\` | Базовый рендер контроллеров, карта доменов (`DOMAINS.md`) и схемы `controls_en.png` / `controls_ru.png` |
-| `_vrmod\tools\` | Скрипты автотестов в MockXR, отладки и переноса окна |
+| `_vrmod\assets\vr_icons\` | Иконки кнопок и действий VR-контроллеров |
+| `_vrmod\docs\` | Графика раскладок управления (`controllers_photo.png`, `controls_en.png`, `controls_ru.png`) |
+| `_vrmod\sdk\` | SDK для модов мультиплеера (аддон Blender, CLI-инструменты, примеры) |
 | `BinariesVR\dgVoodoo.conf` | Конфигурация dgVoodoo для VR-режима |
 
 ## Сборка из исходников
