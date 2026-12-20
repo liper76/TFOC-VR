@@ -29,23 +29,23 @@ Neither installer modifies your original `Binaries\TFOC.exe` — your stock flat
 - Installs into an isolated `BinariesMP\` folder next to `Binaries\` (leaves both `Binaries\` and `BinariesVR\` untouched).
 - **No VR headset or OpenXR required.** Runs natively at your monitor resolution with standard mouse, keyboard, and Alt+Tab behavior (`Enabled=0`, `AlwaysFocused=0`, `-flat`).
 - Lets flatscreen PC friends:
-  - Open the **F9 Server Browser / Host Overlay** (Steam Spacewar `480` lobbies, LAN, Direct IP, Steam friend invites).
-  - Host or join **Boss Mode 1v4 (VR Bruticus vs. 4 Hunters)**, Escalation, and PvP (including **19 ported WFC maps**).
+  - Open the **F9 Server Browser / Host Overlay** (Steam lobbies, LAN, Direct IP, Steam friend invites).
+  - Host or join **Boss Mode 1v4 (VR Bruticus vs. 4 Hunters)**, Escalation, and PvP.
   - Use **3D proximity voice chat** and **All/Team text chat (`T`/`Y`)** with custom nicknames.
   - See VR players' live head, arm, hand, finger, and weapon movements in third person (**Remote VR IK**).
 - Writes `Launch Multiplayer.bat` / `Запуск Мультиплеера.bat`, instructions, and a Desktop shortcut (**Transformers FOC Multiplayer**).
 
-> **Note:** Both installers bundle `tfocvr_steam_bridge.exe` inside `steam_bridge\` and copy your local `Steam_api.dll` automatically so Steam Spacewar (`AppID 480`) matchmaking works out of the box.
+> **Note:** Both installers bundle `tfocvr_steam_bridge.exe` inside `steam_bridge\` and copy your local `Steam_api.dll` automatically so Steam matchmaking works out of the box.
 
 ---
 
 ## Features
 
 - **Full VR Campaign & Cutscene Adaptation**
-  - Seamless 1P cutscenes with smooth Titanfall 2 VR-style head tracking, instant VR IK handoff on exit, zero stray dash/somersault inputs, and automatic suppression of redundant PC control-confirm popups.
+  - Seamless 1P cutscenes with smooth first-person head tracking, instant VR IK handoff on exit, zero stray dash/somersault inputs, and automatic suppression of redundant PC control-confirm popups.
   - **Physical interactions:** grip-only campaign levers (no accidental `X` trigger), hand-held fuses, det-packs, mounted/Metroplex/ship turrets (unified reticle + power HUD, right-stick banking on ship turrets, locked cutscene turrets protected from accidental exit), and **Jazz's haptic/SFX grappling hook** (zero weapon-aim hijack).
 - **6-DoF Body IK, Forearm T.E.C.H. & Physics**
-  - `ArmFit` + one-click **T-Pose auto-calibration**, default proportional slim arms (`ArmWidth=0.75`), finger tracking on free hands, real crouch (`CrouchLegs`) + right-stick smooth crouch, wall/ledge climbing (including mid-jump), and Alyx-style hand wall collisions.
+  - `ArmFit` + one-click **T-Pose auto-calibration**, default proportional slim arms (`ArmWidth=0.75`), finger tracking on free hands, real crouch (`CrouchLegs`) + right-stick smooth crouch, wall/ledge climbing (including mid-jump), and physical hand wall collisions.
   - **Forearm T.E.C.H. Wrist HUD:** auto-fitted to each character's forearm surface using authentic in-game gadget `Texture2D` icons and translucent holo-glass tooltips.
   - **Per-poly 3D surface grabbing:** grab crates, debris, ammo, medkits, weapons, and fuses right at their real mesh surface (with held-item rotation tracking and remote force-pull).
   - Live body/IK preview inside Pause and Teletraan-1 menus.
@@ -61,7 +61,7 @@ Neither installer modifies your original `Binaries\TFOC.exe` — your stock flat
   - Live 3D `UI_CustomCharacter_m` Hangar main menu & Teletraan-1 VR Character Creator with miniature/1:1 pinch scaling and 360° VR Menu Room domes.
   - Progression-safe **All-DLC Unlocker** (keeps stock MP XP progression and backs up original files).
 - **Crossplay Multiplayer, Voice & Boss Mode 1v4**
-  - Runtime `IpDrv.TcpNetDriver` switch (`NetUseTcpDriver=1`), Steam Spacewar `480` lobby browser + P2P UDP tunnel, LAN broadcast + Direct IP, **Remote VR IK**, **3D proximity voice chat** (chest radio PTT), **All/Team text chat (`T`/`Y`)**, custom nicknames with RU/EN VR keyboard, **19 ported WFC MP/Escalation maps**, and **Boss Mode 1v4** (VR Bruticus vs. 4 Hunters).
+  - Runtime `IpDrv.TcpNetDriver` switch (`NetUseTcpDriver=1`), Steam lobby browser + P2P UDP tunnel, LAN broadcast + Direct IP, **Remote VR IK**, **3D proximity voice chat** (chest radio PTT), **All/Team text chat (`T`/`Y`)**, custom nicknames with RU/EN VR keyboard, and **Boss Mode 1v4** (VR Bruticus vs. 4 Hunters).
 
 ---
 
@@ -97,7 +97,7 @@ Neither installer modifies your original `Binaries\TFOC.exe` — your stock flat
 | **`Menu + B`** | Toggle **Gun Grip Calibration** (or **Vehicle / T-Rex Seat Calibration** when transformed) |
 | **`Menu + Left Stick ← / →`** | Quick trigger Offensive / Defensive T.E.C.H. |
 | **`Menu + R3`** | Backup / QTE Melee |
-| **Physical Punch / Sword Swing** | Swing left (or empty right) hand forward for Boneworks contact melee; thrust/slash with Grimlock's sword to impale |
+| **Physical Punch / Sword Swing** | Swing left (or empty right) hand forward for physical contact melee; thrust/slash with Grimlock's sword to impale |
 | **Two-Hand Gun Raise** | Raise a two-handed weapon to eye level for automatic **Physical ADS** (`PhysicalAim=1`) |
 | **Chest-Spread Gesture** | Squeeze and spread both grips outward to transform |
 | **`F9`** *(PC monitor / Flatscreen Companion)* | Open / close the **Server Browser, Host & Boss Mode 1v4** overlay (`Esc` closes) |
@@ -140,4 +140,4 @@ Neither installer modifies your original `Binaries\TFOC.exe` — your stock flat
 - **dgVoodoo 2** by Dege
 - **MinHook** by Tsuda Kageyu
 - **OpenXR SDK** by The Khronos Group
-- Based on [TWFC-VR](https://github.com/liper76/TWFC-VR). *Transformers: Fall of Cybertron* is © Hasbro / Activision; this repository contains **zero game assets or copyrighted binaries**.
+- *Transformers: Fall of Cybertron* is © Hasbro / Activision; this repository contains **zero game assets or copyrighted binaries**.
