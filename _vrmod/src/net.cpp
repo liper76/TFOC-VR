@@ -684,48 +684,49 @@ bool g_disconnectHookInstalled = false;
 volatile DWORD g_voluntaryLeaveUntil = 0;   // user clicked "Exit to Main Menu": pass disconnect hooks through
 volatile DWORD g_lobbyEntryUntil = 0;       // joining/hosting TcpNetDriver match: guard during early travel
 
+template <typename T>
+static bool NetRdVal(uintptr_t addr, T& out)
+{
+    if (addr < 0x10000u) return false;
+    SIZE_T got = 0;
+    return ReadProcessMemory(GetCurrentProcess(), (LPCVOID)addr, &out, sizeof(T), &got) && got == sizeof(T);
+}
+
 // `selfPlus10` in TFOC's Demonware helpers (+0x57BC70 / +0x5D7480 / +0x675300 / +0x7674D0) is Actor+0x10,
 // so WorldInfo is at +0x94 (Actor+0xA4) and WorldInfo->NetMode is at +0x3E4.
 static int ReadNetModeFromSelfPlus10(const void* selfPlus10)
 {
     if ((uintptr_t)selfPlus10 < 0x10000u) return -1;
-    __try {
-        const uintptr_t wi = *(const uintptr_t*)((const uint8_t*)selfPlus10 + 0x94u);
-        if (wi < 0x10000u) return -1;
-        const uint8_t nm = *(const uint8_t*)(wi + 0x3E4u);
-        return (nm <= 3u) ? (int)nm : -1;
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        return -1;
-    }
+    uintptr_t wi = 0;
+    if (!NetRdVal((uintptr_t)selfPlus10 + 0x94u, wi) || wi < 0x10000u) return -1;
+    uint8_t nm = 0xFFu;
+    if (!NetRdVal(wi + 0x3E4u, nm)) return -1;
+    return (nm <= 3u) ? (int)nm : -1;
 }
 
 static bool ReadGWorldNetState(int* outNetMode, bool* outHasNetDriver)
 {
     if (outNetMode) *outNetMode = -1;
     if (outHasNetDriver) *outHasNetDriver = false;
-    __try {
-        const uintptr_t base = (uintptr_t)GetModuleHandleW(nullptr);
-        if (!base) return false;
-        const uintptr_t gw = *(const uintptr_t*)(base + kRvaGWorld);
-        if (gw < 0x10000u) return false;
-        const uintptr_t netDrv = *(const uintptr_t*)(gw + 0x158u);
-        if (outHasNetDriver) *outHasNetDriver = (netDrv >= 0x10000u);
-        const uintptr_t level = *(const uintptr_t*)(gw + 0x40u);
-        if (level >= 0x10000u) {
-            const uintptr_t actorsData = *(const uintptr_t*)(level + 0x28u);
-            const int actorsNum = *(const int*)(level + 0x2Cu);
-            if (actorsData >= 0x10000u && actorsNum > 0) {
-                const uintptr_t wi = *(const uintptr_t*)actorsData;
-                if (wi >= 0x10000u) {
-                    const uint8_t nm = *(const uint8_t*)(wi + 0x3E4u);
-                    if (outNetMode && nm <= 3u) *outNetMode = (int)nm;
-                }
-            }
+    const uintptr_t base = (uintptr_t)GetModuleHandleW(nullptr);
+    if (!base) return false;
+    uintptr_t gw = 0;
+    if (!NetRdVal(base + kRvaGWorld, gw) || gw < 0x10000u) return false;
+    uintptr_t netDrv = 0;
+    if (outHasNetDriver && NetRdVal(gw + 0x158u, netDrv)) *outHasNetDriver = (netDrv >= 0x10000u);
+    uintptr_t level = 0;
+    if (NetRdVal(gw + 0x40u, level) && level >= 0x10000u) {
+        uintptr_t actorsData = 0;
+        int actorsNum = 0;
+        if (NetRdVal(level + 0x28u, actorsData) && NetRdVal(level + 0x2Cu, actorsNum) &&
+            actorsData >= 0x10000u && actorsNum > 0) {
+            uintptr_t wi = 0;
+            uint8_t nm = 0xFFu;
+            if (NetRdVal(actorsData, wi) && wi >= 0x10000u && NetRdVal(wi + 0x3E4u, nm) && outNetMode && nm <= 3u)
+                *outNetMode = (int)nm;
         }
-        return true;
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        return false;
     }
+    return true;
 }
 
 static int LiveGameNetMode()
@@ -1254,13 +1255,15 @@ void __fastcall HookProcessEvent(void* obj, void*, void* func, void* parms, void
     NativeUiPump(obj, func);
     if (BossModeShouldSuppressServerMove((uintptr_t)obj, (uintptr_t)func)) return;
     if (BodyIsBruticus() && VRKickPhase() <= 0.001f && obj && func && parms) {
-        static uintptr_t s_fnDestOnCol = 0, s_fnActorBump = 0, s_fnActorTouch = 0, s_clsDestBase = 0;
+        static uintptr_t s_fnDestOnCol = 0, s_fnActorBump = 0, s_fnActorTouch = 0, s_clsDestBase = 0, s_clsDestWorld = 0;
         static int s_oColOther = 0;
         static DWORD s_colAt = 0;
-        if (!s_clsDestBase || !IsLiveObject(s_clsDestBase)) {
+        uintptr_t curColWorld = PullWorld();
+        if (!s_clsDestBase || curColWorld != s_clsDestWorld) {
             DWORD nowC = GetTickCount();
             if (!s_colAt || nowC - s_colAt > 3000u) {
                 s_colAt = nowC;
+                s_clsDestWorld = curColWorld;
                 s_clsDestBase = FindObject("HM_Engine.HmDestructibleActorBase");
                 s_fnDestOnCol = FindObject("HM_Engine.HmDestructibleActorBase.OnCollision");
                 s_fnActorBump = FindObject("Engine.Actor.Bump");
@@ -1274,7 +1277,8 @@ void __fastcall HookProcessEvent(void* obj, void*, void* func, void* parms, void
         }
         uintptr_t f = (uintptr_t)func, o = (uintptr_t)obj;
         if (s_clsDestBase &&
-            ((s_fnDestOnCol && f == s_fnDestOnCol) || ((f == s_fnActorBump || f == s_fnActorTouch) && IsA(o, s_clsDestBase)))) {
+            (f == s_fnDestOnCol || f == s_fnActorBump || f == s_fnActorTouch) &&
+            (f == s_fnDestOnCol || IsA(o, s_clsDestBase))) {
             uintptr_t other = *(uintptr_t*)((uint8_t*)parms + (f == s_fnDestOnCol ? s_oColOther : 0));
             uintptr_t fp = CameraPlayerPawn();
             if (fp && other == fp) return;
@@ -1290,17 +1294,21 @@ void __fastcall HookProcessEvent(void* obj, void*, void* func, void* parms, void
         static uint32_t s_getMuzFnName = 0;
         static int s_getMuzRetOff = -2;
         static int s_getMuzLogged = 0;
+        static DWORD s_getMuzTryAt = 0;
         if (func && parms) {
-            uint32_t fnName = ReadU32((uintptr_t)func + 0x04);
-            if (s_getMuzFnName == 0 && fnName != 0) {
-                char fnStr[64] = {};
-                if (ObjName((uintptr_t)func, fnStr, sizeof fnStr) && !_stricmp(fnStr, "GetMuzzleLocation")) {
-                    s_getMuzFnName = fnName;
-                    s_getMuzRetOff = PropOffset("TransGame.TnWeapon.GetMuzzleLocation.ReturnValue");
-                    if (s_getMuzRetOff < 0) s_getMuzRetOff = 0;
+            if (s_getMuzFnName == 0) {
+                DWORD nowM = GetTickCount();
+                if (!s_getMuzTryAt || nowM - s_getMuzTryAt >= 2000u) {
+                    s_getMuzTryAt = nowM ? nowM : 1u;
+                    uintptr_t fnObj = FindObject("TransGame.TnWeapon.GetMuzzleLocation");
+                    if (fnObj) {
+                        s_getMuzFnName = ReadU32(fnObj + 0x04);
+                        s_getMuzRetOff = PropOffset("TransGame.TnWeapon.GetMuzzleLocation.ReturnValue");
+                        if (s_getMuzRetOff < 0) s_getMuzRetOff = 0;
+                    }
                 }
             }
-            if (s_getMuzFnName != 0 && fnName == s_getMuzFnName) {
+            if (s_getMuzFnName != 0 && *(const uint32_t*)((const uint8_t*)func + 0x04) == s_getMuzFnName) {
                 g_origProcessEvent(obj, func, parms, result);
                 float muzW[3] = {};
                 if (BodyWeaponMuzzleWorld(muzW)) {
@@ -3240,8 +3248,10 @@ DWORD WINAPI NetPoseThread(LPVOID)
                 }
             }
 
-            // Refresh multiplayer session state for thread-safe voice/radio/chat gating
-            {
+            // Refresh multiplayer session state for thread-safe voice/radio/chat gating (throttled 500 ms)
+            static DWORD s_lastMpProbeAt = 0;
+            if (!s_lastMpProbeAt || (now - s_lastMpProbeAt) >= 500u) {
+                s_lastMpProbeAt = now ? now : 1u;
                 int gwNm = -1;
                 bool gwDrv = false;
                 const bool haveGw = ReadGWorldNetState(&gwNm, &gwDrv);
@@ -3252,10 +3262,12 @@ DWORD WINAPI NetPoseThread(LPVOID)
                 }
                 g_hasNetSessionAtomic.store(hasNetSess, std::memory_order_relaxed);
                 bool mpMap = false;
-                if (uintptr_t pc = CameraPlayerController()) {
-                    char ppath[160] = "";
-                    if (ObjPath(pc, ppath, sizeof ppath)) {
-                        mpMap = !_strnicmp(ppath, "MP_", 3) || !_strnicmp(ppath, "ESC_", 4) || !_strnicmp(ppath, "UI_Lobby", 8);
+                if (hasNetSess || (haveGw && (gwNm >= 1 || gwDrv))) {
+                    if (uintptr_t pc = CameraPlayerController()) {
+                        char ppath[160] = "";
+                        if (ObjPath(pc, ppath, sizeof ppath)) {
+                            mpMap = !_strnicmp(ppath, "MP_", 3) || !_strnicmp(ppath, "ESC_", 4) || !_strnicmp(ppath, "UI_Lobby", 8);
+                        }
                     }
                 }
                 bool mp = false;
@@ -5482,32 +5494,32 @@ bool ReadGWorldTuneState(uintptr_t& outNetDrv,
     outNetDrv = outActorsData = outWorldInfo = 0;
     outActorsNum = 0;
     outNetMode = -1;
-    __try {
-        const uintptr_t base = (uintptr_t)GetModuleHandleW(nullptr);
-        if (!base) return false;
-        auto nt = (const IMAGE_NT_HEADERS*)(base + ((const IMAGE_DOS_HEADER*)base)->e_lfanew);
-        if (nt->FileHeader.TimeDateStamp != kExpectedTimestamp) return false;
-        const uintptr_t gw = *(const uintptr_t*)(base + kRvaGWorld);
-        if (gw < 0x10000u) return false;
-        const uintptr_t netDrv = *(const uintptr_t*)(gw + 0x158u);
-        if (netDrv >= 0x10000u) outNetDrv = netDrv;
-        const uintptr_t level = *(const uintptr_t*)(gw + 0x40u);
-        if (level >= 0x10000u) {
-            outActorsData = *(const uintptr_t*)(level + 0x28u);
-            outActorsNum = *(const int*)(level + 0x2Cu);
+    const uintptr_t base = (uintptr_t)GetModuleHandleW(nullptr);
+    if (!base) return false;
+    auto nt = (const IMAGE_NT_HEADERS*)(base + ((const IMAGE_DOS_HEADER*)base)->e_lfanew);
+    if (nt->FileHeader.TimeDateStamp != kExpectedTimestamp) return false;
+    uintptr_t gw = 0;
+    if (!NetRdVal(base + kRvaGWorld, gw) || gw < 0x10000u) return false;
+    uintptr_t netDrv = 0;
+    if (NetRdVal(gw + 0x158u, netDrv) && netDrv >= 0x10000u) outNetDrv = netDrv;
+    uintptr_t level = 0;
+    if (NetRdVal(gw + 0x40u, level) && level >= 0x10000u) {
+        uintptr_t actorsData = 0;
+        int actorsNum = 0;
+        if (NetRdVal(level + 0x28u, actorsData) && NetRdVal(level + 0x2Cu, actorsNum)) {
+            outActorsData = actorsData;
+            outActorsNum = actorsNum;
             if (outActorsData >= 0x10000u && outActorsNum > 0) {
-                const uintptr_t wi = *(const uintptr_t*)outActorsData;
-                if (wi >= 0x10000u) {
+                uintptr_t wi = 0;
+                uint8_t nm = 0xFFu;
+                if (NetRdVal(outActorsData, wi) && wi >= 0x10000u) {
                     outWorldInfo = wi;
-                    const uint8_t nm = *(const uint8_t*)(wi + 0x3E4u);
-                    if (nm <= 3u) outNetMode = (int)nm;
+                    if (NetRdVal(wi + 0x3E4u, nm) && nm <= 3u) outNetMode = (int)nm;
                 }
             }
         }
-        return true;
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        return false;
     }
+    return true;
 }
 
 }  // namespace
@@ -5940,19 +5952,27 @@ std::string NetLookupPeerName(uint64_t senderId)
 
 void NetSetLocalVoiceContext(const float headPos[3], const float headRight[3], int teamId, bool inLobby)
 {
-    {
+    const bool netMaybe = g_mpSessionActive.load(std::memory_order_relaxed) || g_hasNetSessionAtomic.load(std::memory_order_relaxed);
+    if (netMaybe) {
         std::lock_guard<std::mutex> lk(g_voiceCtxMu);
         if (headPos) memcpy(g_vcHeadPos, headPos, 12);
         if (headRight) memcpy(g_vcHeadRight, headRight, 12);
         g_vcTeamId = teamId;
         g_vcInLobby = inLobby;
     }
+    static DWORD s_lastVcProbeAt = 0;
+    static uintptr_t s_lastVcPc = 0;
+    uintptr_t pc = CameraPlayerController();
+    DWORD now = GetTickCount();
+    if (pc == s_lastVcPc && s_lastVcProbeAt && (now - s_lastVcProbeAt) < 500u) return;
+    s_lastVcPc = pc;
+    s_lastVcProbeAt = now ? now : 1u;
     int gwNm = -1;
     bool gwDrv = false;
     const bool haveGw = ReadGWorldNetState(&gwNm, &gwDrv);
     const bool hasNetSess = g_hasNetSessionAtomic.load(std::memory_order_relaxed);
     bool mpMap = false;
-    if (uintptr_t pc = CameraPlayerController()) {
+    if (pc && (hasNetSess || (haveGw && (gwNm >= 1 || gwDrv)))) {
         char ppath[160] = "";
         if (ObjPath(pc, ppath, sizeof ppath)) {
             mpMap = !_strnicmp(ppath, "MP_", 3) || !_strnicmp(ppath, "ESC_", 4) || !_strnicmp(ppath, "UI_Lobby", 8);

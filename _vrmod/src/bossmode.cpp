@@ -3100,6 +3100,10 @@ static void UpdateLocalGrabEscapeQte(DWORD now)
 
 void BossModeTick()
 {
+    if (!g_boss.hostActive && !NetIsMultiplayerSession() && !g_boss.clientActive &&
+        !g_boss.clientGrabIgnMoveSaved && !g_boss.dbgGrabOverride) {
+        return;
+    }
     DWORD now = GetTickCount();
     UpdateLocalGrabEscapeQte(now);
     if (!g_boss.hostActive) {

@@ -77,18 +77,20 @@ bool Offsets()
     return g_off.ready;
 }
 
-static std::unordered_map<uintptr_t, bool> g_detClsCache;
+struct DetClsEntry { uint32_t name04; bool match; };
+static std::unordered_map<uintptr_t, DetClsEntry> g_detClsCache;
 
 bool IsDetpack(uintptr_t a)
 {
     uintptr_t c = ObjClass(a);
     if (!c) return false;
+    uint32_t n04 = ReadU32(c + 4);
     auto it = g_detClsCache.find(c);
-    if (it != g_detClsCache.end()) return it->second;
+    if (it != g_detClsCache.end() && it->second.name04 == n04) return it->second.match;
     if (g_detClsCache.size() > 4096) g_detClsCache.clear();
     char n[96] = {};
     bool match = ObjName(c, n, sizeof n) && strstr(n, "TnInteractDetpack") != nullptr;
-    g_detClsCache[c] = match;
+    g_detClsCache[c] = { n04, match };
     return match;
 }
 

@@ -21,7 +21,11 @@ static PFN_GetWnd g_origGetForeground, g_origGetActive, g_origGetFocus;
 // VR render size: the client area is forced to RenderWidth x RenderHeight (it may be larger than the monitor);
 // dgVoodoo sizes its swapchain from the client area, so the headset gets the game's render size, not a copy
 // stretched to the desktop window.
-static bool ForceSize() { return g_cfg.renderWidth > 0 && g_cfg.renderHeight > 0; }
+static bool ForceSize()
+{
+    VREnsureRuntimeRenderSize();
+    return g_cfg.vrEnabled != 0 && g_cfg.renderWidth > 0 && g_cfg.renderHeight > 0;
+}
 
 static SIZE WindowSizeFor(HWND h)
 {
@@ -321,7 +325,7 @@ void FocusStart()
     MH_CreateHookApi(L"user32", "ShowWindow", (void*)HookShowWindow, (void**)&g_origShowWindow);
     MH_CreateHookApi(L"user32", "MoveWindow", (void*)HookMoveWindow, (void**)&g_origMoveWindow);
     MuteMouse();
-    if (g_offscreen || ForceSize()) MH_CreateHookApi(L"user32", "CreateWindowExW", (void*)HookCreateWindowExW, (void**)&g_origCreateWindowExW);
+    if (g_offscreen || g_cfg.vrEnabled) MH_CreateHookApi(L"user32", "CreateWindowExW", (void*)HookCreateWindowExW, (void**)&g_origCreateWindowExW);
     MH_EnableHook(MH_ALL_HOOKS);
     CloseHandle(CreateThread(nullptr, 0, FocusThread, nullptr, 0, nullptr));
 }

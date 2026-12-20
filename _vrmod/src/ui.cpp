@@ -57,16 +57,12 @@ void RefreshLiveCaptureState()
         }
         bool ok = false;
         uint32_t f = ReadU32(e.ptr + flagsOff, &ok);
-        if (ok && (f & 0xFFFF0000u) == 0 && (f & 0x1u) != 0) {
-            char mn[128] = "";
-            if (s_movieInfoOff > 0) {
+        if (ok && (f & 0xFFFF0000u) == 0 && (f & 0x401u) == 0x401u && !capPtr) {
+            capPtr = e.ptr;
+            capFlags = f;
+            if (e.ptr != g_shown && s_movieInfoOff > 0) {
                 uintptr_t mi = ReadU32(e.ptr + s_movieInfoOff);
-                if (mi && IsLiveObject(mi)) ObjName(mi, mn, sizeof mn);
-            }
-            if ((f & 0x401u) == 0x401u && !capPtr) {
-                capPtr = e.ptr;
-                capFlags = f;
-                strncpy_s(capMovieName, mn, sizeof(capMovieName) - 1);
+                if (mi && IsLiveObject(mi)) ObjName(mi, capMovieName, sizeof capMovieName);
             }
         }
         ++i;
@@ -153,14 +149,22 @@ uintptr_t MovieBase()
     return base;
 }
 
+    static uint32_t g_uiCursor = 0;
+    static bool g_uiBuilt = false;
+    static std::vector<uintptr_t> g_uiFound;
+    static uintptr_t g_uiIdClass[0x2000];
+    static int8_t g_uiIdMovie[0x2000];
+    static uint16_t g_uiIdRound[0x2000];
+    static uint16_t g_uiRound = 0;
+    static uint32_t g_uiLastScanObjCount = 0;
 }  // namespace
 
 // Game thread, on each camera update: the next slice of the scan for movie players.
 void UIScanStep()
 {
-    static uint32_t cursor;
-    static bool built;
-    static std::vector<uintptr_t> found;
+    uint32_t& cursor = g_uiCursor;
+    bool& built = g_uiBuilt;
+    std::vector<uintptr_t>& found = g_uiFound;
     static DWORD flagsAt;
     if (g_flags.load(std::memory_order_relaxed) <= 0 && GetTickCount() - flagsAt > 5000) {   // (the GFxUI package may come later)
         flagsAt = GetTickCount();
@@ -173,15 +177,18 @@ void UIScanStep()
     // Always validate currently tracked movie players right now on the game thread (even between 500 ms rescans!)
     RefreshLiveCaptureState();
     // class id -> is a movie player, checked once per round against the class table (ids are reused after loads)
-    static uintptr_t idClass[0x2000];
-    static int8_t idMovie[0x2000];
-    static uint16_t idRound[0x2000];
-    static uint16_t round;
-    static uint32_t s_lastScanObjCount = 0;
+    uintptr_t (&idClass)[0x2000] = g_uiIdClass;
+    int8_t (&idMovie)[0x2000] = g_uiIdMovie;
+    uint16_t (&idRound)[0x2000] = g_uiIdRound;
+    uint16_t& round = g_uiRound;
+    uint32_t& s_lastScanObjCount = g_uiLastScanObjCount;
+    const bool fastL01Prompt = CameraIsL01ControlConfirmContext();
     if (!cursor) {
-        const DWORD interval = CameraInGameplay() ? 2500u : 500u;
+        const DWORD interval = fastL01Prompt ? 100u : (CameraInGameplay() ? 2500u : 500u);
         const uint32_t curObjN = ObjCount();
-        if (GetTickCount() - g_scanAt < interval && curObjN == s_lastScanObjCount) return;
+        const DWORD age = GetTickCount() - g_scanAt;
+        const bool allowEarlyObjChange = fastL01Prompt ? (age >= 80u) : (!CameraInGameplay() && age >= 250u);
+        if (age < interval && !(allowEarlyObjChange && curObjN != s_lastScanObjCount)) return;
         if (!MovieBase()) return;
         g_scanAt = GetTickCount();
         s_lastScanObjCount = curObjN;
@@ -195,7 +202,7 @@ void UIScanStep()
     if (!freq.QuadPart) QueryPerformanceFrequency(&freq);
     LARGE_INTEGER start, now;
     QueryPerformanceCounter(&start);
-    const LONGLONG budget = freq.QuadPart / 1000;   // 1 ms
+    const LONGLONG budget = fastL01Prompt ? (freq.QuadPart / 250) : (freq.QuadPart / 1000);   // 4 ms in L01 prompt window, else 1 ms
     if (g_parentBuilding) {
         if (!StepBuildParents(freq, start, budget)) return;
         built = true;
@@ -342,6 +349,14 @@ bool UIMenuCapturesInput()
 
 void UIOnWorldUnload()
 {
+    g_uiCursor = 0;
+    g_uiBuilt = false;
+    g_uiFound.clear();
+    memset(g_uiIdClass, 0, sizeof g_uiIdClass);
+    memset(g_uiIdMovie, 0, sizeof g_uiIdMovie);
+    memset(g_uiIdRound, 0, sizeof g_uiIdRound);
+    g_uiRound = 0;
+    g_uiLastScanObjCount = 0;
     g_isMovieClass.clear();
     g_parent.clear();
     g_parentBuilding = false;

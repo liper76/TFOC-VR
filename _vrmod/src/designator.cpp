@@ -107,17 +107,20 @@ float ReadF(uintptr_t a, bool* ok)
 // Fast O(4) check on the pawn's own abilities: avoids scanning 70k UObjects on chapters without Metroplex.
 uintptr_t FindAbility(uintptr_t pawn, float& current, float& required)
 {
+    static uintptr_t s_cPawn = 0, s_cData = 0, s_cAbil = 0;
+    static unsigned s_cCount = 0;
+    static DWORD s_cCheckAt = 0;
+    DWORD nowD = GetTickCount();
+    if (pawn == s_cPawn && !s_cAbil && s_cCheckAt && (nowD - s_cCheckAt) < 400u) return 0;
     if (!ResolveBase() || !pawn || !IsLiveObject(pawn) || EngineIsMultiplayer(pawn)) return 0;
     uintptr_t m = ReadU32(pawn + g.manager);
     if (!m || !IsLiveObject(m) || ReadU32(m + g.managerOwner) != pawn) return 0;
     uintptr_t data = ReadU32(m + g.abilities);
     unsigned count = ReadU32(m + g.abilities + 4), capacity = ReadU32(m + g.abilities + 8);
     if (!data || count > capacity || capacity > 64) return 0;
-    static uintptr_t s_cPawn = 0, s_cData = 0, s_cAbil = 0;
-    static unsigned s_cCount = 0;
     uintptr_t found = 0;
     if (pawn == s_cPawn && data == s_cData && count == s_cCount) {
-        if (!s_cAbil) return 0;
+        if (!s_cAbil) { s_cCheckAt = nowD ? nowD : 1u; return 0; }
         if (IsLiveObject(s_cAbil) && ReadU32(s_cAbil + g.owner) == pawn) found = s_cAbil;
     }
     if (!found) {
@@ -131,7 +134,7 @@ uintptr_t FindAbility(uintptr_t pawn, float& current, float& required)
             found = a;
             break;
         }
-        s_cPawn = pawn; s_cData = data; s_cCount = count; s_cAbil = found;
+        s_cPawn = pawn; s_cData = data; s_cCount = count; s_cAbil = found; s_cCheckAt = nowD ? nowD : 1u;
     }
     if (!found || !Resolve()) return 0;
     bool ok1 = false, ok2 = false;

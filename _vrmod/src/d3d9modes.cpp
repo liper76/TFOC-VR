@@ -1,5 +1,5 @@
-// The game only accepts a resolution that is in the adapter's display mode list. The VR render size (square, e.g.
-// 2560x2560) is appended to the list D3D9 (dgVoodoo) reports, so the registry's answer (registry.cpp) is accepted.
+// The game only accepts a resolution that is in the adapter's display mode list. The VR render size (e.g.
+// 2064x2208 or 3072x3264) is appended to the list D3D9 (dgVoodoo) reports, so the registry's answer (registry.cpp) is accepted.
 #include "common.h"
 #include "sdk_render.h"
 #include <d3d9.h>
@@ -21,7 +21,7 @@ static std::mutex g_flushMu;
 
 // The game's D3D9 device is kept for D3D9Flush: an event query issued makes dgVoodoo hand the draws so far to D3D11
 // (it holds the last one back until the next draw otherwise) - hud.cpp around the HUD movie.
-static bool Enabled() { return g_cfg.renderWidth > 0 && g_cfg.renderHeight > 0; }
+static bool Enabled() { return g_cfg.vrEnabled != 0 && g_cfg.renderWidth > 0 && g_cfg.renderHeight > 0; }
 static HWND g_d3d9Wnd = nullptr;
 
 static HRESULT STDMETHODCALLTYPE HookCreateDevice(IDirect3D9* d, UINT adapter, D3DDEVTYPE type, HWND wnd, DWORD flags,
@@ -68,14 +68,16 @@ void D3D9Flush()
 
 static UINT STDMETHODCALLTYPE HookModeCount(IDirect3D9* d, UINT adapter, D3DFORMAT fmt)
 {
+    VREnsureRuntimeRenderSize();
     UINT n = g_origModeCount(d, adapter, fmt);
-    return n ? n + 1 : n;
+    return (Enabled() && n) ? n + 1 : n;
 }
 
 static HRESULT STDMETHODCALLTYPE HookEnumModes(IDirect3D9* d, UINT adapter, D3DFORMAT fmt, UINT mode, D3DDISPLAYMODE* out)
 {
+    VREnsureRuntimeRenderSize();
     UINT n = g_origModeCount(d, adapter, fmt);
-    if (n && mode == n && out) {
+    if (Enabled() && n && mode == n && out) {
         D3DDISPLAYMODE last = {};
         g_origEnumModes(d, adapter, fmt, n - 1, &last);
         out->Width = g_cfg.renderWidth;
@@ -89,9 +91,19 @@ static HRESULT STDMETHODCALLTYPE HookEnumModes(IDirect3D9* d, UINT adapter, D3DF
     return g_origEnumModes(d, adapter, fmt, mode, out);
 }
 
+static void HookBinkTextures();
+
 static IDirect3D9* WINAPI HookCreate9(UINT sdk)
 {
     SingleThreadPatch();
+    if (g_cfg.vrEnabled) {
+        static bool s_binkHooked;
+        if (!s_binkHooked) {
+            s_binkHooked = true;
+            HookBinkTextures();
+        }
+    }
+    VREnsureRuntimeRenderSize();
     IDirect3D9* d = g_origCreate9(sdk);
     if (d && !g_origCreateDevice) {
         void** vt = *(void***)d;
@@ -144,9 +156,159 @@ static void HookViewportResize()
     Log("d3d9: viewport resize hook %s", ok ? "ok" : "FAILED (signature)");
 }
 
+// ---- Bink D3D9 texture diagnostics + NULL-pointer crash guard ----
+// If CreateBinkTextures fails (returns 0), the engine ignores the return value and immediately calls
+// LockBinkTextures -> NULL->LockRect() (C0000005 at exe+0x5E2B0E). Restore g_binkD3D9Device if cleared, log
+// exact D3D9/VA diagnostics on failure, and guard Lock/Draw/Unlock against null BINKTEXTURESET slots.
+typedef int(__cdecl* PFN_CreateBinkTextures)(void* set);
+typedef void(__cdecl* PFN_LockBinkTextures)(void* set);
+typedef void(__cdecl* PFN_DrawBinkTextures)(void* set, uint32_t w, uint32_t h, float xOff, float yOff, float xScale, float yScale);
+typedef void(__cdecl* PFN_UnlockBinkTextures)(void* set, void* bink);
+static PFN_CreateBinkTextures g_origCreateBinkTextures;
+static PFN_LockBinkTextures   g_origLockBinkTextures;
+static PFN_DrawBinkTextures   g_origDrawBinkTextures;
+static PFN_UnlockBinkTextures g_origUnlockBinkTextures;
+static uintptr_t g_binkExeBase;
+
+static bool CheckBinkSetReady(const void* set, const char* fnName, bool& logged)
+{
+    if (set && *(const int*)((const uint8_t*)set + 0x40) > 0 && *(void* const*)((const uint8_t*)set + 0x10) != nullptr)
+        return true;
+    if (!logged) {
+        logged = true;
+        Log("d3d9: %s skipped null texture set=%p frames=%d tex0=%p", fnName, set,
+            set ? *(const int*)((const uint8_t*)set + 0x40) : -1,
+            set ? *(void* const*)((const uint8_t*)set + 0x10) : nullptr);
+    }
+    return false;
+}
+
+static unsigned BinkAvailVirtualMB()
+{
+    MEMORYSTATUSEX ms = { sizeof(ms) };
+    return GlobalMemoryStatusEx(&ms) ? (unsigned)(ms.ullAvailVirtual / (1024ull * 1024ull)) : 0u;
+}
+
+static HRESULT SafeProbeBinkTex(IDirect3DDevice9* dev, UINT w, UINT h, DWORD usage, D3DPOOL pool)
+{
+    IDirect3DTexture9* tex = nullptr;
+    HRESULT hr = E_POINTER;
+    __try {
+        hr = dev->CreateTexture(w, h, 1, usage, D3DFMT_L8, pool, &tex, nullptr);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        hr = E_FAIL;
+    }
+    if (tex) { __try { tex->Release(); } __except (EXCEPTION_EXECUTE_HANDLER) {} }
+    return hr;
+}
+
+static int __cdecl HookCreateBinkTextures(void* set)
+{
+    int res = g_origCreateBinkTextures(set);
+    if (res == 0 && set && g_binkExeBase) {
+        auto* pBinkDev = (IDirect3DDevice9**)(g_binkExeBase + 0x163477C);
+        IDirect3DDevice9* binkDev = *pBinkDev;
+        const uint8_t* s = (const uint8_t*)set;
+        int frames = *(const int*)(s + 0x40);
+        uint32_t yW = *(const uint32_t*)(s + 0x44);
+        uint32_t yH = *(const uint32_t*)(s + 0x48);
+        uint32_t cW = *(const uint32_t*)(s + 0x4C);
+        uint32_t cH = *(const uint32_t*)(s + 0x50);
+
+        if (!binkDev && D3D9Device()) {
+            *pBinkDev = D3D9Device();
+            binkDev = *pBinkDev;
+            Log("d3d9: CreateBinkTextures restored null g_binkD3D9Device=%p, retrying", binkDev);
+            res = g_origCreateBinkTextures(set);
+            if (res != 0) return res;
+        }
+        HRESULT coop = E_POINTER, hrSys = E_POINTER, hrDyn = E_POINTER;
+        if (binkDev) {
+            __try { coop = binkDev->TestCooperativeLevel(); } __except (EXCEPTION_EXECUTE_HANDLER) { coop = E_FAIL; }
+            if (yW > 0 && yH > 0) {
+                hrSys = SafeProbeBinkTex(binkDev, yW, yH, 0, D3DPOOL_SYSTEMMEM);
+                hrDyn = SafeProbeBinkTex(binkDev, yW, yH, D3DUSAGE_DYNAMIC, D3DPOOL_DEFAULT);
+            }
+        }
+        Log("d3d9: CreateBinkTextures FAILED dev=%p coop=0x%08lX sys=0x%08lX dyn=0x%08lX %ux%u/%ux%u frames=%d vaFree=%uMB",
+            binkDev, (unsigned long)coop, (unsigned long)hrSys, (unsigned long)hrDyn,
+            yW, yH, cW, cH, frames, BinkAvailVirtualMB());
+    }
+    return res;
+}
+
+static void __cdecl HookLockBinkTextures(void* set)
+{
+    static bool s_logged;
+    if (!CheckBinkSetReady(set, "LockBinkTextures", s_logged)) return;
+    g_origLockBinkTextures(set);
+}
+
+static void __cdecl HookDrawBinkTextures(void* set, uint32_t w, uint32_t h, float xOff, float yOff, float xScale, float yScale)
+{
+    static bool s_logged;
+    if (!CheckBinkSetReady(set, "DrawBinkTextures", s_logged)) return;
+    g_origDrawBinkTextures(set, w, h, xOff, yOff, xScale, yScale);
+}
+
+static void __cdecl HookUnlockBinkTextures(void* set, void* bink)
+{
+    static bool s_logged;
+    if (!CheckBinkSetReady(set, "UnlockBinkTextures", s_logged)) return;
+    g_origUnlockBinkTextures(set, bink);
+}
+
+static bool InstallSigHook(uint8_t* fn, bool sigOk, void* detour, void** orig)
+{
+    return sigOk && MH_CreateHook(fn, detour, orig) == MH_OK && MH_EnableHook(fn) == MH_OK;
+}
+
+static void HookBinkTextures()
+{
+    uintptr_t base = 0;
+    if (!EngineIsKnownTfocExe(&base) || !base) {
+        Log("d3d9: Bink texture hooks skipped (unknown exe)");
+        return;
+    }
+    g_binkExeBase = base;
+    uint8_t* b = (uint8_t*)base;
+
+    static const uint8_t kSigCreate[10] = { 0x53, 0x55, 0x56, 0x8B, 0x74, 0x24, 0x10, 0x57, 0x56, 0xE8 };
+    static const uint8_t kSigLock[12]   = { 0x55, 0x8B, 0xEC, 0x83, 0xE4, 0xF8, 0x83, 0xEC, 0x14, 0x8B, 0x45, 0x08 };
+
+    uint8_t* fnCreate = b + 0x889FD0;
+    uint8_t* fnLock   = b + 0x5E2AE0;
+    uint8_t* fnDraw   = b + 0x015C40;
+    uint8_t* fnUnlock = b + 0x6DE080;
+
+    bool sigCreate = memcmp(fnCreate, kSigCreate, sizeof(kSigCreate)) == 0;
+    bool sigLock   = memcmp(fnLock,   kSigLock,   sizeof(kSigLock))   == 0;
+    bool sigDraw   = fnDraw[0] == 0x83 && fnDraw[1] == 0xEC && fnDraw[2] == 0x64 && fnDraw[3] == 0xA1 &&
+                     *(uintptr_t*)(fnDraw + 4) == base + 0x14E3160 &&
+                     fnDraw[8] == 0x33 && fnDraw[9] == 0xC4 &&
+                     fnDraw[10] == 0x89 && fnDraw[11] == 0x44 && fnDraw[12] == 0x24 && fnDraw[13] == 0x60 &&
+                     fnDraw[14] == 0x8B && fnDraw[15] == 0x0D &&
+                     *(uintptr_t*)(fnDraw + 16) == base + 0x1634770 &&
+                     fnDraw[20] == 0x57 && fnDraw[21] == 0x8B && fnDraw[22] == 0x7C && fnDraw[23] == 0x24 && fnDraw[24] == 0x6C;
+    bool sigUnlock = fnUnlock[0] == 0x83 && fnUnlock[1] == 0xEC && fnUnlock[2] == 0x18 && fnUnlock[3] == 0xA1 &&
+                     *(uintptr_t*)(fnUnlock + 4) == base + 0x14E3160 &&
+                     fnUnlock[8] == 0x33 && fnUnlock[9] == 0xC4 &&
+                     fnUnlock[10] == 0x89 && fnUnlock[11] == 0x44 && fnUnlock[12] == 0x24 && fnUnlock[13] == 0x14 &&
+                     fnUnlock[14] == 0x8B && fnUnlock[15] == 0x44 && fnUnlock[16] == 0x24 && fnUnlock[17] == 0x20 &&
+                     fnUnlock[18] == 0x53 && fnUnlock[19] == 0x8B && fnUnlock[20] == 0x5C && fnUnlock[21] == 0x24 &&
+                     fnUnlock[22] == 0x20 && fnUnlock[23] == 0x55;
+
+    bool okCreate = InstallSigHook(fnCreate, sigCreate, (void*)HookCreateBinkTextures, (void**)&g_origCreateBinkTextures);
+    bool okLock   = InstallSigHook(fnLock,   sigLock,   (void*)HookLockBinkTextures,   (void**)&g_origLockBinkTextures);
+    bool okDraw   = InstallSigHook(fnDraw,   sigDraw,   (void*)HookDrawBinkTextures,   (void**)&g_origDrawBinkTextures);
+    bool okUnlock = InstallSigHook(fnUnlock, sigUnlock, (void*)HookUnlockBinkTextures, (void**)&g_origUnlockBinkTextures);
+    Log("d3d9: Bink texture hooks %s (create=%d lock=%d draw=%d unlock=%d)",
+        (okCreate && okLock) ? "installed" : "FAILED", okCreate ? 1 : 0, okLock ? 1 : 0, okDraw ? 1 : 0, okUnlock ? 1 : 0);
+}
+
 void D3D9ModesInstall()
 {
-    if (Enabled()) HookViewportResize();
+    if (g_cfg.vrEnabled) HookViewportResize();
     // Always hook Direct3DCreate9 so SingleThreadPatch() notifies InitThread even in flatscreen PC mode (VR.Enabled=0).
     MH_STATUS s = MH_CreateHookApi(L"d3d9", "Direct3DCreate9", (void*)HookCreate9, (void**)&g_origCreate9);
     if (s == MH_OK) s = MH_EnableHook(MH_ALL_HOOKS);
@@ -304,7 +466,10 @@ static void EncodeDxtBlock(const uint32_t px[16], int fmt, uint8_t* out)
         if (c0 > c1) { uint16_t tmp = c0; c0 = c1; c1 = tmp; }
     } else {
         if (c0 < c1) { uint16_t tmp = c0; c0 = c1; c1 = tmp; }
-        else if (c0 == c1) c0 = (c0 < 0xFFFF) ? (uint16_t)(c0 + 1) : c0, c1 = (c0 == c1 && c1 > 0) ? (uint16_t)(c1 - 1) : c1;
+        else if (c0 == c1) {
+            if (c0 < 0xFFFF) c0 = (uint16_t)(c0 + 1);
+            else if (c1 > 0) c1 = (uint16_t)(c1 - 1);
+        }
     }
     int p[4][3];
     unpack(c0, p[0]); unpack(c1, p[1]);

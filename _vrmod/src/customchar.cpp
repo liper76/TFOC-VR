@@ -38,6 +38,13 @@ struct SavedPawn {
     bool loggedVehDiv = false;
     int justAdoptedFrames = 0;
     uintptr_t lastFormPtr = 0;
+    uint8_t origPhysics = 1;
+    bool hasOrigPhysics = false;
+    uintptr_t animFrozenMesh = 0;
+    float origAnimRate = 1.0f;
+    bool hasOrigAnimState = false;
+    bool animFrozenApplied = false;
+    DWORD unfreezeAnimUntil = 0;
     bool origHidden = false;
     bool compHiddenApplied = false;
     bool hasRenderHideState = false;
@@ -133,6 +140,9 @@ struct Offsets {
     int playerNodeName = -1;
     int playerSlot = -1;
     int slotCustomIdx = -1;
+    int skelAnimRate = -1;
+    int skelPauseAnims = -1;
+    uint32_t mSkelPauseAnims = 0;
     uintptr_t clsPrimComp = 0;
     uintptr_t clsSkelComp = 0;
     uintptr_t clsTnPawn = 0;
@@ -169,6 +179,7 @@ static bool IsCamTargetChainValid(void* self)
 
 static float* __fastcall HookFn8E42A0(void* self, void*, float* outVec3, const void* cfg)
 {
+    if (!CustomCharActive() && !CameraIsMenuMap()) return g_origFn8E42A0(self, nullptr, outVec3, cfg);
     uint8_t mode = 0;
     if (cfg && (uintptr_t)cfg >= 0x10000) ReadMem((uintptr_t)cfg + 0x0C, &mode, 1);
     if (mode == 1 && !IsCamTargetChainValid(self)) {
@@ -188,6 +199,7 @@ static float* __fastcall HookFn8E42A0(void* self, void*, float* outVec3, const v
 
 static float* __fastcall HookFn8E0C60(void* self, void*, float* outVec3, const void* cfg)
 {
+    if (!CustomCharActive() && !CameraIsMenuMap()) return g_origFn8E0C60(self, nullptr, outVec3, cfg);
     if (!IsCamTargetChainValid(self)) {
         static DWORD s_lastLog = 0;
         DWORD now = GetTickCount();
@@ -295,6 +307,8 @@ void Offsets::Init() {
     playerNodeName = PropOffset("TransGame.TnCustomAnimationPlayer.AnimNodeName");
     playerSlot = PropOffset("TransGame.TnCustomAnimationPlayer.Slot");
     slotCustomIdx = PropOffset("Engine.AnimNodeSlot.CustomChildIdx");
+    skelAnimRate = PropOffset("Engine.SkeletalMeshComponent.GlobalAnimRateScale");
+    skelPauseAnims = PropOffset("Engine.SkeletalMeshComponent.bPauseAnims", &mSkelPauseAnims);
     clsPrimComp = FindObject("Engine.PrimitiveComponent");
     clsSkelComp = FindObject("Engine.SkeletalMeshComponent");
     clsTnPawn = FindObject("TransGame.TnPawn");
@@ -314,6 +328,8 @@ void Offsets::Init() {
     clsPlaneForm = FindObject("TransGame.TnPlaneForm");
     InstallCustomCharCrashGuards();
     ready = (movieInfo > 0 && bMovieIsOpen > 0 && actorLoc > 0 && actorRot > 0);
+    Log("customchar: offsets ready=%d skelAnimRate=%d skelPauseAnims=%d/0x%X",
+        ready ? 1 : 0, skelAnimRate, skelPauseAnims, mSkelPauseAnims);
 }
 
 std::mutex g_ccMtx;
@@ -1159,6 +1175,61 @@ static void FreezeVehicleFormLocked(uintptr_t pawn)
     }
 }
 
+static void FreezePawnPhysicsLocked(SavedPawn& sp)
+{
+    if (!sp.ptr || !IsLiveObject(sp.ptr)) return;
+    if (!sp.hasOrigPhysics && g_off.actorPhysics > 0) {
+        uint8_t ph = 1;
+        ReadMem(sp.ptr + g_off.actorPhysics, &ph, 1);
+        sp.origPhysics = ph;
+        sp.hasOrigPhysics = true;
+    }
+    EngineSetActorPhysics(sp.ptr, 0);
+    const float zero[3] = { 0.0f, 0.0f, 0.0f };
+    if (g_off.actorVel > 0) SafeWriteVec3(sp.ptr + g_off.actorVel, zero);
+    if (g_off.pawnAccel > 0) SafeWriteVec3(sp.ptr + g_off.pawnAccel, zero);
+    if (sp.isVehicleForm) FreezeVehicleFormLocked(sp.ptr);
+}
+
+static void SetPawnAnimFrozenLocked(SavedPawn& sp, uintptr_t fm, bool freeze)
+{
+    if (!fm || !IsLiveObject(fm)) return;
+    if (freeze) {
+        if (sp.animFrozenMesh != fm) {
+            float rate = 1.0f;
+            if (g_off.skelAnimRate > 0) ReadMem(fm + g_off.skelAnimRate, &rate, sizeof rate);
+            if (!isfinite(rate) || rate <= 0.01f) rate = 1.0f;
+            sp.origAnimRate = rate;
+            sp.animFrozenMesh = fm;
+            sp.hasOrigAnimState = true;
+            sp.animFrozenApplied = false;
+        }
+        if (g_off.skelAnimRate > 0) SafeWriteFloat(fm + g_off.skelAnimRate, 0.0f);
+        if (g_off.skelPauseAnims > 0 && g_off.mSkelPauseAnims) {
+            uint32_t cur = ReadU32(fm + g_off.skelPauseAnims);
+            if ((cur & g_off.mSkelPauseAnims) == 0) {
+                SafeWriteU32(fm + g_off.skelPauseAnims, cur | g_off.mSkelPauseAnims);
+            }
+        }
+        if (!sp.animFrozenApplied) {
+            sp.animFrozenApplied = true;
+            Log("customchar: froze showcase anim on %s (mesh=%08X, phys=None)", sp.name, (unsigned)fm);
+        }
+    } else {
+        if (g_off.skelAnimRate > 0) {
+            float restoreRate = (sp.hasOrigAnimState && sp.origAnimRate > 0.01f) ? sp.origAnimRate : 1.0f;
+            SafeWriteFloat(fm + g_off.skelAnimRate, restoreRate);
+        }
+        if (g_off.skelPauseAnims > 0 && g_off.mSkelPauseAnims) {
+            uint32_t cur = ReadU32(fm + g_off.skelPauseAnims);
+            if ((cur & g_off.mSkelPauseAnims) != 0) {
+                SafeWriteU32(fm + g_off.skelPauseAnims, cur & ~g_off.mSkelPauseAnims);
+            }
+        }
+        sp.animFrozenApplied = false;
+    }
+}
+
 static uintptr_t GetActiveFormMesh(uintptr_t pawn)
 {
     if (!pawn || !IsLiveObject(pawn)) return 0;
@@ -1319,6 +1390,12 @@ static void RestoreAllPawnsLocked()
     for (auto& sp : g_pawns) {
         if (!sp.ptr || !IsLiveObject(sp.ptr)) continue;
         if (ReadU32(sp.ptr + 0x04) != sp.name04) continue;
+        if (sp.animFrozenMesh) {
+            SetPawnAnimFrozenLocked(sp, sp.animFrozenMesh, false);
+        }
+        if (sp.hasOrigPhysics) {
+            EngineSetActorPhysics(sp.ptr, sp.origPhysics);
+        }
         RestoreMeshRot(sp);
         SetPawnRenderHidden(sp, false);
         SetPawnTurnDisabled(sp, false);
@@ -1666,6 +1743,10 @@ static void RefreshRespawnedPawnsLocked()
         ObjName(a, np.name, sizeof np.name);
         sp = np;
         sp.justAdoptedFrames = 4;
+        sp.unfreezeAnimUntil = GetTickCount() + 300u;
+        sp.animFrozenMesh = 0;
+        sp.animFrozenApplied = false;
+        sp.hasOrigPhysics = false;
         if (oldPtr && oldPtr != a) {
             RetireAndHidePawn(oldPtr, oldName04);
         }
@@ -1674,7 +1755,7 @@ static void RefreshRespawnedPawnsLocked()
         const bool inEditNow = (g_subMode.load(std::memory_order_relaxed) == kCCModeEdit);
         const int curDispSlot = inEditNow ? g_activeSlot : g_displayedSlot;
         if (slot == curDispSlot && g_hasCenterAnchor) {
-            if (sp.isVehicleForm) FreezeVehicleFormLocked(sp.ptr);
+            FreezePawnPhysicsLocked(sp);
             const float tFull = Clampf((g_curScale - kFigurineScale) / (1.0f - kFigurineScale), 0.0f, 1.0f);
             const float standEyeZ = g_stageFloorZ + 178.0f;
             const float groundedZ = g_stageFloorZ + sp.unscaledFeetOffZ * g_curScale;
@@ -2166,12 +2247,15 @@ void CustomCharTickGame(uintptr_t cam, const float rawCamPos[3], int rawPitch, i
                 if (cfCls) ObjName(cfCls, fn, sizeof fn);
                 if (sp.lastFormPtr != 0) {
                     formChanged = true;
+                    sp.unfreezeAnimUntil = now + 1800u;
+                    sp.animFrozenMesh = 0;
+                    sp.animFrozenApplied = false;
                     Log("customchar: slot[%d] form changed %08X -> %08X (%s)", i, (unsigned)sp.lastFormPtr, (unsigned)cf, fn);
                 }
                 sp.loggedVehDiv = false;
                 float curPos[3] = {};
                 if (ActorPos(sp.ptr, curPos)) MeasurePawnUnscaledBounds(sp, curPos, false);
-                if (isActive && sp.isVehicleForm) FreezeVehicleFormLocked(sp.ptr);
+                if (isActive) FreezePawnPhysicsLocked(sp);
             }
         }
         SetPawnTurnDisabled(sp, true);
@@ -2179,9 +2263,7 @@ void CustomCharTickGame(uintptr_t cam, const float rawCamPos[3], int rawPitch, i
         if (isActive && g_hasCenterAnchor) {
             const bool pawnHidden = (g_off.actorHidden > 0 && g_off.mHidden) &&
                                     ((ReadU32(sp.ptr + g_off.actorHidden) & g_off.mHidden) != 0);
-            if (sp.isVehicleForm) {
-                FreezeVehicleFormLocked(sp.ptr);
-            }
+            FreezePawnPhysicsLocked(sp);
             // Grounded on pedestal at 1:1, smoothly levitating at chest/eye level when scaled down to ~1 m
             const float groundedZ = g_stageFloorZ + sp.unscaledFeetOffZ * effScale;
             const float floatingZ = (standEyeZ - 14.0f) - (sp.unscaledHeightUU * 0.5f - sp.unscaledFeetOffZ) * effScale;
@@ -2220,22 +2302,22 @@ void CustomCharTickGame(uintptr_t cam, const float rawCamPos[3], int rawPitch, i
                     }
                 }
                 if (fm) SuppressPawnLookAtAndAim(fm, targetActorRot[1]);
-                if (formChanged || sp.isVehicleForm || sp.justAdoptedFrames > 0) {
-                    SyncPawnTransformsImmediate(sp.ptr);
-                    if (sp.justAdoptedFrames > 0) {
-                        if (inEditMode && !sp.isVehicleForm && sp.justAdoptedFrames == 3 && fm) {
-                            RestoreAnimTreeState(sp.ptr, fm, i, true);
-                        }
-                        sp.justAdoptedFrames--;
+                const bool shouldFreezeAnim = (!formChanged && sp.justAdoptedFrames == 0 &&
+                                               (sp.unfreezeAnimUntil == 0 || (int)(now - sp.unfreezeAnimUntil) >= 0));
+                if (fm) SetPawnAnimFrozenLocked(sp, fm, shouldFreezeAnim);
+                if (sp.justAdoptedFrames > 0) {
+                    if (inEditMode && !sp.isVehicleForm && sp.justAdoptedFrames == 3 && fm) {
+                        RestoreAnimTreeState(sp.ptr, fm, i, true);
                     }
-                } else {
-                    MarkPawnTransformsDirty(sp.ptr);
+                    sp.justAdoptedFrames--;
                 }
-                if (inEditMode && !sp.isVehicleForm && fm && sp.justAdoptedFrames == 0) {
+                SyncPawnTransformsImmediate(sp.ptr);
+                if (inEditMode && !sp.isVehicleForm && fm && sp.justAdoptedFrames == 0 && !shouldFreezeAnim) {
                     RecordAnimTreeState(sp.ptr, fm, i);
                 }
             }
         } else {
+            if (sp.animFrozenMesh) SetPawnAnimFrozenLocked(sp, sp.animFrozenMesh, false);
             if (canDrawScale) SafeWriteFloat(sp.ptr + g_off.actorDrawScale, 0.0001f);
             float parkPos[3] = {
                 g_hasCenterAnchor ? g_centerAnchorPos[0] : sp.origPos[0],
@@ -2632,6 +2714,11 @@ void CustomCharTriggerTransform()
     }
     // Executed safely in CustomCharTickGfx() (game thread, OUTSIDE GFxMovieView::Display()!)
     g_lastXformAt = GetTickCount();
+    if (g_activeSlot >= 0 && g_activeSlot < (int)g_pawns.size()) {
+        auto& sp = g_pawns[g_activeSlot];
+        sp.unfreezeAnimUntil = g_lastXformAt + 1800u;
+        if (sp.animFrozenMesh) SetPawnAnimFrozenLocked(sp, sp.animFrozenMesh, false);
+    }
     if (g_ccView.load(std::memory_order_acquire)) {
         g_invokeQueue.push_back({ "_global.togglePreviewForm", XINPUT_GAMEPAD_LEFT_THUMB });
     } else {

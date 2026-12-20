@@ -1518,6 +1518,7 @@ static void RunLine(const char* line)
     Log("debug: %s", line);
     if (!strncmp(line, "skipmovie", 9)) { MovieSkip(); return; }   // skipmovie: skip the playing movie
     if (!strncmp(line, "weaponaudit", 11)) { BodyWeaponAuditLog(); return; }
+    if (!strncmp(line, "wrist", 5)) { VRDebugWrist(line + 5); return; }
     if (!strncmp(line, "armwidth ", 9)) {
         float aw = 0.0f;
         if (sscanf(line + 9, "%f", &aw) == 1 && isfinite(aw) && aw >= 0.15f && aw <= 1.8f) {

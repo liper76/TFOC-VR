@@ -38,6 +38,8 @@ enum VRIconKind {
     kVRIcoMenuStart,
     kVRIcoMenuBack,
     kVRIcoLaserStore,
+    kVRIcoGripHold,
+    kVRIcoHidden,
     kVRIcoCount
 };
 
@@ -203,6 +205,7 @@ inline void EvalIconSDF(VRIconKind kind, float u, float v, float& dMain, float& 
         dAccent = fminf(dAccent, SdSeg(u, v, 0.0f, -0.54f, 0.0f, -0.78f, 0.045f));
         break;
     }
+    case kVRIcoGripHold:
     case kVRIcoGripX: {
         // VR controller grip handle in center + closing squeeze arrows on left & right
         dMain = SdBox(u, v, 0.0f, 0.02f, 0.15f, 0.44f, 0.09f);

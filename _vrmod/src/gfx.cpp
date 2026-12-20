@@ -499,11 +499,11 @@ void ScanCrosshairHitMarks(void* view)
     if (hit) VRHapticHit();
 }
 
-// Decorations can disappear when the movie changes timeline frames. The layer roots and
-// the crosshair must exist, but an absent decoration has nothing to hide in any pass.
+// Only hud_mc is strictly required for the HUD split; markers_mc and crosshair clips are split whenever present
+// so turret/vehicle HUD timeline frames that omit crosshairAnchor_mc never abort kHudEyes or kHudPanel.
 bool RequiredClip(int i)
 {
-    return i == cMarkers || i == cHud || i == cMidCenter || i == cCrossGroup || i == cCross;
+    return i == cHud;
 }
 
 bool FindClips(void* view)
@@ -549,6 +549,8 @@ uint32_t g_gfxFrameSeq = 1;
 uint32_t g_gfxLastOrderSeq = 0;
 uint32_t g_gfxDrawOrder = 0;
 std::atomic<uint32_t> g_modalDrawnSeq{ 0 };
+std::atomic<DWORD> g_meleePromptAt{ 0 };
+std::atomic<DWORD> g_meleePromptVisAt{ 0 };
 std::atomic<uint32_t> g_customCharDrawnSeq{ 0 };
 std::atomic<void*> g_customCharView{ nullptr };
 std::atomic<bool> g_menuPtrActive{ false };
@@ -613,7 +615,7 @@ DrawnEntry NoteDrawn(void* view)
         g_drawn[slot].classifiedAt = now;
     } else {
         const bool gapRestart = (now - g_drawn[slot].at > 200u);
-        const DWORD recheckInt = (g_drawn[slot].menuTag == 0) ? 60u : 250u;
+        const DWORD recheckInt = (g_drawn[slot].menuTag == 0) ? (CameraIsL01ControlConfirmContext() ? 100u : 120u) : 250u;
         const bool recheckInteractive = (g_drawn[slot].kind == kViewInteractive && now - g_drawn[slot].classifiedAt > recheckInt);
         if (gapRestart || recheckInteractive) {
             g_drawn[slot].kind = ClassifyDrawnView(view, &g_drawn[slot].menuTag);
@@ -740,7 +742,10 @@ void __fastcall HookDisplay(void* view, void* edx)
             }
             if (!found) {
                 Release(v);
-                if (!RequiredClip(i)) continue;
+                if (!RequiredClip(i)) {
+                    orig[i] = cur[i] = false;
+                    continue;
+                }
                 g_clipsView = nullptr;
                 g_hitView = nullptr;
                 g_seenHitClips.clear();
@@ -773,7 +778,17 @@ void __fastcall HookDisplay(void* view, void* edx)
     };
     bool player = CameraInGameplay() && !CameraInCutscene();
     bool minimal = g_cfg.hudMinimal && player;
-    bool eyes = g_cfg.hudMarkersInEyes && player;
+    bool hasMarkers = !g_visPath[cMarkers].empty() && orig[cMarkers];
+    bool hasCross = !g_visPath[cCross].empty() && orig[cCross];
+    bool eyes = g_cfg.hudMarkersInEyes && player && hasMarkers;
+    if (player && (!hasMarkers || !hasCross)) {
+        static DWORD s_missLogAt = 0;
+        if (now - s_missLogAt > 5000u) {
+            s_missLogAt = now;
+            Log("gfx: split partial in gameplay (markers=%d cross=%d midCenter=%d crossGroup=%d)",
+                hasMarkers ? 1 : 0, hasCross ? 1 : 0, orig[cMidCenter] ? 1 : 0, orig[cCrossGroup] ? 1 : 0);
+        }
+    }
     if (eyes) {
         static uint32_t s_markerCacheSeq = 0;
         static void* s_markerCacheView = nullptr;
@@ -812,10 +827,45 @@ void __fastcall HookDisplay(void* view, void* edx)
     }
     if (!skipPanelOnEye0) {
         // The scope needs its own weapon-aligned layer; the HUD panel is head-aligned.
+        // On mounted turrets, unify the entire center reticle + power/charge/heat HUD onto kHudReticle
+        // instead of splitting part of it onto the head-locked floating panel.
+        const bool onTurret = player && WeaponsMountedTurret(CameraFirstPersonPawn());
+        static const uint32_t kTurretReticleClips =
+            bit(cMidCenter) | bit(cDamageDir) | bit(cHint1) | bit(cHint2) |
+            bit(cRightBelow) | bit(cLeftAbove) | bit(cRightAbove) |
+            bit(cMidLeft) | bit(cMidRight) | bit(cHudFirst) | bit(cHudLast);
+        static bool s_loggedTurretClips = false;
+        if (onTurret && !s_loggedTurretClips) {
+            s_loggedTurretClips = true;
+            char list[512] = "";
+            size_t len = 0;
+            for (int ci = 0; ci < kClips; ci++) {
+                if (!orig[ci]) continue;
+                int w = _snprintf_s(list + len, sizeof(list) - len, _TRUNCATE, "%s%d(%s)",
+                                    len ? "," : "", ci, kClipDef[ci].name ? kClipDef[ci].name : "?");
+                if (w > 0) len += (size_t)w;
+            }
+            Log("gfx: turret visible HUD clips: %s", list);
+        } else if (!onTurret) {
+            s_loggedTurretClips = false;
+        }
         uint32_t panelHide = bit(cCentre1) | bit(cCentre2) | bit(cCross) | bit(cReloading) | bit(cScope);
+        if (onTurret) panelHide |= kTurretReticleClips;
         if (eyes || minimal) panelHide |= bit(cMarkers);
         if (minimal) panelHide |= bit(cDamageDir) | bit(cRightBelow) | bit(cLeftAbove) | bit(cRightAbove);
         if (minimal && !g_cfg.hudPrompts) panelHide |= bit(cHint1) | bit(cHint2);
+        const bool leverHideHints = player && (LeverInteractionActive() || LeverPromptHideActive());
+        if (leverHideHints) panelHide |= bit(cHint1) | bit(cHint2) | bit(cBottomCenter);
+        if (g_meleePromptAt.load(std::memory_order_relaxed) != 0) {
+            if (!player) {
+                g_meleePromptAt.store(0, std::memory_order_relaxed);
+            } else if (orig[cHint1] || orig[cHint2] || orig[cBottomCenter]) {
+                g_meleePromptVisAt.store(now ? now : 1, std::memory_order_relaxed);
+            } else if ((now - g_meleePromptVisAt.load(std::memory_order_relaxed)) > 600u &&
+                       (now - g_meleePromptAt.load(std::memory_order_relaxed)) > 4500u) {
+                g_meleePromptAt.store(0, std::memory_order_relaxed);
+            }
+        }
         pass(kHudPanel, panelHide);
         static const uint32_t kScopeHide =
             bit(cMarkers) | bit(cModal) | bit(cTopLeft) | bit(cBottomLeft) | bit(cTopRight) | bit(cBottomRight) |
@@ -826,8 +876,11 @@ void __fastcall HookDisplay(void* view, void* edx)
             bit(cBottomRight) | bit(cDamageDir) | bit(cHint1) | bit(cRightBelow) | bit(cHint2) | bit(cLeftAbove) |
             bit(cRightAbove) | bit(cHudFirst) | bit(cTopCenter) | bit(cMidLeft) | bit(cMidRight) | bit(cBottomCenter) |
             bit(cGlowRight) | bit(cGlowLeft) | bit(cHudLast);
+        const uint32_t retHide = onTurret
+            ? (kReticleHide & ~kTurretReticleClips)
+            : kReticleHide;
         if (VRNativeScope()) pass(kHudReticle, kScopeHide);
-        else if (g_cfg.reticleStyle == 1 && player && !WeaponsHoldingFuse()) pass(kHudReticle, kReticleHide);
+        else if (g_cfg.reticleStyle == 1 && player && (hasCross || onTurret) && !WeaponsHoldingFuse()) pass(kHudReticle, retHide);
     }
     for (int i = 0; i < kClips; i++) setVisible(i, orig[i]);
     HudSetLayer(kHudPanel);
@@ -868,6 +921,25 @@ void* GfxCustomCharView()
 bool GfxAutoConfirmModalActive()
 {
     return GfxIsModalPromptDrawn() && CameraIsL01ControlConfirmContext() && !IsPauseMenuOpenFast();
+}
+
+void GfxNoteMeleePrompt()
+{
+    if (!CameraInGameplay() || UIMenuCapturesInput()) return;
+    DWORD now = GetTickCount();
+    g_meleePromptAt.store(now ? now : 1, std::memory_order_relaxed);
+    g_meleePromptVisAt.store(now ? now : 1, std::memory_order_relaxed);
+}
+
+bool GfxMeleePromptActive()
+{
+    if (!CameraInGameplay() || UIMenuCapturesInput()) return false;
+    DWORD at = g_meleePromptAt.load(std::memory_order_relaxed);
+    if (!at) return false;
+    DWORD now = GetTickCount();
+    if ((now - at) >= 25000u) return false;
+    DWORD vis = g_meleePromptVisAt.load(std::memory_order_relaxed);
+    return (now - at) < 4500u || (vis != 0 && (now - vis) < 600u);
 }
 
 void* GfxMovieView(uintptr_t player)
@@ -1115,7 +1187,12 @@ void* FindTargetMenuView(bool storeActive)
     uint32_t bestCapFrame = 0, bestCapOrder = 0;
     void* best = nullptr;
     uint32_t bestFrame = 0, bestOrder = 0;
-    for (const auto& d : g_drawn) {
+    DrawnEntry drawnSnap[16];
+    {
+        std::lock_guard<std::mutex> dlk(g_drawnMu);
+        memcpy(drawnSnap, g_drawn, sizeof drawnSnap);
+    }
+    for (const auto& d : drawnSnap) {
         if (!d.view || d.kind != kViewInteractive || now - d.at > 300) continue;
         if (!IsValidMenuMovie(d.view)) continue;
         if (viewCapturesInput(d.view)) {
@@ -1417,6 +1494,16 @@ void __fastcall HookValue2ASValue(void* movieRoot, void* edx, const GFxValue* sr
                         WideCharToMultiByte(CP_UTF8, 0, ws, -1, &u8[0], n, nullptr, nullptr);
                         std::string adapted;
                         if (vrprompt::RewritePromptUtf8(u8, adapted)) {
+                            if (adapted.empty()) {
+                                LogAdaptedPrompt("W", u8, "<hidden>");
+                                GFxValue nv = {};
+                                nv.type = 5;
+                                nv.w = L"";
+                                g_inPromptHook = true;
+                                g_origValue2ASValue(movieRoot, edx, &nv, dst);
+                                g_inPromptHook = false;
+                                return;
+                            }
                             int wn = MultiByteToWideChar(CP_UTF8, 0, adapted.c_str(), -1, nullptr, 0);
                             if (wn > 1) {
                                 std::wstring wa((size_t)(wn - 1), 0);
@@ -1527,6 +1614,13 @@ bool __fastcall HookSetVariable(void* view, void* edx, const char* path, const G
                     WideCharToMultiByte(CP_UTF8, 0, ws, -1, &u8[0], n, nullptr, nullptr);
                     std::string adapted;
                     if (vrprompt::RewritePromptUtf8(u8, adapted)) {
+                        if (adapted.empty()) {
+                            GFxValue nv = {}; nv.type = 5; nv.w = L"";
+                            g_inPromptHook = true;
+                            bool r = g_origSetVar(view, edx, path, &nv, setType);
+                            g_inPromptHook = false;
+                            return r;
+                        }
                         int wn = MultiByteToWideChar(CP_UTF8, 0, adapted.c_str(), -1, nullptr, 0);
                         if (wn > 1) {
                             std::wstring wa((size_t)(wn - 1), 0);
@@ -1547,10 +1641,12 @@ bool __fastcall HookSetVariable(void* view, void* edx, const char* path, const G
 
 bool __fastcall HookInvoke(void* view, void* edx, const char* method, GFxValue* result, const GFxArg* args, unsigned n)
 {
-    if (!g_inPromptHook && g_cfg.hitHaptics && CameraInGameplay() && method && view == ViewOf(HudPlayer())) {
-        if (!_stricmp(method, "_global.CausedDamage") || ContainsAsciiCI(method, "CausedDamage") ||
-            ContainsAsciiCI(method, "CauseDamage") || ContainsAsciiCI(method, "HitMark") ||
-            ContainsAsciiCI(method, "HitConfirm")) {
+    if (!g_inPromptHook && g_cfg.hitHaptics && CameraInGameplay() && method &&
+        (!_stricmp(method, "_global.CausedDamage") || ContainsAsciiCI(method, "CausedDamage") ||
+         ContainsAsciiCI(method, "CauseDamage") || ContainsAsciiCI(method, "HitMark") ||
+         ContainsAsciiCI(method, "HitConfirm")) &&
+        view == ViewOf(HudPlayer())) {
+        {
             static int s_hitInvLogN = 0;
             if (g_cfg.logFps || s_hitInvLogN < 30) {
                 s_hitInvLogN++;
@@ -1588,6 +1684,11 @@ bool __fastcall HookInvoke(void* view, void* edx, const char* method, GFxValue* 
                             WideCharToMultiByte(CP_UTF8, 0, ws, -1, &u8[0], sz, nullptr, nullptr);
                             std::string adapted;
                             if (vrprompt::RewritePromptUtf8(u8, adapted)) {
+                                if (adapted.empty()) {
+                                    copy[i].iface = nullptr; copy[i].type = 5; copy[i].w = L"";
+                                    changed = true;
+                                    continue;
+                                }
                                 int wn = MultiByteToWideChar(CP_UTF8, 0, adapted.c_str(), -1, nullptr, 0);
                                 if (wn > 1) {
                                     ws2[i].resize((size_t)(wn - 1));
@@ -1734,7 +1835,10 @@ static const BakedSlotFrames* GetBakedSlotFrames(int w, int h, VRBtnSlot slot, V
     for (int f = 0; f < nFrames; f++) {
         std::vector<uint32_t> out;
         bool ok = false;
-        if (mainG && f < (int)mainG->frames.size()) {
+        if (sp.kind == kVRIcoHidden) {
+            out.assign((size_t)w * h, 0u);
+            ok = true;
+        } else if (mainG && f < (int)mainG->frames.size()) {
             ok = vricon::RenderHardwareBadgeRGBA(w, h, sp.kind, mainG->frames[(size_t)f].data(), mainG->w, mainG->h, out);
         } else {
             ok = vricon::RenderVRIconRGBA(w, h, sp.kind, sp.labelLarge, sp.labelSmall, out);

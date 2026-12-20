@@ -110,8 +110,8 @@ static void __stdcall HookClose(void* bink)
     g_origClose(bink);
 }
 
-bool MoviePlaying() { return GetTickCount() - g_movieTick < 300; }
-bool MovieAnyPlaying() { return GetTickCount() - g_anyMovieTick < 300; }
+bool MoviePlaying() { DWORD t = g_movieTick; return t != 0 && GetTickCount() - t < 300; }
+bool MovieAnyPlaying() { DWORD t = g_anyMovieTick; return t != 0 && GetTickCount() - t < 300; }
 void MovieSkip()
 {
     if (!MoviePlaying()) return;

@@ -341,19 +341,24 @@ void PlaybackThreadFn()
     DWORD taskIdx = 0;
     HANDLE hAv = AvSetMmThreadCharacteristicsW(L"Pro Audio", &taskIdx);
 
+    bool clearedIdle = false;
     while (g_running.load(std::memory_order_acquire)) {
         if (!g_cfg.voiceEnabled || !NetIsMultiplayerSession()) {
-            {
-                std::lock_guard<std::mutex> lk(g_peerMu);
-                g_peers.clear();
-            }
-            {
-                std::lock_guard<std::mutex> lk(g_clickMu);
-                g_squelchBuf.clear();
+            if (!clearedIdle) {
+                clearedIdle = true;
+                {
+                    std::lock_guard<std::mutex> lk(g_peerMu);
+                    g_peers.clear();
+                }
+                {
+                    std::lock_guard<std::mutex> lk(g_clickMu);
+                    g_squelchBuf.clear();
+                }
             }
             Sleep(100);
             continue;
         }
+        clearedIdle = false;
 
         IMMDeviceEnumerator* en = nullptr;
         IMMDevice* dev = nullptr;

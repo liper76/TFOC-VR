@@ -17,6 +17,8 @@ enum VRIconProfile {
     kProfGrimlock,
     kProfTRex,
     kProfSwordDuel,
+    kProfLeverNear,
+    kProfLeverPull,
 };
 
 enum VRBtnSlot {
@@ -54,6 +56,8 @@ struct VRIconSpec {
 inline VRIconProfile ActiveVRIconProfile() {
     if (WeaponsSwordDuel()) return kProfSwordDuel;
     if (WeaponsTRexForm()) return kProfTRex;
+    if (LeverInteractionActive()) return kProfLeverPull;
+    if (LeverIconNearPlayer()) return kProfLeverNear;
     if (BodyIsGrimlock()) return kProfGrimlock;
     if (BodyIsBruticus()) return kProfBruticus;
     if (WeaponsMountedTurret(CameraPlayerPawn())) return kProfTurret;
@@ -73,6 +77,8 @@ inline VRIconSpec SpecForSlot(VRBtnSlot slot, VRIconProfile prof, bool en) {
         if (prof == kProfTRex)      return { kVRIcoSwing,      L(L"\x0423\x041A\x0423\x0421", L"BITE"),  nullptr, "act_swing", nullptr };
         return { kVRIcoSwing, L(L"\x0412\x0417\x041C\x0410\x0425", L"SWING"), nullptr, "act_swing", nullptr };
     case kSlotX:
+        if (prof == kProfLeverNear || prof == kProfLeverPull)
+            return { kVRIcoGripHold, L(L"\x0413\x0420\x0418\x041F", L"GRIP"), L(L"\x0413\x0420\x0418\x041F", L"GRIP"), nullptr, nullptr };
         if (prof == kProfSwordDuel) return { kVRIcoGripX, L(L"\x0413\x0420\x0418\x041F / X", L"GRIP / X"), L"X", "btn_x", nullptr };
         return { kVRIcoGripX, L(L"\x0413\x0420\x0418\x041F / X", L"GRIP / X"), L"X", "btn_x", nullptr };
     case kSlotY:
@@ -114,6 +120,8 @@ inline VRIconSpec SpecForSlot(VRBtnSlot slot, VRIconProfile prof, bool en) {
             return { kVRIcoStompKick, L(L"\x0422\x041E\x041F\x041E\x0422", L"STOMP"), L"R3", "act_kick", "r3" };
         return { kVRIcoDashR3, L(L"\x0420\x042B\x0412\x041E\x041A R3", L"DASH R3"), L"R3", "r3", nullptr };
     case kSlotLS:
+        if (prof == kProfLeverPull)
+            return { kVRIcoHidden, nullptr, nullptr, nullptr, nullptr };
         return { kVRIcoStickMove, L(L"\x0425\x041E\x0414\x042C\x0411\x0410", L"MOVE"), L"L", "ls", nullptr };
     case kSlotRS:
         return { kVRIcoStickTurn, L(L"\x041F\x041E\x0412\x041E\x0420.", L"TURN"), L"R", "rs", nullptr };
@@ -266,8 +274,8 @@ inline bool TryWholePromptRewrite(const std::string& in, const std::string& low,
     const VRIconProfile prof = ActiveVRIconProfile();
     auto pick = [&](const char* ru, const char* eng) -> bool { out = en ? eng : ru; return true; };
     const bool hasBtnA  = HasCI(in, "{ButtonA}")  || HasCI(in, "{a}");
-    const bool hasBtnB  = HasCI(in, "{ButtonB}")  || HasCI(in, "{b}");
-    const bool hasBtnX  = HasCI(in, "{ButtonX}")  || HasCI(in, "{x}");
+    const bool hasBtnB  = HasCI(in, "{ButtonB}")  || HasCI(in, "{b}") || HasCI(in, "Gamepad_B") || HasCI(in, "FaceButtonB");
+    const bool hasBtnX  = HasCI(in, "{ButtonX}")  || HasCI(in, "{x}") || HasCI(in, "Gamepad_X") || HasCI(in, "FaceButtonX");
     const bool hasBtnY  = HasCI(in, "{ButtonY}")  || HasCI(in, "{y}") || HasCI(in, "{dup}");
     const bool hasBtnL1 = HasCI(in, "{ButtonL1}") || HasCI(in, "{lb}");
     const bool hasBtnR1 = HasCI(in, "{ButtonR1}") || HasCI(in, "{rb}");
@@ -275,7 +283,7 @@ inline bool TryWholePromptRewrite(const std::string& in, const std::string& low,
     const bool hasBtnR2 = HasCI(in, "{ButtonR2}") || HasCI(in, "{rt}");
     const bool hasBtnL3 = HasCI(in, "{ButtonL3}") || HasCI(in, "{l3}");
     const bool hasBtnR3 = HasCI(in, "{ButtonR3}") || HasCI(in, "{r3}");
-    const bool hasLS    = HasCI(in, "{LStick}")   || HasCI(in, "{ls}");
+    const bool hasLS    = HasCI(in, "{LStick}")   || HasCI(in, "{ls}") || HasCI(in, "Gamepad_LS") || HasCI(in, "LeftStick");
     const bool hasRS    = HasCI(in, "{RStick}")   || HasCI(in, "{rs}");
     const bool hasDL    = HasCI(in, "{DpadLeft}") || HasCI(in, "{dleft}");
     const bool hasDR    = HasCI(in, "{DpadRight}")|| HasCI(in, "{dright}");
@@ -338,13 +346,17 @@ inline bool TryWholePromptRewrite(const std::string& in, const std::string& low,
                     "Slash Energon Sword in VR (or R-Grip) {ButtonB}");
     }
 
-    if (hasBtnB && (HasU8(low, "\xD1\x83\xD0\xBA\xD1\x83\xD1\x81\xD0\xB8\xD1\x82\xD1\x8C") || HasU8(low, "bite")))
+    if (hasBtnB && (HasU8(low, "\xD1\x83\xD0\xBA\xD1\x83\xD1\x81\xD0\xB8\xD1\x82\xD1\x8C") || HasU8(low, "bite"))) {
+        GfxNoteMeleePrompt();
         return pick("\xD0\x92\xD0\xB7\xD0\xBC\xD0\xB0\xD1\x85 \xD1\x80\xD1\x83\xD0\xBA\xD0\xBE\xD0\xB9 \xD0\xB8\xD0\xBB\xD0\xB8 \xD0\xBF\xD1\x80\xD0\xB0\xD0\xB2. \xD0\xB3\xD1\x80\xD0\xB8\xD0\xBF {ButtonB} \xE2\x80\x94 \xD1\x83\xD0\xBA\xD1\x83\xD1\x81\xD0\xB8\xD1\x82\xD1\x8C \xD0\x92\xD0\xB7\xD1\x80\xD1\x8B\xD0\xB2\xD0\xB0\xD0\xBB\xD1\x83!",
                     "Swing hand or R-Grip {ButtonB} to bite Shockwave!");
+    }
 
-    if (hasBtnB && (HasU8(low, "\xD1\x81\xD0\xBE\xD0\xBF\xD1\x80\xD0\xBE\xD1\x82\xD0\xB8\xD0\xB2\xD0\xBB\xD1\x8F\xD1\x82\xD1\x8C\xD1\x81\xD1\x8F") || HasU8(low, "struggle")))
+    if (hasBtnB && (HasU8(low, "\xD1\x81\xD0\xBE\xD0\xBF\xD1\x80\xD0\xBE\xD1\x82\xD0\xB8\xD0\xB2\xD0\xBB\xD1\x8F\xD1\x82\xD1\x8C\xD1\x81\xD1\x8F") || HasU8(low, "struggle"))) {
+        GfxNoteMeleePrompt();
         return pick("\xD0\x91\xD1\x8B\xD1\x81\xD1\x82\xD1\x80\xD0\xBE \xD0\xBC\xD0\xB0\xD1\x88\xD0\xB8 \xD1\x80\xD1\x83\xD0\xBA\xD0\xB0\xD0\xBC\xD0\xB8 / \xD0\xB6\xD0\xBC\xD0\xB8 \xD0\xBF\xD1\x80\xD0\xB0\xD0\xB2. \xD0\xB3\xD1\x80\xD0\xB8\xD0\xBF {ButtonB} \xD1\x87\xD1\x82\xD0\xBE\xD0\xB1\xD1\x8B \xD1\x81\xD0\xBE\xD0\xBF\xD1\x80\xD0\xBE\xD1\x82\xD0\xB8\xD0\xB2\xD0\xBB\xD1\x8F\xD1\x82\xD1\x8C\xD1\x81\xD1\x8F!",
                     "Swing hands fast / press R-Grip {ButtonB} to struggle!");
+    }
 
     // 4. Mounted Ship Turret (Swindle L04c) & Standard Turrets
     if (hasBtnL1 && hasBtnR1 && (HasU8(low, "\xD0\xBE\xD1\x82\xD0\xBA\xD0\xBB\xD0\xBE\xD0\xBD\xD0\xB8\xD1\x82\xD1\x8C\xD1\x81\xD1\x8F") || HasU8(low, "dodge") || HasU8(low, "move left")))
@@ -362,9 +374,13 @@ inline bool TryWholePromptRewrite(const std::string& in, const std::string& low,
         return pick("\xD0\x9D\xD0\xB0\xD0\xB6\xD0\xBC\xD0\xB8 {ButtonX} \xD0\xB4\xD0\xBB\xD1\x8F \xD0\xB2\xD1\x8B\xD1\x85\xD0\xBE\xD0\xB4\xD0\xB0 \xD0\xB8\xD0\xB7 \xD1\x82\xD1\x83\xD1\x80\xD0\xB5\xD0\xBB\xD0\xB8", "Press {ButtonX} to exit turret");
 
     // 5. Physical VR Interactions: Levers, Fuses, Detpacks, Grapple Pull, Store, Stealth Kill
-    if ((hasBtnX || hasLS) && (HasU8(low, "\xD1\x80\xD1\x8B\xD1\x87\xD0\xB0\xD0\xB3") || HasU8(low, "lever") || (hasLS && (HasU8(low, "\xD1\x87\xD1\x82\xD0\xBE\xD0\xB1\xD1\x8B \xD1\x82\xD1\x8F\xD0\xBD\xD1\x83\xD1\x82\xD1\x8C") || HasU8(low, "to pull")))))
-        return pick("\xD0\xA1\xD1\x85\xD0\xB2\xD0\xB0\xD1\x82\xD0\xB8 \xD1\x80\xD1\x8B\xD1\x87\xD0\xB0\xD0\xB3 \xD0\xB3\xD1\x80\xD0\xB8\xD0\xBF\xD0\xBE\xD0\xBC \xD1\x80\xD1\x83\xD0\xBA\xD0\xB8 {ButtonX} \xD0\xB8 \xD0\xBF\xD0\xBE\xD1\x82\xD1\x8F\xD0\xBD\xD0\xB8 \xD0\xBD\xD0\xB0 \xD1\x81\xD0\xB5\xD0\xB1\xD1\x8F",
-                    "Grab lever w/ hand grip {ButtonX} and pull toward you");
+    const bool atLever = LeverInteractionActive() || LeverNearPlayer() || LeverIconNearPlayer();
+    const bool isPullObj = HasU8(low, "\xD0\xBE\xD0\xB1\xD1\x8A\xD0\xB5\xD0\xBA\xD1\x82") || HasU8(low, "object") || HasU8(low, "grapple");
+    if (((hasBtnX || hasLS) && (HasU8(low, "\xD1\x80\xD1\x8B\xD1\x87\xD0\xB0\xD0\xB3") || HasU8(low, "lever"))) ||
+        (hasLS && !isPullObj && (HasU8(low, "\xD1\x82\xD1\x8F\xD0\xBD\xD1\x83\xD1\x82\xD1\x8C") || HasU8(low, "\xD1\x82\xD1\x8F\xD0\xBD\xD0\xB8\xD1\x82") || HasU8(low, "\xD0\xBF\xD0\xB5\xD1\x80\xD0\xB5\xD0\xBC\xD0\xB5\xD1\x89") || HasU8(low, "pull"))) ||
+        (atLever && hasBtnB && (HasU8(low, "\xD0\xBE\xD1\x82\xD0\xBC\xD0\xB5\xD0\xBD") || HasU8(low, "cancel"))) ||
+        (atLever && hasBtnX && (HasU8(low, "\xD0\xB2\xD0\xB7\xD0\xB0\xD0\xB8\xD0\xBC\xD0\xBE\xD0\xB4\xD0\xB5\xD0\xB9\xD1\x81\xD1\x82\xD0\xB2") || HasU8(low, "interact"))))
+        return pick("", "");
 
     if (hasBtnX && (HasU8(low, "\xD0\xBF\xD1\x80\xD0\xB5\xD0\xB4\xD0\xBE\xD1\x85\xD1\x80\xD0\xB0\xD0\xBD\xD0\xB8\xD1\x82\xD0\xB5\xD0\xBB\xD1\x8C") || HasU8(low, "fuse")))
         return pick("\xD0\x92\xD0\xBE\xD0\xB7\xD1\x8C\xD0\xBC\xD0\xB8 \xD0\xBF\xD1\x80\xD0\xB5\xD0\xB4\xD0\xBE\xD1\x85\xD1\x80\xD0\xB0\xD0\xBD\xD0\xB8\xD1\x82\xD0\xB5\xD0\xBB\xD1\x8C \xD0\xB3\xD1\x80\xD0\xB8\xD0\xBF\xD0\xBE\xD0\xBC {ButtonX} \xD0\xB8 \xD0\xB2\xD1\x81\xD1\x82\xD0\xB0\xD0\xB2\xD1\x8C \xD0\xB2 \xD0\xB3\xD0\xBD\xD0\xB5\xD0\xB7\xD0\xB4\xD0\xBE",
@@ -445,9 +461,13 @@ inline bool TryWholePromptRewrite(const std::string& in, const std::string& low,
                     "Push {LStick} fully forward to Sprint (R3 = Dash)");
     }
 
-    if (hasBtnR3 && (HasU8(low, "\xD0\xBD\xD0\xB0\xD0\xBD\xD0\xB5\xD1\x81\xD1\x82\xD0\xB8 \xD1\x83\xD0\xB4\xD0\xB0\xD1\x80") || HasU8(low, "\xD0\xBE\xD1\x81\xD0\xB2\xD0\xBE\xD0\xB1\xD0\xBE\xD0\xB4\xD0\xB8\xD1\x82\xD1\x8C\xD1\x81\xD1\x8F") || HasU8(low, "\xD1\x83\xD0\xBD\xD0\xB8\xD1\x87\xD1\x82\xD0\xBE\xD0\xB6\xD0\xB8\xD1\x82\xD1\x8C") || HasU8(low, "melee")))
+    if (hasBtnR3 && (HasU8(low, "\xD0\xBD\xD0\xB0\xD0\xBD\xD0\xB5\xD1\x81\xD1\x82\xD0\xB8 \xD1\x83\xD0\xB4\xD0\xB0\xD1\x80") || HasU8(low, "\xD0\xBE\xD1\x81\xD0\xB2\xD0\xBE\xD0\xB1\xD0\xBE\xD0\xB4\xD0\xB8\xD1\x82\xD1\x8C\xD1\x81\xD1\x8F") || HasU8(low, "\xD1\x83\xD0\xBD\xD0\xB8\xD1\x87\xD1\x82\xD0\xBE\xD0\xB6\xD0\xB8\xD1\x82\xD1\x8C") ||
+                     HasU8(low, "\xD0\xBF\xD0\xBD\xD1\x83\xD1\x82\xD1\x8C") || HasU8(low, "\xD0\xBF\xD1\x80\xD0\xBE\xD0\xB1\xD0\xB8\xD1\x82\xD1\x8C") || HasU8(low, "\xD1\x81\xD0\xB1\xD1\x80\xD0\xBE\xD1\x81\xD0\xB8\xD1\x82\xD1\x8C") ||
+                     HasU8(low, "melee") || HasU8(low, "kick") || HasU8(low, "break") || HasU8(low, "smash") || HasU8(low, "bash") || HasU8(low, "strike"))) {
+        GfxNoteMeleePrompt();
         return pick("\xD0\xA1\xD0\xB4\xD0\xB5\xD0\xBB\xD0\xB0\xD0\xB9 \xD1\x84\xD0\xB8\xD0\xB7\xD0\xB8\xD1\x87\xD0\xB5\xD1\x81\xD0\xBA\xD0\xB8\xD0\xB9 \xD0\xB2\xD0\xB7\xD0\xBC\xD0\xB0\xD1\x85 \xD1\x80\xD1\x83\xD0\xBA\xD0\xBE\xD0\xB9 / \xD0\xBE\xD1\x80\xD1\x83\xD0\xB6\xD0\xB8\xD0\xB5\xD0\xBC {ButtonB} (\xD0\xB8\xD0\xBB\xD0\xB8 R3) \xD0\xB4\xD0\xBB\xD1\x8F \xD1\x83\xD0\xB4\xD0\xB0\xD1\x80\xD0\xB0",
                     "Swing your hand / weapon {ButtonB} (or R3) for Melee");
+    }
 
     if (hasBtnB && (HasU8(low, "\xD0\xB4\xD1\x80\xD1\x83\xD0\xB3\xD0\xBE\xD0\xB9 \xD1\x80\xD1\x83\xD0\xBA\xD0\xB5") || HasU8(low, "switch shoulder") || HasU8(low, "handedness")))
         return pick("\xD0\x92 VR \xD1\x86\xD0\xB5\xD0\xBB\xD1\x8C\xD1\x81\xD1\x8F \xD0\xBF\xD1\x80\xD1\x8F\xD0\xBC\xD0\xBE \xD1\x80\xD1\x83\xD0\xBA\xD0\xBE\xD0\xB9 (\xD0\xB8\xD0\xBB\xD0\xB8 {ButtonY} \xE2\x80\x94 \xD1\x81\xD0\xBC\xD0\xB5\xD0\xBD\xD0\xB0 \xD0\xBF\xD0\xBB\xD0\xB5\xD1\x87\xD0\xB0 \xD0\xB2 3P)",

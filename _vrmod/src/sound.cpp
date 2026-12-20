@@ -101,6 +101,15 @@ void Build(float volume)
     s.clear(); Tone(s, 0, 0.022f, 2200, 2750, 0.09f, 0.002f, 0.018f, 0.15f);
     Tone(s, 0.018f, 0.055f, 1380, 1840, 0.10f, 0.004f, 0.042f, 0.25f);
     Pack(g_wav[kSndMeleeReady], s, volume);
+    // wrist dock hover: subtle high-tech Arkham holographic tick-shimmer
+    s.clear(); Tone(s, 0, 0.028f, 1320, 1860, 0.08f, 0.003f, 0.022f, 0.22f);
+    Tone(s, 0.014f, 0.036f, 2240, 2680, 0.05f, 0.004f, 0.028f, 0.12f);
+    Pack(g_wav[kSndWristHover], s, volume);
+    // wrist dock activate: crisp double sci-fi engage confirmation
+    s.clear(); Tone(s, 0, 0.016f, 2600, 1900, 0.14f, 0.001f, 0.012f, 0.15f);
+    Tone(s, 0.010f, 0.060f, 620, 980, 0.18f, 0.003f, 0.045f, 0.30f);
+    Tone(s, 0.068f, 0.095f, 1080, 1560, 0.20f, 0.004f, 0.075f, 0.25f);
+    Pack(g_wav[kSndWristActivate], s, volume);
     g_builtVolume = volume;
 }
 

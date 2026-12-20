@@ -3241,39 +3241,55 @@ bool NativeUiProcessEvent(void* obj, void* func, void* parms, void* result)
     if (!f) return false;
     if (GetCurrentThreadId() == g_gameTid && obj) {
         static uintptr_t s_mpCls = 0;
+        static uintptr_t s_gfxObjCls = 0;
         static DWORD s_mpTryAt = 0;
+        static uintptr_t s_cidWorld = 0;
+        static uint8_t s_cidKind[0x2000] = {}; // 0=unknown, 1=other, 2=GFxMoviePlayer, 3=GFxObject
+        static uintptr_t s_notedObjs[16] = {};
+        static uintptr_t s_notedCls[16] = {};
+        static int s_notedIdx = 0;
         if (!s_mpCls) {
             DWORD nowM = GetTickCount();
             if (!s_mpTryAt || nowM - s_mpTryAt >= 2000u) {
                 s_mpTryAt = nowM ? nowM : 1u;
                 s_mpCls = ClassNamed("GFxUI.GFxMoviePlayer");
+                s_gfxObjCls = ClassNamed("GFxUI.GFxObject");
             }
         }
         if (s_mpCls) {
-            static uintptr_t s_notedObjs[16] = {};
-            static uintptr_t s_notedCls[16] = {};
-            static int s_notedIdx = 0;
-            static uintptr_t s_nonMpCls[32] = {};
-            static int s_nonMpIdx = 0;
-            const uintptr_t cand[2] = { (uintptr_t)obj, ObjOuter((uintptr_t)obj) };
-            for (uintptr_t co : cand) {
-                if (!co || co < 0x10000u) continue;
-                uintptr_t cc = ObjClass(co);
-                if (!cc) continue;
-                bool skip = false;
-                for (int k = 0; k < 32; ++k) if (s_nonMpCls[k] == cc) { skip = true; break; }
-                if (skip) continue;
-                for (int k = 0; k < 16; ++k) if (s_notedObjs[k] == co && s_notedCls[k] == cc) { skip = true; break; }
-                if (skip) continue;
-                if (IsA(co, s_mpCls)) {
-                    UINoteMoviePlayer(co);
-                    s_notedObjs[s_notedIdx] = co;
-                    s_notedCls[s_notedIdx] = cc;
-                    s_notedIdx = (s_notedIdx + 1) & 15;
-                } else {
-                    s_nonMpCls[s_nonMpIdx] = cc;
-                    s_nonMpIdx = (s_nonMpIdx + 1) & 31;
-                }
+            uintptr_t curWorld = PullWorld();
+            if (curWorld != s_cidWorld) {
+                s_cidWorld = curWorld;
+                memset(s_cidKind, 0, sizeof s_cidKind);
+                memset(s_notedObjs, 0, sizeof s_notedObjs);
+                memset(s_notedCls, 0, sizeof s_notedCls);
+                s_notedIdx = 0;
+            }
+            const uint16_t cid = (uint16_t)(*(const uint32_t*)((const uint8_t*)obj + 0x14) & 0x1FFFu);
+            uint8_t kind = s_cidKind[cid];
+            if (kind == 0) {
+                uintptr_t cc = ClassByIdFast(cid);
+                if (!cc) cc = ObjClass((uintptr_t)obj);
+                if (!cc) kind = 1;
+                else if (IsA((uintptr_t)obj, s_mpCls)) kind = 2;
+                else if (s_gfxObjCls && IsA((uintptr_t)obj, s_gfxObjCls)) kind = 3;
+                else kind = 1;
+                s_cidKind[cid] = kind;
+            }
+            auto noteIfNew = [&](uintptr_t mpObj) {
+                uintptr_t cc = ObjClass(mpObj);
+                if (!cc) return;
+                for (int k = 0; k < 16; ++k) if (s_notedObjs[k] == mpObj && s_notedCls[k] == cc) return;
+                UINoteMoviePlayer(mpObj);
+                s_notedObjs[s_notedIdx] = mpObj;
+                s_notedCls[s_notedIdx] = cc;
+                s_notedIdx = (s_notedIdx + 1) & 15;
+            };
+            if (kind == 2) {
+                noteIfNew((uintptr_t)obj);
+            } else if (kind == 3) {
+                uintptr_t out = ObjOuter((uintptr_t)obj);
+                if (out && out >= 0x10000u && IsA(out, s_mpCls)) noteIfNew(out);
             }
         }
     }

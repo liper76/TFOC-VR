@@ -465,6 +465,8 @@ static void LoadConfigInto(Config& cfg)
     cfg.eyeHeight = CharFloatBruticus(ini, csec, L"FirstPersonEyeHeight", 520.0f, kDef.eyeHeight);
     cfg.eyeForward = CharFloatBruticus(ini, csec, L"FirstPersonEyeForward", 85.0f, kDef.eyeForward);
     cfg.turretEyeUp = CharFloat(ini, csec, L"TurretEyeUp", kDef.turretEyeUp);
+    // Old shipped default (0.35 m) placed eyes behind the turret shield; lift untouched INIs in-memory without touching disk.
+    if (fabsf(cfg.turretEyeUp - 0.35f) < 0.005f) cfg.turretEyeUp = kDef.turretEyeUp;
     cfg.keepStickPitch = (int)IniFloat(ini, L"VR", L"KeepStickPitch", (float)kDef.keepStickPitch);
     cfg.snapTurnDeg = (int)IniFloat(ini, L"Input", L"SnapTurnDegrees", (float)kDef.snapTurnDeg);
     cfg.smoothTurnDegPerSec = IniFloat(ini, L"Input", L"SmoothTurnSpeed", kDef.smoothTurnDegPerSec);

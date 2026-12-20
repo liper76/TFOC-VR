@@ -19,6 +19,7 @@ struct Lever {
     uintptr_t actor;
     uintptr_t component;   // 0 until its bones are bound
     int hinge, bar;        // bone indices
+    bool noBar;            // true once BindBar confirmed no crossbar bones (e.g. door subclass)
 };
 struct Bar {
     float hinge[3], bar[3];   // world
@@ -29,6 +30,8 @@ Lever g_levers[16];
 DWORD g_scanAt;
 std::atomic<uintptr_t> g_current;
 std::atomic<DWORD> g_leverNearTick{0};
+std::atomic<DWORD> g_leverIconNearTick{0};
+std::atomic<DWORD> g_leverPromptHideTick{0};
 int g_hand = -1;
 float g_handle[3], g_axes[3][3];
 DWORD g_handleAt;
@@ -104,12 +107,9 @@ int ActionState(uintptr_t lever, uintptr_t pawn)
 
 bool ReadFloats(uintptr_t source, float* out, int count)
 {
-    for (int i = 0; i < count; i++) {
-        bool ok;
-        uint32_t word = ReadU32(source + i * sizeof word, &ok);
-        memcpy(out + i, &word, sizeof word);
-        if (!ok || !isfinite(out[i])) return false;
-    }
+    if (!source || !out || count <= 0) return false;
+    if (!ReadMem(source, out, (size_t)count * sizeof(float))) return false;
+    for (int i = 0; i < count; i++) if (!isfinite(out[i])) return false;
     return true;
 }
 
@@ -681,7 +681,7 @@ static void NoteLeverActorInternal(uintptr_t actor)
         if (lever.actor == actor) return;
         if ((!lever.actor || !ActorAlive(lever.actor) || !IsLeverFast(lever.actor)) && !free) free = &lever;
     }
-    if (free) *free = { actor, 0, -1, -1 };
+    if (free) *free = { actor, 0, -1, -1, false };
 }
 
 // Keep lever console visible & solid after completion when Kismet hides it purely for a 3P camera cut
@@ -1147,6 +1147,18 @@ bool LeverNearPlayer()
     DWORD tk = g_leverNearTick.load(std::memory_order_relaxed);
     return tk != 0 && (GetTickCount() - tk) < 700;
 }
+bool LeverIconNearPlayer()
+{
+    if (g_current.load() != 0 || LeverInteractionActive()) return true;
+    DWORD tk = g_leverIconNearTick.load(std::memory_order_relaxed);
+    return tk != 0 && (GetTickCount() - tk) < 500;
+}
+bool LeverPromptHideActive()
+{
+    if (g_current.load() != 0 || LeverInteractionActive()) return true;
+    DWORD tk = g_leverPromptHideTick.load(std::memory_order_relaxed);
+    return tk != 0 && (GetTickCount() - tk) < 500;
+}
 bool LeverWantsPush() { return g_push.load(); }
 float LeverHeldProgress() { return g_heldProgress.load(); }
 float LeverHeldStrain() { return g_strain.load(); }
@@ -1160,6 +1172,8 @@ void LeverUpdate(uintptr_t pawn)
     FuseUpdate(pawn);
     if (!g_cfg.leverByHand || !pawn || !WeaponsRobotForm() || !ActorsReady(pawn)) {
         g_useReady = 0;
+        g_leverIconNearTick.store(0, std::memory_order_relaxed);
+        g_leverPromptHideTick.store(0, std::memory_order_relaxed);
         SetLeverConditions(0);
         SetLeverCollider(0);
         NeutralizeWalkActions(0);
@@ -1194,6 +1208,18 @@ void LeverUpdate(uintptr_t pawn)
         if (!lever.actor || !ActorPos(lever.actor, at)) continue;
         float dx = at[0] - p[0], dy = at[1] - p[1];
         if (dx * dx + dy * dy > radius * radius || fabsf(at[2] - p[2]) > radius) continue;
+        if (!lever.component && !lever.noBar) {
+            BindBar(lever);
+            if (!lever.component) {
+                lever.noBar = true;
+                char nm[64] = "?", cn[64] = "?";
+                ObjName(lever.actor, nm, sizeof nm);
+                if (uintptr_t cls = ObjClass(lever.actor)) ObjName(cls, cn, sizeof cn);
+                Log("lever: skipping %s (%s %08X) - no crossbar bones (keeping native X & collision)", nm, cn, (unsigned)lever.actor);
+            }
+        }
+        const bool hasPullAct = (ActionState(lever.actor, pawn) & 1) != 0;
+        if (lever.noBar || !lever.component || !hasPullAct) continue;
         uintptr_t pull = PlayerPull(lever.actor, pawn);
         if (pull) {
             active = &lever;
@@ -1223,12 +1249,44 @@ void LeverUpdate(uintptr_t pawn)
         reqSince = 0;
     }
     const DWORD heldMs = (requested && reqSince) ? (now - reqSince) : 0;
-    const bool pulseGap = requested && !active && !taking && ((heldMs % 340) >= 220);
+    const bool pulseGap = requested && !active && !taking && ((heldMs % 160) >= 100);
     g_useReady = (requested && !active && !pulseGap) ? request : 0;
 
-    if (active || offer || requested) {
+    bool candIsLever = false;
+    if (candidate && IsLeverFast(candidate) && !LeverDone(candidate) && !LeverDisabled(candidate)) {
+        for (const auto& lever : g_levers) {
+            if (lever.actor == candidate && !lever.noBar && lever.component && (ActionState(lever.actor, pawn) & 1) != 0) {
+                candIsLever = true;
+                break;
+            }
+        }
+    }
+    const bool candIsOther = candidate && !candIsLever;
+    if (active || offer || requested || candIsLever) {
         g_leverNearTick.store(now ? now : 1, std::memory_order_relaxed);
     }
+    if ((active || offer || requested || candIsLever) && !candIsOther) {
+        g_leverPromptHideTick.store(now ? now : 1, std::memory_order_relaxed);
+    } else {
+        g_leverPromptHideTick.store(0, std::memory_order_relaxed);
+    }
+    bool iconNear = (active || offer || requested || candIsLever);
+    if (!iconNear && !candIsOther) {
+        const float iconR = fmaxf(g_cfg.leverNear + 3.0f, 6.5f) * CameraWorldScale();
+        const float iconR2 = iconR * iconR;
+        for (auto& lever : g_levers) {
+            float at[3];
+            if (!lever.actor || lever.noBar || !lever.component || !ActorPos(lever.actor, at)) continue;
+            if ((ActionState(lever.actor, pawn) & 1) == 0) continue;
+            if (LeverDone(lever.actor) || LeverDisabled(lever.actor)) continue;
+            float dx = at[0] - p[0], dy = at[1] - p[1];
+            if (dx * dx + dy * dy <= iconR2 && fabsf(at[2] - p[2]) <= iconR) {
+                iconNear = true;
+                break;
+            }
+        }
+    }
+    g_leverIconNearTick.store((iconNear && !candIsOther) ? (now ? now : 1) : 0, std::memory_order_relaxed);
     if (active) {
         Lever& lever = *active;
         uintptr_t pull = activePull;
@@ -1477,6 +1535,9 @@ void LeverOnWorldUnload()
     Off();
     g_hold = {};
     g_current = 0;
+    g_leverNearTick.store(0, std::memory_order_relaxed);
+    g_leverIconNearTick.store(0, std::memory_order_relaxed);
+    g_leverPromptHideTick.store(0, std::memory_order_relaxed);
     g_push = false;
     g_heldProgress = -1.0f;
     g_strain = 0.0f;

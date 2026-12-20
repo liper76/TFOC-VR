@@ -11,10 +11,14 @@ static std::mutex g_logLock;
 
 std::wstring ModDir()
 {
-    wchar_t p[MAX_PATH];
-    GetModuleFileNameW(g_self, p, MAX_PATH);
-    std::wstring s(p);
-    return s.substr(0, s.find_last_of(L"\\/") + 1);
+    static std::wstring s_dir;
+    if (s_dir.empty()) {
+        wchar_t p[MAX_PATH];
+        GetModuleFileNameW(g_self, p, MAX_PATH);
+        std::wstring s(p);
+        s_dir = s.substr(0, s.find_last_of(L"\\/") + 1);
+    }
+    return s_dir;
 }
 
 void Log(const char* fmt, ...)
@@ -184,7 +188,7 @@ BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, LPVOID)
                 g_cfg.alwaysFocused = 1;
             }
         }
-        VRRenderSizeStart();      // (before the game reads its resolution)
+        // Render size is queried lazily outside DllMain via VREnsureRuntimeRenderSize().
         RegistryInstallHooks();   // initialises MinHook
         NetInstallEarlyHooks();   // hooks ws2_32!WSAStartup before FEngineLoop::PreInit calls InitBdNet
         D3D9ModesInstall();

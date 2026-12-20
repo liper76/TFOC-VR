@@ -336,14 +336,9 @@ uintptr_t ObjClass(uintptr_t o)
 static inline bool FastReadU32Live(uintptr_t addr, uint32_t& out)
 {
     if (addr < 0x10000u || (addr & 3u)) return false;
-    __try {
-        out = *(const volatile uint32_t*)addr;
-        return true;
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        bool ok = false;
-        out = U32(addr, &ok);
-        return ok;
-    }
+    bool ok = false;
+    out = U32(addr, &ok);
+    return ok;
 }
 
 bool IsLiveObject(uintptr_t o)
@@ -470,13 +465,8 @@ static void RemoveObjSlot(uint32_t fname, uint32_t slot)
 template <size_t N>
 static bool FastReadObjHeader(uintptr_t o, uint32_t (&h)[N])
 {
-    if (o < 0x10000u) return false;
-    __try {
-        memcpy(h, (const void*)o, sizeof(h));
-        return true;
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        return Rd(o, h, sizeof(h));
-    }
+    if (o < 0x10000u || (o & 3u)) return false;
+    return Rd(o, h, sizeof(h));
 }
 
 static bool SyncObjIndex(bool force = false)
@@ -658,6 +648,14 @@ static std::unordered_map<std::string, CachedProp> g_propCache;
 int PropOffset(const char* path, uint32_t* boolMask)
 {
     if (!path || !*path) return -1;
+    {
+        std::lock_guard<std::mutex> lock(g_propMutex);
+        auto it = g_propCache.find(path);
+        if (it != g_propCache.end() && it->second.off >= 0) {
+            if (boolMask) *boolMask = it->second.mask;
+            return it->second.off;
+        }
+    }
     uint32_t curCount = ObjCount();
     {
         std::lock_guard<std::mutex> lock(g_propMutex);
@@ -2556,7 +2554,8 @@ static void __fastcall HookFn851CF0(void* self, void*, void* a1, void* a2)
 static void __fastcall HookFn4D1710(void* self, void*, void* inScene, void* inOwner, void* l2w)
 {
     uintptr_t obj = (uintptr_t)self;
-    if (!obj || obj < 0x10000u || (obj & 3u) != 0 || !IsObj(obj)) {
+    uintptr_t vt = 0;
+    if (!obj || obj < 0x10000u || (obj & 3u) != 0 || !Rd(obj, &vt, 4) || !InExeImg(vt)) {
         static DWORD s_lastLog = 0;
         DWORD now = GetTickCount();
         if (now - s_lastLog > 500) {
@@ -2566,9 +2565,17 @@ static void __fastcall HookFn4D1710(void* self, void*, void* inScene, void* inOw
         }
         return;
     }
-    uintptr_t vt = U32(obj);
-    if (!InExeImg(vt) || !InExeImg(U32(vt + 0x14C)) || !InExeImg(U32(vt + 0x150)) ||
-        !InExeImg(U32(vt + 0x15C)) || !InExeImg(U32(vt + 0x164))) {
+    static std::atomic<uintptr_t> s_goodVt[64];
+    const uint32_t vtIdx = (uint32_t)((vt >> 2) ^ (vt >> 11)) & 63u;
+    bool vtGood = (s_goodVt[vtIdx].load(std::memory_order_relaxed) == vt);
+    if (!vtGood) {
+        uintptr_t slots[7] = {}; // +0x14C .. +0x164 inclusive (28 bytes)
+        vtGood = Rd(vt + 0x14C, slots, sizeof slots) &&
+                 InExeImg(slots[0]) && InExeImg(slots[1]) &&
+                 InExeImg(slots[4]) && InExeImg(slots[6]);
+        if (vtGood) s_goodVt[vtIdx].store(vt, std::memory_order_relaxed);
+    }
+    if (!vtGood) {
         static DWORD s_lastLog = 0;
         DWORD now = GetTickCount();
         if (now - s_lastLog > 500) {
@@ -4754,8 +4761,11 @@ uintptr_t EngineSpawnPropProxyByMesh(uintptr_t contextActor, uint32_t meshPathHa
     static uint32_t s_cacheObjCnt = 0;
     static DWORD s_cacheTick = 0;
     const uint32_t curObjCnt = ObjCount();
+    const uint32_t objDiff = (curObjCnt > s_cacheObjCnt) ? (curObjCnt - s_cacheObjCnt) : (s_cacheObjCnt - curObjCnt);
     const DWORD now = GetTickCount();
-    if (curObjCnt != s_cacheObjCnt && (!s_cacheTick || now - s_cacheTick > 1500u || s_staticMap.empty())) {
+    const bool missHash = (meshPathHash != 0) &&
+        (meshKind == 2 ? (s_skelMap.find(meshPathHash) == s_skelMap.end()) : (s_staticMap.find(meshPathHash) == s_staticMap.end()));
+    if (s_staticMap.empty() || objDiff >= 8192u || (missHash && objDiff >= 256u && (!s_cacheTick || now - s_cacheTick > 5000u))) {
         s_cacheObjCnt = curObjCnt;
         s_cacheTick = now;
         s_staticMap.clear();
@@ -5284,7 +5294,7 @@ static void* __fastcall HookDOFAndBloomProxyCtor(void* self, void* edx, const vo
                 *pNear = 0.0f;
                 *pFar  = 0.0f;
                 long n = InterlockedIncrement(&g_ppDofZeroed);
-                if (n <= 5 || (n % 500 == 0)) {
+                if (n <= 5) {
                     Log("engine: DOF blur stripped on proxy #%ld (near %.2f -> 0.00, far %.2f -> 0.00)",
                         n, isfinite(nearVal) ? nearVal : -1.0f, isfinite(farVal) ? farVal : -1.0f);
                 }
