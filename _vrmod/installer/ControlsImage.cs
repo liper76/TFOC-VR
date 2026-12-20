@@ -117,8 +117,8 @@ static class ControlsImage
                     M(472, 272), M(472, 345)),
                 new Callout(
                     T("Left Grip", "\u041b\u0435\u0432\u044b\u0439 \u0433\u0440\u0438\u043f"),
-                    T("Foregrip / Climb walls / Belt T.E.C.H. & Hip Strike.\nGiants: Grab & throw enemies/debris | Pull | Use.",
-                      "\u0426\u0435\u0432\u044c\u0451 / \u043b\u0430\u0437\u0430\u043d\u0438\u0435 / \u043f\u043e\u044f\u0441 T.E.C.H. \u0438 \u0431\u0435\u0434\u0440\u043e.\n\u0413\u0438\u0433\u0430\u043d\u0442\u044b: \u0437\u0430\u0445\u0432\u0430\u0442 \u0432\u0440\u0430\u0433\u043e\u0432/\u0431\u043e\u0447\u0435\u043a | \u043f\u0440\u0438\u0442\u044f\u0433\u0438\u0432\u0430\u043d\u0438\u0435."),
+                    T("Foregrip / Climb walls / Forearm T.E.C.H. & Levers.\nGiants: Grab & throw enemies/debris | Pull | Use.",
+                      "\u0426\u0435\u0432\u044c\u0451 / \u043b\u0430\u0437\u0430\u043d\u0438\u0435 / T.E.C.H. \u043d\u0430 \u0440\u0443\u043a\u0435 \u0438 \u0440\u044b\u0447\u0430\u0433\u0438.\n\u0413\u0438\u0433\u0430\u043d\u0442\u044b: \u0437\u0430\u0445\u0432\u0430\u0442 \u0432\u0440\u0430\u0433\u043e\u0432/\u0431\u043e\u0447\u0435\u043a | \u043f\u0440\u0438\u0442\u044f\u0433\u0438\u0432\u0430\u043d\u0438\u0435."),
                     M(498, 434)),
                 new Callout(
                     T("Left Trigger (LT)", "\u041b\u0435\u0432\u044b\u0439 \u043a\u0443\u0440\u043e\u043a (LT)"),
@@ -146,8 +146,8 @@ static class ControlsImage
                     M(904, 272), M(904, 345)),
                 new Callout(
                     T("Right Grip", "\u041f\u0440\u0430\u0432\u044b\u0439 \u0433\u0440\u0438\u043f"),
-                    T("Empty hand: Grab & throw enemies/props, Pull, Turret, X.\nSword / T-Rex: Slash / Bite | Bruticus: Raise arm = Shield.",
-                      "\u041f\u0443\u0441\u0442\u0430\u044f \u0440\u0443\u043a\u0430: \u0437\u0430\u0445\u0432\u0430\u0442/\u0431\u0440\u043e\u0441\u043e\u043a, \u0442\u0443\u0440\u0435\u043b\u044c, \u043f\u0440\u0438\u0442\u044f\u0433\u0438\u0432\u0430\u043d\u0438\u0435.\n\u041c\u0435\u0447 / T-Rex: \u0443\u0434\u0430\u0440 / \u0443\u043a\u0443\u0441 | \u0411\u0440\u0443\u0442\u0438\u043a\u0443\u0441: \u0449\u0438\u0442-\u0440\u043e\u0442\u043e\u0440."),
+                    T("Empty hand: Grab & throw enemies/props, Pull, Turret, X.\nSword / T-Rex: Slash / Bite | Giants: Grab & throw.",
+                      "\u041f\u0443\u0441\u0442\u0430\u044f \u0440\u0443\u043a\u0430: \u0437\u0430\u0445\u0432\u0430\u0442/\u0431\u0440\u043e\u0441\u043e\u043a, \u0442\u0443\u0440\u0435\u043b\u044c, \u043f\u0440\u0438\u0442\u044f\u0433\u0438\u0432\u0430\u043d\u0438\u0435.\n\u041c\u0435\u0447 / T-Rex: \u0443\u0434\u0430\u0440 / \u0443\u043a\u0443\u0441 | \u0413\u0438\u0433\u0430\u043d\u0442\u044b: \u0437\u0430\u0445\u0432\u0430\u0442 \u0438 \u0431\u0440\u043e\u0441\u043e\u043a."),
                     M(878, 434)),
                 new Callout(
                     T("Right Trigger (RT)", "\u041f\u0440\u0430\u0432\u044b\u0439 \u043a\u0443\u0440\u043e\u043a (RT)"),
@@ -244,15 +244,15 @@ static class ControlsImage
         string[] bodies = {
             T("\u2022 Punch: Swing left (or empty right) hand forward for melee.\n" +
               "\u2022 Physical ADS: Raise two-handed gun to eyes (auto LT zoom).\n" +
-              "\u2022 T.E.C.H. & Designator: Left grip at belt pockets / left hip.\n" +
+              "\u2022 T.E.C.H. Wrist HUD (left forearm) & Hip Designator.\n" +
               "\u2022 Climb / Pull / Mount: Grip ledges, pull pickups, mount turrets.",
               "\u2022 \u0423\u0434\u0430\u0440: \u0432\u0437\u043c\u0430\u0445 \u043b\u0435\u0432\u043e\u0439 (\u0438\u043b\u0438 \u043f\u0443\u0441\u0442\u043e\u0439 \u043f\u0440\u0430\u0432\u043e\u0439) \u0440\u0443\u043a\u043e\u0439 \u0432 \u0431\u043b\u0438\u0436\u043d\u0435\u043c \u0431\u043e\u044e.\n" +
               "\u2022 Physical ADS: \u043f\u043e\u0434\u043d\u0438\u043c\u0438\u0442\u0435 \u043e\u0440\u0443\u0436\u0438\u0435 \u0434\u0432\u0443\u043c\u044f \u0440\u0443\u043a\u0430\u043c\u0438 \u043a \u0433\u043b\u0430\u0437\u0430\u043c.\n" +
-              "\u2022 T.E.C.H. \u0438 \u0446\u0435\u043b\u0435\u0443\u043a\u0430\u0437\u0430\u0442\u0435\u043b\u044c: \u043b\u0435\u0432\u044b\u0439 \u0433\u0440\u0438\u043f \u0443 \u043a\u0430\u0440\u043c\u0430\u043d\u043e\u0432 \u043f\u043e\u044f\u0441\u0430 / \u043b\u0435\u0432\u043e\u0433\u043e \u0431\u0435\u0434\u0440\u0430.\n" +
+              "\u2022 T.E.C.H. \u043d\u0430 \u043b\u0435\u0432\u043e\u043c \u043f\u0440\u0435\u0434\u043f\u043b\u0435\u0447\u044c\u0435 \u0438 \u0446\u0435\u043b\u0435\u0443\u043a\u0430\u0437\u0430\u0442\u0435\u043b\u044c \u043d\u0430 \u0431\u0435\u0434\u0440\u0435.\n" +
               "\u2022 \u041b\u0430\u0437\u0430\u043d\u0438\u0435 / \u043f\u0440\u0438\u0442\u044f\u0433\u0438\u0432\u0430\u043d\u0438\u0435 / \u0442\u0443\u0440\u0435\u043b\u0438: \u0433\u0440\u0438\u043f\u043e\u043c \u0437\u0430 \u0443\u0441\u0442\u0443\u043f\u044b \u0438 \u043f\u0440\u0435\u0434\u043c\u0435\u0442\u044b."),
             T("\u2022 Dual Giant Grab: Grab & throw enemies/barrels in BOTH hands.\n" +
               "\u2022 Grimlock Sword: Slash, thrust to impale, club others, B to finish.\n" +
-              "\u2022 Immersive Vehicle: Head-tilted cockpit pitch/roll + RT Boost.\n" +
+              "\u2022 Immersive Vehicle: Head-tilted cockpit pitch/roll + LT Boost.\n" +
               "\u2022 Transform Gesture: Spread both grips outward to transform.",
               "\u2022 \u0414\u0432\u043e\u0439\u043d\u043e\u0439 \u0437\u0430\u0445\u0432\u0430\u0442: \u0431\u0435\u0440\u0438\u0442\u0435 \u0432\u0440\u0430\u0433\u043e\u0432/\u0431\u043e\u0447\u043a\u0438 \u043e\u0431\u0435\u0438\u043c\u0438 \u0440\u0443\u043a\u0430\u043c\u0438 \u0438 \u0431\u0440\u043e\u0441\u0430\u0439\u0442\u0435.\n" +
               "\u2022 \u041c\u0435\u0447 \u0413\u0440\u0438\u043c\u043b\u043e\u043a\u0430: \u0440\u0443\u0431\u0438\u0442\u0435, \u043d\u0430\u0441\u0430\u0436\u0438\u0432\u0430\u0439\u0442\u0435 \u0443\u043a\u043e\u043b\u043e\u043c, B \u2014 \u0434\u043e\u0431\u0438\u0432\u0430\u043d\u0438\u0435.\n" +

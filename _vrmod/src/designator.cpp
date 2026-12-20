@@ -197,7 +197,7 @@ void DesignatorUpdate(uintptr_t pawn)
     bool has = false, ready = false, active = false;
     uintptr_t ability = 0, comp = 0;
     float current = 0.0f, required = 0.0f;
-    if (pawn && g_cfg.designator) {
+    if (pawn && g_cfg.designator && !CameraSceneOn() && !WeaponsVehicleForm()) {
         ability = FindAbility(pawn, current, required);
         if (ability) {
             has = true;

@@ -15,6 +15,7 @@
 namespace {
 std::mutex fuseMutex;
 uintptr_t fuseSite;
+std::atomic<bool> g_hasFuseSite{ false };
 Vec3 socketAt, outside;         // VR local space (m)
 Vec3 socketWorld, outsideWorld; // World space (uu)
 DWORD siteSeen;
@@ -1228,6 +1229,7 @@ void SetSite(uintptr_t actor, Vec3 socket = {}, Vec3 normal = {}, Vec3 sockW = {
         loggedNativePinActor = 0;
     }
     fuseSite = actor;
+    g_hasFuseSite.store(actor != 0, std::memory_order_release);
     socketAt = socket;
     outside = normal;
     socketWorld = sockW;
@@ -1402,6 +1404,7 @@ void FuseUpdate(uintptr_t pawn)
 
 bool FuseNearby()
 {
+    if (!g_hasFuseSite.load(std::memory_order_acquire)) return false;
     std::lock_guard<std::mutex> lock(fuseMutex);
     return fuseSite && GetTickCount() - siteSeen < 250;
 }
@@ -1413,6 +1416,7 @@ bool FuseHolding()
 
 bool FuseVisual(int& heldHand, float socket[3])
 {
+    if (!g_hasFuseSite.load(std::memory_order_acquire)) return false;
     std::lock_guard<std::mutex> lock(fuseMutex);
     const DWORD now = GetTickCount();
     if (!fuseSite || now - siteSeen >= 250 || (insertedAt && now - insertedAt < 1200)) return false;
@@ -1426,6 +1430,11 @@ bool FuseVisual(int& heldHand, float socket[3])
 bool FuseInput(bool eligible, const bool fresh[2], const bool down[2], const VRHandPose& head,
                const VRHandPose hands[2], bool& use, int& feedbackHand)
 {
+    if (!g_hasFuseSite.load(std::memory_order_acquire) && holding.load(std::memory_order_acquire) < 0) {
+        use = false;
+        feedbackHand = -1;
+        return false;
+    }
     // Evaluate outside fuseMutex because WeaponsHoldingFuse() may query FuseHolding()
     const bool carryingNativeFuse = eligible ? WeaponsHoldingFuse() : false;
     std::lock_guard<std::mutex> lock(fuseMutex);

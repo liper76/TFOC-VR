@@ -24,12 +24,12 @@ using Microsoft.Win32;
 [assembly: AssemblyTitle("TFOC VR mod setup")]
 [assembly: AssemblyProduct("Transformers: Fall of Cybertron VR mod")]
 #endif
-[assembly: AssemblyVersion("0.3.12.0")]
-[assembly: AssemblyFileVersion("0.3.12.0")]
+[assembly: AssemblyVersion("0.4.0.0")]
+[assembly: AssemblyFileVersion("0.4.0.0")]
 
 static class Setup
 {
-    public const string Version = "0.3.12";
+    public const string Version = "0.4.0";
     // The Steam TFOC.exe the mod was made for (PE timestamp 1347326875). Other mods (DLSS feeders...) may patch the
     // one in Binaries: then an existing good target copy is kept.
     public const string KnownExeMd5 = "5c17d8024bc3f09b6f312088f9e7e133";
@@ -84,6 +84,7 @@ static class Setup
         { "D3D9.dll",                @"BinariesVR\D3D9.dll" },
         { "dgVoodoo.conf",           @"BinariesVR\dgVoodoo.conf" },
         { "tfocvr_steam_bridge.exe", @"BinariesVR\steam_bridge\tfocvr_steam_bridge.exe" },
+        { "tfocvr_xrprobe.exe",      @"BinariesVR\tfocvr_xrprobe.exe" },
         { "steam_bridge_appid.txt",  @"BinariesVR\steam_bridge\steam_appid.txt" },
         { "Steam_api.dll",           @"BinariesVR\steam_bridge\Steam_api.dll" },
         { "ark_hangar.jpg",          @"BinariesVR\menu_rooms\ark_hangar.jpg" },
@@ -108,7 +109,7 @@ static class Setup
     public static bool Ru;
     public static string T(string en, string ru) { return Ru ? ru : en; }
 
-    // Silent mode: <Setup>.exe /install|/uninstall "<game folder>" [/reset] [/shortcut] [/nocosmetic] [/log:<file>]
+    // Silent mode: <Setup>.exe /install|/uninstall "<game folder>" [/reset] [/shortcut] [/nocosmetic|/nodlc] [/log:<file>]
     // (exit code 0 = done, 1 = failed)
     [STAThread]
     static int Main(string[] args)
@@ -124,7 +125,7 @@ static class Setup
             try {
                 string game = Path.GetFullPath(args[1]);
                 if (!IsGameDir(game)) throw new DirectoryNotFoundException("no Binaries\\TFOC.exe in " + game);
-                if (args[0] == "/install") Install(game, Array.IndexOf(args, "/reset") >= 0, Array.IndexOf(args, "/shortcut") >= 0, Array.IndexOf(args, "/nocosmetic") < 0, log);
+                if (args[0] == "/install") Install(game, Array.IndexOf(args, "/reset") >= 0, Array.IndexOf(args, "/shortcut") >= 0, Array.IndexOf(args, "/nocosmetic") < 0 && Array.IndexOf(args, "/nodlc") < 0, log);
                 else Uninstall(game, log);
             } catch (Exception e) { log("ERROR: " + e.Message); rc = 1; }
             if (logFile != null) File.WriteAllText(logFile, sb.ToString(), Encoding.UTF8);
@@ -386,7 +387,7 @@ static class Setup
                         using (var es = entry.Open())
                         using (var fs = File.Create(dst))
                             es.CopyTo(fs);
-                        log(rel + " (Cosmetic Mod + DLC Unlocker)");
+                        log(rel + " (All-DLC Unlocker)");
                     }
                 }
             }
@@ -524,8 +525,8 @@ class SetupForm : Form
         shortcut.SetBounds(12, 174, 616, 22); shortcut.Text = shortcutText;
         shortcut.Checked = true;
         cosmetic.SetBounds(12, 198, 616, 22);
-        cosmetic.Text = T("Install Cosmetic Mod + All DLC Unlocker (keeps MP progression; backs up originals)",
-            "\u0423\u0441\u0442\u0430\u043d\u043e\u0432\u0438\u0442\u044c Cosmetic Mod + \u0440\u0430\u0437\u0431\u043b\u043e\u043a\u0438\u0440\u043e\u0432\u043a\u0443 \u0432\u0441\u0435\u0445 DLC (\u043f\u0440\u043e\u0433\u0440\u0435\u0441\u0441\u0438\u044f \u0441\u043e\u0445\u0440\u0430\u043d\u044f\u0435\u0442\u0441\u044f, \u0431\u044d\u043a\u0430\u043f \u043e\u0440\u0438\u0433\u0438\u043d\u0430\u043b\u043e\u0432)");
+        cosmetic.Text = T("Install All-DLC Unlocker (keeps MP progression; backs up originals)",
+            "\u0423\u0441\u0442\u0430\u043d\u043e\u0432\u0438\u0442\u044c \u0440\u0430\u0437\u0431\u043b\u043e\u043a\u0438\u0440\u043e\u0432\u043a\u0443 \u0432\u0441\u0435\u0445 DLC (\u043f\u0440\u043e\u0433\u0440\u0435\u0441\u0441\u0438\u044f \u0441\u043e\u0445\u0440\u0430\u043d\u044f\u0435\u0442\u0441\u044f, \u0431\u044d\u043a\u0430\u043f \u043e\u0440\u0438\u0433\u0438\u043d\u0430\u043b\u043e\u0432)");
         cosmetic.Checked = true;
         install.SetBounds(12, 228, 150, 32); install.Text = T("Install", "\u0423\u0441\u0442\u0430\u043d\u043e\u0432\u0438\u0442\u044c");
         remove.SetBounds(170, 228, 150, 32); remove.Text = removeText;

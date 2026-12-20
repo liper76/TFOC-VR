@@ -511,6 +511,7 @@ bool g_hasLocalSdkPkt = false;
 bool g_localSdkDirty = false;
 VrNetSdkPkt g_hostSdkPkt = {};
 bool g_hasHostSdkPkt = false;
+static std::atomic<bool> g_hasHostSdkPktAtomic{ false };
 std::unordered_map<uint64_t, VrNetSdkPkt> g_remoteSdkPkts;
 uint32_t g_hostModHash = 0;
 std::string g_hostModId;
@@ -532,6 +533,7 @@ int g_localBossUrgent = 0;
 VrNetBossPkt g_netBossPkt = {};
 DWORD g_netBossTick = 0;
 bool g_netBossValid = false;
+static std::atomic<bool> g_netBossValidAtomic{ false };
 VrNetBossPkt g_localClientGrabPkt = {};
 DWORD g_localClientGrabTick = 0;
 bool g_localClientGrabValid = false;
@@ -2884,6 +2886,7 @@ DWORD WINAPI NetPoseThread(LPVOID)
                         g_netBossPkt = bp;
                         g_netBossTick = now;
                         g_netBossValid = (bp.phase != kBossOff);
+                        g_netBossValidAtomic.store(g_netBossValid, std::memory_order_release);
                     }
                     if (bp.phase >= kBossWaiting && !EngineBruticusLoaded()) GfxQueueBruticusPreload(true);
                     continue;
@@ -2902,6 +2905,7 @@ DWORD WINAPI NetPoseThread(LPVOID)
                         if ((pkt.flags & 1u) != 0 && !hostActive) {
                             g_hostSdkPkt = pkt;
                             g_hasHostSdkPkt = true;
+                            g_hasHostSdkPktAtomic.store(true, std::memory_order_release);
                         }
                         g_remoteSdkPkts[pkt.senderId] = pkt;
                     }
@@ -3335,7 +3339,7 @@ DWORD WINAPI NetPoseThread(LPVOID)
                     sendto(ps, (const char*)&mp, sizeof(mp), 0, (const sockaddr*)&bdst, sizeof(bdst));
                 if (leaving) InterlockedIncrement(&g_migLeaveSent);
             }
-            const DWORD beatPeriod = (!loggedBeatTx || (!g_poseRxCount && !g_netBossValid)) ? 250u : 1000u;
+            const DWORD beatPeriod = (!loggedBeatTx || (!g_poseRxCount && !g_netBossValidAtomic.load(std::memory_order_acquire))) ? 250u : 1000u;
             if (!hostActive && (lastBeatTick == 0 || now - lastBeatTick >= beatPeriod) && g_migInMatchTick && now - g_migInMatchTick < 3000) {
                 lastBeatTick = now;
                 VrNetMigrPkt mp = {};
@@ -4746,6 +4750,7 @@ void NetPublishSdkState(const VrNetSdkPkt& pkt)
 
 bool NetGetLatestHostSdkPkt(VrNetSdkPkt& out)
 {
+    if (!g_hasHostSdkPktAtomic.load(std::memory_order_acquire)) return false;
     std::lock_guard<std::mutex> lk(g_sdkMu);
     if (!g_hasHostSdkPkt) return false;
     out = g_hostSdkPkt;
@@ -4820,6 +4825,7 @@ void NetClearRemoteProps()
     {
         std::lock_guard<std::mutex> lk(g_sdkMu);
         g_hasHostSdkPkt = false;
+        g_hasHostSdkPktAtomic.store(false, std::memory_order_release);
         g_remoteSdkPkts.clear();
     }
     {
@@ -4849,11 +4855,13 @@ void NetPublishBossState(const VrNetBossPkt& pkt)
     g_netBossPkt = cp;
     g_netBossTick = now;
     g_netBossValid = (cp.phase != kBossOff);
+    g_netBossValidAtomic.store(g_netBossValid, std::memory_order_release);
 }
 
 bool NetGetBossState(VrNetBossPkt& out)
 {
     DWORD now = GetTickCount();
+    if (!g_netBossValidAtomic.load(std::memory_order_acquire)) return false;
     std::lock_guard<std::mutex> lk(g_poseMu);
     if (!g_netBossValid || (now - g_netBossTick) > 5000 || g_netBossPkt.phase == kBossOff) return false;
     out = g_netBossPkt;
@@ -4872,6 +4880,7 @@ void NetClearBossState()
     g_localBossUrgent = 0;
     g_localBossPkt = {};
     g_netBossValid = false;
+    g_netBossValidAtomic.store(false, std::memory_order_release);
     g_netBossPkt = {};
     g_localClientGrabValid = false;
     g_localClientGrabPkt = {};

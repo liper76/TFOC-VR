@@ -1,13 +1,14 @@
-TRANSFORMERS: FALL OF CYBERTRON - MULTIPLAYER COMPANION (NO VR NEEDED)
-=======================================================================
+TRANSFORMERS: FALL OF CYBERTRON - MULTIPLAYER COMPANION 0.4.0 (NO VR NEEDED)
+=============================================================================
 
 (Русская версия: "Мультиплеер — инструкция.txt")
 
 WHAT IS THIS?
 This package lets non-VR PC players join servers hosted by VR players (Escalation, Multiplayer,
-and Boss Mode 1v4 Bruticus over Steam Spacewar 480 / LAN / Direct IP) and see VR players'
-live head, arm, hand, finger, and weapon movements in third person (Remote VR IK).
-No VR headset or OpenXR runtime is required.
+19 ported WFC maps, and Boss Mode 1v4 Bruticus over Steam Spacewar 480 / LAN / Direct IP) and see
+VR players' live head, arm, hand, finger, and weapon movements in third person (Remote VR IK).
+Includes 3D proximity voice chat, All/Team text chat (T/Y), custom nicknames, and optional
+progression-safe All-DLC Unlocker. No VR headset or OpenXR runtime is required.
 
 INSTALLING
 Run TFOC-VR-Multiplayer-Setup.exe, check the game folder (the one with Binaries\TFOC.exe) and
@@ -23,7 +24,8 @@ HOW TO PLAY
    - Host a match (Campaign / Escalation / PvP / Boss Mode 1v4 Bruticus)
    - Invite a Steam friend or Direct Connect by IP:Port
    - Adjust Boss Mode match duration, Bruticus HP/Shield, or Remote VR IK settings
-4. Mouse & keyboard work normally in flatscreen mode (native resolution is preserved).
+4. Press T (All) or Y (Team) for in-game text chat.
+5. Mouse & keyboard work normally in flatscreen mode (native resolution is preserved).
 
 PROBLEMS
 Send BinariesMP\tfocvr.log. Your normal Steam game in Binaries\TFOC.exe stays untouched.

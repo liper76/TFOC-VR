@@ -667,8 +667,11 @@ static bool IsLeverFast(uintptr_t actor)
     static uintptr_t s_leverCls = 0;
     if (!s_leverCls) s_leverCls = FindObject("TransContent.TnInteractLever");
     char cn[96] = {};
-    bool match = (s_leverCls && IsA(actor, s_leverCls)) ||
-                 (ObjName(cls, cn, sizeof cn) && strstr(cn, "InteractLever") != nullptr);
+    if (ObjName(cls, cn, sizeof cn) && (strstr(cn, "Turret") != nullptr || strstr(cn, "Mountable") != nullptr)) {
+        g_leverClsCache[cls] = false;
+        return false;
+    }
+    bool match = (s_leverCls && IsA(actor, s_leverCls)) || strstr(cn, "InteractLever") != nullptr;
     g_leverClsCache[cls] = match;
     return match;
 }
@@ -1170,7 +1173,8 @@ void LeverUpdate(uintptr_t pawn)
     DWORD now = GetTickCount();
     PreserveLeversAfterUse(now);
     FuseUpdate(pawn);
-    if (!g_cfg.leverByHand || !pawn || !WeaponsRobotForm() || !ActorsReady(pawn)) {
+    if (!g_cfg.leverByHand || !pawn || !WeaponsRobotForm() || !ActorsReady(pawn) ||
+        WeaponsMountedTurret(pawn) || WeaponsTurretMounting(pawn)) {
         g_useReady = 0;
         g_leverIconNearTick.store(0, std::memory_order_relaxed);
         g_leverPromptHideTick.store(0, std::memory_order_relaxed);
@@ -1535,6 +1539,11 @@ void LeverOnWorldUnload()
     Off();
     g_hold = {};
     g_current = 0;
+    g_scanAt = 0;
+    g_spot = {};
+    for (auto& w : g_leverWatch) w = {};
+    for (auto& s : g_touchDistSaves) s = {};
+    g_leverClsCache.clear();
     g_leverNearTick.store(0, std::memory_order_relaxed);
     g_leverIconNearTick.store(0, std::memory_order_relaxed);
     g_leverPromptHideTick.store(0, std::memory_order_relaxed);

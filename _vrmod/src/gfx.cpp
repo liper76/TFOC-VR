@@ -2443,30 +2443,42 @@ void GfxTick()
             if (s_actorOff >= 0) {
                 uintptr_t lpCls = FindObject("TransGame.TnLocalPlayer");
                 if (!lpCls) lpCls = FindObject("Engine.LocalPlayer");
-                for (uint32_t i = 0, cnt = ObjCount(); lpCls && i < cnt; i++) {
-                    uintptr_t o = ObjAt(i);
-                    if (!o || !IsA(o, lpCls)) continue;
-                    char nm[64] = "";
-                    if (!ObjName(o, nm, sizeof nm) || !strncmp(nm, "Default__", 9)) continue;
-                    uintptr_t act = ReadU32(o + s_actorOff);
-                    if (act && IsLiveObject(act)) { pc = act; break; }
+                const uint32_t cnt = ObjCount();
+                uintptr_t objs[256]; uint16_t cids[256];
+                for (uint32_t base = 0; lpCls && base < cnt && !pc; base += 256) {
+                    uint32_t take = (cnt - base < 256) ? (cnt - base) : 256;
+                    ObjRun(base, take, objs, cids);
+                    for (uint32_t k = 0; k < take; k++) {
+                        uintptr_t o = objs[k];
+                        if (!o || !IsA(o, lpCls)) continue;
+                        char nm[64] = "";
+                        if (!ObjName(o, nm, sizeof nm) || !strncmp(nm, "Default__", 9)) continue;
+                        uintptr_t act = ReadU32(o + s_actorOff);
+                        if (act && IsLiveObject(act)) { pc = act; break; }
+                    }
                 }
             }
         }
         if (!pc) {
             uintptr_t pcCls = FindObject("Engine.PlayerController");
-            for (uint32_t i = 0, cnt = ObjCount(); i < cnt; i++) {
-                uintptr_t o = ObjAt(i);
-                if (!o) continue;
-                bool match = pcCls ? IsA(o, pcCls) : false;
-                if (!match) {
-                    char cn[64] = "";
-                    uintptr_t c = ObjClass(o);
-                    if (c && ObjName(c, cn, sizeof cn) && strstr(cn, "PlayerController")) match = true;
+            const uint32_t cnt = ObjCount();
+            uintptr_t objs[256]; uint16_t cids[256];
+            for (uint32_t base = 0; base < cnt && !pc; base += 256) {
+                uint32_t take = (cnt - base < 256) ? (cnt - base) : 256;
+                ObjRun(base, take, objs, cids);
+                for (uint32_t k = 0; k < take; k++) {
+                    uintptr_t o = objs[k];
+                    if (!o) continue;
+                    bool match = pcCls ? IsA(o, pcCls) : false;
+                    if (!match) {
+                        char cn[64] = "";
+                        uintptr_t c = ObjClass(o);
+                        if (c && ObjName(c, cn, sizeof cn) && strstr(cn, "PlayerController")) match = true;
+                    }
+                    if (!match) continue;
+                    char nm[64] = "";
+                    if (ObjName(o, nm, sizeof nm) && strncmp(nm, "Default__", 9) != 0) { pc = o; break; }
                 }
-                if (!match) continue;
-                char nm[64] = "";
-                if (ObjName(o, nm, sizeof nm) && strncmp(nm, "Default__", 9) != 0) { pc = o; break; }
             }
         }
         static DWORD s_noPcSince = 0;

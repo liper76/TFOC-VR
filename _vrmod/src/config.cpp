@@ -200,7 +200,7 @@ static void LoadConfigInto(Config& cfg)
     cfg.trexFirstPerson = (int)IniFloat(ini, L"VR", L"TRexFirstPerson", (float)kDef.trexFirstPerson);
     cfg.transformMode = (int)IniFloat(ini, L"VR", L"TransformMode", (float)kDef.transformMode);
     if (cfg.transformMode < 0) cfg.transformMode = 0;
-    if (cfg.transformMode > 2) cfg.transformMode = 2;
+    if (cfg.transformMode > 3) cfg.transformMode = 3;
     cfg.recoilScale = IniFloat(ini, L"Input", L"RecoilScale", kDef.recoilScale);
     cfg.stickCrouch = (int)IniFloat(ini, L"Input", L"StickCrouch", (float)kDef.stickCrouch);
     cfg.physLocomotion = (int)IniFloat(ini, L"Input", L"PhysLocomotion", (float)kDef.physLocomotion);

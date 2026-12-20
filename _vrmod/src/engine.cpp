@@ -4213,10 +4213,12 @@ uintptr_t EngineSpawnSkeletalMeshActor(uintptr_t contextActor, uintptr_t skelMes
         if (startHidden) setBit(smc, oCompHid, mCompHid);
         else clearBit(smc, oCompHid, mCompHid);
         setBit(smc, oUpdNotRen, mUpdNotRen);
-        *(volatile uint32_t*)(smc + 0x38) |= 0x04u; // bNeedsUpdateTransform
-        static int oNeedRe = -2; static uint32_t mNeedRe = 0;
-        if (oNeedRe == -2) oNeedRe = PropOffset("Engine.ActorComponent.bNeedsReattach", &mNeedRe);
-        if (oNeedRe >= 0 && mNeedRe) setBit(smc, oNeedRe, mNeedRe);
+        if ((U32(smc + 0x38) & 1u) != 0 && U32(smc + 0x30) >= 0x10000u) {
+            *(volatile uint32_t*)(smc + 0x38) |= 0x04u; // bNeedsUpdateTransform
+            static int oNeedRe = -2; static uint32_t mNeedRe = 0;
+            if (oNeedRe == -2) oNeedRe = PropOffset("Engine.ActorComponent.bNeedsReattach", &mNeedRe);
+            if (oNeedRe >= 0 && mNeedRe) setBit(smc, oNeedRe, mNeedRe);
+        }
     }
     Log("engine: spawned armor chunk %08X (cls=%s smc=%08X mesh=%08X scale=%.2f) at %.0f %.0f %.0f",
         (unsigned)spawned, spawnClsNm, (unsigned)smc, (unsigned)skelMesh, drawScale, loc[0], loc[1], loc[2]);
@@ -4549,10 +4551,12 @@ uintptr_t EngineSpawnDebrisProxy(uintptr_t contextActor, const float loc[3], con
                 }
                 *(volatile uint32_t*)(smc + oMeshProp) = (uint32_t)s_cachedMesh;
                 clearBit(smc, oCompHid, mCompHid);
-                *(volatile uint32_t*)(smc + 0x38) |= 0x04u;
-                if (oNeedRe >= 0 && mNeedRe) {
-                    uint32_t v = 0;
-                    if (Rd(smc + oNeedRe, &v, 4)) *(volatile uint32_t*)(smc + oNeedRe) = v | mNeedRe;
+                if ((U32(smc + 0x38) & 1u) != 0 && U32(smc + 0x30) >= 0x10000u) {
+                    *(volatile uint32_t*)(smc + 0x38) |= 0x04u;
+                    if (oNeedRe >= 0 && mNeedRe) {
+                        uint32_t v = 0;
+                        if (Rd(smc + oNeedRe, &v, 4)) *(volatile uint32_t*)(smc + oNeedRe) = v | mNeedRe;
+                    }
                 }
             }
             return spawned;
@@ -4772,23 +4776,28 @@ uintptr_t EngineSpawnPropProxyByMesh(uintptr_t contextActor, uint32_t meshPathHa
         s_skelMap.clear();
         s_fallbackMesh = 0;
         uintptr_t fbBest = 0, fbAny = 0;
-        for (uint32_t i = 0; i < curObjCnt; ++i) {
-            uintptr_t o = ObjAt(i);
-            if (!o || !IsObj(o)) continue;
-            uintptr_t oc = ObjClass(o);
-            if (clsStaticMesh && (oc == clsStaticMesh || IsA(o, clsStaticMesh))) {
-                char path[256] = "";
-                if (ObjPath(o, path, sizeof path) && path[0]) {
-                    s_staticMap[EngineFnv1aLower(path)] = o;
-                    if (!fbBest && !strstr(path, "Sky") && !strstr(path, "sky") && !strstr(path, "Plane") && !strstr(path, "Default")) {
-                        if (strstr(path, "Debris") || strstr(path, "Chunk") || strstr(path, "Rubble") ||
-                            strstr(path, "Crate") || strstr(path, "Barrel") || strstr(path, "Box")) fbBest = o;
-                        else if (!fbAny && (strstr(path, "Prop") || strstr(path, "Cover") || strstr(path, "Metal"))) fbAny = o;
+        uintptr_t objs[256]; uint16_t cids[256];
+        for (uint32_t base = 0; base < curObjCnt; base += 256) {
+            uint32_t take = (curObjCnt - base < 256) ? (curObjCnt - base) : 256;
+            ObjRun(base, take, objs, cids);
+            for (uint32_t k = 0; k < take; ++k) {
+                uintptr_t o = objs[k];
+                if (!o || !IsObj(o)) continue;
+                uintptr_t oc = ObjClass(o);
+                if (clsStaticMesh && (oc == clsStaticMesh || IsA(o, clsStaticMesh))) {
+                    char path[256] = "";
+                    if (ObjPath(o, path, sizeof path) && path[0]) {
+                        s_staticMap[EngineFnv1aLower(path)] = o;
+                        if (!fbBest && !strstr(path, "Sky") && !strstr(path, "sky") && !strstr(path, "Plane") && !strstr(path, "Default")) {
+                            if (strstr(path, "Debris") || strstr(path, "Chunk") || strstr(path, "Rubble") ||
+                                strstr(path, "Crate") || strstr(path, "Barrel") || strstr(path, "Box")) fbBest = o;
+                            else if (!fbAny && (strstr(path, "Prop") || strstr(path, "Cover") || strstr(path, "Metal"))) fbAny = o;
+                        }
                     }
+                } else if (clsSkelMesh && oc == clsSkelMesh) {
+                    char path[256] = "";
+                    if (ObjPath(o, path, sizeof path) && path[0]) s_skelMap[EngineFnv1aLower(path)] = o;
                 }
-            } else if (clsSkelMesh && oc == clsSkelMesh) {
-                char path[256] = "";
-                if (ObjPath(o, path, sizeof path) && path[0]) s_skelMap[EngineFnv1aLower(path)] = o;
             }
         }
         s_fallbackMesh = fbBest ? fbBest : fbAny;
@@ -4900,10 +4909,12 @@ uintptr_t EngineSpawnPropProxyByMesh(uintptr_t contextActor, uint32_t meshPathHa
                 }
                 *(volatile uint32_t*)(smc + oMeshProp) = (uint32_t)useMesh;
                 clearBit(smc, oCompHid, mCompHid);
-                *(volatile uint32_t*)(smc + 0x38) |= 0x04u;
-                if (oNeedRe >= 0 && mNeedRe) {
-                    uint32_t v = 0;
-                    if (Rd(smc + oNeedRe, &v, 4)) *(volatile uint32_t*)(smc + oNeedRe) = v | mNeedRe;
+                if ((U32(smc + 0x38) & 1u) != 0 && U32(smc + 0x30) >= 0x10000u) {
+                    *(volatile uint32_t*)(smc + 0x38) |= 0x04u;
+                    if (oNeedRe >= 0 && mNeedRe) {
+                        uint32_t v = 0;
+                        if (Rd(smc + oNeedRe, &v, 4)) *(volatile uint32_t*)(smc + oNeedRe) = v | mNeedRe;
+                    }
                 }
             }
             (void)exactMatch; (void)boundsRad;
@@ -5100,7 +5111,7 @@ void EngineUpdateNativeEmitter(uintptr_t emitterAct, uintptr_t psc, const float 
             };
             memcpy((void*)(psc + oL2W), l2w, sizeof l2w);
         }
-        if (!reattached && oReatt >= 0 && mReatt) {
+        if (!reattached && oReatt >= 0 && mReatt && (U32(psc + 0x38) & 1u) != 0 && U32(psc + 0x30) >= 0x10000u) {
             *(volatile uint32_t*)(psc + oReatt) = U32(psc + oReatt) | mReatt;
             reattached = true;
         }

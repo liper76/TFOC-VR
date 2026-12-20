@@ -124,6 +124,7 @@ bool g_formsKnown;                 // TnPawn._CurrentForm / _RobotForm read
 volatile bool g_robot;             // the pawn is in robot form (TnPawn._CurrentForm is its _RobotForm)
 static volatile int g_nitro = -1;  // the car's nitro is on (TnCarForm._Boosting); -1 = not known (no car form / field)
 static volatile bool g_flying;     // the vehicle form flies (a TnPlaneForm: the jets, the Vortex helicopter)
+static volatile bool g_heli;       // helicopter flight (Vortex)
 static volatile bool g_tank;       // the vehicle form is a tank / siege tank (TnTankForm)
 static volatile bool g_trex;       // Grimlock's T-Rex dino form (TnTRexForm: 1st-person giant dino VR, not a vehicle)
 static volatile bool g_swordDuel;  // L09 final sword duel (TnWeaponOptimusPrimeSword / TnWeaponMegatronSword)
@@ -347,6 +348,10 @@ void WeaponsFakeEquipmentIcon(int slot, const char* name)
 
 static std::atomic<bool> g_holdingFuse{ false };
 bool WeaponsHoldingFuse() { return g_holdingFuse.load(std::memory_order_relaxed) || FuseHolding(); }
+uintptr_t WeaponsHolsteredWeapon()
+{
+    return (g_holsterOwned && g_holsterWeapon && IsLiveObject((uintptr_t)g_holsterWeapon)) ? (uintptr_t)g_holsterWeapon : 0;
+}
 
 bool WeaponsNearMountableTurret(uintptr_t pawn);
 
@@ -580,6 +585,8 @@ void UpdateList(uintptr_t pawn)
     for (uintptr_t w = inv ? ReadU32(inv + g_o.chain) : 0; w && IsLiveObject(w) && n < 16; w = ReadU32(w + g_o.next))
         live[n++] = (void*)w;
     if (cur && IsLiveObject((uintptr_t)cur) && n < 16 && !Contains(live, n, cur)) live[n++] = cur;   // (the gun in hand is always on the wheel's list)
+    if (g_holsterOwned && g_holsterWeapon && IsLiveObject((uintptr_t)g_holsterWeapon) && n < 16 && !Contains(live, n, g_holsterWeapon))
+        live[n++] = g_holsterWeapon;
     // a new weapon picked up (or one dropped): every one is tried again
     static uintptr_t chainSum;
     const bool vehicle = g_formsKnown && !g_robot;
@@ -688,11 +695,19 @@ void UpdateEmptyHand(uintptr_t pawn, bool robot, DWORD now)
     const uintptr_t invTurretWep = WeaponsTurretInInventory(pawn);
     const bool nearTurret = WeaponsNearMountableTurret(pawn);
     const bool holdingFuseNow = WeaponsHoldingFuse() || curIsFuse;
+    static uintptr_t s_seenPawn = 0;
+    static DWORD s_seenPawnAt = 0;
+    if (pawn != s_seenPawn) {
+        s_seenPawn = pawn;
+        s_seenPawnAt = now;
+    }
+    const bool pawnJustSpawned = (now - s_seenPawnAt) < 250u;
     bool wantEmpty = robot && !specialChar && !WeaponsSwordDuel() &&
                      !WeaponsMountedTurret(pawn) && !WeaponsTurretMounting(pawn) && !curIsTurret &&
                      !invTurretWep && !nearTurret &&
                      !WeaponsTransforming() && !CameraSceneOn() && !CameraCinematic() &&
-                     !CameraGrappleActive() && !holdingFuseNow && VRRightEmpty();
+                     !CameraGrappleActive() && !holdingFuseNow && VRRightEmpty() &&
+                     !(pawnJustSpawned && !g_holsterOwned);
     if (g_holsterOwned && pawn != g_holsterPawn) {
         g_holsterOwned = false;
         g_holsterWeapon = nullptr;
@@ -818,13 +833,6 @@ static char g_handName[128];     // the class of the weapon in hand ("" none)
 static int g_handVersion;        // changes with it
 static char g_formName[160];     // the vehicle form ("<class>" or "<class>.<archetype>"; "" in robot form)
 static int g_formVersion;        // changes with it
-
-static bool WriteMemSafe(uintptr_t addr, const void* src, size_t n)
-{
-    if (addr < 0x10000u || !src || n == 0) return false;
-    __try { memcpy((void*)addr, src, n); return true; }
-    __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
-}
 
 static void CallFlashUpdateTransformSafe(uintptr_t utAddr, uintptr_t primComp)
 {
@@ -1060,7 +1068,8 @@ static void FlashScan(uintptr_t pawn, bool robot, uintptr_t formObj)
             cachedComps[idx].comp = o;
         }
         if (idx < 0) continue;
-        float was = *(float*)(o + scaleOff);
+        float was = 1.0f;
+        ReadMem(o + scaleOff, &was, sizeof was);
         pinFlashComp(cachedComps[idx], !known);
         bool seen = false;
         for (int li = 0; li < loggedN; li++) if (loggedT[li] == t) { seen = true; break; }
@@ -1240,10 +1249,11 @@ void WeaponsUpdate(uintptr_t pawn)
             static uintptr_t tankCls = FindObject("TransGame.TnTankForm");
             static uintptr_t trexCls = FindObject("TransGame.TnTRexForm");
             g_flying = form && planeCls && IsA(form, planeCls);
+            g_heli = g_flying && (StrContainsCI(name, "Vortex") || StrContainsCI(name, "Heli") || StrContainsCI(cls, "Heli") || StrContainsCI(arch, "Heli"));
             g_tank = form && ((tankCls && IsA(form, tankCls)) || strstr(cls, "Tank") != nullptr);
             g_trex = form && ((trexCls && IsA(form, trexCls)) || strstr(cls, "TRex") != nullptr);
             if (form) Log("weapons: the alt form is %s (class %s, archetype %s)%s", name, cls, arch[0] ? arch : "?",
-                g_trex ? " [GRIMLOCK T-REX]" : g_flying ? " - it flies" : g_tank ? " [TANK]" : "");
+                g_trex ? " [GRIMLOCK T-REX]" : g_heli ? " [HELI]" : g_flying ? " [JET]" : g_tank ? " [TANK]" : "");
         }
     }
     int kinds[2] = { kTechGeneric, kTechGeneric };
@@ -1482,7 +1492,15 @@ void WeaponsUpdate(uintptr_t pawn)
                 }
             }
             static bool s_wasReloading = false;
+            static void* s_reloadWep = nullptr;
             if (reloadTimerNow != s_wasReloading) {
+                if (reloadTimerNow) {
+                    s_reloadWep = cur;
+                } else if (cur == s_reloadWep && g_robot && !WeaponsVehicleForm() && !WeaponsTRexForm()) {
+                    VRHapticEx(VRHandsSwapped() ? 0 : 1, 0.42f, 0.032f, 275.0f);
+                    VRSound(kSndReloadClick);
+                    g_liveAnimUntil.store(GetTickCount() + 900, std::memory_order_relaxed);
+                }
                 s_wasReloading = reloadTimerNow;
                 Log("weapons: reload %s (timer=%s)", reloadTimerNow ? "started" : "finished", relFn[0] ? relFn : "-");
             }
@@ -1502,7 +1520,7 @@ void WeaponsUpdate(uintptr_t pawn)
             const bool sawChargingNow = (s_sawCls && s_sawBladesOff > 0 && IsA((uintptr_t)cur, s_sawCls) &&
                                          (ReadU32((uintptr_t)cur + s_sawBladesOff) & 0xFF) != 0);
             if (firingNow || reloadTimerNow || sawChargingNow) {
-                g_liveAnimUntil.store(GetTickCount() + 350, std::memory_order_relaxed);
+                g_liveAnimUntil.store(GetTickCount() + 750, std::memory_order_relaxed);
             }
         }
     } else {
@@ -1594,9 +1612,16 @@ static void ResolveTurretOffsets()
         g_turAimAllowOff, g_turAimAllowMask, g_turUsersOff);
 }
 
-// the turret whose MountedWeapon is the gun in hand (found by a scan; cached by the caller)
+static uintptr_t s_turActors[16] = {};
+static int s_turN = 0;
+
+// the turret whose MountedWeapon is the gun in hand (checks cached turrets first, then fallback scan)
 static uintptr_t FindTurret(uintptr_t weapon)
 {
+    for (int i = 0; i < s_turN; ++i) {
+        uintptr_t a = s_turActors[i];
+        if (a && IsLiveObject(a) && ReadU32(a + g_mountWeaponOff) == (uint32_t)weapon) return a;
+    }
     struct Ctx { uintptr_t weapon, found; } c = { weapon, 0 };
     ForEachActor([](uintptr_t a, void* v) -> bool {
         Ctx& c = *(Ctx*)v;
@@ -1642,9 +1667,6 @@ bool WeaponsTurretEntering(uintptr_t pawn)
     return WeaponsMountedTurret(pawn) && !WeaponsTurretReady(pawn);
 }
 
-static uintptr_t s_turActors[16] = {};
-static int s_turN = 0;
-
 static void RefreshTurretActorsCache(uintptr_t pawn, DWORD now)
 {
     static DWORD s_turScanAt = 0;
@@ -1668,7 +1690,7 @@ static void RefreshTurretActorsCache(uintptr_t pawn, DWORD now)
             if (!cls) return true;
             if (c.cidCls[cid] != cls) {
                 char nm[128] = {};
-                c.cidMatch[cid] = (ObjName(cls, nm, sizeof nm) && strstr(nm, "TnMountable")) ? 1 : 0;
+                c.cidMatch[cid] = (ObjName(cls, nm, sizeof nm) && (strstr(nm, "TnMountable") || strstr(nm, "MetroplexTurret"))) ? 1 : 0;
                 c.cidCls[cid] = cls;
             }
             if (c.cidMatch[cid] == 1) c.out[(*c.n)++] = a;
@@ -1734,7 +1756,7 @@ bool WeaponsTurretMounting(uintptr_t pawn)
         if (!ReadMem(a + oLoc, tLoc, 12)) continue;
         char tCls[64] = "";
         const bool isMetro = ClassName(a, tCls, sizeof tCls) && strstr(tCls, "Metroplex") != nullptr;
-        const float maxR = isMetro ? 3500.0f : 600.0f;
+        const float maxR = isMetro ? 1500.0f : 600.0f;
         float dx = tLoc[0] - pLoc[0], dy = tLoc[1] - pLoc[1], dz = tLoc[2] - pLoc[2];
         if (dx * dx + dy * dy + dz * dz <= maxR * maxR) { hit = true; break; }
     }
@@ -1940,8 +1962,11 @@ bool WeaponsTurretSeat(uintptr_t pawn, float outEyePos[3], int& outPitch, int& o
 
     const float ws = CameraWorldScale();
     const float extraUp = fmaxf(g_cfg.turretEyeUp - 0.35f, 0.0f) * ws;
+    char tClsSeat[64] = "";
+    ClassName(turret, tClsSeat, sizeof tClsSeat);
+    const bool isTallShieldTurret = fromScreen || StrContainsCI(tClsSeat, "Metroplex") || StrContainsCI(tClsSeat, "HeavyIon");
     float backDist = fromScreen ? 55.0f : 35.0f;
-    float upDist = fromScreen ? (195.0f + extraUp) : (275.0f + extraUp);
+    float upDist = isTallShieldTurret ? (fromScreen ? (195.0f + extraUp) : (275.0f + extraUp)) : (165.0f + extraUp);
     outEyePos[0] = anchor[0] - cy * backDist;
     outEyePos[1] = anchor[1] - sy * backDist;
     outEyePos[2] = anchor[2] + upDist;
@@ -1949,8 +1974,9 @@ bool WeaponsTurretSeat(uintptr_t pawn, float outEyePos[3], int& outPitch, int& o
     // Guarantee clear sightline above turret shield/screen and barrels even when aiming down at tanks
     float muzW[3] = {};
     bool haveMuz = WeaponsTurretMuzzle(pawn, muzW);
-    float clearZ = anchor[2] + 165.0f + extraUp;
-    if (haveMuz && muzW[2] + 145.0f + extraUp > clearZ) clearZ = muzW[2] + 145.0f + extraUp;
+    float clearZ = anchor[2] + (isTallShieldTurret ? 165.0f : 115.0f) + extraUp;
+    const float muzClear = isTallShieldTurret ? 145.0f : 85.0f;
+    if (haveMuz && muzW[2] + muzClear + extraUp > clearZ) clearZ = muzW[2] + muzClear + extraUp;
     if (outEyePos[2] < clearZ) outEyePos[2] = clearZ;
 
     static uintptr_t s_loggedTurret = 0;
@@ -1972,12 +1998,36 @@ bool WeaponsIsTurretPart(uintptr_t pawn, uintptr_t actor)
     if (!ClassName(actor, cls, sizeof cls)) return false;
     return strstr(cls, "Mountable") || strstr(cls, "TnWeaponMounted") || strstr(cls, "Turret");
 }
+bool WeaponsTurretIsShipTurret(uintptr_t pawn)
+{
+    uintptr_t t = MountedTurretActor(pawn);
+    char cls[128] = "";
+    if (t && ClassName(t, cls, sizeof cls) &&
+        (StrContainsCI(cls, "Transport") || StrContainsCI(cls, "Ship") || StrContainsCI(cls, "Shuttle") ||
+         StrContainsCI(cls, "Combaticon") || StrContainsCI(cls, "LockUser") || StrContainsCI(cls, "RocketTurret")))
+        return true;
+    uintptr_t w = pawn ? (uintptr_t)CurrentWeapon(pawn) : 0;
+    if (w && ClassName(w, cls, sizeof cls) &&
+        (StrContainsCI(cls, "Transport") || StrContainsCI(cls, "Ship") || StrContainsCI(cls, "Shuttle") ||
+         StrContainsCI(cls, "LockUser") || StrContainsCI(cls, "RocketTurret")))
+        return true;
+    return false;
+}
+bool WeaponsTurretIsLocked(uintptr_t pawn)
+{
+    if (WeaponsTurretIsShipTurret(pawn)) return true;
+    uintptr_t t = MountedTurretActor(pawn);
+    char cls[128] = "";
+    return t && ClassName(t, cls, sizeof cls) && StrContainsCI(cls, "LockUser");
+}
 // vehicle form in first person (the forms were told apart; excludes Grimlock T-Rex which uses dedicated 1st-person dino VR)
 bool WeaponsVehicleForm() { return g_formsKnown && !g_robot && !g_trex && GetTickCount() - g_seenAt < 500; }
 bool WeaponsTRexForm() { return g_formsKnown && !g_robot && g_trex && GetTickCount() - g_seenAt < 500; }
 // the car's nitro is on (or, not known, the left trigger is taken for it)
 bool WeaponsNitro() { return WeaponsVehicleForm() && g_nitro != 0 && !g_flying && !g_tank; }
 bool WeaponsFlyingForm() { return WeaponsVehicleForm() && g_flying; }
+bool WeaponsHeliForm() { return WeaponsVehicleForm() && g_flying && g_heli; }
+bool WeaponsJetForm() { return WeaponsVehicleForm() && g_flying && !g_heli; }
 bool WeaponsTankForm() { return WeaponsVehicleForm() && g_tank; }
 
 // vr.cpp: the class of the weapon in hand (its grip section); returns a number that changes with it

@@ -110,6 +110,49 @@ void Build(float volume)
     Tone(s, 0.010f, 0.060f, 620, 980, 0.18f, 0.003f, 0.045f, 0.30f);
     Tone(s, 0.068f, 0.095f, 1080, 1560, 0.20f, 0.004f, 0.075f, 0.25f);
     Pack(g_wav[kSndWristActivate], s, volume);
+    // grapple fire: pneumatic sub-punch + metallic cable-zing sweep + air burst
+    s.clear();
+    Tone(s, 0.0f, 0.085f, 180, 65, 0.42f, 0.002f, 0.070f, 0.25f);
+    Tone(s, 0.005f, 0.11f, 920, 2650, 0.18f, 0.004f, 0.085f, 0.20f);
+    Noise(s, 0.0f, 0.11f, 0.34f, 0.45f, 0.12f, 0.002f, 0.09f);
+    Pack(g_wav[kSndGrappleFire], s, volume);
+    // grapple latch: heavy magnetic metallic CLANK + deep lock thud
+    s.clear();
+    Tone(s, 0.0f, 0.095f, 145, 55, 0.50f, 0.001f, 0.080f, 0.30f);
+    Tone(s, 0.0f, 0.055f, 1480, 1290, 0.28f, 0.001f, 0.045f, 0.35f);
+    Tone(s, 0.003f, 0.045f, 2210, 1980, 0.20f, 0.001f, 0.038f, 0.20f);
+    Noise(s, 0.0f, 0.032f, 0.42f, 0.65f, 0.18f, 0.001f, 0.025f);
+    Pack(g_wav[kSndGrappleLatch], s, volume);
+    // grapple winch ratchet: sharp mechanical tooth click
+    s.clear();
+    Tone(s, 0.0f, 0.022f, 2450, 1550, 0.22f, 0.001f, 0.018f, 0.25f);
+    Tone(s, 0.0f, 0.028f, 340, 190, 0.24f, 0.001f, 0.022f, 0.20f);
+    Noise(s, 0.0f, 0.016f, 0.22f, 0.55f, 0.25f, 0.001f, 0.012f);
+    Pack(g_wav[kSndGrappleRatchet], s, volume);
+    // grapple snap/yield: explosive cable tension release + metallic twang + bass thump
+    s.clear();
+    Tone(s, 0.0f, 0.13f, 210, 48, 0.48f, 0.001f, 0.11f, 0.25f);
+    Tone(s, 0.0f, 0.11f, 1880, 620, 0.24f, 0.002f, 0.09f, 0.30f);
+    Noise(s, 0.0f, 0.075f, 0.44f, 0.70f, 0.14f, 0.001f, 0.06f);
+    Pack(g_wav[kSndGrappleSnap], s, volume);
+    // heavy fall landing: weighty hydraulic chassis thud + metallic suspension settle
+    s.clear();
+    Tone(s, 0.0f, 0.15f, 115, 42, 0.50f, 0.002f, 0.13f, 0.25f);
+    Tone(s, 0.008f, 0.09f, 320, 140, 0.18f, 0.002f, 0.075f, 0.20f);
+    Noise(s, 0.0f, 0.08f, 0.28f, 0.35f, 0.10f, 0.002f, 0.065f);
+    Pack(g_wav[kSndLandHeavy], s, volume);
+    // reload complete: crisp Cybertronian bolt/chamber lock-in click
+    s.clear();
+    Tone(s, 0.0f, 0.020f, 1850, 2400, 0.11f, 0.001f, 0.016f, 0.15f);
+    Tone(s, 0.006f, 0.030f, 480, 320, 0.14f, 0.001f, 0.024f, 0.20f);
+    Pack(g_wav[kSndReloadClick], s, volume);
+    // sword clash: Energon blade-on-blade metallic ring + impact body + spark crackle
+    s.clear();
+    Tone(s, 0.0f, 0.12f, 1680, 1420, 0.26f, 0.001f, 0.10f, 0.35f);
+    Tone(s, 0.004f, 0.10f, 2540, 2180, 0.18f, 0.001f, 0.085f, 0.25f);
+    Tone(s, 0.0f, 0.11f, 190, 70, 0.40f, 0.001f, 0.09f, 0.25f);
+    Noise(s, 0.0f, 0.065f, 0.36f, 0.78f, 0.22f, 0.001f, 0.055f);
+    Pack(g_wav[kSndBladeClash], s, volume);
     g_builtVolume = volume;
 }
 

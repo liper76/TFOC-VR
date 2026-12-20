@@ -176,7 +176,7 @@ struct Config {
     float armLength = 0.76f;         // armFit: shoulder to the controller's grip (metres; 0 = from UserArmSpan)
     float shoulderWidth = 0.36f;     // armFit: between the two shoulder joints (metres)
     float shoulderDrop = 0.21f;      // armFit: the shoulders below the eyes, looking straight ahead (metres)
-    float armWidth = 0.65f;          // armFit: thickness of the fitted arm (1 = the robot's arm in proportion to its new length)
+    float armWidth = 0.75f;          // armFit: thickness of the fitted arm (1 = the robot's arm in proportion to its new length)
     float upperArmWidth = 0.70f;     // armFit: the upper arm thinner still (1 = as the forearm), on top of armWidth
     float armSize = 0.65f;           // first person: thickness of the whole arms - forearms, armour, arm shell (1 = original)
     float legThickness = 0.65f;     // first person: legs drawn thinner (1 = original)
@@ -635,6 +635,7 @@ void BodyWeaponAuditLog();
 void BodySetPredictedMuzzleWorld(const float pos[3], const float axes[9]);
 bool BodyIsManagedWeaponFX(uintptr_t psc);                     // body.cpp: exact live 3D world muzzle tip of posed gun
 bool BodyExecutionAnimActive(uintptr_t pawn); // body.cpp: true while Grimlock/robot plays a native Grapple_Execution/Assassinate custom anim
+bool BodyIsStrictExecutionAnim(uintptr_t pawn); // body.cpp: true ONLY on real Execution/Assassinate/Finisher anims (not door interacts)
 void BodyTriggerSwordHitStop(float durationSec, float drag01 = 0.18f); // body.cpp: brief blade-bite hit-stop on Grimlock sword hit
 float CameraHealthFraction();          // camera.cpp: player health / max health (0..1, 1.0 when unknown/full)
 DWORD CameraLastDamageTick();          // camera.cpp: GetTickCount() when player last took damage
@@ -722,7 +723,11 @@ bool WeaponsSwordDuel();                 // weapons.cpp: L09 final Optimus vs Me
 bool VRDuelBlocking();                   // vr.cpp: actively holding LT sword block in the L09 final duel
 bool WeaponsNitro();                     // weapons.cpp: the car's nitro is on (TnCarForm._Boosting; true if not known; never a flyer/tank)
 bool WeaponsFlyingForm();                // weapons.cpp: the vehicle form flies (TnPlaneForm: jets, the Vortex helicopter)
+bool WeaponsHeliForm();                  // weapons.cpp: helicopter flight (Vortex)
+bool WeaponsJetForm();                   // weapons.cpp: fixed-wing jet flight (Starscream, Jetfire)
 bool WeaponsTankForm();                  // weapons.cpp: the vehicle form is a tank/siege tank (aim/steer follows right hand)
+bool WeaponsTurretIsShipTurret(uintptr_t pawn); // weapons.cpp: true on transport/ship turrets (stick LB/RB steering)
+bool WeaponsTurretIsLocked(uintptr_t pawn);     // weapons.cpp: true on cutscene-locked turrets (no dismount)
 extern volatile int g_dbgVrik3P;         // camera.cpp / body.cpp: debug external 3rd-person orbit while keeping 1st-person VRIK live (0 = off, 1 = rear-right, 2 = front-left)
 bool WeaponsMountedTurret(uintptr_t pawn); // weapons.cpp: the gun in hand is a fixed turret's (the turret turns with the pawn)
 bool WeaponsTurretMounting(uintptr_t pawn);
@@ -865,7 +870,8 @@ bool CameraGrappleTarget(float local[3], uintptr_t& move);
 bool CameraGrappleTargetEx(float local[3], uintptr_t& move, bool& isLedge, bool& isPull);
 void LeverUpdate(uintptr_t pawn);      // lever.cpp: game thread, each camera update
 void FuseUpdate(uintptr_t pawn);      // fuse.cpp: reads the native Use candidate on the game thread
-bool WeaponsHoldingFuse();             // weapons.cpp: true when player natively holds TnWeaponFuse
+bool WeaponsHoldingFuse();
+uintptr_t WeaponsHolsteredWeapon();             // weapons.cpp: true when player natively holds TnWeaponFuse
 bool FuseNearby();
 bool FuseHolding();
 bool FuseInput(bool eligible, const bool fresh[2], const bool down[2], const VRHandPose& head,
@@ -904,7 +910,9 @@ bool VRGrappleHandOffset(int hand, float offset[3]); // local tracking-space vis
 bool VRGrappleHandFeedback(int hand, float offset[3], float cableDirXR[3], float& alignWeight);
 float VRGrappleTension01();
 bool VRSniperScopeActive(); // the sniper rifle in hand, LT held (gameplay)
-enum { kSndReveal, kSndTake, kSndArm, kSndDisarm, kSndBeep, kSndThrow, kSndPop, kSndBack, kSndMeleeReady, kSndWristHover, kSndWristActivate, kSndCount };
+enum { kSndReveal, kSndTake, kSndArm, kSndDisarm, kSndBeep, kSndThrow, kSndPop, kSndBack, kSndMeleeReady, kSndWristHover, kSndWristActivate,
+       kSndGrappleFire, kSndGrappleLatch, kSndGrappleRatchet, kSndGrappleSnap,
+       kSndLandHeavy, kSndReloadClick, kSndBladeClash, kSndCount };
 void VRSound(int kind);     // sound.cpp: one of the mod's short sounds (played by a thread of its own; [Input] TechSound)
 bool VRNativeScope();
 void VRDebugScopeAnyWeapon(bool on);
@@ -941,6 +949,13 @@ inline bool StrContainsCI(const char* hay, const char* needle)
         if (!*b) return true;
     }
     return false;
+}
+
+inline bool WriteMemSafe(uintptr_t addr, const void* src, size_t n)
+{
+    if (addr < 0x10000u || !src || n == 0) return false;
+    __try { memcpy((void*)addr, src, n); return true; }
+    __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
 }
 
 inline std::wstring Utf8ToWide(const char* s)

@@ -179,6 +179,12 @@ bool InitOffsets()
     return true;
 }
 
+static inline bool PullCompAttached(uintptr_t comp)
+{
+    if (!comp || !IsLiveObject(comp)) return false;
+    return (ReadU32(comp + 0x38) & 1u) != 0 && ReadU32(comp + 0x30) >= 0x10000u;
+}
+
 // an offset in obj (0x20..0x200) of a TArray (data, count, max) whose items include item
 int FindArrayHolding(uintptr_t obj, uintptr_t item, int maxCount)
 {
@@ -843,10 +849,12 @@ static void RestoreDetachedCompState(uintptr_t comp, uint32_t absT0, uint32_t ab
         if (g_off.compScale >= 0) memcpy((void*)(comp + g_off.compScale), &compScale0, sizeof compScale0);
         if (g_off.compScale3D >= 0) memcpy((void*)(comp + g_off.compScale3D), &compScale3D0, sizeof compScale3D0);
     }
-    if (g_off.needsUpdXform >= 0 && g_off.needsUpdXformMask)
-        *(volatile uint32_t*)(comp + g_off.needsUpdXform) = ReadU32(comp + g_off.needsUpdXform) | g_off.needsUpdXformMask;
-    if (g_off.reattach >= 0 && g_off.reattachMask)
-        *(volatile uint32_t*)(comp + g_off.reattach) = ReadU32(comp + g_off.reattach) | g_off.reattachMask;
+    if (PullCompAttached(comp)) {
+        if (g_off.needsUpdXform >= 0 && g_off.needsUpdXformMask)
+            *(volatile uint32_t*)(comp + g_off.needsUpdXform) = ReadU32(comp + g_off.needsUpdXform) | g_off.needsUpdXformMask;
+        if (g_off.reattach >= 0 && g_off.reattachMask)
+            *(volatile uint32_t*)(comp + g_off.reattach) = ReadU32(comp + g_off.reattach) | g_off.reattachMask;
+    }
 }
 
 static void SetCompHiddenReattach(uintptr_t comp, bool hide)
@@ -1200,7 +1208,7 @@ static void MarkActorMeshesDirty(uintptr_t actor)
     int nc = std::min((int)arr[1], 24);
     if (!Read(arr[0], comps, nc * 4)) return;
     for (int i = 0; i < nc; ++i) {
-        if (comps[i] && IsLiveObject(comps[i])) {
+        if (PullCompAttached(comps[i])) {
             *(volatile uint32_t*)(comps[i] + g_off.needsUpdXform) =
                 ReadU32(comps[i] + g_off.needsUpdXform) | g_off.needsUpdXformMask;
         }
@@ -3950,8 +3958,10 @@ struct HandPropGrab {
     int enemyGrabPart = 0;
     uintptr_t grabAnimSlot = 0;
     uint32_t grabAnimFN = 0;
+    uint32_t grabIntroFN = 0;
     uint32_t throwAnimFN = 0;
     DWORD grabAnimNextAt = 0;
+    DWORD grabAnimCheckAt = 0;
     SavedActorCollision savedCol;
     bool hasSurfPose = false;
     Vec3f localSurfN = { 0.0f, 0.0f, 0.0f };
@@ -4007,9 +4017,30 @@ static uintptr_t PawnSkelMesh(uintptr_t pawn)
 
 static bool PawnReadHealth(uintptr_t actor, int& outHp, int& outMax);
 
-static bool IsGrimlockHeavyEnemy(uintptr_t actor)
+static bool IsHeavyUnliftableEnemy(uintptr_t actor, float bRad = 0.0f, const Vec3f* bExt = nullptr)
 {
     if (!actor || !IsLiveObject(actor)) return false;
+    if (bRad > 520.0f) return true;
+    if (bExt && (bExt->x > 340.0f || bExt->y > 340.0f || bExt->z > 380.0f)) return true;
+    auto hasHeavyTag = [](const char* h) -> bool {
+        if (!h || !h[0]) return false;
+        static const char* const kTags[] = {
+            "Bruiser", "Leaper", "Hardshell", "Charger", "Brute", "Spider", "Walker",
+            "Titan", "Guardian", "Destroyer", "Turret", "Boss", "Tank", "Insecticon",
+            "Kickback", "Sharpshot", "Heavy", "Jugger", "Goliath", "Artillery",
+            "Grimlock", "Bruticus", "Metroplex"
+        };
+        for (const char* tag : kTags) {
+            size_t tl = strlen(tag);
+            for (const char* p = h; *p; ++p) {
+                if (_strnicmp(p, tag, tl) == 0) return true;
+            }
+        }
+        return false;
+    };
+    char nm[128] = "";
+    if (ObjName(actor, nm, sizeof nm) && hasHeavyTag(nm)) return true;
+    if (ClassName(actor, nm, sizeof nm) && hasHeavyTag(nm)) return true;
     static int oSkel = -2;
     if (oSkel == -2) oSkel = PropOffset("Engine.SkeletalMeshComponent.SkeletalMesh");
     if (oSkel > 0) {
@@ -4017,16 +4048,7 @@ static bool IsGrimlockHeavyEnemy(uintptr_t actor)
         uintptr_t sk = comp ? ReadU32(comp + oSkel) : 0;
         if (sk && IsLiveObject(sk)) {
             char sn[128] = "";
-            if (ObjName(sk, sn, sizeof sn)) {
-                auto hasCI = [](const char* h, const char* n) {
-                    size_t nl = strlen(n);
-                    for (const char* p = h; *p; ++p) if (_strnicmp(p, n, nl) == 0) return true;
-                    return false;
-                };
-                if (hasCI(sn, "Bruiser") || hasCI(sn, "Leaper") || hasCI(sn, "Hardshell") ||
-                    hasCI(sn, "Charger") || hasCI(sn, "Brute"))
-                    return true;
-            }
+            if (ObjName(sk, sn, sizeof sn) && hasHeavyTag(sn)) return true;
         }
     }
     int hp = 0, hpMax = 0;
@@ -5385,6 +5407,7 @@ struct SwordImpale {
     uintptr_t animSlot = 0;
     uint32_t heldFN = 0, throwFN = 0;
     DWORD animNextAt = 0;
+    DWORD animCheckAt = 0;
     uintptr_t dmgType = 0;
     DWORD at = 0, tickAt = 0, buzzAt = 0, bashAt = 0;
 };
@@ -5436,8 +5459,210 @@ static void SwordImpaleRelease(float ws, const Vec3f& vel, const char* why)
         why, (unsigned)im.actor, spd, (unsigned)(now - im.at));
 }
 
+// Suppresses held/impaled AI controllers so enemies cannot shoot, melee, or override Grapple_Held_Loop.
+struct SuppressedGrabAI {
+    uintptr_t pawn = 0;
+    uintptr_t ctrl = 0;
+    bool hadFrozen = false, origFrozen = false;
+    bool hadNoTick = false, origNoTick = false;
+    DWORD stopFireAt = 0;
+};
+static SuppressedGrabAI g_suppAi[4] = {};
+
+static void SuppressHeldEnemyAI(uintptr_t enemyPawn, uintptr_t playerPawn, DWORD now)
+{
+    if (!enemyPawn || !Alive(enemyPawn) || PawnIsDead(enemyPawn) || IsTrackedMpBossHunter(playerPawn, enemyPawn)) return;
+    uintptr_t ctrl = PawnController(enemyPawn);
+    if (!ctrl || !IsLiveObject(ctrl)) return;
+    static int s_init = 0;
+    static uintptr_t s_pcCls = 0, s_fnPawnStop = 0, s_fnWepStop = 0;
+    static uint32_t s_szPawnStop = 0, s_szWepStop = 0;
+    static int s_oFire = -1, s_oAltFire = -1, s_oFrozen = -1, s_oNoTick = -1, s_oPawnWep = -1;
+    static uint32_t s_mFrozen = 0, s_mNoTick = 0;
+    if (!s_init) {
+        s_init = 1;
+        uintptr_t fnCls = FindObject("Function", FindObject("Class"));
+        s_pcCls = FindObject("Engine.PlayerController");
+        s_oFire = PropOffset("Engine.Controller.bFire");
+        s_oAltFire = PropOffset("Engine.Controller.bAltFire");
+        s_oFrozen = PropOffset("Engine.Controller.bFrozen", &s_mFrozen);
+        s_oNoTick = PropOffset("Engine.Actor.bTickIsDisabled", &s_mNoTick);
+        s_oPawnWep = PropOffset("Engine.Pawn.Weapon");
+        s_fnPawnStop = FindObject("Engine.Pawn.StopFiring", fnCls);
+        s_szPawnStop = s_fnPawnStop ? EngineFuncParmsSize(s_fnPawnStop) : 0;
+        s_fnWepStop = FindObject("Engine.Weapon.StopFire", fnCls);
+        s_szWepStop = s_fnWepStop ? EngineFuncParmsSize(s_fnWepStop) : 0;
+    }
+    if (s_pcCls && IsA(ctrl, s_pcCls)) return;
+
+    SuppressedGrabAI* slot = nullptr;
+    for (auto& e : g_suppAi) {
+        if (e.pawn == enemyPawn) { slot = &e; break; }
+    }
+    if (!slot) {
+        for (auto& e : g_suppAi) {
+            if (!e.pawn) { slot = &e; break; }
+        }
+    }
+    if (!slot) return;
+
+    bool fresh = (slot->pawn != enemyPawn || slot->ctrl != ctrl);
+    if (fresh) {
+        slot->pawn = enemyPawn;
+        slot->ctrl = ctrl;
+        slot->stopFireAt = 0;
+        slot->hadFrozen = (s_oFrozen > 0 && s_mFrozen);
+        slot->origFrozen = slot->hadFrozen ? ((ReadU32(ctrl + s_oFrozen) & s_mFrozen) != 0) : false;
+        slot->hadNoTick = (s_oNoTick > 0 && s_mNoTick);
+        slot->origNoTick = slot->hadNoTick ? ((ReadU32(ctrl + s_oNoTick) & s_mNoTick) != 0) : false;
+    }
+
+    if (s_oFire > 0) *(volatile uint8_t*)(ctrl + s_oFire) = 0;
+    if (s_oAltFire > 0) *(volatile uint8_t*)(ctrl + s_oAltFire) = 0;
+    if (s_oFrozen > 0 && s_mFrozen) {
+        bool okF = false;
+        uint32_t fv = ReadU32(ctrl + s_oFrozen, &okF);
+        if (okF && !(fv & s_mFrozen)) *(volatile uint32_t*)(ctrl + s_oFrozen) = fv | s_mFrozen;
+    }
+    if (s_oNoTick > 0 && s_mNoTick) {
+        bool okT = false;
+        uint32_t tv = ReadU32(ctrl + s_oNoTick, &okT);
+        if (okT && !(tv & s_mNoTick)) *(volatile uint32_t*)(ctrl + s_oNoTick) = tv | s_mNoTick;
+    }
+
+    if (fresh || (now - slot->stopFireAt) >= 180u) {
+        slot->stopFireAt = now;
+        if (s_fnPawnStop && s_szPawnStop <= 16) {
+            alignas(16) uint8_t buf[16] = {};
+            EngineProcessEvent(enemyPawn, s_fnPawnStop, buf);
+        }
+        if (s_oPawnWep > 0 && s_fnWepStop && s_szWepStop <= 16) {
+            uintptr_t wep = ReadU32(enemyPawn + s_oPawnWep);
+            if (wep && IsLiveObject(wep)) {
+                alignas(16) uint8_t buf0[16] = {};
+                buf0[0] = 0;
+                EngineProcessEvent(wep, s_fnWepStop, buf0);
+                alignas(16) uint8_t buf1[16] = {};
+                buf1[0] = 1;
+                EngineProcessEvent(wep, s_fnWepStop, buf1);
+            }
+        }
+    }
+}
+
+static void ReconcileSuppressedGrabAI()
+{
+    static int s_init = 0, s_oFrozen = -1, s_oNoTick = -1;
+    static uint32_t s_mFrozen = 0, s_mNoTick = 0;
+    if (!s_init) {
+        s_init = 1;
+        s_oFrozen = PropOffset("Engine.Controller.bFrozen", &s_mFrozen);
+        s_oNoTick = PropOffset("Engine.Actor.bTickIsDisabled", &s_mNoTick);
+    }
+    for (auto& e : g_suppAi) {
+        if (!e.pawn) continue;
+        bool stillHeld = false;
+        for (int h = 0; h < 2; ++h) {
+            if (g_handGrab[h].actor == e.pawn && g_handGrab[h].kind == kBrutEnemy &&
+                !g_handGrab[h].isRagdoll && Alive(e.pawn) && !PawnIsDead(e.pawn)) {
+                stillHeld = true;
+                break;
+            }
+        }
+        if (!stillHeld && g_impale.actor == e.pawn && g_impale.kind == kBrutEnemy &&
+            !g_impale.isRagdoll && Alive(e.pawn) && !PawnIsDead(e.pawn)) {
+            stillHeld = true;
+        }
+        if (stillHeld) continue;
+        if (e.ctrl && IsLiveObject(e.ctrl)) {
+            if (e.hadFrozen && s_oFrozen > 0 && s_mFrozen) {
+                bool okF = false;
+                uint32_t fv = ReadU32(e.ctrl + s_oFrozen, &okF);
+                if (okF) *(volatile uint32_t*)(e.ctrl + s_oFrozen) = e.origFrozen ? (fv | s_mFrozen) : (fv & ~s_mFrozen);
+            }
+            if (e.hadNoTick && s_oNoTick > 0 && s_mNoTick) {
+                bool okT = false;
+                uint32_t tv = ReadU32(e.ctrl + s_oNoTick, &okT);
+                if (okT) *(volatile uint32_t*)(e.ctrl + s_oNoTick) = e.origNoTick ? (tv | s_mNoTick) : (tv & ~s_mNoTick);
+            }
+        }
+        e = {};
+    }
+}
+
+static void MaintainHeldEnemyAnim(uintptr_t enemyPawn, uintptr_t animSlot, uint32_t heldFN, uint32_t introFN,
+                                  DWORD& nextAt, DWORD& checkAt, DWORD now)
+{
+    if (!enemyPawn || !animSlot || !heldFN || !IsLiveObject(enemyPawn) || !IsLiveObject(animSlot)) return;
+    static int s_init = 0, s_oCurForm = -1, s_oRobForm = -1, s_oAnimator = -1, s_oPlayers = -1;
+    static int s_oSlot = -1, s_oPlaying = -1, s_oChildren = -1, s_oCustomIdx = -1;
+    static int s_oAbcAnim = -1, s_abcSz = 0, s_oSeqName = -1;
+    static uint32_t s_mPlaying = 0;
+    static uintptr_t s_seqCls = 0;
+    if (!s_init) {
+        s_init = 1;
+        s_oCurForm = PropOffset("TransGame.TnPawn._CurrentForm");
+        s_oRobForm = PropOffset("TransGame.TnPawn._RobotForm");
+        s_oAnimator = PropOffset("TransGame.TnRobotForm._Animator");
+        s_oPlayers = PropOffset("TransGame.TnRobotAnimator.Players");
+        s_oSlot = PropOffset("TransGame.TnCustomAnimationPlayer.Slot");
+        s_oPlaying = PropOffset("Engine.AnimNodeSlot.bIsPlayingCustomAnim", &s_mPlaying);
+        s_oChildren = PropOffset("Engine.AnimNodeBlendBase.Children");
+        s_oCustomIdx = PropOffset("Engine.AnimNodeSlot.CustomChildIdx");
+        s_oAbcAnim = PropOffset("Engine.AnimNodeBlendBase.AnimBlendChild.Anim");
+        uintptr_t abcStruct = FindObject("Engine.AnimNodeBlendBase.AnimBlendChild");
+        s_abcSz = abcStruct ? (int)(ReadU32(abcStruct + 0x34) & 0xFFFF) : 0;
+        s_oSeqName = PropOffset("Engine.AnimNodeSequence.AnimSeqName");
+        s_seqCls = FindObject("Engine.AnimNodeSequence");
+    }
+
+    // Stop any competing custom slots (UpperBodyCustom / WeaponCustom / Additive) so attacks cannot overlay Grapple_Held_Loop.
+    uintptr_t form = (s_oCurForm >= 0) ? ReadU32(enemyPawn + s_oCurForm) : 0;
+    if (!form || !IsLiveObject(form)) form = (s_oRobForm >= 0) ? ReadU32(enemyPawn + s_oRobForm) : 0;
+    if (form && IsLiveObject(form) && s_oAnimator > 0 && s_oPlayers > 0 && s_oSlot >= 0 && s_oPlaying > 0 && s_mPlaying) {
+        uintptr_t anim = ReadU32(form + s_oAnimator);
+        if (anim && IsLiveObject(anim)) {
+            uintptr_t pData = ReadU32(anim + s_oPlayers);
+            uint32_t pNum = ReadU32(anim + s_oPlayers + 4);
+            for (uint32_t pi = 0; pData >= 0x10000 && pi < pNum && pi < 16; ++pi) {
+                uintptr_t pl = ReadU32(pData + pi * 4);
+                if (!pl || !IsLiveObject(pl)) continue;
+                uintptr_t sl = ReadU32(pl + s_oSlot);
+                if (!sl || sl == animSlot || !IsLiveObject(sl)) continue;
+                if ((ReadU32(sl + s_oPlaying) & s_mPlaying) != 0)
+                    EngineStopSlotAnim(sl, 0.04f);
+            }
+        }
+    }
+
+    bool valid = false;
+    if (s_oPlaying > 0 && s_mPlaying && (ReadU32(animSlot + s_oPlaying) & s_mPlaying) != 0) {
+        valid = true;
+        if (s_oChildren > 0 && s_oAbcAnim >= 0 && s_abcSz >= 12 && s_abcSz <= 64 && s_oSeqName > 0 && s_seqCls) {
+            uintptr_t cData = ReadU32(animSlot + s_oChildren);
+            uint32_t cNum = ReadU32(animSlot + s_oChildren + 4);
+            int idx = (s_oCustomIdx > 0) ? (int)ReadU32(animSlot + s_oCustomIdx) : 1;
+            if (idx < 0 || (uint32_t)idx >= cNum) idx = (cNum > 1) ? 1 : 0;
+            if (cData >= 0x10000 && (uint32_t)idx < cNum && cNum <= 16) {
+                uintptr_t ch = ReadU32(cData + idx * s_abcSz + s_oAbcAnim);
+                if (ch && IsLiveObject(ch) && IsA(ch, s_seqCls)) {
+                    uint32_t seqFN = ReadU32(ch + s_oSeqName);
+                    valid = (seqFN == heldFN) || (introFN && seqFN == introFN && now < nextAt);
+                }
+            }
+        }
+    }
+
+    if (now >= nextAt || (!valid && (now - checkAt) >= 120u)) {
+        float dur = EnginePlaySlotAnim(animSlot, heldFN, 1.0f, 0.08f, 0.15f, true, true, false);
+        checkAt = now;
+        nextAt = now + (DWORD)(fmaxf(dur * 0.90f, 0.50f) * 1000.0f);
+    }
+}
+
 static void BruticusAndKickUpdate(uintptr_t pawn, float dt)
 {
+    ReconcileSuppressedGrabAI();
     if (!pawn || !WeaponsRobotForm()) {
         if (g_impale.actor) SwordImpaleRelease(fmaxf(CameraWorldScale(), 50.0f), {}, "robot form off");
         for (int h = 0; h < 2; h++) {
@@ -5454,6 +5679,7 @@ static void BruticusAndKickUpdate(uintptr_t pawn, float dt)
             SetSharedHeldPose(h, false, nullptr, nullptr, 0.0f);
             SetSharedHoverHint(h, kHintNone, {}, {}, 0.0f);
         }
+        ReconcileSuppressedGrabAI();
         return;
     }
     const float ws = CameraWorldScale();
@@ -5776,7 +6002,7 @@ static void BruticusAndKickUpdate(uintptr_t pawn, float dt)
 
             // (a) Universal continuous hand / held-object / sword physical pushing (NO button required, works at slow
             //     speeds & static contact overlap, and even while carrying a weapon or fuse in the right hand!):
-            const float pushCoolMs = swordBlade ? 45u : 25u;
+            const DWORD pushCoolMs = swordBlade ? 45u : 25u;
             const float pushMinSpd = swordBlade ? 0.12f : 0.03f;
             if (!handBusyGrab && !handBusyExec && !handBusyShield && !brutFlameRight &&
                 effSpdM < minSpd && now - g_brutHands.pushAt[h] >= pushCoolMs) {
@@ -5980,7 +6206,7 @@ static void BruticusAndKickUpdate(uintptr_t pawn, float dt)
                         hit = true;
                     }
                     // AABB overlap against nearby destructibles/enemies/chunks (continuous 3D blade-ribbon sweep!)
-                    const bool allowThrustMisc = (swordBlade && bladeAlong >= 0.62f && effSpdM >= 1.45f && !g_impale.actor);
+                    const bool allowThrustMisc = (grimSword && bladeAlong >= 0.62f && effSpdM >= 1.45f && !g_impale.actor);
                     const float basePad = (isBrut ? 0.13f : swordBlade ? 0.24f : grimShield ? 0.26f : 0.24f) * ws;
                     float bestD = 1e9f;
                     auto liveTargetOrigin = [](const BrutTarget& t) -> Vec3f {
@@ -6131,9 +6357,10 @@ static void BruticusAndKickUpdate(uintptr_t pawn, float dt)
                         // THRUST IMPALE (point forward), POMMEL BASH (hilt backward), FLAT SLAP (broad side), or EDGE CUT (sharp).
                         const float pomD2 = (hitPos[0] - hp.x) * (hitPos[0] - hp.x) + (hitPos[1] - hp.y) * (hitPos[1] - hp.y) + (hitPos[2] - hp.z) * (hitPos[2] - hp.z);
                         const bool isThrust = swordBlade && bladeAlong >= 0.66f && effSpdM >= 1.50f && !g_impale.actor;
+                        const bool canImpaleThrust = grimSword && isThrust;
                         const bool isPommel = swordBlade && !isThrust && bladeAlong <= -0.68f && effSpdM >= 1.50f && sqrtf(pomD2) <= 0.42f * ws;
                         const bool isFlatSlap = swordBlade && !isThrust && !isPommel && flatAlign > 0.72f && edgeAlign < 0.48f;
-                        const char* strikeMode = !swordBlade ? "hit" : isThrust ? "THRUST IMPALE" : isPommel ? "POMMEL BASH" : isFlatSlap ? "FLAT SLAP" : "EDGE CUT";
+                        const char* strikeMode = !swordBlade ? "hit" : canImpaleThrust ? "THRUST IMPALE" : isThrust ? "THRUST" : isPommel ? "POMMEL BASH" : isFlatSlap ? "FLAT SLAP" : "EDGE CUT";
                         if (isFlatSlap) {
                             dmg *= 0.42f;
                             pushS *= 1.55f;
@@ -6147,7 +6374,7 @@ static void BruticusAndKickUpdate(uintptr_t pawn, float dt)
                             dmg *= (1.0f + 0.22f * edgeAlign);
                         }
                         bool impaled = false, stabbed = false;
-                        if (isThrust && (hk == kBrutEnemy || (hk == kBrutChunk && !(isGrim && IsExplosiveGrabCanister(hitActor))))) {
+                        if (canImpaleThrust && (hk == kBrutEnemy || (hk == kBrutChunk && !(isGrim && IsExplosiveGrabCanister(hitActor))))) {
                             const float hitAlong = (hitPos[0] - hp.x) * bAxis.x + (hitPos[1] - hp.y) * bAxis.y + (hitPos[2] - hp.z) * bAxis.z;
                             Vec3f bO = {}, bE = {}, aLoc = {};
                             float bR = 0.0f;
@@ -6207,11 +6434,13 @@ static void BruticusAndKickUpdate(uintptr_t pawn, float dt)
                                         if (EngineFindPawnAnimSlot(hitActor, animComp, animSlot) && animSlot) {
                                             uint32_t heldFN = EngineFindAnimFName(animComp, "Grapple_Held_Loop");
                                             if (heldFN) {
-                                                float dur = EnginePlaySlotAnim(animSlot, heldFN, 1.0f, 0.10f, 0.15f, false, true, true);
+                                                float dur = EnginePlaySlotAnim(animSlot, heldFN, 1.0f, 0.10f, 0.15f, true, true, false);
                                                 im.animSlot = animSlot;
                                                 im.heldFN = heldFN;
                                                 im.throwFN = EngineFindAnimFName(animComp, "Grapple_Throw_Victim");
-                                                im.animNextAt = now + (DWORD)(fmaxf(dur * 0.85f, 0.35f) * 1000.0f);
+                                                im.animCheckAt = now;
+                                                im.animNextAt = now + (DWORD)(fmaxf(dur * 0.90f, 0.50f) * 1000.0f);
+                                                SuppressHeldEnemyAI(hitActor, pawn, now);
                                             }
                                         }
                                     }
@@ -6426,9 +6655,10 @@ static void BruticusAndKickUpdate(uintptr_t pawn, float dt)
                 }
             }
             im.prevCenter = want;
-            if (im.animSlot && im.heldFN && now >= im.animNextAt) {
-                float dur = EnginePlaySlotAnim(im.animSlot, im.heldFN, 1.0f, 0.10f, 0.15f, false, true, true);
-                im.animNextAt = now + (DWORD)(fmaxf(dur * 0.85f, 0.35f) * 1000.0f);
+            if (!im.isRagdoll && im.kind == kBrutEnemy && !PawnIsDead(im.actor)) {
+                SuppressHeldEnemyAI(im.actor, pawn, now);
+                if (im.animSlot && im.heldFN)
+                    MaintainHeldEnemyAnim(im.actor, im.animSlot, im.heldFN, 0, im.animNextAt, im.animCheckAt, now);
             }
             float wantA[3] = { want.x, want.y, want.z };
             float zeroMom[3] = { 0.0f, 0.0f, 0.0f };
@@ -6538,7 +6768,7 @@ static void BruticusAndKickUpdate(uintptr_t pawn, float dt)
                 for (int i = 0; i < g_brutNearN; i++) {
                     const BrutTarget& t = g_brutNear[i];
                     if (!Alive(t.actor)) continue;
-            if (isGrim && t.kind == kBrutEnemy && !t.isRagdoll && IsGrimlockHeavyEnemy(t.actor)) continue;
+            if (isGrim && t.kind == kBrutEnemy && !t.isRagdoll && IsHeavyUnliftableEnemy(t.actor, t.bRad, &t.bExt)) continue;
                     Vec3f cp;
                     float d = PointToAABB(rotorC, t.bOrig, t.bExt, &cp);
                     if (d < bestD) {
@@ -6611,6 +6841,10 @@ static void BruticusAndKickUpdate(uintptr_t pawn, float dt)
         dst.isRigidBody = (dst.rbComp != 0);
         dst.halfExt = { fmaxf(bExt.x, 10.0f), fmaxf(bExt.y, 10.0f), fmaxf(bExt.z, 10.0f) };
         dst.boundsOff = { bOrig.x - curLoc.x, bOrig.y - curLoc.y, bOrig.z - curLoc.z };
+        Vec3 hfwP = handRot.col(0);
+        Vec3f preSurfPt = curLoc;
+        const bool preRealSurfHit = !(isGiant && kind == kBrutEnemy && !isRag && !PawnIsDead(act)) &&
+            FindPropSurfacePoint(pawn, act, handPos, Vec3f{ hfwP.x, hfwP.y, hfwP.z }, bOrig, bRad, preSurfPt);
         if (!StealDeferredColRestore(act, dst.savedCol))
             EngineSuppressActorPawnCollision(act, pawn, dst.savedCol);
         Mat3 hInv = Transpose3(handRot);
@@ -6620,11 +6854,15 @@ static void BruticusAndKickUpdate(uintptr_t pawn, float dt)
                 uint32_t heldFN = EngineFindAnimFName(animComp, "Grapple_Held_Loop");
                 if (heldFN) {
                     uint32_t grabFN = transferred ? 0 : EngineFindAnimFName(animComp, "Grapple_Grab_Victim");
-                    float dur = EnginePlaySlotAnim(animSlot, grabFN ? grabFN : heldFN, 1.0f, 0.10f, 0.15f, false, true, true);
+                    uint32_t playFN = grabFN ? grabFN : heldFN;
+                    float dur = EnginePlaySlotAnim(animSlot, playFN, 1.0f, 0.10f, 0.15f, playFN == heldFN, true, false);
                     dst.grabAnimSlot = animSlot;
                     dst.grabAnimFN = heldFN;
+                    dst.grabIntroFN = grabFN;
                     dst.throwAnimFN = EngineFindAnimFName(animComp, "Grapple_Throw_Victim");
-                    dst.grabAnimNextAt = now + (DWORD)(fmaxf(dur * (grabFN ? 0.92f : 0.85f), 0.35f) * 1000.0f);
+                    dst.grabAnimCheckAt = now;
+                    dst.grabAnimNextAt = now + (DWORD)(fmaxf(dur * (grabFN ? 0.92f : 0.90f), 0.35f) * 1000.0f);
+                    SuppressHeldEnemyAI(act, pawn, now);
                 }
             }
         }
@@ -6741,33 +6979,48 @@ static void BruticusAndKickUpdate(uintptr_t pawn, float dt)
             Log("pull: no grip bone for %08X (mesh %08X, bone %d) - held by its offset", (unsigned)act, (unsigned)mesh, gb);
         }
 
-        // Rigid chunk / canister / loose prop: real per-poly 3D mesh surface seating (fallback to AABB)
-        Vec3 hfwP = handRot.col(0);
-        Vec3f surfPt = curLoc;
-        const bool realSurfHit = FindPropSurfacePoint(pawn, act, handPos, Vec3f{ hfwP.x, hfwP.y, hfwP.z }, bOrig, bRad, surfPt);
+        // Rigid chunk / canister / loose prop: real per-poly 3D mesh surface seating (captured BEFORE collision suppress)
+        Vec3f surfPt = preSurfPt;
+        const bool realSurfHit = preRealSurfHit;
         if (!realSurfHit) PointToAABB(handPos, bOrig, bExt, &surfPt);
         ComputeGripPoseHints(act, kind, false, dst.isExplosive, bOrig, bExt, surfPt, handPos, handRot,
                              dst.hasSurfPose, dst.localSurfN, dst.fingerCurl, dst.palmPadUU);
         Vec3f toCenter = { bOrig.x - surfPt.x, bOrig.y - surfPt.y, bOrig.z - surfPt.z };
         const float tcLen = sqrtf(toCenter.x * toCenter.x + toCenter.y * toCenter.y + toCenter.z * toCenter.z);
-        const float palmPad = realSurfHit
-            ? (isGiant ? fminf(fmaxf(dst.palmPadUU, 0.04f * ws), 0.08f * ws) : (0.025f * ws))
-            : fminf(fmaxf(dst.palmPadUU, 0.035f * ws), 0.08f * ws);
         Vec3f off = {};
-        if (!realSurfHit && tcLen < 2.0f) {
-            const float edgePush = fminf(fmaxf(bRad * 0.72f, 0.06f * ws), isGiant ? (0.55f * ws) : (0.32f * ws));
-            off = { hfwP.x * (palmPad + edgePush), hfwP.y * (palmPad + edgePush), hfwP.z * (palmPad + edgePush) };
-        } else {
+        if (realSurfHit) {
+            const float palmPad = isGiant ? (0.025f * ws) : (0.020f * ws);
             off = {
                 hfwP.x * palmPad + toCenter.x,
                 hfwP.y * palmPad + toCenter.y,
                 hfwP.z * palmPad + toCenter.z
             };
             const float offLen = sqrtf(off.x * off.x + off.y * off.y + off.z * off.z);
-            const float maxOff = fminf(bRad + palmPad + 0.04f * ws, isGiant ? (1.15f * ws) : (0.85f * ws));
+            const float maxOff = fminf(bRad + palmPad, isGiant ? (0.65f * ws) : (0.55f * ws));
             if (offLen > maxOff && offLen > 1e-3f) {
                 const float s = maxOff / offLen;
                 off = { off.x * s, off.y * s, off.z * s };
+            }
+        } else if (transferred || dst.isExplosive || bRad <= 0.45f * ws) {
+            const float palmPush = fminf(fmaxf(bRad * 0.45f, 0.08f * ws), isGiant ? (0.26f * ws) : (0.14f * ws));
+            off = { hfwP.x * palmPush, hfwP.y * palmPush, hfwP.z * palmPush };
+        } else {
+            const float palmPad = fminf(fmaxf(dst.palmPadUU, 0.035f * ws), 0.06f * ws);
+            if (tcLen < 2.0f) {
+                const float edgePush = fminf(fmaxf(bRad * 0.45f, 0.05f * ws), isGiant ? (0.28f * ws) : (0.14f * ws));
+                off = { hfwP.x * (palmPad + edgePush), hfwP.y * (palmPad + edgePush), hfwP.z * (palmPad + edgePush) };
+            } else {
+                off = {
+                    hfwP.x * palmPad + toCenter.x,
+                    hfwP.y * palmPad + toCenter.y,
+                    hfwP.z * palmPad + toCenter.z
+                };
+                const float offLen = sqrtf(off.x * off.x + off.y * off.y + off.z * off.z);
+                const float maxOff = isGiant ? (0.34f * ws) : (0.20f * ws);
+                if (offLen > maxOff && offLen > 1e-3f) {
+                    const float s = maxOff / offLen;
+                    off = { off.x * s, off.y * s, off.z * s };
+                }
             }
         }
         Vec3f desiredOrig = { handPos.x + off.x, handPos.y + off.y, handPos.z + off.z };
@@ -6897,7 +7150,7 @@ static void BruticusAndKickUpdate(uintptr_t pawn, float dt)
                     if (prim.actor && Alive(prim.actor) && oScale3D >= 0) {
                         memcpy((void*)(prim.actor + oScale3D), &prim.dualOrigScale3D, sizeof(Vec3f));
                         uintptr_t sm = PawnSkelMesh(prim.actor);
-                        if (sm && IsLiveObject(sm)) *(volatile uint32_t*)(sm + 0x38) |= 0x04u;
+                        if (PullCompAttached(sm)) *(volatile uint32_t*)(sm + 0x38) |= 0x04u;
                     }
                     prim.dualOrigScaleSaved = false;
                     prim.dualRotSaved = false;
@@ -7214,7 +7467,7 @@ static void BruticusAndKickUpdate(uintptr_t pawn, float dt)
                                 sc.z *= (gr.dualStretchAxis == 2) ? sAlong : sPerp;
                                 memcpy((void*)(gr.actor + oScale3D), &sc, sizeof sc);
                                 uintptr_t sm = PawnSkelMesh(gr.actor);
-                                if (sm && IsLiveObject(sm)) *(volatile uint32_t*)(sm + 0x38) |= 0x04u;
+                                if (PullCompAttached(sm)) *(volatile uint32_t*)(sm + 0x38) |= 0x04u;
                             }
                         }
                     }
@@ -7345,10 +7598,10 @@ static void BruticusAndKickUpdate(uintptr_t pawn, float dt)
                         continue;
                     }
                 }
-                if (gr.kind == kBrutEnemy && !gr.isRagdoll && !PawnIsDead(gr.actor) &&
-                    gr.grabAnimSlot && gr.grabAnimFN && now >= gr.grabAnimNextAt) {
-                    float dur = EnginePlaySlotAnim(gr.grabAnimSlot, gr.grabAnimFN, 1.0f, 0.10f, 0.15f, false, true, true);
-                    gr.grabAnimNextAt = now + (DWORD)(fmaxf(dur * 0.85f, 0.35f) * 1000.0f);
+                if (gr.kind == kBrutEnemy && !gr.isRagdoll && !PawnIsDead(gr.actor)) {
+                    SuppressHeldEnemyAI(gr.actor, pawn, now);
+                    if (gr.grabAnimSlot && gr.grabAnimFN)
+                        MaintainHeldEnemyAnim(gr.actor, gr.grabAnimSlot, gr.grabAnimFN, gr.grabIntroFN, gr.grabAnimNextAt, gr.grabAnimCheckAt, now);
                 }
 
                 // ---- LIVE HELD-ACTOR COMBAT & PHYSICAL INTERACTIONS ----
@@ -7701,7 +7954,7 @@ static void BruticusAndKickUpdate(uintptr_t pawn, float dt)
                 for (int i = 0; i < g_brutNearN; ++i) {
                     const BrutTarget& t = g_brutNear[i];
                     if (t.kind != kBrutEnemy || t.isRagdoll || t.actor == other.actor || !Alive(t.actor) || PawnIsDead(t.actor)) continue;
-                    if (isGrim && IsGrimlockHeavyEnemy(t.actor)) continue;
+                    if (isGiant && !IsTrackedMpBossHunter(pawn, t.actor) && IsHeavyUnliftableEnemy(t.actor, t.bRad, &t.bExt)) continue;
                     Vec3f loc2 = t.loc, orig2 = t.bOrig;
                     if (ActorLocationLive(t.actor, loc2)) {
                         orig2 = { t.bOrig.x + (loc2.x - t.loc.x), t.bOrig.y + (loc2.y - t.loc.y), t.bOrig.z + (loc2.z - t.loc.z) };
@@ -7848,7 +8101,7 @@ static void BruticusAndKickUpdate(uintptr_t pawn, float dt)
                 if (t.kind == kBrutDestruct && t.bRad > maxDestR) continue;
             }
             if (!Alive(t.actor)) continue;
-            if (isGrim && t.kind == kBrutEnemy && !t.isRagdoll && IsGrimlockHeavyEnemy(t.actor)) continue;
+            if (isGiant && t.kind == kBrutEnemy && !t.isRagdoll && !IsTrackedMpBossHunter(pawn, t.actor) && IsHeavyUnliftableEnemy(t.actor, t.bRad, &t.bExt)) continue;
             Vec3f liveLoc = t.loc;
             Vec3f liveOrig = t.bOrig;
             if (t.kind != kBrutDestruct && ActorLocationLive(t.actor, liveLoc)) {
@@ -7869,7 +8122,7 @@ static void BruticusAndKickUpdate(uintptr_t pawn, float dt)
             float d = PointToAABB(handPt, liveOrig, t.bExt, &cp);
             float dPalm = PointToAABB(hp, liveOrig, t.bExt, &cp2);
             if (dPalm < d) { d = dPalm; cp = cp2; }
-            if (!isGiant && t.kind != kBrutEnemy && d <= maxReach + 0.35f * ws) {
+            if (t.kind != kBrutEnemy && d <= maxReach + 0.35f * ws) {
                 struct SurfCache { uintptr_t act; DWORD at; Vec3f hand, res; bool ok; };
                 static SurfCache s_surf[2][8] = {};
                 static int s_surfNext[2] = {};
@@ -7897,6 +8150,10 @@ static void BruticusAndKickUpdate(uintptr_t pawn, float dt)
                     float d1 = sqrtf(rdx1 * rdx1 + rdy1 * rdy1 + rdz1 * rdz1);
                     float d2 = sqrtf(rdx2 * rdx2 + rdy2 * rdy2 + rdz2 * rdz2);
                     d = fminf(d1, d2);
+                    if (isGiant && !isExpCan) {
+                        directReach = fminf(directReach, 0.30f * ws);
+                        maxReach = directReach;
+                    }
                 }
             }
             if (d <= maxReach && IsActorAttachedToPawn(t.actor, pawn)) continue;
@@ -8180,7 +8437,8 @@ void PullUpdate(uintptr_t pawn)
             (g_handGrab[1].actor && BossModeIsPawnGrabbedHunter(g_handGrab[1].actor))) {
             BossModeUpdateHeldHunter(nullptr, nullptr, false);
         }
-        g_handGrab[0] = {}; g_handGrab[1] = {}; g_canGrabProp[0] = g_canGrabProp[1] = false;
+        g_handGrab[0] = {}; g_handGrab[1] = {};
+    ReconcileSuppressedGrabAI(); g_canGrabProp[0] = g_canGrabProp[1] = false;
         SetSharedHeldPose(0, false, nullptr, nullptr, 0.0f);
         SetSharedHeldPose(1, false, nullptr, nullptr, 0.0f);
         SetSharedHoverHint(0, kHintNone, {}, {}, 0.0f);
@@ -8219,7 +8477,8 @@ void PullUpdate(uintptr_t pawn)
             (g_handGrab[1].actor && BossModeIsPawnGrabbedHunter(g_handGrab[1].actor))) {
             BossModeUpdateHeldHunter(nullptr, nullptr, false);
         }
-        g_handGrab[0] = {}; g_handGrab[1] = {}; g_canGrabProp[0] = g_canGrabProp[1] = false;
+        g_handGrab[0] = {}; g_handGrab[1] = {};
+    ReconcileSuppressedGrabAI(); g_canGrabProp[0] = g_canGrabProp[1] = false;
         SetSharedHeldPose(0, false, nullptr, nullptr, 0.0f);
         SetSharedHeldPose(1, false, nullptr, nullptr, 0.0f);
         SetSharedHoverHint(0, kHintNone, {}, {}, 0.0f);
@@ -9212,6 +9471,7 @@ void PullOnWorldUnload()
     g_prevValid = false;
     g_points[0] = g_points[1] = false;
     g_handGrab[0] = {}; g_handGrab[1] = {};
+    ReconcileSuppressedGrabAI();
     g_canGrabProp[0] = g_canGrabProp[1] = false;
     SetSharedHeldPose(0, false, nullptr, nullptr, 0.0f);
     SetSharedHeldPose(1, false, nullptr, nullptr, 0.0f);

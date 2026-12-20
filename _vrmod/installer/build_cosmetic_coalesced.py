@@ -176,14 +176,12 @@ def main():
     stock_ini_p, cosm_ini_p, cosm_int_p, out_dir = sys.argv[1:]
     os.makedirs(out_dir, exist_ok=True)
 
-    # 1. Build clean Coalesced.ini (keeps stock PC-TransGame.ini TnXpManager 1x XP, PC-TransEngine.ini, PC-TransInput.ini)
+    # 1. Build clean DLC-Unlocker-Only Coalesced.ini strictly from stock_ini (NO Cosmetic Mod extra parts/overrides!)
     stock_ini = decode_coalesced(open(stock_ini_p, "rb").read())
-    cosm_ini_map = to_map(decode_coalesced(open(cosm_ini_p, "rb").read()))
 
-    replace_files = {
+    dlc_files = {
         r"%ROOTDIR%TransGame\Config\PC\Cooked\TransCustomization.ini",
         r"%ROOTDIR%TransGame\Config\PC\Cooked\TransLevels.ini",
-        r"%ROOTDIR%TransGame\Config\PC\Cooked\TransPlaylists.ini",
         r"%ROOTDIR%TransGame\Config\PC\Cooked\TransWeapons.ini",
     }
 
@@ -192,10 +190,13 @@ def main():
         name_e = dict(stock_ini[i])
         body_e = dict(stock_ini[i + 1])
         name = name_e["text"]
-        if name in replace_files:
-            body_text = cosm_ini_map[name]["text"]
-            if name.endswith("TransCustomization.ini"):
-                body_text = restore_shield_levels(body_text)
+        if name in dlc_files:
+            body_text = body_e["text"]
+            body_text = re.sub(r"(?i)(LockedForDLC\s*=\s*)true", r"\1false", body_text)
+            body_text = re.sub(r"(?i)(HiddenForDLC\s*=\s*)true", r"\1false", body_text)
+            body_text = re.sub(r"(?i)(AlternateCharacterOptionLocked\s*=\s*)true", r"\1false", body_text)
+            if name.endswith("TransWeapons.ini"):
+                body_text = re.sub(r"(?i)(RequiresCampaignComplete\s*=\s*)true", r"\1false", body_text)
             body_e["text"] = body_text
             body_e["len"] = len(body_text) + 1
             body_e["null_hex"] = "00"
@@ -204,9 +205,9 @@ def main():
     ini_bytes = encode_coalesced(out_ini)
     open(os.path.join(out_dir, "Coalesced.ini"), "wb").write(ini_bytes)
 
-    # 2. Coalesced.int (clean copy of cosmetic_Coalesced.int; Coalesced.RUS stays stock untouched)
-    cosm_int_bytes = open(cosm_int_p, "rb").read()
-    open(os.path.join(out_dir, "Coalesced.int"), "wb").write(cosm_int_bytes)
+    # 2. Coalesced.int (stock untouched — no Cosmetic Mod part strings)
+    stock_int_bytes = open(cosm_int_p, "rb").read()
+    open(os.path.join(out_dir, "Coalesced.int"), "wb").write(stock_int_bytes)
 
     # Verification gate
     ver_ini = to_map(decode_coalesced(open(os.path.join(out_dir, "Coalesced.ini"), "rb").read()))
@@ -216,16 +217,22 @@ def main():
         r"%ROOTDIR%TransGame\Config\PC\Cooked\PC-TransEngine.ini",
         r"%ROOTDIR%TransGame\Config\PC\Cooked\PC-TransInput.ini",
         r"%ROOTDIR%TransGame\Config\PC\Cooked\TransEngineUnitTesting.ini",
+        r"%ROOTDIR%TransGame\Config\PC\Cooked\TransPlaylists.ini",
     ]:
         assert ver_ini[untouched]["text"] == stk_map[untouched]["text"], f"Unexpected change in {untouched}"
 
-    custom_txt = ver_ini[r"%ROOTDIR%TransGame\Config\PC\Cooked\TransCustomization.ini"]["text"]
-    assert "RequiresLevel=11" in custom_txt and "RequiresLevel=12" in custom_txt
-    assert "RequiresLevel=17" in custom_txt and "RequiresLevel=23" in custom_txt
+    def count_sections(txt: str) -> int:
+        return sum(1 for l in txt.splitlines() if l.strip().startswith("[") and l.strip().endswith("]"))
+
+    stk_custom = stk_map[r"%ROOTDIR%TransGame\Config\PC\Cooked\TransCustomization.ini"]["text"]
+    ver_custom = ver_ini[r"%ROOTDIR%TransGame\Config\PC\Cooked\TransCustomization.ini"]["text"]
+    assert count_sections(ver_custom) == count_sections(stk_custom), "Section count mismatch in TransCustomization.ini!"
     all_ini_txt = "\n".join(v["text"] for v in ver_ini.values())
     assert not re.search(r"(LockedForDLC|HiddenForDLC|AlternateCharacterOptionLocked)\s*=\s*true", all_ini_txt, re.I), "Found remaining DLC lock!"
+    wep_txt = ver_ini[r"%ROOTDIR%TransGame\Config\PC\Cooked\TransWeapons.ini"]["text"]
+    assert not re.search(r"RequiresCampaignComplete\s*=\s*true", wep_txt, re.I), "Found remaining campaign weapon lock!"
 
-    print(f"VERIFIED OK: Coalesced.ini={len(ini_bytes)}B, Coalesced.int={len(cosm_int_bytes)}B")
+    print(f"VERIFIED OK: Coalesced.ini={len(ini_bytes)}B, Coalesced.int={len(stock_int_bytes)}B")
 
 
 if __name__ == "__main__":

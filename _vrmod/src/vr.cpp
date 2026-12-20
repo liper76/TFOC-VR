@@ -1031,6 +1031,7 @@ struct Chain {
     std::vector<XrSwapchainImageD3D11KHR> images;
     std::vector<ID3D11RenderTargetView*> rtvs;
     uint32_t width = 0, height = 0;
+    bool linearize = false;
 };
 static Chain g_theater;
 
@@ -1065,6 +1066,7 @@ static void DestroyChain(Chain& c)
     c.images.clear();
     if (c.sc) { xrDestroySwapchain(c.sc); c.sc = XR_NULL_HANDLE; }
     c.width = c.height = 0;
+    c.linearize = false;
 }
 
 static bool CreateChain(Chain& c, UINT w, UINT h)
@@ -1107,6 +1109,7 @@ static bool CreateChain(Chain& c, UINT w, UINT h)
 
     DXGI_FORMAT unorm = xr.format == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB ? DXGI_FORMAT_R8G8B8A8_UNORM
                       : xr.format == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB ? DXGI_FORMAT_B8G8R8A8_UNORM : (DXGI_FORMAT)xr.format;
+    c.linearize = false;
     xr.linearize = false;
     for (auto& img : c.images) {
         D3D11_RENDER_TARGET_VIEW_DESC rd = {};
@@ -1116,6 +1119,7 @@ static bool CreateChain(Chain& c, UINT w, UINT h)
         if (FAILED(xr.device->CreateRenderTargetView(img.texture, &rd, &rtv))) {
             // Texture is not typeless: write through the sRGB view and linearise in the shader instead.
             rd.Format = (DXGI_FORMAT)xr.format;
+            c.linearize = true;
             xr.linearize = true;
             xr.device->CreateRenderTargetView(img.texture, &rd, &rtv);
         }
@@ -1123,7 +1127,7 @@ static bool CreateChain(Chain& c, UINT w, UINT h)
     }
     c.width = w;
     c.height = h;
-    Log("vr: swapchain %ux%u format %d images %u linearize %d", w, h, (int)xr.format, n, xr.linearize);
+    Log("vr: swapchain %ux%u format %d images %u linearize %d", w, h, (int)xr.format, n, c.linearize);
     return true;
 }
 
@@ -1160,6 +1164,26 @@ static DXGI_FORMAT BaseFormat8(DXGI_FORMAT f)
 
 // Copies the game's back buffer into the next image of a swapchain (or, with scopeRect, a part of it into a
 // size x size round lens image; optional maxSide caps non-scope chain dimensions with aspect preserved).
+// Persistent lazily-resized staging/resolve textures + 4-slot SRV cache (avoids 180+ CreateTexture2D/SRV calls/sec)
+struct CopySrvSlot { ID3D11Texture2D* tex = nullptr; DXGI_FORMAT fmt = DXGI_FORMAT_UNKNOWN; ID3D11ShaderResourceView* srv = nullptr; };
+static ID3D11Device* s_ctcDev = nullptr;
+static ID3D11Texture2D* s_ctcResTex = nullptr;
+static UINT s_ctcResW = 0, s_ctcResH = 0; static DXGI_FORMAT s_ctcResFmt = DXGI_FORMAT_UNKNOWN;
+static ID3D11Texture2D* s_ctcCopyTex = nullptr;
+static ID3D11ShaderResourceView* s_ctcCopySrv = nullptr;
+static UINT s_ctcCopyW = 0, s_ctcCopyH = 0; static DXGI_FORMAT s_ctcCopyFmt = DXGI_FORMAT_UNKNOWN;
+static CopySrvSlot s_ctcSrvRing[4];
+static int s_ctcSrvNext = 0;
+
+static void ClearCopyToChainCache()
+{
+    s_ctcDev = nullptr;
+    SafeRelease(s_ctcResTex); s_ctcResW = s_ctcResH = 0; s_ctcResFmt = DXGI_FORMAT_UNKNOWN;
+    SafeRelease(s_ctcCopyTex); SafeRelease(s_ctcCopySrv); s_ctcCopyW = s_ctcCopyH = 0; s_ctcCopyFmt = DXGI_FORMAT_UNKNOWN;
+    for (auto& sl : s_ctcSrvRing) { SafeRelease(sl.srv); sl.tex = nullptr; sl.fmt = DXGI_FORMAT_UNKNOWN; }
+    s_ctcSrvNext = 0;
+}
+
 static bool CopyToChain(Chain& c, ID3D11Texture2D* bb, const float* scopeRect = nullptr, UINT size = 0,
                         const float* bezelRect = nullptr, UINT maxSide = 0)
 {
@@ -1194,7 +1218,7 @@ static bool CopyToChain(Chain& c, ID3D11Texture2D* bb, const float* scopeRect = 
     xr.device->GetImmediateContext(&imm);
 
     // Zero-overhead fast path: direct GPU CopyResource when no linearization/scope/bezel/MSAA and dims+format match
-    if (!xr.linearize && !scopeRect && !bezelRect && bd.SampleDesc.Count == 1 &&
+    if (!c.linearize && !scopeRect && !bezelRect && bd.SampleDesc.Count == 1 &&
         bd.Width == c.width && bd.Height == c.height &&
         BaseFormat8(bd.Format) == BaseFormat8((DXGI_FORMAT)xr.format) && idx < c.images.size() && c.images[idx].texture) {
         imm->CopyResource(c.images[idx].texture, bb);
@@ -1204,22 +1228,17 @@ static bool CopyToChain(Chain& c, ID3D11Texture2D* bb, const float* scopeRect = 
         return true;
     }
 
-    // Persistent lazily-resized staging/resolve textures + 4-slot SRV cache (avoids 180+ CreateTexture2D/SRV calls/sec)
-    static ID3D11Device* s_cacheDev = nullptr;
-    static ID3D11Texture2D* s_resTex = nullptr;
-    static UINT s_resW = 0, s_resH = 0; static DXGI_FORMAT s_resFmt = DXGI_FORMAT_UNKNOWN;
-    static ID3D11Texture2D* s_copyTex = nullptr;
-    static ID3D11ShaderResourceView* s_copySrv = nullptr;
-    static UINT s_copyW = 0, s_copyH = 0; static DXGI_FORMAT s_copyFmt = DXGI_FORMAT_UNKNOWN;
-    struct SrvSlot { ID3D11Texture2D* tex = nullptr; DXGI_FORMAT fmt = DXGI_FORMAT_UNKNOWN; ID3D11ShaderResourceView* srv = nullptr; };
-    static SrvSlot s_srvRing[4];
-    static int s_srvNext = 0;
-    if (s_cacheDev != xr.device) {
-        s_cacheDev = xr.device;
-        SafeRelease(s_resTex); s_resW = s_resH = 0; s_resFmt = DXGI_FORMAT_UNKNOWN;
-        SafeRelease(s_copyTex); SafeRelease(s_copySrv); s_copyW = s_copyH = 0; s_copyFmt = DXGI_FORMAT_UNKNOWN;
-        for (auto& sl : s_srvRing) { SafeRelease(sl.srv); sl.tex = nullptr; sl.fmt = DXGI_FORMAT_UNKNOWN; }
+    if (s_ctcDev != xr.device) {
+        ClearCopyToChainCache();
+        s_ctcDev = xr.device;
     }
+    ID3D11Texture2D*& s_resTex = s_ctcResTex;
+    UINT& s_resW = s_ctcResW; UINT& s_resH = s_ctcResH; DXGI_FORMAT& s_resFmt = s_ctcResFmt;
+    ID3D11Texture2D*& s_copyTex = s_ctcCopyTex;
+    ID3D11ShaderResourceView*& s_copySrv = s_ctcCopySrv;
+    UINT& s_copyW = s_ctcCopyW; UINT& s_copyH = s_ctcCopyH; DXGI_FORMAT& s_copyFmt = s_ctcCopyFmt;
+    CopySrvSlot (&s_srvRing)[4] = s_ctcSrvRing;
+    int& s_srvNext = s_ctcSrvNext;
 
     ID3D11Texture2D* src = bb;
     const DXGI_FORMAT readFmt = ReadFormat(bd.Format);
@@ -1276,7 +1295,7 @@ static bool CopyToChain(Chain& c, ID3D11Texture2D* bb, const float* scopeRect = 
             }
         }
     }
-    if (srv) xr.blit.Draw(xr.device, imm, srv, c.rtvs[idx], c.width, c.height, xr.linearize, false, nullptr, false, false, nullptr,
+    if (srv) xr.blit.Draw(xr.device, imm, srv, c.rtvs[idx], c.width, c.height, c.linearize, false, nullptr, false, false, nullptr,
                           false, scopeRect, bezelRect);
     SafeRelease(imm);
     XrSwapchainImageReleaseInfo ri = { XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO };
@@ -1477,9 +1496,16 @@ static void VRHaptic(int hand, float amplitude, float seconds);
 
 void VRDamageHaptic(float intensity)
 {
-    float amp = std::min(std::max(0.25f + intensity * 0.50f, 0.25f), 0.75f);
-    VRHaptic(0, amp, 0.07f);
-    VRHaptic(1, amp, 0.07f);
+    if (intensity < 0.35f) {
+        float amp = std::min(std::max(0.28f + intensity * 0.70f, 0.28f), 0.56f);
+        VRHapticEx(0, amp, 0.045f, 255.0f);
+        VRHapticEx(1, amp * 0.85f, 0.045f, 240.0f);
+    } else {
+        float amp = std::min(0.58f + (intensity - 0.35f) * 0.60f, 0.96f);
+        float dur = 0.095f + std::min(intensity, 1.0f) * 0.035f;
+        VRHapticEx(0, amp, dur, 92.0f);
+        VRHapticEx(1, amp, dur, 92.0f);
+    }
 }
 
 static float GetFloat(XrAction a)
@@ -1909,7 +1935,6 @@ void VRDebugKick()
     BodyTriggerNativeKick();
     Log("vr: debug Bruticus kick triggered");
 }
-static int LeftPocket();
 static int LeftHipItem();   // the left hand at the belt: -1 nothing, 0 / 1 a pocket, 2 the designator
 static bool LeftThrow();
 static bool LeftFromHead(float out[3]);
@@ -3283,61 +3308,6 @@ static const char* TechName(int kind)
     return kind >= 0 && kind < kTechKinds ? names[kind] : "item";
 }
 
-// taken from pocket slot: it comes out of the pocket (from where it was risen) into the palm
-static void TechTake(int slot)
-{
-    const double t = TechClock();
-    g_tech.held = slot;
-    g_tech.kind = WeaponsEquipmentKind(slot);
-    g_tech.armed = false;
-    g_tech.takenAt = t;
-    g_tech.fromOk = t - g_tech.shownAt[slot] < 0.25;
-    g_tech.from = g_tech.shown[slot];
-    g_tech.grow[slot] = 0.0f;
-    g_tech.hover = -1;
-    g_tech.trigWas = GetFloat(xr.trigger[0]) > 0.35f;   // (a trigger already squeezed with the grip does not arm it)
-    if (g_tech.backSlot == slot) g_tech.backSlot = -1;
-    VRSound(kSndTake);
-}
-
-// let go armed (TechArm=0: thrown): it flies off the hand with the hand's speed (12 m/s at most) and falls, then goes
-static void TechThrow(float& speed)
-{
-    const double t = TechClock();
-    XrVector3f v = {}, p = g_tech.inHand;
-    XrTime time = g_lastDisplayTime.load();
-    XrSpaceVelocity vel = { XR_TYPE_SPACE_VELOCITY };
-    XrSpaceLocation loc = { XR_TYPE_SPACE_LOCATION, &vel };
-    if (time && xr.gripSpace[0] && XR_SUCCEEDED(xrLocateSpace(xr.gripSpace[0], xr.localSpace, time, &loc))) {
-        if (vel.velocityFlags & XR_SPACE_VELOCITY_LINEAR_VALID_BIT) v = vel.linearVelocity;
-        if (t - g_tech.inHandAt > 0.1 && (loc.locationFlags & XR_SPACE_LOCATION_POSITION_VALID_BIT)) p = loc.pose.position;
-    }
-    speed = sqrtf(v.x * v.x + v.y * v.y + v.z * v.z);
-    if (speed > 12.0f) { float k = 12.0f / speed; v.x *= k; v.y *= k; v.z *= k; }
-    g_tech.flyKind = g_tech.kind;
-    g_tech.flySlot = g_tech.held;
-    g_tech.flyAt = t;
-    g_tech.popped = false;
-    g_tech.flyFrom = p;
-    g_tech.flyVel = v;
-    g_tech.held = -1;
-    g_tech.armed = false;
-    VRSound(kSndThrow);
-}
-
-// let go unarmed or transforming: back into its pocket, shrinking
-static void TechBack()
-{
-    if (g_tech.held < 0) return;
-    const double t = TechClock();
-    g_tech.backSlot = t - g_tech.inHandAt < 0.2 ? g_tech.held : -1;
-    g_tech.backKind = g_tech.kind;
-    g_tech.backAt = t;
-    g_tech.backFrom = g_tech.inHand;
-    g_tech.held = -1;
-    g_tech.armed = false;
-    VRSound(kSndBack);
-}
 
 // a menu took the input: the item silently out of the hand
 static void TechDrop()
@@ -3801,7 +3771,7 @@ static void UpdateInput()
         if (s_cutXformPulse > 0) { p.wButtons |= XINPUT_GAMEPAD_LEFT_THUMB; s_cutXformPulse--; }
         if (rClick && !ServerBrowserIsOpen() && !ccActiveInteractive) {
             p.wButtons |= (XINPUT_GAMEPAD_RIGHT_THUMB | XINPUT_GAMEPAD_B);
-            if (!menuUp && !CameraGrappleActive() && (CameraInCutscene() || CameraCinematic())) p.wButtons |= XINPUT_GAMEPAD_LEFT_SHOULDER;
+            if (!menuUp && !CameraGrappleActive() && (CameraCutsceneAllowsQTE() || GfxMeleePromptActive())) p.wButtons |= XINPUT_GAMEPAD_LEFT_SHOULDER;
         }
         if (!movie && !menuUp && (CameraCutsceneAllowsQTE() || GfxMeleePromptActive())) {
             if (CameraSceneOn() && CameraCinematic() && !CameraLeverViewActive() && !CameraSceneHandsOn() && !CameraSceneShooting() && ls.y > 0.65f)
@@ -4014,6 +3984,12 @@ static void UpdateInput()
         //   Transform to/from T-Rex is on L3 + chest-spread TransformGesture (like every other Transformer).
         // - Vehicle form, mounted turret, or L09 Final Sword Duel: B directly drives RB (secondary weapon / Dodge).
         // - Normal robot on foot: short tap is ability (RB), held 0.35 s opens weapon selector.
+        bool vehMultiWep = false;
+        if (WeaponsVehicleForm() && !isTRex) {
+            WeaponList vwl;
+            WeaponsGetList(vwl);
+            vehMultiWep = (vwl.count >= 2);
+        }
         if (qteCut && !WheelIsOpen() && !SettingsIsOpen()) {
             if (b) {
                 p.wButtons |= (XINPUT_GAMEPAD_B | XINPUT_GAMEPAD_RIGHT_THUMB);
@@ -4023,7 +3999,7 @@ static void UpdateInput()
         } else if (isTRex && !cine) {
             if (b) p.wButtons |= XINPUT_GAMEPAD_Y;
             g_in.bAt = 0; g_in.bHeld = false;
-        } else if ((WeaponsVehicleForm() || mountedTurret || isDuel) && !cine) {
+        } else if (((WeaponsVehicleForm() && !vehMultiWep) || mountedTurret || isDuel) && !cine) {
             static bool s_duelDodgeWas = false;
             if (b) {
                 p.wButtons |= XINPUT_GAMEPAD_RIGHT_SHOULDER;
@@ -4039,7 +4015,9 @@ static void UpdateInput()
             else if (!g_in.bHeld) {
                 float grappleTarget[3]; uintptr_t grappleMove;
                 const bool artilReady = !isBrut && !isGrim && !cine && DesignatorKnown() && g_desigHas.load();
-                if (isGrim && !isTRex && !cine) {
+                if (WeaponsVehicleForm()) {
+                    g_in.abilityAt = now;      // Short B tap in multi-weapon vehicle still fires RB ability/secondary
+                } else if (isGrim && !isTRex && !cine) {
                     g_in.grimExecPulse = 10;   // short B tap on Grimlock robot -> native Execution (Y)
                 } else if (artilReady && !DesignatorOn() && g_desigReady.load()) {
                     g_in.abilityAt = now;      // Prioritize artillery / airstrike (e.g. L09 Jazz) over nearby grapple targets
@@ -4148,20 +4126,28 @@ static void UpdateInput()
             const bool duelBlk = isDuel && !cine && !CameraSceneOn() && p.bLeftTrigger > 80;
             static bool s_duelBlkWas = false;
             static DWORD s_duelClashAt = 0;
+            static DWORD s_duelBassAt = 0;
             g_duelBlocking = duelBlk;
             if (duelBlk && !s_duelBlkWas) {
-                VRHaptic(0, 0.36f, 0.04f);
-                VRHaptic(1, 0.36f, 0.04f);
+                VRHapticEx(0, 0.38f, 0.040f, 240.0f);
+                VRHapticEx(1, 0.38f, 0.040f, 240.0f);
+            }
+            if (s_duelBassAt && (int)(now - s_duelBassAt) >= 0) {
+                s_duelBassAt = 0;
+                VRHapticEx(1, 0.85f, 0.075f, 95.0f);
             }
             if (duelBlk && now - s_duelClashAt > 240 &&
                 (std::max(g_rumble[0].load(), g_rumble[1].load()) > 0.18f || (now - CameraLastDamageTick() < 120))) {
                 s_duelClashAt = now;
-                VRHaptic(0, 0.88f, 0.085f);
-                VRHaptic(1, 0.88f, 0.085f);
+                s_duelBassAt = now + 45;
+                BodyTriggerSwordHitStop(0.042f, 0.12f);
+                VRSound(kSndBladeClash);
+                VRHapticEx(1, 0.95f, 0.045f, 310.0f);
+                VRHapticEx(0, 0.90f, 0.095f, 95.0f);
             }
             s_duelBlkWas = duelBlk;
         }
-        if (WheelIsOpen() && (WeaponsVehicleForm() || isTRex)) WheelCloseRight(false);
+        if (WheelIsOpen() && (isTRex || (WeaponsVehicleForm() && !vehMultiWep))) WheelCloseRight(false);
         WheelTrack();
         // Boneworks / Bonelab virtual crouch on right thumbstick up/down (on foot, outside wheel/turret/cutscenes):
         // Smooth analog crouch down to minimum floor clearance & rise up to max standing height; keeps horizontal turn clean.
@@ -4464,10 +4450,14 @@ static void UpdateInput()
         // Mounted turret firing: either hand's trigger fires (whether 0, 1, or 2 handles are gripped);
         // dismounting is strictly explicit X button (NO 0.5 s auto-exit on releasing handles!).
         if (onTurret || mountedTurret) {
-            p.bRightTrigger = (BYTE)(std::min(std::max(GetFloat(xr.trigger[0]), GetFloat(xr.trigger[1])), 1.0f) * 255.0f);
-            p.bLeftTrigger = 0;
+            const float rt = GetFloat(xr.trigger[1]);
+            const float lt = GetFloat(xr.trigger[0]);
+            p.bRightTrigger = (BYTE)(std::min(rt, 1.0f) * 255.0f);
+            p.bLeftTrigger = (BYTE)(std::min(lt, 1.0f) * 255.0f);
         }
-        if (turretX) p.wButtons |= XINPUT_GAMEPAD_X;
+        const bool lockedTurret = (mountedTurret || onTurret) && WeaponsTurretIsLocked(CameraFirstPersonPawn());
+        if (lockedTurret) p.wButtons &= ~XINPUT_GAMEPAD_X;
+        else if (turretX) p.wButtons |= XINPUT_GAMEPAD_X;
         // the designator in the hand: the left trigger is the game's A (the strike where it points) while its call is
         // on, else the call on (RB) if it is ready; let go - back on the hip (DesigBack)
         if (g_desigHeld) {
@@ -4535,11 +4525,17 @@ static void UpdateInput()
         g_in.menuGripLock[0] = g_in.menuGripLock[1] = false;
         g_brutGrip[0] = (isBrut || isGrim) && !isTRex && !driving && !WeaponsVehicleForm() && !CameraSceneOn() && gripDown && !g_in.equipHeld && !g_brutShieldActive.load() && (!WheelIsOpen() || hold0) && !pulled0 && (!isGrim || p.bLeftTrigger < 60) && !CameraClimbHandActive(0);
         g_brutGrip[1] = (isBrut || isGrim) && !isTRex && !driving && !WeaponsVehicleForm() && !CameraSceneOn() && grip1Down && VRRightEmpty() && (!WheelIsOpen() || hold1) && !pulled1 && !CameraClimbHandActive(1);
-        if (isDuel && !cine && !CameraSceneOn() && !g_duelBlocking.load() && g_cfg.meleeGesture && !calibHeld) {
+        if (isDuel && !cine && !CameraSceneOn() && g_cfg.meleeGesture && !calibHeld) {
             // L09 Final Sword Duel (Optimus Energon Sword / Megatron Dark Star Saber): fast physical right-hand
-            // sword slash triggers native Melee combo (XboxTypeS_B) with strict 800 ms cooldown!
+            // sword slash triggers native Melee combo (XboxTypeS_B) with strict 800 ms cooldown — also breaks out of block for parry-counter!
             if (!g_in.meleeAt || now - g_in.meleeAt >= 800) {
                 if (DuelSwordSwing()) {
+                    if (g_duelBlocking.load()) {
+                        p.bLeftTrigger = 0;
+                        g_duelBlocking.store(false, std::memory_order_relaxed);
+                        VRHaptic(1, 0.80f, 0.06f);
+                        VRHaptic(0, 0.45f, 0.04f);
+                    }
                     g_in.meleeAt = g_in.punchAt = now;
                     g_in.bruticusMeleePulse = 6;
                 }
@@ -4550,11 +4546,19 @@ static void UpdateInput()
                     g_duelEarlyAt.store(now, std::memory_order_relaxed);
                 }
             }
-        } else if (isTRex && !cine && !CameraSceneOn() && g_cfg.meleeGesture && !calibHeld) {
-            if (DuelSwordSwing() && now - g_in.meleeAt > 500) {
+        } else if (isTRex && !cine && !CameraSceneOn() && !calibHeld) {
+            if (g_cfg.meleeGesture && DuelSwordSwing() && now - g_in.meleeAt > 500) {
                 g_in.meleeAt = g_in.punchAt = now;
                 g_in.bruticusMeleePulse = 6;
                 VRHaptic(1, 0.55f, 0.055f);
+                VRHaptic(0, 0.35f, 0.040f);
+            }
+            static DWORD s_trexFlameHapAt = 0;
+            if (p.bRightTrigger > 40 && now - s_trexFlameHapAt >= 55) {
+                s_trexFlameHapAt = now;
+                float amp = 0.24f + 0.18f * (0.5f + 0.5f * sinf(now * 0.09f));
+                VRHaptic(0, amp, 0.06f);
+                VRHaptic(1, amp, 0.06f);
             }
         }
         // Standard gameplay melee is now driven by real physical hand/weapon contact in pull.cpp (Boneworks model —
@@ -4730,18 +4734,23 @@ static void UpdateInput()
             }
             g_bonelabSprint01.store(s_sprintVal, std::memory_order_relaxed);
         }
-        // Mounted ship turret steering (e.g. Combaticons Energon Transport before Bruticus):
-        // Left Stick Left / Right directly drives native LB / RB (move/bank ship left / right).
+        // Mounted ship turret steering (e.g. Combaticons Energon Transport / L04c FlyingFortress):
+        // Right Stick (or Left Stick) Left / Right directly drives native LB / RB (bank ship left / right).
         static int s_turretSteerDir = 0;
-        if ((mountedTurret || onTurret) && !cine && !menuBtn && !calibHeld) {
-            const float thresh = s_turretSteerDir != 0 ? 0.22f : 0.32f;
-            int steerDir = ls.x < -thresh ? -1 : ls.x > thresh ? 1 : 0;
+        const bool shipTurret = (mountedTurret || onTurret) && WeaponsTurretIsShipTurret(CameraFirstPersonPawn());
+        if (shipTurret && !cine && !menuBtn && !calibHeld) {
+            const bool useRight = fabsf(rs.x) >= fabsf(ls.x);
+            const float steerAxis = useRight ? rs.x : ls.x;
+            const float thresh = s_turretSteerDir != 0 ? 0.22f : 0.30f;
+            int steerDir = steerAxis < -thresh ? -1 : steerAxis > thresh ? 1 : 0;
             if (steerDir < 0) p.wButtons |= XINPUT_GAMEPAD_LEFT_SHOULDER;
             else if (steerDir > 0) p.wButtons |= XINPUT_GAMEPAD_RIGHT_SHOULDER;
+            p.sThumbRX = 0;
             if (steerDir != s_turretSteerDir) {
                 if (steerDir != 0) {
-                    VRHaptic(0, 0.22f, 0.025f);
-                    Log("vr: turret ship steer %s (left stick %.2f -> %s)", steerDir < 0 ? "LEFT" : "RIGHT", ls.x, steerDir < 0 ? "LB" : "RB");
+                    VRHaptic(useRight ? 1 : 0, 0.22f, 0.025f);
+                    Log("vr: turret ship steer %s (%s stick %.2f -> %s)",
+                        steerDir < 0 ? "LEFT" : "RIGHT", useRight ? "right" : "left", steerAxis, steerDir < 0 ? "LB" : "RB");
                 }
                 s_turretSteerDir = steerDir;
             }
@@ -4751,14 +4760,15 @@ static void UpdateInput()
         // Spread both gripped hands sideways from the chest. The left stick click also transforms.
         // On Grimlock (robot AND T-Rex), native transform/Rage is RB (XINPUT_GAMEPAD_RIGHT_SHOULDER) rather than L3.
         static int transformPulse;
-        if (!isBrut && !isDuel && !onTurret && !WheelIsOpen() && !CameraIsClimbing() && TransformGesture(gripDown && !fuseGrip, grip1Down && !fuseGrip)) {
+        if (!isBrut && !isDuel && !onTurret && !lockedTurret && !WheelIsOpen() && !CameraIsClimbing() && TransformGesture(gripDown && !fuseGrip, grip1Down && !fuseGrip)) {
             transformPulse = 8;
             DesigBack(now, "transforming");
             g_twoHand = false;
         }
         const WORD xformBtn = (isGrim || isTRex) ? XINPUT_GAMEPAD_RIGHT_SHOULDER : XINPUT_GAMEPAD_LEFT_THUMB;
-        if (transformPulse > 0) { p.wButtons |= xformBtn; transformPulse--; }
-        if (lClick && !isBrut && !isDuel) p.wButtons |= xformBtn;
+        if (lockedTurret) p.wButtons &= ~XINPUT_GAMEPAD_LEFT_THUMB;
+        if (!lockedTurret && transformPulse > 0) { p.wButtons |= xformBtn; transformPulse--; }
+        if (!lockedTurret && lClick && !isBrut && !isDuel) p.wButtons |= xformBtn;
     }
 
     bool menu = menuBtn;
@@ -5754,12 +5764,6 @@ static bool BruticusShieldGuard(DWORD now)
     return active;
 }
 
-static XrVector3f PocketAt(const XrPosef& head, int slot)
-{
-    XrVector3f o = QRot(BeltHeading(head), { slot ? -g_cfg.beltOffset[0] : g_cfg.beltOffset[0], g_cfg.beltOffset[1], -g_cfg.beltOffset[2] });
-    return { head.position.x + o.x, head.position.y + o.y, head.position.z + o.z };
-}
-
 // The designator's place on the belt (VR_DESIGN stage 2): the left pocket's plus [Input] DesignatorOffset (right, up,
 // forward, m) - on the left hip, behind it
 static XrVector3f DesignatorAt(const XrPosef& head)
@@ -5782,12 +5786,6 @@ static int LeftHipItem()
     XrVector3f at = DesignatorAt(head);
     float dx = hand.position.x - at.x, dy = hand.position.y - at.y, dz = hand.position.z - at.z;
     return (dx * dx + dy * dy + dz * dz < 0.15f * 0.15f) ? 2 : -1;
-}
-
-// Legacy belt T.E.C.H. pockets removed: Left-Hand Wrist Dock is the sole T.E.C.H. activation UI.
-static int LeftPocket()
-{
-    return -1;
 }
 
 // The left hand thrown forward (ThrowSpeed, m/s, mostly where the head looks).
@@ -5908,12 +5906,22 @@ static void WheelAdd(Wheel& w, int item, const wchar_t* label, uint8_t wt = 0)
 
 static void WheelOpen(int handIndex)
 {
-    if (WeaponsVehicleForm() || WeaponsTRexForm() || BodyNoVrMelee()) {
+    if (WeaponsTRexForm() || BodyNoVrMelee()) {
         static DWORD s_toldAt;
         if (GetTickCount() - s_toldAt > 3000) {
             s_toldAt = GetTickCount();
-            Log("vr: weapon wheel not opened (vehicle %d, t-rex %d, unarmed character %d)",
-                (int)WeaponsVehicleForm(), (int)WeaponsTRexForm(), (int)BodyNoVrMelee());
+            Log("vr: weapon wheel not opened (t-rex %d, unarmed character %d)",
+                (int)WeaponsTRexForm(), (int)BodyNoVrMelee());
+        }
+        return;
+    }
+    WeaponList wl;
+    WeaponsGetList(wl);
+    if (WeaponsVehicleForm() && wl.count < 2) {
+        static DWORD s_toldVehAt;
+        if (GetTickCount() - s_toldVehAt > 3000) {
+            s_toldVehAt = GetTickCount();
+            Log("vr: weapon wheel not opened (vehicle with %d weapons)", wl.count);
         }
         return;
     }
@@ -5926,8 +5934,6 @@ static void WheelOpen(int handIndex)
     Wheel& w = g_wheel;
     w.count = 0;
     w.current = -1;
-    WeaponList wl;
-    WeaponsGetList(wl);
     if (BodyIsBruticus() && !WeaponsVehicleForm()) {
         // Bruticus: only real weapon slot (Flamethrower); releasing outside leaves right hand empty for grab/smash.
         static const wchar_t kLabelFlame[] = L"\x041E\x0433\x043D\x0435\x043C\x0451\x0442"; // "Огнемёт"
@@ -5940,7 +5946,7 @@ static void WheelOpen(int handIndex)
         w.current = g_rightEmpty ? -1 : 0;
     } else {
         for (int i = 0; i < wl.count && w.count < 8; i++) {
-            if (i == wl.current && !g_rightEmpty) w.current = w.count;
+            if (i == wl.current && (!g_rightEmpty || WeaponsVehicleForm())) w.current = w.count;
             WheelAdd(w, i, wl.name[i], wl.weaponType[i]);
         }
         // Consistent left=Primary(blue), right=Heavy(yellow) layout whenever we have 2 weapons
@@ -6559,27 +6565,27 @@ static float Dist3(const XrVector3f& a, const XrVector3f& b)
 }
 
 // Visual stretch is separate from the raw grip used to request native pull input.
+// Weapon aim direction is NEVER altered by the grapple cable (alignWeight is always 0.0f).
 static std::mutex g_grappleFeedbackMutex;
-static XrVector3f g_grappleOffset{};
+static XrVector3f g_grappleOffset[2]{};
 static XrVector3f g_grappleCableDir{};
-static float g_grappleAlignW = 0.0f;
 static DWORD g_grappleFeedbackAt = 0;
 static std::atomic<float> g_grappleTension01{ 0.0f };
 
 bool VRGrappleHandFeedback(int hand, float offset[3], float cableDirXR[3], float& alignWeight)
 {
+    alignWeight = 0.0f;
+    if (hand != 0 && hand != 1) return false;
     std::lock_guard<std::mutex> lock(g_grappleFeedbackMutex);
-    if (hand != 1 || !g_grappleFeedbackAt || GetTickCount() - g_grappleFeedbackAt > 150) {
-        alignWeight = 0.0f;
-        return false;
-    }
-    offset[0] = g_grappleOffset.x; offset[1] = g_grappleOffset.y; offset[2] = g_grappleOffset.z;
+    if (!g_grappleFeedbackAt || GetTickCount() - g_grappleFeedbackAt > 150) return false;
+    offset[0] = g_grappleOffset[hand].x;
+    offset[1] = g_grappleOffset[hand].y;
+    offset[2] = g_grappleOffset[hand].z;
     if (cableDirXR) {
         cableDirXR[0] = g_grappleCableDir.x;
         cableDirXR[1] = g_grappleCableDir.y;
         cableDirXR[2] = g_grappleCableDir.z;
     }
-    alignWeight = g_grappleAlignW;
     return true;
 }
 
@@ -6597,9 +6603,10 @@ float VRGrappleTension01()
 static int GrapplePull(float& stickY)
 {
     static uintptr_t heldMove;
-    static XrVector3f start, axis;
-    static bool pulling, latchFired, wasPullMove;
+    static XrVector3f start, axis, leftStart;
+    static bool pulling, latchFired, latchBassFired, wasPullMove, leftGrabbed;
     static float stretch, maxAhead, lastPullLoad;
+    static int lastRatchetStep;
     static XrVector3f lastPullAxis;
     static DWORD lastTick, hapticTick, feedbackLogTick, lastValid, attachTick;
     static DWORD recoilUntil, recoilStart;
@@ -6625,28 +6632,32 @@ static int GrapplePull(float& stickY)
     }
     bool tracked = targetValid && t && xr.gripSpace[hand] && LocateSpace(xr.gripSpace[hand], t, grip);
     if (!tracked) {
-        if (active && heldMove != 0 && wasPullMove && lastPullLoad > 0.20f) {
-            // Phase 4: Yield/Break damped recoil snap-back opposite the cable axis
+        if (active && heldMove != 0 && wasPullMove && lastPullLoad > 0.18f) {
+            // Phase 4: Explosive yield/break release — audio + dual-hand bass snap + damped recoil
             recoilStart = now;
-            recoilUntil = now + 220;
+            recoilUntil = now + 160;
             recoilAxis = lastPullAxis;
             recoilCableDir = { -lastPullAxis.x, -lastPullAxis.y, -lastPullAxis.z };
-            recoilAmp = fminf(0.04f + lastPullLoad * 0.10f, 0.14f);
-            VRHaptic(hand, 0.85f, 0.065f);
-            VRHaptic(1 - hand, 0.30f, 0.040f);
+            recoilAmp = fminf(0.025f + lastPullLoad * 0.045f, 0.07f);
+            VRSound(kSndGrappleSnap);
+            VRHapticEx(hand, 1.0f, 0.085f, 100.0f);
+            VRHapticEx(1 - hand, 0.45f, 0.055f, 130.0f);
+            CameraKickThump(0.75f);
             Log("vr: grapple yield snap-back (load=%.2f, amp=%.3f m)", lastPullLoad, recoilAmp);
-            heldMove = 0; stretch = 0; pulling = false; wasPullMove = false; maxAhead = 0; lastPullLoad = 0; lastTick = 0; lastValid = 0;
+            heldMove = 0; stretch = 0; pulling = false; wasPullMove = false; leftGrabbed = false;
+            maxAhead = 0; lastPullLoad = 0; lastRatchetStep = 0; lastTick = 0; lastValid = 0;
         } else if (!active || !lastValid || now - lastValid > 500) {
-            heldMove = 0; stretch = 0; pulling = false; wasPullMove = false; maxAhead = 0; lastPullLoad = 0; lastTick = 0; lastValid = 0;
+            heldMove = 0; stretch = 0; pulling = false; wasPullMove = false; leftGrabbed = false;
+            maxAhead = 0; lastPullLoad = 0; lastRatchetStep = 0; lastTick = 0; lastValid = 0;
         }
         if (active && recoilUntil && (int)(recoilUntil - now) > 0) {
             float rt = (now - recoilStart) * 0.001f;
-            float decay = expf(-rt / 0.065f);
-            float kick = recoilAmp * decay * cosf(rt * 26.0f);
+            float decay = expf(-rt / 0.050f);
+            float kick = recoilAmp * decay * cosf(rt * 32.0f);
             std::lock_guard<std::mutex> lock(g_grappleFeedbackMutex);
-            g_grappleOffset = { recoilAxis.x * kick, recoilAxis.y * kick, recoilAxis.z * kick };
+            g_grappleOffset[hand] = { recoilAxis.x * kick, recoilAxis.y * kick, recoilAxis.z * kick };
+            g_grappleOffset[1 - hand] = {};
             g_grappleCableDir = recoilCableDir;
-            g_grappleAlignW = 0.55f * decay;
             g_grappleFeedbackAt = now;
             g_grappleTension01.store(0.0f, std::memory_order_relaxed);
             return -1;
@@ -6654,7 +6665,8 @@ static int GrapplePull(float& stickY)
         recoilUntil = 0;
         std::lock_guard<std::mutex> lock(g_grappleFeedbackMutex);
         g_grappleFeedbackAt = 0;
-        g_grappleAlignW = 0.0f;
+        g_grappleOffset[0] = {};
+        g_grappleOffset[1] = {};
         g_grappleTension01.store(0.0f, std::memory_order_relaxed);
         return -1;
     }
@@ -6666,10 +6678,11 @@ static int GrapplePull(float& stickY)
     bool hasHead = xr.viewSpace && LocateSpace(xr.viewSpace, t, headPose);
     if (heldMove != move) {
         if (liveLen < 0.05f) {
-            heldMove = 0; stretch = 0; wasPullMove = false; maxAhead = 0; lastPullLoad = 0;
+            heldMove = 0; stretch = 0; wasPullMove = false; leftGrabbed = false; maxAhead = 0; lastPullLoad = 0; lastRatchetStep = 0;
             std::lock_guard<std::mutex> lock(g_grappleFeedbackMutex);
             g_grappleFeedbackAt = 0;
-            g_grappleAlignW = 0.0f;
+            g_grappleOffset[0] = {};
+            g_grappleOffset[1] = {};
             g_grappleTension01.store(0.0f, std::memory_order_relaxed);
             return -1;
         }
@@ -6682,10 +6695,13 @@ static int GrapplePull(float& stickY)
             : 0.40f;
         maxAhead = initAhead;
         pulling = false; stretch = 0; lastTick = now; hapticTick = now; attachTick = now;
-        latchFired = false; wasPullMove = isPull; lastPullAxis = axis; lastPullLoad = 0;
+        latchFired = false; latchBassFired = false; wasPullMove = isPull; leftGrabbed = false;
+        lastPullAxis = axis; lastPullLoad = 0; lastRatchetStep = 0;
         heldMove = move;
-        // Phase 1: Forward grapple launch shot
-        VRHaptic(hand, 0.85f, 0.055f);
+        // Phase 1: Crisp pneumatic grapple launch shot + audio
+        VRSound(kSndGrappleFire);
+        VRHapticEx(hand, 0.90f, 0.045f, 290.0f);
+        VRHapticEx(1 - hand, 0.22f, 0.030f, 140.0f);
         Log("vr: grapple fired (%s, initAhead=%.2f m)", isLedge ? "ledge-zip" : isPull ? "env-pull" : "latch", initAhead);
     }
     XrVector3f liveAxis = (liveLen > 0.05f)
@@ -6702,46 +6718,67 @@ static int GrapplePull(float& stickY)
         : 0.40f;
     if (curAhead > maxAhead) maxAhead = curAhead;
     float ageS = (now - attachTick) * 0.001f;
-    // Phase 1 & 2: Forward arm shoot-out (0..85 ms) + magnetic latch punch along -liveAxis (toward anchor)
-    float launchBlend = fminf(ageS / 0.085f, 1.0f);
-    float launchEase = 1.0f - (1.0f - launchBlend) * (1.0f - launchBlend);
-    float punchFwd = 0.0f;
-    if (ageS < 0.085f) {
-        punchFwd = 0.08f * sinf(3.14159265f * (ageS / 0.085f));
+    // Phase 1 & 2: Subtle 2.2 cm recoil kick (0..80 ms) + heavy magnetic clank & 4.5 cm forward catch tug (80..220 ms)
+    float axialImpulse = 0.0f; // + = back toward player, - = forward toward anchor
+    if (ageS < 0.080f) {
+        axialImpulse = 0.022f * sinf(3.14159265f * (ageS / 0.080f));
     } else {
         if (!latchFired) {
             latchFired = true;
-            VRHaptic(hand, 0.98f, 0.075f);
-            VRHaptic(1 - hand, 0.25f, 0.040f);
+            VRSound(kSndGrappleLatch);
+            VRHapticEx(hand, 1.0f, 0.045f, 310.0f);
+            VRHapticEx(1 - hand, 0.35f, 0.045f, 120.0f);
+            CameraKickThump(isLedge ? 0.65f : 0.55f);
         }
-        if (ageS < 0.24f) {
-            punchFwd = 0.07f * expf(-(ageS - 0.085f) / 0.060f);
+        if (!latchBassFired && ageS >= 0.125f) {
+            latchBassFired = true;
+            VRHapticEx(hand, 0.95f, 0.075f, 95.0f);
+        }
+        if (ageS < 0.220f) {
+            axialImpulse = -0.045f * expf(-(ageS - 0.080f) / 0.055f);
         }
     }
     float dt = fminf((now - lastTick) * 0.001f, 0.05f);
     lastTick = now;
-    XrVector3f off = {};
-    float alignW = 0.0f;
+    XrVector3f offR = { liveAxis.x * axialImpulse, liveAxis.y * axialImpulse, liveAxis.z * axialImpulse };
+    XrVector3f offL = {};
     if (isPull) {
-        // Phase 3A: Ergonomic head-relative pull anchor — arm launches out front and resists pull
-        float pullDist = hasHead
+        // Phase 3A: Tactile winch pull with optional left-hand cable grab & 5.5 cm mechanical ratchet clicks
+        float rightPullDist = hasHead
             ? fmaxf(maxAhead - curAhead, 0.0f)
             : fmaxf((grip.position.x - start.x) * axis.x + (grip.position.y - start.y) * axis.y + (grip.position.z - start.z) * axis.z, 0.0f);
+        float leftPullDist = 0.0f;
+        const bool leftGripDown = GetFloat(xr.grip[0]) > 0.55f;
+        XrPosef gripL{};
+        if (leftGripDown && xr.gripSpace[0] && LocateSpace(xr.gripSpace[0], t, gripL)) {
+            if (!leftGrabbed) {
+                leftGrabbed = true;
+                leftStart = gripL.position;
+                VRHapticEx(0, 0.72f, 0.040f, 260.0f);
+                VRSound(kSndTake);
+                Log("vr: grapple cable grabbed with left hand");
+            }
+            leftPullDist = fmaxf((gripL.position.x - leftStart.x) * liveAxis.x +
+                                 (gripL.position.y - leftStart.y) * liveAxis.y +
+                                 (gripL.position.z - leftStart.z) * liveAxis.z, 0.0f);
+        } else {
+            leftGrabbed = false;
+        }
+        float pullDist = leftGrabbed ? fmaxf(rightPullDist, leftPullDist) : rightPullDist;
         float comfortScale = fminf(fmaxf((maxAhead - 0.06f) / 0.26f, 0.0f), 1.0f);
         float startThresh  = 0.07f + 0.09f * comfortScale;
         float keepThresh   = 0.04f + 0.06f * comfortScale;
         bool pull = pullDist > (pulling ? keepThresh : startThresh);
-        if (pull != pulling) Log("vr: grapple pull %s (pullDist=%.2f m, maxAhead=%.2f m)", pull ? "started" : "released", pullDist, maxAhead);
+        if (pull != pulling) Log("vr: grapple pull %s (pullDist=%.2f m, left=%d)", pull ? "started" : "released", pullDist, (int)leftGrabbed);
         pulling = pull;
         if (pulling) stickY = -1.0f;
-        float restAhead = fmaxf(maxAhead + 0.05f, 0.44f);
-        float virtualAhead = restAhead - pullDist * 0.28f;
-        float rawLead = hasHead ? (virtualAhead - curAhead) : (0.05f + pullDist * 0.72f);
-        float desired = launchEase * fminf(fmaxf(rawLead, 0.04f) + punchFwd, 0.34f);
-        stretch += (desired - stretch) * (1.0f - expf(-dt / 0.045f));
+
         float load = fminf(fmaxf((pullDist - 0.02f) / fmaxf(startThresh + 0.14f, 0.18f), 0.0f), 1.0f);
         lastPullLoad = load;
         g_grappleTension01.store(load, std::memory_order_relaxed);
+        // Subtle elastic pull resistance lag (0..11 cm ONLY while pulling — zero shove when idle)
+        float desiredLag = (pullDist > 0.02f) ? fminf(powf(load, 0.85f) * 0.11f, 0.11f) : 0.0f;
+        stretch += (desiredLag - stretch) * (1.0f - expf(-dt / 0.045f));
         // 2-axis perpendicular strain micro-tremor scaled by load^2
         XrVector3f ref = (fabsf(liveAxis.y) < 0.85f) ? XrVector3f{ 0.0f, 1.0f, 0.0f } : XrVector3f{ 1.0f, 0.0f, 0.0f };
         XrVector3f u = { liveAxis.y * ref.z - liveAxis.z * ref.y,
@@ -6753,44 +6790,59 @@ static int GrapplePull(float& stickY)
                          liveAxis.z * u.x - liveAxis.x * u.z,
                          liveAxis.x * u.y - liveAxis.y * u.x };
         float tSec = now * 0.001f;
-        float tremAmp = 0.0065f * load * load;
+        float tremAmp = 0.0035f * load * load;
         float tu = tremAmp * sinf(tSec * 176.0f);
         float tv = tremAmp * cosf(tSec * 232.0f);
-        off = { -liveAxis.x * stretch + u.x * tu + v.x * tv,
-                -liveAxis.y * stretch + u.y * tu + v.y * tv,
-                -liveAxis.z * stretch + u.z * tu + v.z * tv };
-        alignW = fminf(ageS / 0.10f, 1.0f) * 0.82f;
-        if (now - hapticTick >= 40 && ageS >= 0.12f) {
-            float native = std::max(g_rumble[0].load(), g_rumble[1].load());
-            float pulse = 0.82f + 0.18f * sinf(now * 0.085f);
-            float hAmp = fminf(1.0f, std::max(native, (0.18f + load * 0.72f) * pulse));
-            VRHaptic(hand, hAmp, 0.055f);
+        float axial = axialImpulse - stretch;
+        offR = { liveAxis.x * axial + u.x * tu + v.x * tv,
+                 liveAxis.y * axial + u.y * tu + v.y * tv,
+                 liveAxis.z * axial + u.z * tu + v.z * tv };
+        if (leftGrabbed) {
+            offL = { -liveAxis.x * stretch + u.x * tu + v.x * tv,
+                     -liveAxis.y * stretch + u.y * tu + v.y * tv,
+                     -liveAxis.z * stretch + u.z * tu + v.z * tv };
+        }
+        // Mechanical 5.5 cm winch ratchet notch feedback
+        int ratchetStep = (int)floorf(pullDist / 0.055f);
+        if (ratchetStep > lastRatchetStep && ageS >= 0.14f) {
+            lastRatchetStep = ratchetStep;
+            VRSound(kSndGrappleRatchet);
+            float clickAmp = fminf(0.65f + load * 0.35f, 1.0f);
+            VRHapticEx(hand, clickAmp, 0.032f, 260.0f);
+            if (leftGrabbed) VRHapticEx(0, clickAmp, 0.032f, 260.0f);
+            hapticTick = now;
+        } else if (ratchetStep < lastRatchetStep) {
+            lastRatchetStep = ratchetStep;
+        } else if (now - hapticTick >= 50 && load > 0.08f && ageS >= 0.18f) {
+            float humAmp = fminf(0.15f + load * 0.42f, 0.65f);
+            VRHapticEx(hand, humAmp, 0.055f, 115.0f);
+            if (leftGrabbed) VRHapticEx(0, humAmp * 0.85f, 0.055f, 115.0f);
             hapticTick = now;
             if (now - feedbackLogTick > 500) {
-                Log("vr: grapple tension %.3f m, load %.2f, haptic %.2f", stretch, load, hAmp);
+                Log("vr: grapple tension %.3f m, load %.2f, ratchet %d", stretch, load, lastRatchetStep);
                 feedbackLogTick = now;
             }
         }
     } else {
-        // Phase 3B: Ledge grapple zip / pre-input latch — forward reach & cable-zip rumble
-        float restAhead = fmaxf(curAhead + 0.10f, isLedge ? 0.48f : 0.44f);
-        float rawLead = hasHead ? (restAhead - curAhead) : (isLedge ? 0.12f : 0.06f);
-        float desired = launchEase * fminf(fmaxf(rawLead, 0.06f) + punchFwd, 0.34f);
-        stretch += (desired - stretch) * (1.0f - expf(-dt / 0.045f));
+        // Phase 3B: Ledge grapple zip — subtle 0..4.5 cm taut lead & rising cable-whir vibration
+        leftGrabbed = false;
+        float desiredLead = isLedge ? 0.045f : 0.0f;
+        stretch += (desiredLead - stretch) * (1.0f - expf(-dt / 0.050f));
         g_grappleTension01.store(0.0f, std::memory_order_relaxed);
-        off = { -liveAxis.x * stretch, -liveAxis.y * stretch, -liveAxis.z * stretch };
-        alignW = fminf(ageS / 0.09f, 1.0f) * 0.85f;
-        if (isLedge && now - hapticTick >= 45 && ageS >= 0.14f) {
-            float zipAmp = 0.16f + 0.16f * (0.5f + 0.5f * sinf(now * 0.12f));
-            VRHaptic(hand, zipAmp, 0.05f);
+        float axial = axialImpulse - stretch;
+        offR = { liveAxis.x * axial, liveAxis.y * axial, liveAxis.z * axial };
+        if (isLedge && now - hapticTick >= 48 && ageS >= 0.16f) {
+            float whirFreq = fminf(190.0f + (ageS - 0.16f) * 140.0f, 280.0f);
+            float zipAmp = 0.22f + 0.20f * (0.5f + 0.5f * sinf(now * 0.12f));
+            VRHapticEx(hand, zipAmp, 0.050f, whirFreq);
             hapticTick = now;
         }
     }
     {
         std::lock_guard<std::mutex> lock(g_grappleFeedbackMutex);
-        g_grappleOffset = off;
+        g_grappleOffset[hand] = offR;
+        g_grappleOffset[1 - hand] = offL;
         g_grappleCableDir = { -liveAxis.x, -liveAxis.y, -liveAxis.z };
-        g_grappleAlignW = alignW;
         g_grappleFeedbackAt = now;
     }
     return hand;
@@ -7161,7 +7213,7 @@ static bool LeverCancelB()
 //   intuitive heavy-turret feel without swinging arms in wide arcs around the head!
 // - Releasing handles NEVER auto-exits the turret: dismounting is strictly explicit X button, and the right controller
 //   continues steering smoothly even with 0 handles gripped. Either trigger (LT/RT) fires.
-static const XrVector3f kTurretGrip[2] = { { -0.23f, -0.22f, -0.46f }, { 0.23f, -0.22f, -0.46f } };
+static const XrVector3f kTurretGrip[2] = { { -0.23f, -0.22f, -0.41f }, { 0.23f, -0.22f, -0.41f } };
 static const float kTurretGripHalf = 0.06f;
 static const float kRadToUU = 65536.0f / 6.2831853f;
 static std::mutex g_turretMutex;
@@ -7836,7 +7888,7 @@ static int BuildTurretGrips(const XrPosef& head, XrCompositionLayerQuad* q, int 
         h.eyeVisibility = XR_EYE_VISIBILITY_BOTH;
         h.subImage.swapchain = g_turretHudChains[hudMode].sc;
         h.subImage.imageRect = { { 0, 0 }, { 512, 256 } };
-        XrVector3f hudOff = QRot(seat, { 0.0f, -0.02f, -0.60f });
+        XrVector3f hudOff = QRot(seat, { 0.0f, -0.02f, -0.54f });
         const float hudTilt = -0.08f;
         XrQuaternionf qHudTilt = { sinf(hudTilt * 0.5f), 0.0f, 0.0f, cosf(hudTilt * 0.5f) };
         h.pose.orientation = QMul(seat, qHudTilt);
@@ -8534,62 +8586,6 @@ static bool LoadGameStaticMeshHolo(const char* meshName, HoloMesh& out)
 }
 
 // Load a real 3D weapon SkeletalMesh directly from UE3 memory (USkeletalMesh +0x78 LODModels[0] -> VertexBuffer + IndexBuffer)
-static bool LoadGameSkeletalMeshHolo(const char* skelName, HoloMesh& out)
-{
-    uintptr_t sk = FindObject(skelName);
-    if (!sk) return false;
-    bool ok1 = false, ok2 = false, ok3 = false, ok4 = false, ok5 = false;
-    uintptr_t lodArr = ReadU32(sk + 0x78, &ok1);
-    uint32_t lodNum = ReadU32(sk + 0x7C, &ok2);
-    if (!ok1 || !ok2 || !lodArr || lodNum == 0 || lodNum > 16) return false;
-    uintptr_t lod0 = ReadU32(lodArr, &ok1);
-    if (!ok1 || !lod0) return false;
-    // FStaticLODModel: IndexBuffer (+0x4C Data, +0x50 Num), VertexBufferGPUSkin (+0x98 Data, +0x9C Stride, +0xA0 NumVerts)
-    uintptr_t idxData = ReadU32(lod0 + 0x4C, &ok1);
-    uint32_t numIdx = ReadU32(lod0 + 0x50, &ok2);
-    uintptr_t vertData = ReadU32(lod0 + 0x98, &ok3);
-    uint32_t stride = ReadU32(lod0 + 0x9C, &ok4);
-    uint32_t numVerts = ReadU32(lod0 + 0xA0, &ok5);
-    if (!ok1 || !ok2 || !ok3 || !ok4 || !ok5) return false;
-    if (!vertData || !idxData || stride < 12 || stride > 64 || numVerts < 3 || numVerts > 24576 || numIdx < 3 || numIdx > 65535 || (numIdx % 3) != 0)
-        return false;
-
-    std::vector<uint8_t> rawBuf((size_t)numVerts * stride);
-    SIZE_T gotV = 0;
-    if (!ReadProcessMemory(GetCurrentProcess(), (LPCVOID)vertData, rawBuf.data(), rawBuf.size(), &gotV) || gotV != rawBuf.size())
-        return false;
-    std::vector<uint16_t> rawI(numIdx);
-    SIZE_T gotI = 0;
-    if (!ReadProcessMemory(GetCurrentProcess(), (LPCVOID)idxData, rawI.data(), numIdx * 2, &gotI) || gotI != numIdx * 2)
-        return false;
-
-    // Auto-detect FVector Position offset within FGPUSkinVertex (UE3 36-byte vertex has Position at +0x10 or +0x00)
-    int posOff = -1;
-    const int cands[] = { 16, 0, 20, 24, 12 };
-    for (int off : cands) {
-        if ((uint32_t)(off + 12) > stride) continue;
-        bool valid = true;
-        float mn = 1e9f, mx = -1e9f;
-        uint32_t sampleN = std::min(numVerts, 32u);
-        for (uint32_t i = 0; i < sampleN; i++) {
-            float p[3];
-            memcpy(p, rawBuf.data() + (size_t)i * stride + off, 12);
-            for (int k = 0; k < 3; k++) {
-                if (!isfinite(p[k]) || fabsf(p[k]) > 5000.0f) { valid = false; break; }
-                if (p[k] < mn) mn = p[k]; if (p[k] > mx) mx = p[k];
-            }
-            if (!valid) break;
-        }
-        if (valid && (mx - mn) > 1.5f) { posOff = off; break; }
-    }
-    if (posOff < 0) return false;
-
-    std::vector<float> rawV(numVerts * 3);
-    for (uint32_t i = 0; i < numVerts; i++)
-        memcpy(&rawV[i * 3], rawBuf.data() + (size_t)i * stride + posOff, 12);
-    return BuildHoloFromRawGeometry(rawV, rawI, skelName, out);
-}
-
 static void HoloAddBox(HoloMesh& m, float cx, float cy, float cz, float hx, float hy, float hz, uint8_t bright = 0)
 {
     uint8_t b = (uint8_t)m.v.size();
@@ -9008,107 +9004,6 @@ static const Chain* RenderTechHolo3D(int holoSlot, int kind, int colour, const X
 }
 
 // 3D Cybertronian weapon hologram meshes for glove-style weapon selection (prefers real StaticMesh if loaded)
-static const HoloMesh& GetWeaponHoloMesh(int wkind)
-{
-    static HoloMesh wmeshes[8];
-    static bool built = false;
-    if (!built) {
-        built = true;
-        // 0: Assault / Burst / Ion Rifle - long Cybertronian rifle with top rail, energy core & underbarrel
-        {
-            HoloMesh& m = wmeshes[0];
-            HoloAddBox(m, 0.0f, 0.06f, 0.0f, 0.14f, 0.16f, 0.72f, 1);
-            HoloAddBox(m, 0.0f, 0.08f, 0.78f, 0.08f, 0.08f, 0.24f, 1);
-            HoloAddBox(m, 0.0f, 0.24f, -0.05f, 0.09f, 0.06f, 0.42f, 0);
-            HoloAddBox(m, 0.0f, -0.18f, -0.32f, 0.08f, 0.20f, 0.12f, 0);
-            m.spot.push_back({ 0.0f, 0.08f, 0.18f, 10.0f });
-            m.spot.push_back({ 0.0f, 0.08f, 1.00f, 7.0f });
-        }
-        // 1: Rocket Launcher / Swindle Rockets - bulky twin-tube Cybertronian launcher
-        {
-            HoloMesh& m = wmeshes[1];
-            HoloAddBox(m, 0.0f, 0.04f, -0.04f, 0.24f, 0.24f, 0.68f, 1);
-            HoloAddBox(m, -0.12f, 0.12f, 0.66f, 0.10f, 0.10f, 0.28f, 1);
-            HoloAddBox(m,  0.12f, 0.12f, 0.66f, 0.10f, 0.10f, 0.28f, 1);
-            HoloAddBox(m, 0.0f, -0.22f, -0.18f, 0.10f, 0.18f, 0.14f, 0);
-            m.spot.push_back({ 0.0f, 0.10f, 0.90f, 11.0f });
-        }
-        // 2: Sniper Rifle - sleek long barrel + tall optical scope
-        {
-            HoloMesh& m = wmeshes[2];
-            HoloAddBox(m, 0.0f, 0.02f, -0.08f, 0.11f, 0.12f, 0.56f, 1);
-            HoloAddBox(m, 0.0f, 0.05f, 0.66f, 0.05f, 0.05f, 0.36f, 1);
-            HoloAddBox(m, 0.0f, 0.24f, 0.02f, 0.07f, 0.08f, 0.34f, 1);
-            HoloAddBox(m, 0.0f, -0.18f, -0.34f, 0.07f, 0.18f, 0.10f, 0);
-            m.spot.push_back({ 0.0f, 0.24f, 0.36f, 9.0f });
-        }
-        // 3: Shotgun / Scatterblaster / EMP - wide aggressive twin-chamber barrel
-        {
-            HoloMesh& m = wmeshes[3];
-            HoloAddBox(m, 0.0f, 0.04f, 0.0f, 0.22f, 0.18f, 0.56f, 1);
-            HoloAddBox(m, 0.0f, 0.08f, 0.62f, 0.18f, 0.12f, 0.20f, 1);
-            HoloAddBox(m, 0.0f, -0.18f, -0.24f, 0.10f, 0.18f, 0.12f, 0);
-            m.spot.push_back({ 0.0f, 0.06f, 0.80f, 11.0f });
-        }
-        // 4: Heavy MG / X18 Scrapmaker - massive rotary multi-barrel cannon
-        {
-            HoloMesh& m = wmeshes[4];
-            HoloAddBox(m, 0.0f, 0.02f, -0.18f, 0.26f, 0.24f, 0.44f, 1);
-            HoloAddPrismY(m, 6, 0.0f, 0.04f, 0.48f, 0.16f, 0.16f, 0.38f, 0.0f);
-            HoloAddBox(m, 0.0f, 0.04f, 0.56f, 0.14f, 0.14f, 0.36f, 1);
-            m.spot.push_back({ 0.0f, 0.04f, 0.90f, 11.0f });
-        }
-        // 5: Gear Shredder / Sawblade - circular energy blade emitter
-        {
-            HoloMesh& m = wmeshes[5];
-            HoloAddBox(m, 0.0f, 0.0f, -0.22f, 0.18f, 0.18f, 0.42f, 1);
-            HoloAddPrismY(m, 8, 0.0f, 0.04f, 0.46f, 0.44f, 0.44f, 0.06f, 0.0f);
-            m.spot.push_back({ 0.0f, 0.04f, 0.46f, 12.0f });
-        }
-        // 6: Heavy Pistol / Path Blaster - compact angular Cybertronian sidearm
-        {
-            HoloMesh& m = wmeshes[6];
-            HoloAddBox(m, 0.0f, 0.12f, 0.06f, 0.13f, 0.15f, 0.44f, 1);
-            HoloAddBox(m, 0.0f, -0.20f, -0.20f, 0.10f, 0.24f, 0.13f, 1);
-            m.spot.push_back({ 0.0f, 0.14f, 0.52f, 9.0f });
-        }
-        // 7: Repair Beam / Grenade Launcher - drum-fed Cybertronian emitter
-        {
-            HoloMesh& m = wmeshes[7];
-            HoloAddBox(m, 0.0f, 0.08f, 0.0f, 0.16f, 0.16f, 0.54f, 1);
-            HoloAddPrismY(m, 8, 0.0f, -0.06f, 0.14f, 0.24f, 0.24f, 0.14f, 0.0f);
-            m.spot.push_back({ 0.0f, 0.08f, 0.58f, 11.0f });
-        }
-    }
-    const int k = (wkind >= 0 && wkind < 8) ? wkind : 0;
-    HoloMesh& m = wmeshes[k];
-    const DWORD now = GetTickCount();
-    if (!m.fromGame && (!m.retryAt || now - m.retryAt > 30000)) {
-        const uint32_t curObjs = ObjCount();
-        static uint32_t s_weapHoloTriedObjs[8] = {};
-        const uint32_t objDiff = curObjs > s_weapHoloTriedObjs[k] ? (curObjs - s_weapHoloTriedObjs[k]) : (s_weapHoloTriedObjs[k] - curObjs);
-        if (!m.retryAt || objDiff > 15000) {
-            m.retryAt = now ? now : 1;
-            s_weapHoloTriedObjs[k] = curObjs;
-            static const char* const kWeapSkel[8][3] = {
-                { "RB_AssaultRifleR_SKEL", "RB_BurstRifleR_SKEL", "RB_IonBlasterR_SKEL" },         // 0: Assault / Burst / Ion
-                { "RB_RocketLauncherR_SKEL", "RB_BazookaR_SKEL", "WEP_RocketLauncherVH_SKEL" },    // 1: Rocket / Swindle Rockets
-                { "RB_SniperRifleR_SKEL", "RB_RetroScopedPistolR_SKEL", nullptr },                 // 2: Sniper
-                { "RB_ScatterblasterR_SKEL", "RB_EmpShotgunR_SKEL", nullptr },                     // 3: Shotgun / EMP
-                { "RB_HeavyMGR_SKEL", "RB_ShockewaveGunR_SKEL", nullptr },                         // 4: Heavy MG
-                { "RB_SawbladeR_SKEL", nullptr, nullptr },                                         // 5: Sawblade
-                { "RB_HeavyPistolR_SKEL", "RB_SysCorruptorR_SKEL", "RB_RetroBlasterR_SKEL" },      // 6: Pistol
-                { "RB_GrenadeLauncherR_SKEL", "RB_RepairBeamR_SKEL", "RB_RustCannonR_SKEL" },      // 7: Grenade / Repair
-            };
-            for (int i = 0; i < 3 && kWeapSkel[k][i]; i++) {
-                HoloMesh loaded;
-                if (LoadGameSkeletalMeshHolo(kWeapSkel[k][i], loaded)) { m = std::move(loaded); break; }
-            }
-        }
-    }
-    return m;
-}
-
 struct WeaponIconCache {
     std::string texName;
     std::vector<uint32_t> px;
@@ -9244,7 +9139,7 @@ static bool RenderWeaponHoloArc(const Wheel& w)
     auto clamp01 = [](float v) { return v < 0.0f ? 0.0f : v > 1.0f ? 1.0f : v; };
 
     struct ArcCache {
-        int count, hot; uint8_t t0, t1; uint64_t hash; DWORD usedAt;
+        int count, hot; uint8_t t0, t1, t2, t3; uint64_t hash; DWORD usedAt;
         std::vector<uint32_t> px;
     };
     static ArcCache s_arcCache[8];
@@ -9253,7 +9148,8 @@ static bool RenderWeaponHoloArc(const Wheel& w)
     int cacheHit = -1;
     for (int ci = 0; ci < 8; ++ci) {
         if (!s_arcCache[ci].px.empty() && s_arcCache[ci].count == w.count && s_arcCache[ci].hot == w.hot &&
-            s_arcCache[ci].t0 == w.weaponType[0] && s_arcCache[ci].t1 == w.weaponType[1] && s_arcCache[ci].hash == lblHash) {
+            s_arcCache[ci].t0 == w.weaponType[0] && s_arcCache[ci].t1 == w.weaponType[1] &&
+            s_arcCache[ci].t2 == w.weaponType[2] && s_arcCache[ci].t3 == w.weaponType[3] && s_arcCache[ci].hash == lblHash) {
             s_arcCache[ci].usedAt = nowMs;
             cacheHit = ci;
             uploadPx = s_arcCache[ci].px.data();
@@ -9429,7 +9325,7 @@ static bool RenderWeaponHoloArc(const Wheel& w)
         }
         ArcCache& dst = s_arcCache[slot];
         dst.count = w.count; dst.hot = w.hot;
-        dst.t0 = w.weaponType[0]; dst.t1 = w.weaponType[1]; dst.hash = lblHash; dst.usedAt = nowMs;
+        dst.t0 = w.weaponType[0]; dst.t1 = w.weaponType[1]; dst.t2 = w.weaponType[2]; dst.t3 = w.weaponType[3]; dst.hash = lblHash; dst.usedAt = nowMs;
         dst.px.resize((size_t)W * H);
         const bool rgba = xr.format == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB || xr.format == DXGI_FORMAT_R8G8B8A8_UNORM;
         for (int i = 0; i < W * H; i++) {
@@ -10476,344 +10372,7 @@ static int BuildWristDock(const XrPosef& head, XrTime time, XrCompositionLayerQu
 //   - Amber -> Gold clockwise sweep (0..100%) with sword/fist emblem inside
 //   - Crimson warning flash if player swings again before cooldown expires
 //   - Bright Energon Cyan expanding ring flash (220 ms) + crisp ready-tick haptic + subtle chime on ready!
-static const UINT kMeleeArcS = 128;
-static Chain g_meleeArcChain[2];
-static struct {
-    bool wasActive = false;
-    DWORD flashAt = 0;
-    DWORD dbgStart = 0;
-    DWORD dbgDur = 0;
-    bool  dbgEarly = false;
-    int   lastStateKey = -1;
-} g_meleeInd[2];
-static DWORD g_meleeReadySndAt = 0;
-
-void VRDebugMeleeCd(int hand, int durationMs)
-{
-    const int h = (hand == 0) ? 0 : 1;
-    const DWORD now = GetTickCount();
-    const bool early = durationMs < 0;
-    const DWORD dur = (DWORD)(durationMs == 0 ? 0 : std::abs(durationMs));
-    g_meleeInd[h].dbgStart = dur ? now : 0;
-    g_meleeInd[h].dbgDur = dur;
-    g_meleeInd[h].dbgEarly = early;
-    Log("vr: debug melee cooldown hand %d = %u ms%s", h, (unsigned)dur, early ? " (early-swing warn)" : "");
-}
-
-static bool DrawMeleeCooldownArc(int hand, float prog01, bool readyFlash, float flashU, bool earlyWarn, bool isSword)
-{
-    if (!g_meleeArcChain[hand].sc && !CreateChain(g_meleeArcChain[hand], kMeleeArcS, kMeleeArcS)) return false;
-    const int key = (readyFlash ? 10000 : 0) + (earlyWarn ? 5000 : 0) + (isSword ? 2500 : 0) +
-                    (int)((readyFlash ? flashU : prog01) * 48.0f + 0.5f);
-    if (key == g_meleeInd[hand].lastStateKey) return true;
-    g_meleeInd[hand].lastStateKey = key;
-
-    const UINT S = kMeleeArcS;
-    std::vector<uint32_t> px((size_t)S * S, 0);
-    const bool rgba = xr.format == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB || xr.format == DXGI_FORMAT_R8G8B8A8_UNORM;
-    auto cl01 = [](float v) { return v < 0.0f ? 0.0f : (v > 1.0f ? 1.0f : v); };
-    // Already-premultiplied RGBA pack (OpenXR XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT)
-    auto packPremul = [&](float r, float g, float b, float a) -> uint32_t {
-        float aa = cl01(a);
-        uint32_t R = (uint32_t)(cl01(r / 255.0f) * 255.0f);
-        uint32_t G = (uint32_t)(cl01(g / 255.0f) * 255.0f);
-        uint32_t B = (uint32_t)(cl01(b / 255.0f) * 255.0f);
-        uint32_t A = (uint32_t)(aa * 255.0f);
-        return (rgba ? (R | (G << 8) | (B << 16)) : (B | (G << 8) | (R << 16))) | (A << 24);
-    };
-    auto over = [&](float& r, float& g, float& b, float& a, float cr, float cg, float cb, float alpha) {
-        float ca = cl01(alpha);
-        if (ca <= 0.0001f) return;
-        float inv = 1.0f - ca;
-        r = cr * ca + r * inv;
-        g = cg * ca + g * inv;
-        b = cb * ca + b * inv;
-        a = ca + a * inv;
-    };
-    auto addGlow = [&](float& r, float& g, float& b, float& a, float cr, float cg, float cb, float ga) {
-        float g1 = cl01(ga);
-        if (g1 <= 0.0001f) return;
-        r = fminf(255.0f, r + cr * g1);
-        g = fminf(255.0f, g + cg * g1);
-        b = fminf(255.0f, b + cb * g1);
-        a = cl01(a + g1 * (1.0f - a));
-    };
-    auto sdSeg = [&](float x, float y, float ax, float ay, float bx, float by, float rad) {
-        float pax = x - ax, pay = y - ay, bax = bx - ax, bay = by - ay;
-        float den = bax * bax + bay * bay;
-        float h = den > 1e-6f ? cl01((pax * bax + pay * bay) / den) : 0.0f;
-        float dx = pax - bax * h, dy = pay - bay * h;
-        return sqrtf(dx * dx + dy * dy) - rad;
-    };
-    auto sdTaperSeg = [&](float x, float y, float ax, float ay, float bx, float by, float rA, float rB) {
-        float pax = x - ax, pay = y - ay, bax = bx - ax, bay = by - ay;
-        float den = bax * bax + bay * bay;
-        float h = den > 1e-6f ? cl01((pax * bax + pay * bay) / den) : 0.0f;
-        float dx = pax - bax * h, dy = pay - bay * h;
-        return sqrtf(dx * dx + dy * dy) - (rA + (rB - rA) * h);
-    };
-    auto sdBox = [&](float x, float y, float cx, float cy, float hx, float hy, float rad) {
-        float dx = fabsf(x - cx) - (hx - rad), dy = fabsf(y - cy) - (hy - rad);
-        float qx = dx > 0 ? dx : 0.0f, qy = dy > 0 ? dy : 0.0f;
-        return sqrtf(qx * qx + qy * qy) + fminf(fmaxf(dx, dy), 0.0f) - rad;
-    };
-
-    const float kTwoPi = 6.2831853f;
-    const float kHalfPi = 1.5707963f;
-    const float fillAng = cl01(prog01) * kTwoPi;
-    // Punchy hold-then-fade envelope so the Ready Flash pops cleanly in peripheral VR vision
-    const float fadeOut = readyFlash ? (flashU > 0.45f ? 1.0f : powf(cl01(flashU / 0.45f), 1.15f)) : 1.0f;
-
-    // Active accent color: Blazing Energon Cyan on ready flash, Crimson on early-swing warning, Amber->Gold recharging
-    float ar, ag, ab;
-    if (readyFlash) {
-        ar = 52.0f; ag = 248.0f; ab = 255.0f;
-    } else if (earlyWarn) {
-        ar = 255.0f; ag = 54.0f; ab = 42.0f;
-    } else {
-        ar = 255.0f;
-        ag = 128.0f + 96.0f * cl01(prog01);
-        ab = 36.0f  + 24.0f * cl01(prog01);
-    }
-
-    // Tip spark position on ring (clockwise from 12 o'clock)
-    const float tipAng = -kHalfPi + fillAng;
-    const float tipX = cosf(tipAng) * 0.695f, tipY = sinf(tipAng) * 0.695f;
-    const float haloR = readyFlash ? (0.70f + (1.0f - flashU) * 0.27f) : 0.72f;
-
-    for (UINT y = 0; y < S; y++) {
-        const float v = ((float)y + 0.5f) / (float)S * 2.0f - 1.0f;
-        for (UINT x = 0; x < S; x++) {
-            const float u = ((float)x + 0.5f) / (float)S * 2.0f - 1.0f;
-            const float dist = sqrtf(u * u + v * v);
-            if (dist > 0.99f) continue;
-
-            // Clockwise angle [0 .. 2pi) starting from 12 o'clock (u=0, v=-1)
-            float ang = atan2f(v, u) + kHalfPi;
-            if (ang < 0.0f) ang += kTwoPi;
-
-            float r = 0.0f, g = 0.0f, b = 0.0f, a = 0.0f;
-
-            // 1) Sleek dark tactical Cybertronian glass backing inside the ring + thin inner tech bezel
-            float dInner = dist - 0.575f;
-            float bgCov = cl01((0.018f - dInner) / 0.036f);
-            if (bgCov > 0.0f) {
-                over(r, g, b, a, 10.0f, 20.0f, 34.0f, bgCov * (readyFlash ? 0.52f * fadeOut : 0.68f));
-            }
-            float dBezel = fabsf(dist - 0.555f) - 0.010f;
-            float bezCov = cl01((0.014f - dBezel) / 0.028f);
-            if (bezCov > 0.0f) {
-                over(r, g, b, a, ar * 0.55f + 50.0f, ag * 0.55f + 60.0f, ab * 0.55f + 75.0f,
-                     bezCov * (readyFlash ? 0.78f * fadeOut : 0.36f));
-            }
-
-            // 2) 12-segment Cybertronian radial gauge track (r in [0.61 .. 0.78])
-            float dRing = fabsf(dist - 0.695f) - 0.082f;
-            float ringCov = cl01((0.018f - dRing) / 0.036f);
-            float segPhase = fmodf(ang, kTwoPi / 12.0f);
-            float notchDist = fminf(segPhase, (kTwoPi / 12.0f) - segPhase) * dist;
-            float notchMask = cl01((notchDist - 0.011f) / 0.015f);
-
-            if (ringCov > 0.0f) {
-                if (!readyFlash) {
-                    float trkCov = ringCov * (0.28f + 0.72f * notchMask);
-                    over(r, g, b, a, 32.0f, 58.0f, 84.0f, trkCov * 0.52f);
-                }
-                bool inArc = readyFlash || (ang <= fillAng);
-                float arcEdge = readyFlash ? 1.0f : cl01((fillAng - ang) * dist / 0.022f);
-                if (inArc && arcEdge > 0.0f) {
-                    float fCov = ringCov * arcEdge * (readyFlash ? (0.72f + 0.28f * notchMask) : (0.35f + 0.65f * notchMask));
-                    float core = cl01(1.0f - fabsf(dist - 0.695f) / 0.062f);
-                    float cr = ar + (255.0f - ar) * (core * (readyFlash ? 0.62f : 0.30f));
-                    float cg = ag + (255.0f - ag) * (core * (readyFlash ? 0.62f : 0.30f));
-                    float cb = ab + (255.0f - ab) * (core * (readyFlash ? 0.62f : 0.30f));
-                    over(r, g, b, a, cr, cg, cb, fCov * (readyFlash ? 0.99f * fadeOut : (earlyWarn ? 0.96f : 0.94f)));
-                }
-            }
-
-            // 3) Soft additive outer bloom around filled arc / expanding cyan shock-halo on Ready Flash
-            if (readyFlash) {
-                float dHalo = fabsf(dist - haloR) - 0.024f;
-                if (dHalo < 0.11f) {
-                    float hCov = cl01((0.020f - dHalo) / 0.040f) + expf(-fmaxf(dHalo, 0.0f) * 24.0f) * 0.68f;
-                    addGlow(r, g, b, a, 125.0f, 252.0f, 255.0f, cl01(hCov) * fadeOut * 0.92f);
-                }
-            } else if (dRing > 0.0f && dRing < 0.12f && ang <= fillAng + 0.12f) {
-                float bloom = expf(-dRing * 22.0f) * (earlyWarn ? 0.58f : 0.34f);
-                addGlow(r, g, b, a, ar, ag, ab, bloom);
-            }
-
-            // 4) Pure additive white-gold plasma spark at leading sweep edge (zero grey halo!)
-            if (!readyFlash && prog01 > 0.02f && prog01 < 0.99f) {
-                float dTip = hypotf(u - tipX, v - tipY);
-                if (dTip < 0.17f) {
-                    float spark = expf(-dTip * 18.0f);
-                    addGlow(r, g, b, a, 255.0f, 252.0f, 232.0f, spark * 0.95f);
-                }
-            }
-
-            // 5) Center SDF Cybertronian Energon Sword or Sculpted Knuckle-Fist Emblem
-            float dEmb = 10.0f;
-            float dCut = 10.0f;
-            if (isSword) {
-                dEmb = sdTaperSeg(u, v, -0.14f, 0.14f, 0.35f, -0.35f, 0.068f, 0.016f);       // tapered energon blade
-                dEmb = fminf(dEmb, sdSeg(u, v, -0.27f, 0.01f, -0.01f, 0.27f, 0.036f));        // angled crossguard
-                dEmb = fminf(dEmb, sdSeg(u, v, -0.16f, 0.16f, -0.33f, 0.33f, 0.038f));        // hilt + pommel
-            } else {
-                // Sculpted robotic gauntlet fist: 4 curled knuckles + palm + wrapped thumb + cuff + impact sparks
-                dEmb = sdBox(u, v, 0.01f, 0.06f, 0.20f, 0.12f, 0.055f);                       // palm core
-                for (int k = 0; k < 4; ++k) {
-                    float kx = -0.145f + k * 0.098f;
-                    float ky = -0.065f + (k == 0 || k == 3 ? 0.022f : 0.0f);
-                    dEmb = fminf(dEmb, sdSeg(u, v, kx, ky - 0.045f, kx, ky + 0.055f, 0.044f));
-                }
-                dEmb = fminf(dEmb, sdSeg(u, v, -0.21f, 0.07f, -0.04f, 0.135f, 0.045f));       // thumb lock
-                dEmb = fminf(dEmb, sdBox(u, v, 0.01f, 0.255f, 0.145f, 0.052f, 0.024f));       // wrist cuff
-                // Impact shock-rays above knuckles
-                dEmb = fminf(dEmb, sdSeg(u, v, -0.22f, -0.22f, -0.33f, -0.33f, 0.024f));
-                dEmb = fminf(dEmb, sdSeg(u, v,  0.22f, -0.22f,  0.33f, -0.33f, 0.024f));
-                dEmb = fminf(dEmb, sdSeg(u, v,  0.00f, -0.24f,  0.00f, -0.38f, 0.026f));
-                // Crisp dark knuckle separation grooves for instant readability
-                dCut = sdSeg(u, v, -0.096f, -0.12f, -0.096f, -0.01f, 0.011f);
-                dCut = fminf(dCut, sdSeg(u, v,  0.002f, -0.13f,  0.002f, -0.01f, 0.011f));
-                dCut = fminf(dCut, sdSeg(u, v,  0.100f, -0.12f,  0.100f, -0.01f, 0.011f));
-                dCut = fminf(dCut, sdSeg(u, v, -0.15f,  0.185f,  0.16f,  0.185f, 0.013f));    // palm/cuff split
-            }
-            float embCov = cl01((0.018f - dEmb) / 0.034f);
-            float cutMask = isSword ? 1.0f : cl01((dCut + 0.004f) / 0.018f);
-            embCov *= (0.28f + 0.72f * cutMask);
-            if (embCov > 0.0f) {
-                float bright = readyFlash ? 1.0f : (earlyWarn ? 1.0f : (0.72f + 0.28f * cl01(prog01)));
-                float er = (readyFlash ? 235.0f : fminf(255.0f, ar * 0.80f + 68.0f)) * bright;
-                float eg = (readyFlash ? 255.0f : fminf(255.0f, ag * 0.80f + 68.0f)) * bright;
-                float eb = (readyFlash ? 255.0f : fminf(255.0f, ab * 0.80f + 68.0f)) * bright;
-                over(r, g, b, a, er, eg, eb, embCov * (readyFlash ? 0.99f * fadeOut : 0.94f));
-            }
-
-            if (a > 0.006f) px[(size_t)y * S + x] = packPremul(r, g, b, a);
-        }
-    }
-    return UploadRectChain(g_meleeArcChain[hand], S, S, px);
-}
-
-static int BuildMeleeCooldownArcs(const XrPosef& head, XrTime time, XrCompositionLayerQuad (&out)[2])
-{
-    if (!g_cfg.meleeIndicator || CameraSceneOn() || WheelIsOpen() || WeaponsVehicleForm()) return 0;
-    const DWORD now = GetTickCount();
-    const bool isBrut = BodyIsBruticus();
-    const bool isGrim = BodyIsGrimlock();
-    const bool isDuel = WeaponsSwordDuel();
-    int emitted = 0;
-
-    for (int h = 0; h < 2; h++) {
-        bool active = false;
-        bool earlyWarn = false;
-        float bestProg = 1.0f;
-
-        // 1) Physical per-hand contact strike cooldown (pull.cpp)
-        float pProg = 1.0f;
-        bool pEarly = false;
-        if (PullMeleeCooldown(h, pProg, pEarly)) {
-            active = true;
-            bestProg = std::min(bestProg, pProg);
-            if (pEarly) earlyWarn = true;
-        }
-
-        // 2) Left-wrist Bruticus/Grimlock kick cooldown; right-hand sword duel / native TnMeleeManager recovery
-        if (h == 0 && !WeaponsVehicleForm() && (isBrut || (isGrim && !WeaponsTRexForm()))) {
-            DWORD kAt = g_kickAt.load(std::memory_order_relaxed);
-            DWORD kCd = g_kickCdMs.load(std::memory_order_relaxed);
-            if (kAt && kCd && now - kAt < kCd) {
-                active = true;
-                bestProg = std::min(bestProg, (float)(now - kAt) / (float)kCd);
-                DWORD ke = g_kickEarlyAt.load(std::memory_order_relaxed);
-                if (ke && now - ke < 240) earlyWarn = true;
-            }
-        }
-        if (h == 1) {
-            if (isDuel && g_in.meleeAt && now - g_in.meleeAt < 800) {
-                active = true;
-                bestProg = std::min(bestProg, (float)(now - g_in.meleeAt) / 800.0f);
-                DWORD ea = g_duelEarlyAt.load(std::memory_order_relaxed);
-                if (ea && now - ea < 190) earlyWarn = true;
-            }
-            float natProg = 1.0f;
-            if (BodyNativeMeleeBusy(natProg)) {
-                active = true;
-                bestProg = std::min(bestProg, natProg);
-            }
-        }
-
-        // 3) Debug verification override (meleecd <hand> <ms>)
-        if (g_meleeInd[h].dbgStart && g_meleeInd[h].dbgDur) {
-            DWORD el = now - g_meleeInd[h].dbgStart;
-            if (el < g_meleeInd[h].dbgDur) {
-                active = true;
-                bestProg = std::min(bestProg, (float)el / (float)g_meleeInd[h].dbgDur);
-                if (g_meleeInd[h].dbgEarly) earlyWarn = true;
-            } else {
-                g_meleeInd[h].dbgStart = 0;
-                g_meleeInd[h].dbgDur = 0;
-                g_meleeInd[h].dbgEarly = false;
-            }
-        }
-
-        // Detect exact cooldown -> READY transition: trigger Cyan Ready Flash + haptic tick + subtle chime!
-        if (g_meleeInd[h].wasActive && !active) {
-            g_meleeInd[h].flashAt = now ? now : 1;
-            VRHaptic(h, 0.24f, 0.026f);
-            if (now - g_meleeReadySndAt > 150) {
-                g_meleeReadySndAt = now;
-                VRSound(kSndMeleeReady);
-            }
-        }
-        g_meleeInd[h].wasActive = active;
-
-        const bool inFlash = !active && g_meleeInd[h].flashAt && (now - g_meleeInd[h].flashAt < 280);
-        if (!active && !inFlash) continue;
-
-        XrPosef hp = {};
-        if (!xr.aimSpace[h] || !LocateSpace(xr.aimSpace[h], time, hp)) continue;
-
-        const float flashU = inFlash ? (1.0f - (float)(now - g_meleeInd[h].flashAt) / 280.0f) : 0.0f;
-        const bool isSword = (h == 1) && (isDuel || (isGrim && !WeaponsVehicleForm() && !WeaponsTRexForm()));
-        if (!DrawMeleeCooldownArc(h, bestProg, inFlash, flashU, earlyWarn, isSword)) continue;
-
-        // Float cleanly 5.5 cm above the dorsal wrist/hand, slightly outward so it never blocks sights or wristwatch
-        const XrVector3f upH  = QRot(hp.orientation, { 0, 1, 0 });
-        const XrVector3f latH = QRot(hp.orientation, { h ? 1.0f : -1.0f, 0, 0 });
-        const XrVector3f bckH = QRot(hp.orientation, { 0, 0, 1 });
-        XrVector3f pos = {
-            hp.position.x + upH.x * 0.058f + latH.x * 0.022f + bckH.x * 0.020f,
-            hp.position.y + upH.y * 0.058f + latH.y * 0.022f + bckH.y * 0.020f,
-            hp.position.z + upH.z * 0.058f + latH.z * 0.022f + bckH.z * 0.020f
-        };
-        // Billboard cleanly toward the eyes
-        XrVector3f toH = { head.position.x - pos.x, head.position.y - pos.y, head.position.z - pos.z };
-        float toL = sqrtf(toH.x * toH.x + toH.y * toH.y + toH.z * toH.z);
-        if (toL < 0.06f) continue;
-        toH = { toH.x / toL, toH.y / toL, toH.z / toL };
-        XrVector3f hUp = QRot(head.orientation, { 0, 1, 0 });
-        XrVector3f right = { hUp.y * toH.z - hUp.z * toH.y, hUp.z * toH.x - hUp.x * toH.z, hUp.x * toH.y - hUp.y * toH.x };
-        float rL = sqrtf(right.x * right.x + right.y * right.y + right.z * right.z);
-        if (rL < 1e-4f) continue;
-        right = { right.x / rL, right.y / rL, right.z / rL };
-        XrVector3f up = { toH.y * right.z - toH.z * right.y, toH.z * right.x - toH.x * right.z, toH.x * right.y - toH.y * right.x };
-
-        const float sz = inFlash ? (0.084f + (1.0f - flashU) * 0.018f) : (earlyWarn ? 0.092f : 0.084f);
-        XrCompositionLayerQuad& q = out[emitted++];
-        q = { XR_TYPE_COMPOSITION_LAYER_QUAD };
-        q.layerFlags = XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT;
-        q.space = xr.localSpace;
-        q.eyeVisibility = XR_EYE_VISIBILITY_BOTH;
-        q.subImage.swapchain = g_meleeArcChain[h].sc;
-        q.subImage.imageRect = { { 0, 0 }, { (int32_t)kMeleeArcS, (int32_t)kMeleeArcS } };
-        q.pose.orientation = BasisToQuat(right, up, toH);
-        q.pose.position = pos;
-        q.size = { sz, sz };
-    }
-    return emitted;
-}
+void VRDebugMeleeCd(int, int) {}
 
 static bool BuildPullMark(const XrPosef& head, XrCompositionLayerQuad& q)
 {
@@ -11495,7 +11054,7 @@ static const SettingItem kSettings[] = {
     { 1, L"VR", L"TightWallApproach", L"\x041F\x043E\x0434\x0445\x043E\x0434 \x0432\x043F\x043B\x043E\x0442\x043D\x0443\x044E \x043A \x0441\x0442\x0435\x043D\x0430\x043C", L"Tight wall approach (head limit)", 1, 1, 0, 1 },
     { 1, nullptr, L"#", L"\x041F\x0440\x043E\x043F\x043E\x0440\x0446\x0438\x0438", L"Proportions", 0, 0, 0, 0 },   // -- Пропорции
     { 1, L"VR", L"ArmLength", L"\x0414\x043B\x0438\x043D\x0430 \x0440\x0443\x043A\x0438, \x043C (0 \x0430\x0432\x0442\x043E)", L"Arm length, m (0 auto)", 0.0f, 0.02f, 0.0f, 1.2f },
-    { 1, L"VR", L"ArmWidth", L"\x0422\x043E\x043B\x0449\x0438\x043D\x0430 \x0440\x0443\x043A", L"Arm thickness", 0.65f, 0.05f, 0.15f, 1.5f },
+    { 1, L"VR", L"ArmWidth", L"\x0422\x043E\x043B\x0449\x0438\x043D\x0430 \x0440\x0443\x043A", L"Arm thickness", 0.75f, 0.05f, 0.15f, 1.5f },
     { 1, L"VR", L"UpperArmWidth", L"\x0422\x043E\x043B\x0449\x0438\x043D\x0430 \x043F\x043B\x0435\x0447", L"Upper arm thickness", 0.70f, 0.05f, 0.15f, 1.5f },
     { 1, L"VR", L"HandScale", L"\x0420\x0430\x0437\x043C\x0435\x0440 \x043A\x0438\x0441\x0442\x0435\x0439", L"Hand size", 0.65f, 0.05f, 0.3f, 1.5f },
     { 1, L"VR", L"LegThickness", L"\x0422\x043E\x043B\x0449\x0438\x043D\x0430 \x043D\x043E\x0433", L"Leg thickness", 0.65f, 0.05f, 0.3f, 1.5f },
@@ -11515,7 +11074,7 @@ static const SettingItem kSettings[] = {
     { 2, L"Input", L"PhysWeight", L"\x0412\x0435\x0441 \x0438 \x043F\x0440\x0443\x0436\x0438\x043D\x0430 \x043F\x0440\x0438\x0437\x0435\x043C\x043B\x0435\x043D\x0438\x044F", L"Body weight & landing spring", 1.0f, 0.25f, 0.0f, 1.5f },
     { 2, nullptr, L"#", L"\x0422\x0440\x0430\x043D\x0441\x0444\x043E\x0440\x043C\x0430\x0446\x0438\x044F", L"Transformation", 0, 0, 0, 0 },   // -- Трансформация
     { 2, L"Input", L"TransformGesture", L"\x0422\x0440\x0430\x043D\x0441\x0444\x043E\x0440\x043C\x0430\x0446\x0438\x044F \x0436\x0435\x0441\x0442\x043E\x043C", L"Transform by gesture", 1, 1, 0, 1 },
-    { 2, L"VR", L"TransformMode", L"\x0422\x0440\x0430\x043D\x0441\x0444\x043E\x0440\x043C\x0430\x0446\x0438\x044F (VR \x0440\x0435\x0436\x0438\x043C)", L"Transformation (VR mode)", 1, 1, 0, 2 },
+    { 2, L"VR", L"TransformMode", L"\x0422\x0440\x0430\x043D\x0441\x0444\x043E\x0440\x043C\x0430\x0446\x0438\x044F (VR \x0440\x0435\x0436\x0438\x043C)", L"Transformation (VR mode)", 1, 1, 0, 3 },
     { 2, L"VR", L"TRexFirstPerson", L"\x0422\x0438-\x0420\x0435\x043A\x0441: \x043E\x0442 1-\x0433\x043E \x043B\x0438\x0446\x0430 (\x0432\x044B\x043A\x043B = 3-\x0435)", L"T-Rex: 1st-person (off = 3rd)", 1, 1, 0, 1 },
     { 2, nullptr, L"#", L"\x0422\x0440\x0430\x043D\x0441\x043F\x043E\x0440\x0442", L"Vehicle", 0, 0, 0, 0 },   // -- Транспорт
     { 2, L"VR", L"VehicleCamera", L"\x041C\x0430\x0448\x0438\x043D\x0430: \x0432\x0438\x0434 \x043E\x0442 3-\x0433\x043E \x043B\x0438\x0446\x0430 (\x0441\x0437\x0430\x0434\x0438)", L"Vehicle: third-person view (behind)", 1, 1, 0, 1 },
@@ -13009,16 +12568,18 @@ static bool RenderSettingsPixels(std::vector<uint32_t>& px, bool wantRgba)
                     }
                     wchar_t v[48];
                     if (it.key && !wcscmp(it.key, L"TransformMode")) {
-                        int tm = std::min(std::max((int)lroundf(m.value[gi]), 0), 2);
-                        static const wchar_t* const kTmRu[3] = {
+                        int tm = std::min(std::max((int)lroundf(m.value[gi]), 0), 3);
+                        static const wchar_t* const kTmRu[4] = {
                             L"\x25C2  \x041A\x043B\x0430\x0441\x0441\x0438\x043A\x0430  \x25B8",
                             L"\x25C2  1P \x041A\x043E\x043D\x0435\x0447\x043D\x043E\x0441\x0442\x0438  \x25B8",
-                            L"\x25C2  3P \x041E\x0431\x0437\x043E\x0440  \x25B8"
+                            L"\x25C2  3P \x041E\x0431\x0437\x043E\x0440  \x25B8",
+                            L"\x25C2  1P \x041A\x0430\x0431\x0438\x043D\x0430  \x25B8"
                         };
-                        static const wchar_t* const kTmEn[3] = {
+                        static const wchar_t* const kTmEn[4] = {
                             L"\x25C2  Classic  \x25B8",
                             L"\x25C2  1P Limbs  \x25B8",
-                            L"\x25C2  3P Orbit  \x25B8"
+                            L"\x25C2  3P Orbit  \x25B8",
+                            L"\x25C2  1P Cockpit  \x25B8"
                         };
                         wcscpy_s(v, Tr(kTmRu[tm], kTmEn[tm]));
                     } else if (it.key && !wcscmp(it.key, L"MenuRoomTheme")) {
@@ -14141,16 +13702,6 @@ static void ResetCustomCharVRState()
     CustomCharSetLaserOnWing(false);
 }
 void ResetCustomCharVRStateRef() { ResetCustomCharVRState(); }
-
-static std::wstring Utf8ToW(const char* s)
-{
-    if (!s || !s[0]) return L"";
-    int n = MultiByteToWideChar(CP_UTF8, 0, s, -1, nullptr, 0);
-    if (n <= 1) return L"";
-    std::wstring w((size_t)n - 1, L'\0');
-    MultiByteToWideChar(CP_UTF8, 0, s, -1, &w[0], n);
-    return w;
-}
 
 static bool BuildCustomCharLayers(const XrPosef& head, XrTime time, bool suppressed,
                                   const XrCompositionLayerBaseHeader** layers,
@@ -15825,6 +15376,7 @@ typedef HRESULT(STDMETHODCALLTYPE* PFN_ResizeBuffers)(IDXGISwapChain*, UINT, UIN
 static PFN_ResizeBuffers g_origResizeBuffers;
 static HRESULT STDMETHODCALLTYPE HookResizeBuffers(IDXGISwapChain* sc, UINT count, UINT w, UINT h, DXGI_FORMAT fmt, UINT flags)
 {
+    ClearCopyToChainCache();
     UINT fw = w, fh = h;
     DXGI_SWAP_CHAIN_DESC scd = {};
     bool skipForce = !xr.running && (w == 0 || h == 0) && SUCCEEDED(sc->GetDesc(&scd)) && scd.OutputWindow && IsIconic(scd.OutputWindow);
