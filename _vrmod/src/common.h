@@ -685,6 +685,7 @@ bool MoviePlaying();                   // a skippable Bink movie (a logo, a stor
 bool MovieAnyPlaying();                // any Bink movie (a loading screen's too)
 void MovieSkip();                      // jump the playing skippable movie to its end
 void InputBlockInstall();              // inputblock.cpp: no DirectInput mouse/keyboard while it is
+void XInputInstallEngineGuards();      // xinput_proxy.cpp: keep UE3 Joysticks[0] on XInput user 0 and AllowJoystickInput enabled in VR
 bool GfxStoreCall(const char* fn);    // gfx.cpp: a button function of the store movie (game thread)
 bool GfxCloseStore();                  // gfx.cpp: the store menu's Close (game thread)
 bool GfxStoreUpgradeView();            // gfx.cpp: the store shows a weapon's upgrade nodes (game thread)

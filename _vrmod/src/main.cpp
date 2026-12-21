@@ -102,6 +102,7 @@ static DWORD WINAPI InitThread(LPVOID)
     EngineInstallTravelGuards();
     EngineInstallPostProcessHooks();
     BodyStart();
+    XInputInstallEngineGuards();
     InputBlockInstall();
     NetStart();
     return 0;

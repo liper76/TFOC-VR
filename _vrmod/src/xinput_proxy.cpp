@@ -4,6 +4,8 @@
 #include "common.h"
 #include "bossmode.h"
 #include "serverbrowser.h"
+#include "MinHook.h"
+#include <atomic>
 #include <mutex>
 #include <math.h>
 
@@ -109,6 +111,9 @@ static void ApplyGrabbedHunterPadBlock(XINPUT_GAMEPAD& g)
                     XINPUT_GAMEPAD_LEFT_SHOULDER | XINPUT_GAMEPAD_RIGHT_SHOULDER | XINPUT_GAMEPAD_RIGHT_THUMB);
 }
 
+static thread_local bool g_inUpdateInput = false;
+static std::atomic<uint32_t> g_updateInputPolls{0};
+
 static DWORD Merged(PFN_GetState fn, DWORD user, XINPUT_STATE* st)
 {
     DWORD r = ERROR_DEVICE_NOT_CONNECTED;
@@ -133,6 +138,10 @@ static DWORD Merged(PFN_GetState fn, DWORD user, XINPUT_STATE* st)
         }
     }
     if (user != 0 || !st) return r;
+    if (g_inUpdateInput) {
+        if (g_updateInputPolls.fetch_add(1, std::memory_order_relaxed) == 0)
+            Log("xinput: FWindowsViewport::UpdateInput polled XInput user 0 OK");
+    }
     static DWORD packet;
     const bool realOk = (r == ERROR_SUCCESS);
     XINPUT_GAMEPAD v;
@@ -275,4 +284,150 @@ extern "C" DWORD WINAPI Proxy_XInputGetKeystroke(DWORD user, DWORD reserved, PXI
 {
     LoadReal();
     return real.getKeystroke ? real.getKeystroke(user, reserved, ks) : ERROR_EMPTY;
+}
+
+// ---- UE3 engine guards (TFOC.exe PE timestamp 1347326875) ----
+// Keep UWindowsClient::Joysticks[0] bound to XInput user 0 so DirectInput controllers (or Xbox pads misclassified
+// by WMI IsXInputDevice) cannot hijack slot 0 and starve the game of all VR XInput input.
+static const uint32_t kEnumJoysticksRva = 0x12F7C0;
+static const uint32_t kUpdateInputRva   = 0x3723D0;
+static const uint32_t kJoysticksDataRva = 0x1634BF4;
+static const uint32_t kJoysticksNumRva  = 0x1634BF8;
+
+typedef BOOL(WINAPI* PFN_EnumJoysticks)(const void* ddi, void* ctx);
+typedef void(__fastcall* PFN_UpdateInput)(void* vp, void* edx, float dt);
+static PFN_EnumJoysticks g_origEnumJoysticks;
+static PFN_UpdateInput   g_origUpdateInput;
+
+static BOOL WINAPI HookEnumJoysticks(const void* ddi, void* ctx)
+{
+    if (g_cfg.vrEnabled) {
+        static std::atomic<bool> s_logged{false};
+        if (!s_logged.exchange(true, std::memory_order_relaxed))
+            Log("xinput: blocked DirectInput joystick enumeration in VR (keeping XInput slot 0 clean)");
+        return 0;   // DIENUM_STOP
+    }
+    return g_origEnumJoysticks ? g_origEnumJoysticks(ddi, ctx) : 0;
+}
+
+static void __fastcall HookUpdateInput(void* vp, void* edx, float dt)
+{
+    if (g_cfg.vrEnabled && vp) {
+        const uintptr_t exe = (uintptr_t)GetModuleHandleW(nullptr);
+        const uintptr_t vpAddr = (uintptr_t)vp;
+        const uintptr_t vc = ReadU32(vpAddr + 0x1C);
+        const uintptr_t client = ReadU32(vpAddr + 0x60);
+        const uintptr_t vpWnd = ReadU32(vpAddr + 0x64);
+        const uint32_t flag4B0 = ReadU32(vpAddr + 0x4B0);
+        const uint32_t allowJoy = client ? ReadU32(client + 0x14C) : 0;
+        const uint32_t reqFocus = client ? ReadU32(client + 0x150) : 0;
+        const uintptr_t joyData = ReadU32(exe + kJoysticksDataRva);
+        const int32_t joyNum = (int32_t)ReadU32(exe + kJoysticksNumRva);
+        uintptr_t diDev = 0;
+        uint32_t jType = 0, ctrlId = 0, isConn = 0;
+        if (joyData && joyNum > 0) {
+            diDev = ReadU32(joyData + 0x00);
+            jType = ReadU32(joyData + 0x04);
+            ctrlId = ReadU32(joyData + 0x08);
+            isConn = ReadU32(joyData + 0x1EC);
+        }
+
+        static bool s_loggedInit = false;
+        if (!s_loggedInit && client) {
+            s_loggedInit = true;
+            Log("xinput: UpdateInput init vp=%p vc=%p client=%p hwnd=%p flag4B0=%u allowJoy=%u reqFocus=%u joys=%d slot0(di=%p type=%u ctrl=%u conn=%u)",
+                vp, (void*)vc, (void*)client, (void*)vpWnd, flag4B0, allowJoy, reqFocus, joyNum,
+                (void*)diDev, jType, ctrlId, isConn);
+        }
+
+        if (client && allowJoy == 0) {
+            *(uint32_t*)(client + 0x14C) = 1;
+            static bool s_logged = false;
+            if (!s_logged) { s_logged = true; Log("xinput: forced UWindowsClient.AllowJoystickInput 0 -> 1"); }
+        }
+        if (client && reqFocus != 0 && g_cfg.alwaysFocused) {
+            *(uint32_t*)(client + 0x150) = 0;
+            static bool s_logged = false;
+            if (!s_logged) { s_logged = true; Log("xinput: forced UWindowsClient.RequireFocusForJoystickInput %u -> 0", reqFocus); }
+        }
+        if (flag4B0 == 0 && VRIsRunning()) {
+            *(uint32_t*)(vpAddr + 0x4B0) = 1;
+            static bool s_logged = false;
+            if (!s_logged) { s_logged = true; Log("xinput: forced FWindowsViewport+0x4B0 0 -> 1"); }
+        }
+        if (joyData && joyNum > 0 && (diDev != 0 || jType != 3 || ctrlId != 0 || isConn == 0)) {
+            static uint32_t s_repairs = 0;
+            if (++s_repairs <= 5) {
+                Log("xinput: repairing Joysticks[0] (was di=%p type=%u ctrl=%u conn=%u -> XInput slot 0)",
+                    (void*)diDev, jType, ctrlId, isConn);
+            }
+            *(uintptr_t*)(joyData + 0x00) = 0;
+            *(uint32_t*)(joyData + 0x04) = 3;
+            *(uint32_t*)(joyData + 0x08) = 0;
+            if (diDev != 0 || jType != 3) memset((void*)(joyData + 0x0C), 0, 0x40);
+            *(uint32_t*)(joyData + 0x1EC) = 1;
+        }
+    }
+
+    g_inUpdateInput = true;
+    g_origUpdateInput(vp, edx, dt);
+    g_inUpdateInput = false;
+
+    if (g_cfg.vrEnabled && VRIsRunning() && g_updateInputPolls.load(std::memory_order_relaxed) == 0) {
+        static uint32_t s_missCalls = 0;
+        if (++s_missCalls == 120) {
+            const uintptr_t exe = (uintptr_t)GetModuleHandleW(nullptr);
+            const uintptr_t vpAddr = (uintptr_t)vp;
+            const uintptr_t client = vp ? ReadU32(vpAddr + 0x60) : 0;
+            const uintptr_t joyData = ReadU32(exe + kJoysticksDataRva);
+            const int32_t joyNum = (int32_t)ReadU32(exe + kJoysticksNumRva);
+            Log("xinput: WARNING UpdateInput called 120x with 0 XInput(0) polls (vp=%p focus=%p hwnd=%p flag4B0=%u allowJoy=%u reqFocus=%u joys=%d slot0=%p/%u/%u/%u)",
+                vp, (void*)GetFocus(), vp ? (void*)ReadU32(vpAddr + 0x64) : nullptr,
+                vp ? ReadU32(vpAddr + 0x4B0) : 0,
+                client ? ReadU32(client + 0x14C) : 0,
+                client ? ReadU32(client + 0x150) : 0,
+                joyNum,
+                (joyData && joyNum > 0) ? (void*)ReadU32(joyData + 0x00) : nullptr,
+                (joyData && joyNum > 0) ? ReadU32(joyData + 0x04) : 0,
+                (joyData && joyNum > 0) ? ReadU32(joyData + 0x08) : 0,
+                (joyData && joyNum > 0) ? ReadU32(joyData + 0x1EC) : 0);
+        }
+    }
+}
+
+void XInputInstallEngineGuards()
+{
+    if (!g_cfg.vrEnabled) return;
+    uint8_t* exe = (uint8_t*)GetModuleHandleW(nullptr);
+    if (!exe) return;
+    auto nt = (IMAGE_NT_HEADERS*)(exe + ((IMAGE_DOS_HEADER*)exe)->e_lfanew);
+    if (nt->FileHeader.TimeDateStamp != 1347326875u) {
+        Log("xinput: engine guards skipped (unknown PE timestamp %u)", nt->FileHeader.TimeDateStamp);
+        return;
+    }
+
+    int updOk = 0, enumOk = 0;
+    uint8_t* pUpd = exe + kUpdateInputRva;
+    static const uint8_t kUpdPrologue[12] = { 0x55, 0x8B, 0xEC, 0x83, 0xE4, 0xF8, 0x81, 0xEC, 0x8C, 0x01, 0x00, 0x00 };
+    if (memcmp(pUpd, kUpdPrologue, sizeof(kUpdPrologue)) == 0) {
+        if (MH_CreateHook(pUpd, (void*)HookUpdateInput, (void**)&g_origUpdateInput) == MH_OK &&
+            MH_EnableHook(pUpd) == MH_OK) {
+            updOk = 1;
+        }
+    } else {
+        Log("xinput: UpdateInput prologue mismatch at +%X", kUpdateInputRva);
+    }
+
+    uint8_t* pEnum = exe + kEnumJoysticksRva;
+    static const uint8_t kEnumPrologue[4] = { 0x83, 0xEC, 0x38, 0xA1 };
+    if (memcmp(pEnum, kEnumPrologue, sizeof(kEnumPrologue)) == 0) {
+        if (MH_CreateHook(pEnum, (void*)HookEnumJoysticks, (void**)&g_origEnumJoysticks) == MH_OK &&
+            MH_EnableHook(pEnum) == MH_OK) {
+            enumOk = 1;
+        }
+    } else {
+        Log("xinput: EnumJoysticks prologue mismatch at +%X", kEnumJoysticksRva);
+    }
+
+    Log("xinput: engine guards installed (UpdateInput=%d, EnumJoysticks=%d)", updOk, enumOk);
 }
