@@ -569,7 +569,8 @@ uint8_t ClassifyDrawnView(void* view, uint8_t* outMenuTag = nullptr)
         uintptr_t info = ReadU32(m + kPlayerInfo);
         if (info && IsLiveObject(info) && ObjName(info, n, sizeof n)) {
             if (outMenuTag) {
-                if (strstr(n, "MessagePrompt") || strstr(n, "TextPrompt")) *outMenuTag = 3;
+                if (strstr(n, "MessagePrompt") || strstr(n, "TextPrompt") ||
+                    strstr(n, "Inversion") || strstr(n, "Confirm")) *outMenuTag = 3;
                 else if (strstr(n, "CustomTransformers") || strstr(n, "CustomChar")) *outMenuTag = 1;
             }
             if (strstr(n, "Cursor") || !_stricmp(n, "NewCursor")) return kViewCursor;

@@ -4248,10 +4248,10 @@ static bool FirstPerson(uintptr_t cam, TPOV* pov, const VREyeView& eye)
         const DWORD nowL01 = GetTickCount();
         const bool br = (scene && isBridgeLookAround) || (s_isL01Pkg && scene && isLookAroundVt && CameraPawnIsProne());
         g_l01BridgeLookAround.store(br, std::memory_order_relaxed);
-        if (br) g_l01BridgeLookAroundUntil.store(nowL01 + 4000u, std::memory_order_relaxed);
+        if (br) g_l01BridgeLookAroundUntil.store(nowL01 + 30000u, std::memory_order_relaxed);
         const bool bridgeGrace = br || ((int)(g_l01BridgeLookAroundUntil.load(std::memory_order_relaxed) - nowL01) > 0);
         if (s_isL01Pkg && (WeaponsVehicleForm() || WeaponsTransforming()))
-            g_l01VehUntil.store(nowL01 + 15000u, std::memory_order_relaxed);
+            g_l01VehUntil.store(nowL01 + 30000u, std::memory_order_relaxed);
         const DWORD vu = g_l01VehUntil.load(std::memory_order_relaxed);
         const bool vehCtx = s_isL01Pkg && (WeaponsVehicleForm() || WeaponsTransforming() || (vu != 0 && (int)(vu - nowL01) > 0));
         const bool ctrlConfirm = bridgeGrace || vehCtx;
