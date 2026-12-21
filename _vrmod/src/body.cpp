@@ -7605,7 +7605,7 @@ static void NotePuppet(uintptr_t comp, float* a, int n)
     g_puppets[slot] = q;
     LeaveCriticalSection(&g_puppetLock);
     // the eyes are in this head: it shrinks away (the pawn's own head does the same in first person)
-    if (g_puppetUsed == comp && GetTickCount() - g_puppetUsedTick < 750) {
+    if (CameraSceneOn() && g_puppetUsed == comp && GetTickCount() - g_puppetUsedTick < 750) {
         for (int i = 0; i < n; i++) {
             if (g_sk.hideRoot[i] != h) continue;
             float* b = a + i * 8;
@@ -13152,7 +13152,7 @@ static DWORD g_puppetHeadRotTick;
 
 // the nearest of the player's puppets posed in the last 250 ms within maxDist of `at`: its head bone and mesh yaw;
 // the chosen one's head is hidden from then on (while asked for)
-bool BodyPuppetHead(const float at[3], float maxDist, float head[3], float* meshYaw, float eye[3], float face[3])
+bool BodyPuppetHead(const float at[3], float maxDist, float head[3], float* meshYaw, float eye[3], float face[3], bool claimForEyes)
 {
     if (!g_puppetLockInit) return false;
     DWORD now = GetTickCount();
@@ -13200,20 +13200,22 @@ bool BodyPuppetHead(const float at[3], float maxDist, float head[3], float* mesh
         if (eye) memcpy(eye, g_puppets[bi].eye, 3 * sizeof(float));
         if (face) memcpy(face, g_puppets[bi].face, 3 * sizeof(float));
         *meshYaw = g_puppets[bi].yaw;
-        g_puppetBoneYaw = g_puppets[bi].boneYaw;
-        g_puppetBoneYawTick = now;
-        g_puppetHeadRotOk = g_puppets[bi].headRotOk;
-        if (g_puppetHeadRotOk) {
-            memcpy(g_puppetHeadRot, g_puppets[bi].headRot, sizeof g_puppetHeadRot);
-            g_puppetHeadRotTick = now;
+        if (claimForEyes) {
+            g_puppetBoneYaw = g_puppets[bi].boneYaw;
+            g_puppetBoneYawTick = now;
+            g_puppetHeadRotOk = g_puppets[bi].headRotOk;
+            if (g_puppetHeadRotOk) {
+                memcpy(g_puppetHeadRot, g_puppets[bi].headRot, sizeof g_puppetHeadRot);
+                g_puppetHeadRotTick = now;
+            }
+            if (g_puppetUsed != g_puppets[bi].comp) {
+                char nm[120] = "?";
+                ObjName(ObjOuter(g_puppets[bi].comp), nm, sizeof nm);
+                Log("body: the eyes are in the cinematic puppet %s (%.0f from the game's camera)", nm, sqrtf(best));
+            }
+            g_puppetUsed = g_puppets[bi].comp;
+            g_puppetUsedTick = now;
         }
-        if (g_puppetUsed != g_puppets[bi].comp) {
-            char nm[120] = "?";
-            ObjName(ObjOuter(g_puppets[bi].comp), nm, sizeof nm);
-            Log("body: the eyes are in the cinematic puppet %s (%.0f from the game's camera)", nm, sqrtf(best));
-        }
-        g_puppetUsed = g_puppets[bi].comp;
-        g_puppetUsedTick = now;
     }
     LeaveCriticalSection(&g_puppetLock);
     return bi >= 0;

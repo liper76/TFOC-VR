@@ -164,6 +164,7 @@ static void LoadConfigInto(Config& cfg)
         FILE* f = _wfopen(ini.c_str(), L"w");
         if (f) {
             fputs(kDefaultIni, f);
+            fputs(kDefaultIniPresets, f);
             fclose(f);
         }
     }

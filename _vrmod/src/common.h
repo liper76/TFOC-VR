@@ -58,19 +58,19 @@ struct Config {
     int   syncEyeTimeVehicle = 1;   // ... also in vehicle form
     double heldFrameTime = 0.001;   // the game time a held (right-eye) frame still advances, seconds
     int   autoScale = 0;            // WorldScale from the robot's arm span and the player's (T-pose in the setup)
-    float userArmSpan = 1.4917f;      // the player's arm span, wrist to wrist (metres; 0 = not calibrated)
+    float userArmSpan = 1.63f;      // the player's arm span, wrist to wrist (metres; 0 = not calibrated)
     float emptyGripR[7] = { 0, 0, 0, 1, 0, 0, 0 };   // the empty right hand on the controller (setup; qx qy qz qw tx ty tz)
     float userEyeHeight = 1.2425f;    // the player's eye height standing (metres; T-pose; 0 = not calibrated)
     int   singleThreadRender = 1; // the engine renders on the game thread: each image is matched to its eye exactly
     int   handIK = 1;               // first person: the robot's arms and weapon follow the controllers
     int   meleeGesture = 1;         // a fast swing of a hand is a melee attack
     float meleeSpeed = 3.0f;        // hand speed (m/s) that counts as a swing
-    int   throwGesture = 1;         // a throw with the free left hand throws a grenade
+    int   throwGesture = 0;         // a throw with the free left hand throws a grenade
     float throwSpeed = 2.5f;        // hand speed (m/s) that counts as a throw
     int   throwAssist = 1;          // thrown things lean towards the enemy you look at (direction and speed)
     int   plantByHand = 1;         // grip near the placement ghost to equip a charge and move it into place
     float plantNear = 5.0f;        // metres: the ghost comes out within this of its spot
-    int   transformGesture = 1;    // both grips squeezed together at the chest and the hands spread apart = transform (the left stick click too)
+    int   transformGesture = 0;    // both grips squeezed together at the chest and the hands spread apart = transform (the left stick click too)
     int   turretGrips = 1;         // a mounted turret: two handles taken with the grips turn it, both let go = get off
     int   leverByHand = 1;         // the game's levers pulled back by the hand (not the stick)
     float leverNear = 3.5f;        // metres: a lever this near, the gun away = the lever is held
@@ -89,12 +89,12 @@ struct Config {
     float hitHapticsStrength = 1.0f;    // enemy hit confirmation haptic strength (0..1)
     int   gameRumble = 1;          // forward game XInput rumble (explosions, hits, boost) to OpenXR with priority yielding
     float gameRumbleStrength = 1.0f;    // forwarded game rumble strength (0..1)
-    int   grenadeGrab = 1;         // grenades taken from the body with the left hand, armed, thrown (replaces the gesture)
-    int   tech3DHolo = 1;          // 3D translucent Cybertronian hologram models in T.E.C.H. pockets, palm, and flight
+    int   grenadeGrab = 0;         // grenades taken from the body with the left hand, armed, thrown (replaces the gesture)
+    int   tech3DHolo = 0;          // 3D translucent Cybertronian hologram models in T.E.C.H. pockets, palm, and flight
     int   holoWeaponSelect = 1;    // glove-style 3D holographic weapon selection over empty hand (0 = classic wheel)
     int   wristMenu = 1;           // wrist-mounted holographic button & quick-activate dock for T.E.C.H. & abilities
-    int   techArm = 1;             // the T.E.C.H. item in the hand is armed / disarmed by the left trigger, thrown armed = used
-    int   techSound = 1;           // the mod's own sounds for the T.E.C.H. items (reveal, take, arm, disarm, throw, gone)
+    int   techArm = 0;             // the T.E.C.H. item in the hand is armed / disarmed by the left trigger, thrown armed = used
+    int   techSound = 0;           // the mod's own sounds for the T.E.C.H. items (reveal, take, arm, disarm, throw, gone)
     float techSoundVolume = 0.5f;  // their volume (0..1)
     float grenadeThrowScale = 3.0f; // thrown grenade speed = hand speed x this
     float grenadeGravity = 1.0f;    // a thrown grenade falls (x 9.8 m/s²; the game's own fly almost straight)
@@ -117,8 +117,8 @@ struct Config {
     int   cutscenes3D = 1;          // 1 = in-engine cutscenes in 3D around you (0 = on the virtual screen)
     int   cutsceneExitGlide = 1;    // 1 = smooth cinematic fly-in into the character's head/body after cutscenes (0 = instant)
     int   immersiveHeadRot = 0;     // 1 = immersive full 3D head/body tilt & flips (Jazz somersaults, cutscenes, transforms, aircraft rolls); 0 = comfort level horizon
-    int   immersiveVehicle = 1;     // 1 = camera smoothly tilts pitch & roll with vehicle slopes/dives/banks; 0 = level horizon
-    float immersiveTiltAngle = 25.0f; // minimum tilt angle (deg, 0..75) before immersive camera follows head/body tilt (ignores small head bob)
+    int   immersiveVehicle = 0;     // 1 = camera smoothly tilts pitch & roll with vehicle slopes/dives/banks; 0 = level horizon
+    float immersiveTiltAngle = 30.0f; // minimum tilt angle (deg, 0..75) before immersive camera follows head/body tilt (ignores small head bob)
     int   motionBlur = 0;           // 0 = disable UE3 screen-space motion blur in VR for sharper stereo & lower GPU cost; 1 = game default
     int   depthOfField = 0;         // 0 = disable UE3 Depth-of-Field (DOF) near & far blur in VR; 1 = game default
     int   grenadeBelt = 1;          // a grenade is seen on the belt (where they are taken from) while there are any
@@ -148,7 +148,7 @@ struct Config {
     int   physPushback = 1;         // whole-body pushback when hands/weapons press solid walls & physical body-shove on Havok props
     float physWeight = 1.0f;        // robot mass/inertia & landing knee-spring compression (0 = arcade, 1.0 = Cybertronian weight)
     int   trexFirstPerson = 1;      // Grimlock T-Rex form: 1 = 1st-person dino VR (default), 0 = 3rd-person diorama
-    int   transformMode = 1;        // VR transformation style: 0 = Classic (head hidden), 1 = 1P Cockpit (eye cutout + arc + visor + haptics), 2 = 1P Pure (no visor)
+    int   transformMode = 2;        // VR transformation style: 0 = Classic (head hidden), 1 = 1P Limbs, 2 = 3P Orbit, 3 = 1P Cockpit
     float elbowInGun[3] = { 0.90f };       // TEMPORARY (calibration): where the gun arm's elbow goes into the gun, moved
                                     // forward, up, out along the gun - in drawn forearm lengths
     float stockShoulder[3] = { 0.145f, -0.21f, 0.04f };   // the gun hand's shoulder from the eyes: aside, up, back (m)
@@ -166,21 +166,21 @@ struct Config {
     int   foregripSet = 0;               // 0 = taken from the gun's model
     float abilityYield = 0.0f;     // seconds the arms play the animation after an ability button (0 = never)
     float noNearFade = 600.0f;      // first person: robots closer than this (Unreal units) are not faded out (0 = game fades)
-    float nearClip = 18.0f;         // near clipping plane (Unreal units; game uses 100 = 0.5 m at VR scale)
+    float nearClip = 4.0f;         // near clipping plane (Unreal units; game uses 100 = 0.5 m at VR scale)
     int   showBody = 1;             // first person: 0 = arms only, 1 = arms + legs (torso hidden), 2 = whole body
-    float limbThickness = 0.65f;     // first person: upper arms drawn thinner (1 = original), on top of armSize
+    float limbThickness = 0.60f;     // first person: upper arms drawn thinner (1 = original), on top of armSize
     int   armJoin = 2;               // thinner arms: 2 = full length, each piece drawn in towards the arm's line; 1 = the arm
                                      // shorter as a whole, joined at elbow and wrist (it comes off at the shoulder)
     int   armFit = 1;                // first person: the arms fitted to the player's (shoulders where the player's are, from the
                                      // headset; the arm as long as the player's, its thickness in proportion); 0 = the robot's own
-    float armLength = 0.76f;         // armFit: shoulder to the controller's grip (metres; 0 = from UserArmSpan)
+    float armLength = 0.63f;         // armFit: shoulder to the controller's grip (metres; 0 = from UserArmSpan)
     float shoulderWidth = 0.36f;     // armFit: between the two shoulder joints (metres)
     float shoulderDrop = 0.21f;      // armFit: the shoulders below the eyes, looking straight ahead (metres)
     float armWidth = 0.75f;          // armFit: thickness of the fitted arm (1 = the robot's arm in proportion to its new length)
     float upperArmWidth = 0.70f;     // armFit: the upper arm thinner still (1 = as the forearm), on top of armWidth
-    float armSize = 0.65f;           // first person: thickness of the whole arms - forearms, armour, arm shell (1 = original)
+    float armSize = 0.70f;           // first person: thickness of the whole arms - forearms, armour, arm shell (1 = original)
     float legThickness = 0.65f;     // first person: legs drawn thinner (1 = original)
-    float handScale = 0.55f;         // first person: size of the robot's hands
+    float handScale = 0.65f;         // first person: size of the robot's hands
     float weaponScale = 0.60f;       // first person: size of the held weapon
     int   crouchLegs = 1;            // first person: crouching for real lowers the body and bends its legs
     int   legsUnderHead = 1;         // first person: walking keeps the pelvis where it stands under the eyes (no lean ahead)
@@ -192,11 +192,11 @@ struct Config {
     int   bodyFacesHead = 1;        // first person: the body faces where the head looks (steps round past 50 deg), not the gun's aim
     int   moveByHead = 1;           // left stick moves where the head looks (0 = where the right controller aims)
     int   dashAlongHead = 1;        // the dash (right stick click) goes where the head looks, not the controller
-    int   vehicleCamera = 1;        // vehicle form: 0 = driver's seat, 1 = chase camera behind and above
-    float chaseDistance = 651.1461f;   // chase camera: distance behind (Unreal units)
-    float chaseHeight = 358.5327f;     // chase camera: height above the vehicle origin
+    int   vehicleCamera = 0;        // vehicle form: 0 = driver's seat, 1 = chase camera behind and above
+    float chaseDistance = 650.0f;   // chase camera: distance behind (Unreal units)
+    float chaseHeight = 300.0f;     // chase camera: height above the vehicle origin
     float vehicleWorldScale = 140.0f; // vehicle form: Unreal units per metre (0 = WorldScale); smaller = the drive feels faster
-    float vehicleHeadLeash = 0.15f; // vehicle form: the head may lean this far (m) from the seat; walking in the room drags the seat along
+    float vehicleHeadLeash = 0.35f; // vehicle form: the head may lean this far (m) from the seat; walking in the room drags the seat along
     int vehicleSeatOnMesh = 2;      // vehicle form: the seat rides on the vehicle's body (its tilt): 0 off, 1 flying forms, 2 all
     int menuInWorld = 1;            // a menu pausing the game (the store, the pause menu): the frozen world in stereo, the menu on the panel
     int storeScreen = 1;            // ... and the store's menu on the Teletraan's console (StoreScreenAt), not before the eyes
@@ -215,8 +215,8 @@ struct Config {
     int   chaseAutoFirstPerson = 1; // ... and goes to the driver's seat while it is pulled in under 40% of its distance
     int   vehicleHeadAim = 0;       // (no longer used: in vehicle form the head steers, the right controller shoots)
     float boostSteerLead = 0.25f;   // vehicle boost: seconds of the vehicle's own turn counted ahead when it steers to the arrow
-    float vehicleEyeHeight = 154.6557f;  // vehicle form: eye height above the pawn origin
-    float vehicleEyeForward = 20.9122f; // vehicle form: eye offset forward (negative = behind)
+    float vehicleEyeHeight = 90.0f;  // vehicle form: eye height above the pawn origin
+    float vehicleEyeForward = 30.0f; // vehicle form: eye offset forward (negative = behind)
     int   cameraMode = 1;       // 0 = third person (game camera), 1 = first person (at the pawn's eyes)
     float eyeHeight = 190.0f;     // first person: eye height above the pawn origin (Unreal units)
     float eyeForward = 30.0f;       // first person: eye offset forward of the pawn origin
@@ -486,7 +486,7 @@ bool BodyPuppetHeadRot(float out[9]);   // body.cpp: full 3x3 world rotation of 
 bool BodyVehicleSeatRot(float out[9]);  // body.cpp: full 3x3 vehicle hull pitch/roll rotation relative to level rest
 void BodyWantPuppet();                   // body.cpp: a cinematic plays far from the pawn - track the player's puppet
 bool BodyPuppetHead(const float at[3], float maxDist, float head[3], float* meshYaw, float eye[3] = nullptr,
-                    float face[3] = nullptr);   // its head (nearest to `at`); its eyes and face (0 0 0: unknown)
+                    float face[3] = nullptr, bool claimForEyes = true);   // its head (nearest to `at`); its eyes and face (0 0 0: unknown)
 bool BodyHeadFace(float eye[3], float face[3]);   // the robot's eyes (its eyelids' middle), its face's forward (flat, unit; fresh: true)
 bool BodyRobotMeshYaw(float* yaw);       // the pawn's robot mesh yaw (Unreal units, fresh: true)
 bool BodyVRBodyYaw(float* yawUU);        // the player's smoothed VR torso/pelvis yaw (Unreal units, fresh: true)

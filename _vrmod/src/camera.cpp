@@ -3305,7 +3305,7 @@ static bool UpdateCutsceneAutoThirdPerson(uintptr_t viewTarget, uintptr_t pawn, 
                         haveHero = true;
                     }
                     float ph[3] = {}, my = 0.0f;
-                    if (BodyPuppetHead(camPos, 4500.0f, ph, &my)) {
+                    if (BodyPuppetHead(camPos, 4500.0f, ph, &my, nullptr, nullptr, false)) {
                         float dx = camPos[0] - ph[0], dy = camPos[1] - ph[1], dz = camPos[2] - ph[2];
                         float pd = sqrtf(dx * dx + dy * dy + dz * dz);
                         if (!haveHero || pd < camDist) {
@@ -3371,7 +3371,7 @@ static bool UpdateCutsceneAutoThirdPerson(uintptr_t viewTarget, uintptr_t pawn, 
             latchRuntime("pawn swapped mid-cutscene");
         } else if (!pawnShown && CameraCinematic() && !fastRideFP) {
             float at[3] = { rawPov.x, rawPov.y, rawPov.z }, ph[3] = {}, my = 0.0f;
-            if (BodyPuppetHead(at, 4500.0f, ph, &my)) {
+            if (BodyPuppetHead(at, 4500.0f, ph, &my, nullptr, nullptr, false)) {
                 if (g_cutClass.hasPrevPuppetHead) {
                     float jx = ph[0] - g_cutClass.prevPuppetHead.x, jy = ph[1] - g_cutClass.prevPuppetHead.y, jz = ph[2] - g_cutClass.prevPuppetHead.z;
                     float jLen = sqrtf(jx * jx + jy * jy + jz * jz);
@@ -4181,6 +4181,7 @@ static bool FirstPerson(uintptr_t cam, TPOV* pov, const VREyeView& eye)
             g_scenePuppet = false;
             ok = true;
         }
+        if (!ok || !g_scenePuppet) BodyClearPuppetUsed();
         // 800 ms handoff bridge across pawn <-> puppet swaps and skip/pause hitches (eliminates 1P<->3P strobe!).
         const bool sceneStillScripted = CameraCinematic() || ScenePcIgnoreMoveInput(pc) || ScenePcIgnoreLookInput(pc);
         if (ok) {
