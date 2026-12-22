@@ -6,7 +6,7 @@
 
 Полноценный **6-DoF PC VR-мод и кроссплей-мультиплеер** для **Transformers: Fall of Cybertron** (Steam, 2012). 
 
-**[Скачать последний релиз (v0.4.3)](https://github.com/liper76/TFOC-VR/releases/latest)** · **[English version](README.md)**
+**[Скачать последний релиз (v0.4.4)](https://github.com/liper76/TFOC-VR/releases/latest)** · **[English version](README.md)**
 
 ## Статус
 

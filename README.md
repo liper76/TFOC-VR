@@ -6,7 +6,7 @@
 
 A full **6-DoF PC VR + Crossplay Multiplayer** mod for **Transformers: Fall of Cybertron** (Steam, 2012).
 
-**[Download Latest Release (v0.4.3)](https://github.com/liper76/TFOC-VR/releases/latest)** · **[Русская версия (Russian)](README.ru.md)**
+**[Download Latest Release (v0.4.4)](https://github.com/liper76/TFOC-VR/releases/latest)** · **[Русская версия (Russian)](README.ru.md)**
 
 ## Status
 

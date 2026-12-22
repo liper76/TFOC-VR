@@ -289,10 +289,98 @@ extern "C" DWORD WINAPI Proxy_XInputGetKeystroke(DWORD user, DWORD reserved, PXI
 // ---- UE3 engine guards (TFOC.exe PE timestamp 1347326875) ----
 // Keep UWindowsClient::Joysticks[0] bound to XInput user 0 so DirectInput controllers (or Xbox pads misclassified
 // by WMI IsXInputDevice) cannot hijack slot 0 and starve the game of all VR XInput input.
-static const uint32_t kEnumJoysticksRva = 0x12F7C0;
-static const uint32_t kUpdateInputRva   = 0x3723D0;
-static const uint32_t kJoysticksDataRva = 0x1634BF4;
-static const uint32_t kJoysticksNumRva  = 0x1634BF8;
+// Also redirect TFOC.exe's XInputGetState / XInputSetState IAT slots directly to private non-exported handlers so
+// external hooks (e.g. Steam Input / overlay detours on the exported XInputGetState) cannot intercept VR input.
+static const uint32_t kEnumJoysticksRva      = 0x12F7C0;
+static const uint32_t kUpdateInputRva        = 0x3723D0;
+static const uint32_t kJoysticksDataRva      = 0x1634BF4;
+static const uint32_t kJoysticksNumRva       = 0x1634BF8;
+static const uint32_t kXInputGetStateThunkRva = 0x99B8A4;
+static const uint32_t kXInputSetStateThunkRva = 0x99B8AA;
+static const uint32_t kXInputGetStateIatRva   = 0xF617B4;
+static const uint32_t kXInputSetStateIatRva   = 0xF617B8;
+
+static volatile uint32_t g_directGetHits = 0;
+static volatile uint32_t g_directSetHits = 0;
+
+static __declspec(noinline) DWORD WINAPI Direct_XInputGetState(DWORD user, XINPUT_STATE* st)
+{
+    g_directGetHits++;
+    LoadReal();
+    return Merged(real.getState, user, st);
+}
+
+static __declspec(noinline) DWORD WINAPI Direct_XInputSetState(DWORD user, XINPUT_VIBRATION* v)
+{
+    g_directSetHits++;
+    LoadReal();
+    DWORD r = real.setState ? real.setState(user, v) : ERROR_DEVICE_NOT_CONNECTED;
+    if (user != 0 || !g_cfg.vrEnabled) return r;
+    if (v) VRSetRumble(v->wLeftMotorSpeed / 65535.0f, v->wRightMotorSpeed / 65535.0f);
+    return ERROR_SUCCESS;
+}
+
+static void EnsureDirectXInputIat(uintptr_t exe)
+{
+    if (!exe) return;
+    // 1. Ensure the 6-byte FF 25 JMP thunks still jump through the IAT slots.
+    const struct { uint32_t thunkRva; uint32_t iatRva; } kThunks[2] = {
+        { kXInputGetStateThunkRva, kXInputGetStateIatRva },
+        { kXInputSetStateThunkRva, kXInputSetStateIatRva },
+    };
+    for (int i = 0; i < 2; i++) {
+        uint8_t* pThunk = (uint8_t*)(exe + kThunks[i].thunkRva);
+        uint32_t iatAddr = (uint32_t)(exe + kThunks[i].iatRva);
+        uint8_t expect[6] = { 0xFF, 0x25, 0, 0, 0, 0 };
+        memcpy(expect + 2, &iatAddr, 4);
+        if (memcmp(pThunk, expect, 6) != 0) {
+            static uint32_t s_thunkFixes = 0;
+            if (++s_thunkFixes <= 5) {
+                Log("xinput: restored modified XInput thunk +%X (was %02X %02X %02X %02X %02X)",
+                    kThunks[i].thunkRva, pThunk[0], pThunk[1], pThunk[2], pThunk[3], pThunk[4]);
+            }
+            DWORD old = 0;
+            if (VirtualProtect(pThunk, 6, PAGE_EXECUTE_READWRITE, &old)) {
+                memcpy(pThunk, expect, 6);
+                VirtualProtect(pThunk, 6, old, &old);
+                FlushInstructionCache(GetCurrentProcess(), pThunk, 6);
+            }
+        }
+    }
+
+    // 2. Ensure the IAT slots point straight to our private non-exported handlers.
+    uintptr_t* pGet = (uintptr_t*)(exe + kXInputGetStateIatRva);
+    uintptr_t* pSet = (uintptr_t*)(exe + kXInputSetStateIatRva);
+    const uintptr_t wantGet = (uintptr_t)&Direct_XInputGetState;
+    const uintptr_t wantSet = (uintptr_t)&Direct_XInputSetState;
+    if (*pGet == wantGet && *pSet == wantSet) return;
+
+    const uintptr_t curGet = *pGet;
+    static uint32_t s_iatFixes = 0;
+    if (++s_iatFixes <= 5) {
+        char modName[64] = "?";
+        HMODULE hm = nullptr;
+        if (curGet && GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                                         (LPCSTR)curGet, &hm) && hm) {
+            char full[MAX_PATH] = "";
+            if (GetModuleFileNameA(hm, full, MAX_PATH)) {
+                const char* slash = strrchr(full, '\\');
+                strncpy_s(modName, sizeof(modName), slash ? slash + 1 : full, _TRUNCATE);
+            }
+        }
+        const uint8_t* pb = (const uint8_t*)&Proxy_XInputGetState;
+        const int distinct = ((uintptr_t)&Direct_XInputGetState != (uintptr_t)&Proxy_XInputGetState) ? 1 : 0;
+        Log("xinput: redirected IAT -> Direct_XInputGetState %p (was %p in %s; export Proxy=%p bytes=%02X %02X %02X %02X %02X, distinct=%d)",
+            (void*)wantGet, (void*)curGet, modName, (void*)pb, pb[0], pb[1], pb[2], pb[3], pb[4], distinct);
+    }
+
+    DWORD old = 0;
+    if (VirtualProtect(pGet, sizeof(uintptr_t) * 2, PAGE_READWRITE, &old)) {
+        *pGet = wantGet;
+        *pSet = wantSet;
+        VirtualProtect(pGet, sizeof(uintptr_t) * 2, old, &old);
+    }
+}
 
 typedef BOOL(WINAPI* PFN_EnumJoysticks)(const void* ddi, void* ctx);
 typedef void(__fastcall* PFN_UpdateInput)(void* vp, void* edx, float dt);
@@ -369,6 +457,7 @@ static void __fastcall HookUpdateInput(void* vp, void* edx, float dt)
         }
     }
 
+    if (g_cfg.vrEnabled) EnsureDirectXInputIat((uintptr_t)GetModuleHandleW(nullptr));
     g_inUpdateInput = true;
     g_origUpdateInput(vp, edx, dt);
     g_inUpdateInput = false;
@@ -405,6 +494,8 @@ void XInputInstallEngineGuards()
         Log("xinput: engine guards skipped (unknown PE timestamp %u)", nt->FileHeader.TimeDateStamp);
         return;
     }
+
+    EnsureDirectXInputIat((uintptr_t)exe);
 
     int updOk = 0, enumOk = 0;
     uint8_t* pUpd = exe + kUpdateInputRva;
